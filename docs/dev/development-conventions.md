@@ -1,0 +1,248 @@
+---
+title: "Sydrix_RT 开发规范"
+slug: "development-conventions"
+source: "local"
+status: "accepted"
+updated: "2026-12-07"
+tags: [conventions, repo-layout, file-lifecycle, cpp20, rust, metal, testing, docs]
+summary: "仓库目录分类与归属、持久/临时文件生命周期、命名、C++/Rust/Metal/Python 代码规范、文档规范、测试与基准、版本管理及 AI agent 行为约束。"
+---
+
+# Sydrix_RT 开发规范
+
+> 适用于所有人和所有 AI agent（Claude、Gemini 等）。与 [`AGENTS.md`](../../AGENTS.md) 冲突时以 `AGENTS.md` 为准；修改本规范需同步更新 `AGENTS.md` 的引用。
+> 计划与架构见 [`development-plan.md`](development-plan.md)。
+
+---
+
+## 1. 核心原则
+
+1. **每个文件都有唯一的家**：新文件必须落在 §2 目录表里的某个目录。没有合适的目录，就先改本规范，再建目录。
+2. **持久和临时严格分开**：会进 git 的是持久文件；所有中间产物、实验输出、日志、草稿一律放进被忽略的临时区（§3）。**仓库根目录和源码目录里不允许出现临时文件。**
+3. **大文件不进仓库**：模型权重、`.sdx`、`.gguf`、`.safetensors`、PDF、基准原始数据，一律放仓库外或临时区。
+4. **一事一处**：同一信息只保存一份，其他地方用链接引用，不复制。
+
+---
+
+## 2. 目录结构与归属
+
+```
+Sydrix_RT/
+├── AGENTS.md  CLAUDE.md  GEMINI.md  README.md      # 根目录只放入口文档和构建清单
+├── CMakeLists.txt  CMakePresets.json                # C++ 后端构建
+├── Cargo.toml  Cargo.lock  rust-toolchain.toml      # Rust 工作区
+├── .clang-format  .clang-tidy  rustfmt.toml  .editorconfig  .gitignore
+│
+├── engine/                     # C++20 后端 libsydrix
+│   ├── include/sydrix/         #   公开 C ABI 头（唯一跨语言边界）
+│   ├── src/
+│   │   ├── core/               #   基础类型、Status/Result、ArchDescriptor、日志
+│   │   ├── format/             #   .sdx 读取与 mmap
+│   │   ├── runtime/            #   Runtime、StatePool、ExecutionPlan、Scheduler、ResourceGovernor、ChipProfile
+│   │   ├── hetero/             #   RooflineModel、CostTable、Planner、PlacementPlan
+│   │   ├── blocks/             #   attention/ linear_attn/ ssm/ ffn/ moe/ mtp/（每种 Block 一个子目录）
+│   │   ├── sampling/
+│   │   ├── backends/
+│   │   │   ├── metal/          #     Metal 设备、管线缓存、编码（metal-cpp）
+│   │   │   ├── ane/            #     Core ML 子图执行（唯一允许 Objective-C++ .mm 的目录）
+│   │   │   └── cpu/            #     Accelerate / NEON / sysctl
+│   │   └── capi/               #   C ABI 实现
+│   ├── shaders/                #   .metal，按类别分子目录：common/ gemv/ gemm/ attention/ norm/ rope/ moe/ ssm/ linear_attn/ sampling/
+│   └── tests/                  #   C++ 单元测试和 kernel 对拍（CPU 参考实现放 tests/reference/）
+│
+├── crates/                     # Rust 前端（Cargo workspace members）
+│   ├── sydrix-sys/             #   bindgen FFI + build.rs 调用 CMake
+│   ├── sydrix/                 #   安全封装
+│   ├── sydrix-chat/            #   tokenizer、chat template、formats/<family>.rs 工具调用解析
+│   ├── sydrix-guide/           #   约束解码（token mask）
+│   ├── sydrix-server/          #   OpenAI 兼容 HTTP/SSE
+│   ├── sydrix-convert/         #   HF/GGUF → .sdx；src/arch/<family>.rs
+│   └── sydrix-cli/             #   `sydrix` 可执行文件
+│
+├── configs/                    # 持久配置（小、可审阅的文本）
+│   ├── models/<model-id>.toml  #   模型卡
+│   ├── profiles/               #   dedicated.toml  companion.toml
+│   └── pi/models.json          #   pi agent 接入模板
+│
+├── tools/                      # 离线工具（不参与运行期），一个 uv 项目：pyproject.toml + uv.lock
+│   ├── golden/                 #   HF transformers 参考输出导出
+│   ├── ane/                    #   coremltools 生成和编译 ANE 子图、ANE 探针
+│   └── bench/                  #   基准脚本；roofline/ 微基准；baselines/ 小型回归基线 JSON（持久）
+│
+├── tests/                      # 跨语言集成 / 端到端测试
+│   ├── e2e/                    #   server + pi 风格请求回放
+│   ├── golden/                 #   模型级对拍用例定义（不含大数据）
+│   └── fixtures/               #   小型固定数据，单文件 ≤ 1 MB
+│
+├── scripts/                    # 仓库维护脚本：dev（统一入口）、sync_kb.py、fmt/lint
+├── third_party/                # vendored 依赖（metal-cpp 等），记录版本和来源，禁止本地修改
+│
+├── docs/
+│   ├── dev/                    #   开发计划、开发规范等工程治理文档
+│   ├── specs/                  #   接口与格式规范：c-abi.md、sdx-format.md、arch-descriptor.md
+│   └── kb/                     #   知识库（规则见 AGENTS.md）
+│       ├── docs/               #     Google Drive 镜像（只读，同步会覆盖）
+│       ├── thesis/notes/       #     论文阅读笔记
+│       ├── thesis/raw/         #     PDF 缓存（gitignored）
+│       └── decisions/          #     ADR 与基准报告
+│
+├── .agents/  .claude/  .cargo/ # agent 配置；.cargo/config.toml 把 Cargo 输出指到 build/cargo
+│
+├── build/                      # [临时] CMake（build/dev、build/release）与 Cargo（build/cargo）输出
+└── .scratch/                   # [临时] 一切中间产物（§3）
+```
+
+**禁止**：在根目录新建零散文件或目录；在 `engine/src` 里建 `misc/`、`utils2/`、`old/`、`backup/`、`tmp/` 这类目录；按模型名建引擎代码目录（如 `engine/src/qwen3/`）。模型差异必须通过描述符和 Block 表达。
+
+---
+
+## 3. 文件生命周期：持久与临时
+
+| 类别 | 位置 | 进 git | 可随时删除 | 内容 |
+| :--- | :--- | :---: | :---: | :--- |
+| 源码 / 配置 / 文档 | §2 中除下面几行外的所有目录 | ✅ | ❌ | 正式产物 |
+| 小型回归基线 | `tools/bench/baselines/*.json` | ✅ | ❌ | 每个基线只保留最新一份，变更要说明理由 |
+| 构建产物 | `build/` | ❌ | ✅ | 目标文件、`.metallib`、Cargo target |
+| 临时区 | `.scratch/` | ❌ | ✅ | 见下方子目录 |
+| 论文 PDF 缓存 | `docs/kb/thesis/raw/` | ❌ | ✅ | 由同步脚本维护 |
+| 模型与转换产物 | `$SYDRIX_HOME`（默认 `~/.sydrix/`）：`models/<model-id>/<quant>.sdx`、`calib/<chip>/<model-id>/`（代价表、ANE 子图）、`hf-cache/`、`cache/` | ❌（仓库外） | 可以重新生成 | 权重、`.sdx`、校准结果、下载缓存 |
+| Python 环境 | `tools/.venv/`（`uv.lock` 要进 git） | ❌ | ✅ | `scripts/dev py-sync` 重建 |
+
+`.scratch/` 子目录约定（按需创建，不要在里面再嵌一层乱目录）：
+
+```
+.scratch/
+├── golden/<model-id>/        # 参考激活 / logits (.npz)
+├── bench/<YYYYMMDD>-<topic>/ # 基准原始输出
+├── logs/                     # 运行日志
+├── profiles/                 # Instruments / Metal GPU trace 文件
+├── experiments/<YYYYMMDD>-<topic>/  # 一次性实验代码和数据
+└── notes/                    # 草稿笔记
+```
+
+**从临时到持久的晋升规则**：
+
+- 实验结论 → 写进 `docs/kb/decisions/bench-<topic>.md` 或 ADR，只保留结论、方法和关键数据表；原始数据留在 `.scratch/`。
+- 实验代码有用 → 整理后放进正式目录（`tools/`、`engine/tests/` 等），并补上测试。不要把 `.scratch/experiments/` 里的代码直接引用到正式代码。
+- 草稿笔记 → 有长期价值的，改写成带 frontmatter 的文档放进 `docs/`，否则丢弃。
+
+---
+
+## 4. 命名规范
+
+| 对象 | 规则 | 示例 |
+| :--- | :--- | :--- |
+| 文档文件 | 英文小写 `kebab-case.md` | `sdx-format.md` |
+| ADR | `adr-NNN-<slug>.md`，编号三位递增，不复用 | `adr-002-sdx-weight-format.md` |
+| 基准报告 | `bench-<topic>.md` | `bench-qwen3-decode-m2pro.md` |
+| C++ 文件 | `snake_case.hpp/.cpp`，头文件用 `.hpp`（C ABI 头用 `.h`） | `state_pool.hpp` |
+| C++ 类型 / 函数 / 变量 / 常量 | `PascalCase` / `snake_case` / `snake_case` / `kPascalCase`；成员变量后缀 `_` | `ExecutionPlan`, `build_plan()`, `kMaxLayers`, `pool_` |
+| C++ 命名空间 | `sydrix::<module>` | `sydrix::runtime` |
+| C ABI 符号 | 前缀 `sdx_`，类型 `sdx_xxx`，枚举值 `SDX_XXX` | `sdx_session_decode`, `SDX_OK` |
+| Metal 文件 | `engine/shaders/<category>/<op>.metal` | `gemv/gemv_q4.metal` |
+| Metal kernel 函数 | `k_<op>_<dtype>[_<variant>]`，变体优先用 function constants | `k_gemv_q4g64`, `k_rmsnorm_f16` |
+| Rust crate / 模块 | `sydrix-<name>` / `snake_case` | `sydrix-chat` |
+| 模型 ID | `<family>-<size>[-<variant>]`，全小写 | `qwen3-0.6b`, `mellum2.1-12b-a2.5b-instruct` |
+| 量化标识 | `<type><bits>g<group>` | `q4g64`, `q8g128`, `f16` |
+
+---
+
+## 5. 代码规范
+
+### 5.1 C++20（engine/）
+
+- 编译器使用 Apple Clang；开启 `-Wall -Wextra -Wpedantic -Werror`（third_party 除外）。`.clang-format` 基于 LLVM 风格，列宽 100。
+- **错误处理**：引擎内部用 `Status` / `Result<T>`；C ABI 边界绝不抛异常，错误转成 `sdx_status` 加 thread-local 错误信息。热路径不使用异常。
+- **内存**：
+  - 热路径（Decode 循环、采样）**禁止任何堆分配和 `newBuffer`**；所有 buffer 来自 StatePool。调试构建提供分配计数钩子，测试断言每个 token 的分配次数为 0。
+  - metal-cpp 对象一律用 `NS::SharedPtr` / RAII 管理，禁止裸 `retain/release`。
+  - 跨 CPU/GPU 共享的结构体用 `static_assert` 校验 `sizeof` 和对齐，并在 `engine/shaders/common/` 中维护对应的定义。
+- **模型无关**：`engine/` 中禁止出现 `if (arch == "qwen3")` 一类按模型名分支的代码。特殊行为必须成为描述符字段或新 Block。
+- 头文件只放声明和必要的内联代码；每个模块对外只暴露一个头文件。
+- **Objective-C++（`.mm`）只允许出现在 `engine/src/backends/ane/`**，用 ARC 编译；其他代码通过纯 C++ 头文件调用它。
+- metal-cpp 的私有实现宏只在 `backends/metal/metal_impl.cpp` 一个翻译单元里定义。
+- 不使用 RTTI 做分发；Block 分发用 `kind` 枚举加注册表。
+
+### 5.2 Metal（engine/shaders/）
+
+- 所有 `.metal` 在构建期编译成一个 `sydrix.metallib`，运行期不做源码编译。
+- 共享的类型和常量放在 `common/*.h`，CPU 和 GPU 两侧共用同一份定义。
+- 每个 kernel 必须在 `engine/tests/` 有对拍测试（与 CPU 参考实现比较，给出容差），并在文件头注释写明：输入输出布局、线程组形状、适用的 M 范围（GEMV / GEMM）。
+- 性能相关参数（线程组大小、tile 尺寸）不写死，统一来自 `ChipProfile` 或 function constants。
+
+### 5.3 Rust（crates/）
+
+- 版本由 `rust-toolchain.toml` 锁定，edition 2024；`cargo fmt` 和 `cargo clippy -- -D warnings` 必须通过。
+- `unsafe` 只允许出现在 `sydrix-sys` 和 `sydrix` 两个 crate，每处都要写 `// SAFETY:` 注释。工作区 lint 默认 `unsafe_code = "deny"`，这两个 crate 在 crate 级别显式放开。
+- `sydrix-sys` 的 FFI 声明在 P0 手写，靠 `size_of` 测试守护布局；P1 改为 bindgen 生成。`sydrix-sys/build.rs` 通过 `cmake` crate 构建引擎，所以 `cargo build` 一条命令就能编译 C++ 和 Rust。
+- 库代码禁止 `unwrap()` / `expect()`（测试除外）；库用 `thiserror`，二进制用 `anyhow`。
+- 所有 FFI 句柄由 RAII 类型包装，`Drop` 时释放。
+
+### 5.4 Python（仅限 tools/）
+
+- 只用于 Golden 参考导出和基准测试，**不进入运行期依赖**。
+- 由 `uv` 管理，`tools/pyproject.toml` 锁定版本；用 `ruff` 格式化和检查。输出一律写到 `.scratch/`。
+
+### 5.5 通用
+
+- 注释写「为什么」，不写「做了什么」。引用论文或外部实现时注明出处（arXiv 号或仓库路径 + commit）。
+- 代码注释和标识符用英文；文档正文可以用中文。
+- TODO 格式：`TODO(<phase>): 说明`，如 `TODO(P2): fuse rope into kv write`。
+
+---
+
+## 6. 文档规范
+
+| 文档类型 | 位置 | 何时写 |
+| :--- | :--- | :--- |
+| 开发治理（计划、规范） | `docs/dev/` | 计划变更时更新，`updated` 字段要同步 |
+| 接口 / 格式规范 | `docs/specs/` | 接口落地前定稿；改接口必须同一次提交改规范 |
+| 架构决策 | `docs/kb/decisions/adr-NNN-*.md` | 做出影响多个模块的、或难以回退的决定时 |
+| 基准报告 | `docs/kb/decisions/bench-*.md` | 每个阶段的退出验收、每次重要优化前后 |
+| 论文笔记 | `docs/kb/thesis/notes/` | 依据某篇论文做设计之前 |
+| Drive 镜像 | `docs/kb/docs/` | 只由同步流程写入，**禁止手改** |
+
+- 所有 `docs/` 下的 Markdown 都要有 YAML frontmatter。`docs/kb/` 按 `AGENTS.md` §5；`docs/dev/` 和 `docs/specs/` 至少包含 `title`、`slug`、`source: "local"`、`status`（`draft`/`accepted`/`superseded`）、`updated`、`tags`、`summary`。
+- 新增或修改文档后，在 `docs/kb/INDEX.md` 的对应表格登记。
+- ADR 模板：背景 → 决策 → 备选方案 → 后果 → 关联（计划章节、论文、基准）。被替代的 ADR 不删除，状态改为 `superseded` 并链接到新 ADR。
+- 基准报告必须写明：机器（型号、GPU 核数、macOS 版本）、档位、commit、模型和量化、对比对象的版本、重复次数、原始数据所在的 `.scratch/` 路径。
+
+---
+
+## 7. 测试与基准
+
+| 层级 | 内容 | 位置 | 何时运行 |
+| :--- | :--- | :--- | :--- |
+| Kernel 单测 | 每个 kernel 与 CPU 参考实现对拍 | `engine/tests/` | 每次提交 |
+| 引擎单测 | 格式解析、StatePool、零分配断言、描述符校验 | `engine/tests/` | 每次提交 |
+| Rust 单测 | 模板、工具调用解析、token mask、协议序列化 | 各 crate 内 `#[cfg(test)]` / `tests/` | 每次提交 |
+| 模型 Golden 对拍 | 逐层激活和 logits 与 HF transformers 对齐 | `tests/golden/`（数据在 `.scratch/golden/`） | 改 kernel / Block / 转换器时，以及阶段验收时 |
+| 端到端 | 服务端 + pi 风格多轮请求回放（含工具调用、流式、前缀复用） | `tests/e2e/` | 改前端或 C ABI 时，以及阶段验收时 |
+| 性能回归 | tg128 / pp512 与 `tools/bench/baselines/` 比较，退化 > 5% 报警 | `tools/bench/` | 性能相关改动、阶段验收时 |
+
+- 默认容差（P1 校准后写入 ADR）：f16 逐层余弦相似度 ≥ 0.999；kernel 对拍 f16 最大相对误差 ≤ 1e-2，f32 ≤ 1e-4。
+- 测试不依赖网络。需要模型权重的测试在 `$SYDRIX_HOME` 没有对应模型时自动跳过，并给出明确提示。
+- C++ 测试使用自带的极简测试框架（`engine/tests/test_harness.hpp`），不依赖外部下载；要换成 GoogleTest 等框架需要写 ADR。
+- 统一入口：`scripts/dev build | test | fmt | lint | py-sync | golden | ane-probe | info | clean`（运行 `scripts/dev help` 查看说明）。
+
+---
+
+## 8. 版本管理
+
+- 仓库目前还不是 git 仓库，P0 执行 `git init`。
+- 分支：`main` 始终可构建、测试通过；功能分支命名为 `<type>/<short-topic>`，如 `feat/gemv-q4`、`perf/fused-rmsnorm`。
+- 提交信息用 Conventional Commits：`feat(engine): ...`、`fix(chat): ...`、`perf(shaders): ...`、`docs(kb): ...`、`chore: ...`。scope 取顶层模块名。
+- 一次提交只做一件事；改接口必须连同 `docs/specs/` 一起改；性能提交要在说明里附上前后数据。
+- `.gitignore` 必须覆盖：`build/`、`.scratch/`、模型和权重扩展名（`*.sdx`、`*.gguf`、`*.safetensors`、`*.bin`、`*.npz`）、Python 虚拟环境和缓存、`*.trace`。
+
+---
+
+## 9. AI agent 行为约束
+
+1. 动手前先读 `AGENTS.md` → `docs/kb/INDEX.md` → 本规范；涉及阶段目标时读 `development-plan.md`。
+2. **临时产物只写 `.scratch/` 或 agent 自己的会话临时目录**。禁止在根目录或源码目录生成 `test.cpp`、`tmp.py`、`notes.md`、`output.txt`、`*_backup.*`、`*_old.*`、`*_v2.*` 这类文件。
+3. 不擅自新增顶层目录；需要新目录时，先修改本规范 §2 并在说明中写明理由。
+4. 实验结论要按 §3 的晋升规则写进文档，不要只留在对话里。
+5. 不修改 `docs/kb/docs/`（Drive 镜像）和 `third_party/`。
+6. **Claude 的 subagent 一律使用 Haiku 模型**（调用时显式传 `model: "haiku"`；`.claude/settings.json` 也把 `CLAUDE_CODE_SUBAGENT_MODEL` 默认设为 haiku）。**思考强度不设上限**，不要为了省成本调低 effort。细则见 `CLAUDE.md`。
+7. 结束一项工作前自查：`git status` 里没有未归类的新文件；新文档已在 `INDEX.md` 登记；接口改动已同步到 `docs/specs/`。

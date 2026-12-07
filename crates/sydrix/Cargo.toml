@@ -1,0 +1,18 @@
+[package]
+name = "sydrix"
+description = "Safe Rust wrapper over the Sydrix C ABI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sydrix-sys.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+sydrix-convert.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

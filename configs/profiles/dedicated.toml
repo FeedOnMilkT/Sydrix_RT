@@ -1,0 +1,28 @@
+# Whole-machine profile: the Mac runs inference only. See docs/dev/development-plan.md §6.2.
+name = "dedicated"
+
+[planner]
+objective = "min_latency"          # GPU + ANE + CPU(AMX) all participate
+units = ["gpu", "ane", "cpu"]
+
+[memory]
+budget_fraction_of_gpu_working_set = 0.90
+mlock_weights = false              # opt-in; needs enough free RAM
+kv_dtype = "f16"
+
+[prefill]
+chunk_tokens = 2048
+
+[pacing]
+max_decode_tokens_per_s = 0        # 0 = unlimited
+max_command_buffer_ms = 0          # 0 = unlimited
+
+[cpu]
+threads = 0                        # 0 = all performance cores
+qos = "user-initiated"
+
+[memory_pressure]
+action = "warn"
+
+[idle]
+release_after_minutes = 0          # 0 = stay resident

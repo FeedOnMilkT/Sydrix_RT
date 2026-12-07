@@ -1,0 +1,332 @@
+---
+title: "Sydrix_RT 正式开发计划"
+slug: "development-plan"
+source: "local"
+status: "accepted"
+updated: "2026-12-07"
+tags: [plan, architecture, baseRT, heterogeneous, ane, roofline, resource-profile, rust, cpp20, pi-agent, roadmap]
+summary: "以 BaseRT 为蓝本、面向 CPU+GPU+ANE 极致异构计算的 C++20 推理后端 + Rust 前端：整体架构、异构放置设计、双资源档位、模型解耦、P0–P7 里程碑与验收标准。"
+---
+
+# Sydrix_RT 正式开发计划
+
+> 状态：**accepted**（2026-12-07 确认）。核心决策汇总见 [`adr-001-initial-architecture-baseline.md`](../kb/decisions/adr-001-initial-architecture-baseline.md)，以后的变更各写一条新 ADR。
+> 配套规范：[`development-conventions.md`](development-conventions.md)。
+> 依据：知识库三篇原始文档（[技术栈与 Golden 蓝本](../kb/docs/metal-tech-stack-and-golden-reference.md)、[候选模型选型](../kb/docs/candidate-models-selection-guide.md)、[论文索引](../kb/docs/official-docs-and-papers-index.md)），以及论文笔记 [`basert-papers.md`](../kb/thesis/notes/basert-papers.md)、[`heterogeneous-papers.md`](../kb/thesis/notes/heterogeneous-papers.md)。
+
+---
+
+## 1. 目标与范围
+
+### 1.1 一句话目标
+
+在 Apple M2 Pro（16 GB 统一内存，200 GB/s）上，以 BaseRT 为蓝本，构建 **C++20 后端 + Rust 前端** 的本地推理引擎，**同时调度 CPU、GPU、ANE 做极致异构计算**。对外提供 OpenAI 兼容接口供 **pi coding agent** 调用；支持 **整机（dedicated）/ 日常（companion）两种资源档位**；**换模型不改引擎主干**。
+
+### 1.2 范围内
+
+- 单机、单用户、以单会话为主的推理（pi agent 场景）。
+- 文本生成全链路：Prefill、Decode、采样、工具调用、结构化输出约束。
+- **三个计算单元的一等支持**：GPU（Metal）、ANE（Core ML）、CPU（Accelerate/NEON/AMX），以及基于 roofline 和离线 profiling 的算子放置。
+- 模型：Qwen3 小模型系列、Mellum2.1-12B-A2.5B、Nemotron、Ling-3.0-tiny、Gemma E4B，逐步接入。
+- 自有权重格式 `.sdx`、Rust 转换工具；ANE 子图由离线 Python 工具编译。
+- 资源档位与资源调控器。
+
+### 1.3 范围外
+
+- 多用户连续批处理、张量并行、多设备。
+- CUDA / Vulkan / ROCm 后端。
+- 训练和微调；LoRA 热加载以后再议。
+- GUI。「Rust 前端」指服务端、CLI 和 FFI 层。
+- ANE 私有 API（`_ANEClient` 等）。只用 Core ML 公开接口。
+
+---
+
+## 2. 蓝本与参考：各自学什么
+
+### 2.1 BaseRT（主蓝本）
+
+BaseRT 只开源了**格式规范、Rust CLI、C API 头文件和语言绑定**（Apache-2.0），**推理引擎本体闭源**。所以我们学它的设计原则和接口形态，内核自己写，参考 llama.cpp、MLX 和 llm.c。
+
+| BaseRT 设计点 | Sydrix_RT 对应做法 |
+| :--- | :--- |
+| C++ 运行时直接调 Metal，不经过中间框架 | `engine/` 的 GPU 路径只依赖 metal-cpp |
+| 稳定的 C API，多语言绑定 | `engine/include/sydrix/sydrix.h` 是**唯一**跨语言边界 |
+| 架构描述符：引擎**从不按模型名分支** | `.sdx` 头部内嵌 ArchDescriptor，Block Registry 组装执行计划（§4） |
+| 零分配解码循环 | StatePool 加载期一次性分配，热路径零分配，有测试守护 |
+| 每种量化格式各一个 GEMV（M=1）和 GEMM（M>1）内核，反量化在寄存器内完成 | `shaders/gemv/`、`shaders/gemm/` 按格式分文件 |
+| 按芯片自适应的内核参数 | `runtime/chip_profile`：M2 Pro 参数表 |
+| 分块 Prefill、FlashAttention 式注意力、多 token 摊薄同步 | P2 实现 |
+| `.base` 格式：JSON 头 + 64 KiB 对齐，转换期完成融合和重排 | 自有 `.sdx`，结构参考 `.base` v1 |
+| Rust CLI，新架构只需加一个映射文件 | `crates/sydrix-convert/src/arch/<family>.rs` |
+
+BaseRT 自己承认的短板，正好是我们要用其他论文补的：**Prefill 落后于借助 ANE 的 uzu**；**只用 GPU，不用 ANE**；**没有投机解码**；**完全不涉及资源限制**。
+
+### 2.2 异构计算参考（详见 [`heterogeneous-papers.md`](../kb/thesis/notes/heterogeneous-papers.md)）
+
+| 论文 | 平台 | 拿来做什么 |
+| :--- | :--- | :--- |
+| **NPUMoE**（arXiv:2604.18788） | M2 Max / M2 Ultra | ANE 跑 MoE：**离线校准**统计路由 → 专家**静态容量分级**固定形状；**分组专家执行**减少图数量；**热专家常驻 ANE**。注意力和专家 FFN 放 ANE，norm、路由、scatter/gather 放 CPU |
+| **HeteroMosaic**（arXiv:2607.12839，MICRO 2026） | AMD Ryzen AI 三款 | **扩展 roofline（Gables 多加速器模型，含共享带宽上限）** 作为放置的解析目标；GEMM 沿 M/K/N **按比例切分**到多个单元；因果并行 micro-batch 让 Prefill 分块互相重叠；**trace 引导的离线搜索**（只接受实测更快的改动） |
+| **HELIX**（arXiv:2611.06513） | H100/B200 + 模拟器 | 基于逐算子 profiling 代价表，在**算子 DAG 上做 DP 搜索**来放置算子，内存占用用 Pareto 剪枝；同一后端的连续算子合并成子图 |
+| PhaseGate / EdgePace / CORE | M2 Pro 等 | 统一内存下的带宽竞争、阶段感知调度、调频，用于资源档位（§6） |
+
+> 需要注意：这三篇的结论都**不是在 M2 Pro 上测的**。HeteroMosaic 的收益主要在 Prefill，Decode 基本持平甚至略差；NPUMoE 只做了 Prefill，padding 浪费约 32–37%。所以我们的策略是**先在本机测 roofline，再按数据决定放置**，不预设结论。
+
+---
+
+## 3. 总体架构
+
+```
+┌──────────────┐   HTTP + SSE (OpenAI /v1/chat/completions)
+│  pi agent    │ ─────────────────────────────────────────┐
+└──────────────┘                                          ▼
+┌──────────────────────────── Rust 前端 (crates/) ───────────────────────────┐
+│ sydrix-server : axum/tokio，OpenAI 兼容接口，请求串行化，前缀缓存匹配         │
+│ sydrix-chat   : HF tokenizers、chat template (minijinja)、各家族工具调用解析器 │
+│ sydrix-guide  : 结构化约束（JSON Schema / 语法 → token mask，候选 llguidance） │
+│ sydrix-cli    : sydrix serve | run | bench | convert | calibrate | profile    │
+│ sydrix-convert: HF safetensors / GGUF → .sdx（量化、融合、重排）             │
+│ sydrix / sydrix-sys : C ABI 的安全封装 / bindgen FFI                         │
+└───────────────────────────────────┬────────────────────────────────────────┘
+                                    │ C ABI：engine/include/sydrix/sydrix.h（唯一边界）
+┌───────────────────────────── C++20 后端 (engine/) ─────────────────────────┐
+│ format/   : .sdx mmap → 统一内存 buffer（GPU NoCopy / ANE IOSurface 视图）  │
+│ core/     : ArchDescriptor、TensorDesc、Status/Result、日志                 │
+│ blocks/   : BlockRegistry —— attention / linear_attn / ssm / ffn / moe / mtp│
+│ hetero/   : RooflineModel、CostTable、Planner（放置搜索）、PlacementPlan     │
+│ runtime/  : StatePool、ExecutionPlan、Scheduler（跨单元依赖与同步）、        │
+│             ResourceGovernor、ChipProfile                                   │
+│ backends/                                                                  │
+│   metal/  : Device、PipelineCache、CommandBuffer 编码                       │
+│   ane/    : Core ML 子图加载与执行（Objective-C++，唯一允许 .mm 的地方）     │
+│   cpu/    : Accelerate（BLAS/BNNS → AMX）、NEON；路由、小算子、冷专家       │
+│ sampling/ : GPU 端采样 + 外部 token mask                                    │
+│ shaders/  : gemv/ gemm/ attention/ norm/ rope/ moe/ ssm/ linear_attn/ ...   │
+└────────────────────────────────────────────────────────────────────────────┘
+        离线工具：tools/ane/（coremltools 生成 ANE 子图）、tools/bench/roofline/
+```
+
+### 3.1 前后端职责
+
+- **C++ 后端只做「张量进，token 出」**：加载、放置、前向、KV/状态管理、采样、资源调控。它不知道 chat template、工具调用或 HTTP。
+- **Rust 前端负责所有「文本世界」的事**：分词、模板、工具调用解析、约束规则、协议、配置、模型管理。
+- **约束解码**：前端算出允许的 token 位图，后端在 GPU 采样内核里应用。
+
+### 3.2 C ABI 草案（P0 定稿到 `docs/specs/c-abi.md`）
+
+```c
+sdx_status sdx_runtime_create(const sdx_runtime_config*, sdx_runtime**);   // 资源档位、可用计算单元
+sdx_status sdx_model_load(sdx_runtime*, const char* sdx_path, const sdx_load_options*, sdx_model**);
+sdx_status sdx_model_info(const sdx_model*, sdx_model_info*);
+sdx_status sdx_session_create(sdx_model*, const sdx_session_options*, sdx_session**);
+sdx_status sdx_session_prefill(sdx_session*, const int32_t* tokens, size_t n);
+sdx_status sdx_session_decode(sdx_session*, const sdx_sampling*, const uint32_t* allowed_mask,
+                              int32_t* out_tokens, size_t max_tokens, size_t* n_out);
+sdx_status sdx_session_truncate(sdx_session*, size_t keep_tokens);         // 前缀缓存复用
+sdx_status sdx_runtime_set_pacing(sdx_runtime*, const sdx_pacing*);
+sdx_status sdx_runtime_stats(const sdx_runtime*, sdx_stats*);              // 各单元占用、带宽、放置
+const char* sdx_last_error(void);
+```
+
+不抛异常、不暴露 C++ 类型、句柄不透明、结构体带 `struct_size` 字段。
+
+### 3.3 pi agent 接入
+
+- 在 `~/.pi/agent/models.json` 加自定义 provider：`api: "openai-completions"`，`baseUrl: "http://127.0.0.1:<port>/v1"`；模板放在 `configs/pi/models.json`。
+- 服务端要实现：SSE 流式输出、`tools` / `tool_calls`、`finish_reason`、`stream_options.include_usage`、思考内容字段（兼容选项接入时实测确定）。
+- **前缀 KV 复用是第一优先级**：pi 每轮重发整段历史（arXiv:2610.31479 在 M2 Pro 上测得多轮加速 33%–57%）。这也意味着 pi 场景的 **Prefill 占比高**，正是异构计算最能发挥作用的阶段。
+
+---
+
+## 4. 模型解耦设计（换模型不动主干）
+
+### 4.1 三层解耦
+
+1. **拓扑描述 → `.sdx` 自描述**：转换器把 HF `config.json` 翻译成规范化的 ArchDescriptor 写进头部。引擎只读描述符。
+2. **算子组合 → BlockRegistry**：每种 `kind` 对应一个 Block 实现，提供：
+   - `state_requirements()`：需要多少 KV、循环状态、scratch → StatePool 分配；
+   - `ops()`：把 Block 展开成标准算子序列（GEMM、attention、norm……），交给异构 Planner 决定放在哪个单元（§5）；
+   - `validate()`：不支持的参数组合在加载期就报错。
+3. **文本协议 → `sydrix-chat` 家族适配器**：优先使用模型自带的 Jinja 模板；工具调用解析器按 `chat_format` 选择。
+
+**放置与模型无关**：Planner 只看算子类型、形状和代价表，不看模型名。换模型后只需重新跑一次离线校准（§5.3），不改代码。
+
+### 4.2 ArchDescriptor 草案（P0 定稿到 `docs/specs/arch-descriptor.md`）
+
+```json
+{
+  "arch_version": 1,
+  "vocab_size": 151936, "hidden": 1024, "tie_embeddings": true,
+  "norm": {"kind": "rmsnorm", "eps": 1e-6},
+  "rope": {"kind": "neox", "theta": 1000000, "scaling": null},
+  "layers": [
+    {"mixer": {"kind": "gqa", "n_heads": 16, "n_kv_heads": 8, "head_dim": 128, "qk_norm": true},
+     "ffn":   {"kind": "dense_swiglu", "intermediate": 3072}}
+  ],
+  "heads": {"lm_head": "tied", "mtp": null}
+}
+```
+
+### 4.3 新增一个模型的标准流程
+
+| 步骤 | 位置 | 已有算子的模型 | 需要新算子的模型 |
+| :--- | :--- | :--- | :--- |
+| 1. 权重名映射 + 描述符生成 | `crates/sydrix-convert/src/arch/<family>.rs` | ✅ | ✅ |
+| 2. 模型卡 | `configs/models/<id>.toml` | ✅ | ✅ |
+| 3. chat/tool 解析器 | `crates/sydrix-chat/src/formats/` | 通常复用 | 视情况而定 |
+| 4. 新 Block 和各单元的实现（至少 GPU；ANE/CPU 可后补） | `engine/src/blocks/`、`engine/shaders/`、`engine/src/backends/*/` | — | ✅ |
+| 5. 离线校准：生成代价表 + ANE 子图 | `sydrix calibrate <model>` → `$SYDRIX_HOME/calib/` | ✅ | ✅ |
+| 6. Golden 对拍 | `tools/golden/` + `tests/golden/` | ✅ | ✅ |
+| 7. 基准测试报告 | `docs/kb/decisions/bench-<model>.md` | ✅ | ✅ |
+
+**验收线**：只需要第 1–3、5 步就能接入的模型，`engine/` **零改动**。
+
+---
+
+## 5. 异构计算设计
+
+### 5.1 M2 Pro 上的基本事实
+
+- 三个单元**共用一条 200 GB/s 的 LPDDR5 总线**，内存是统一的，数据「搬运」可以做到零拷贝，但**跨单元同步有固定开销**，Core ML 调用本身也有调度开销。
+- **Prefill 是算力瓶颈**：把 GEMM 切给 GPU + ANE（+ CPU AMX）并行算，收益最大。这是 HeteroMosaic 和 uzu 的主要收益来源。
+- **Decode 是带宽瓶颈**：多个单元同时读权重，抢的是同一条总线，切分收益有限（HeteroMosaic 的 Decode 基本持平）。Decode 的异构价值主要在于**把一部分工作从 GPU 挪走**（companion 档位）和**降低功耗**，而不是提速。
+- ANE 只能通过 **Core ML** 使用：静态形状（或枚举形状）、FP16（INT8 权重）、图需要离线编译、动态 MoE 路由和静态图冲突。这些都用 NPUMoE 的离线校准思路解决（§5.3）。
+
+### 5.2 roofline 驱动的放置
+
+1. **本机 roofline 实测**（P0）：分别测 CPU（NEON、Accelerate/AMX）、GPU、ANE 在 M2 Pro 上的峰值算力和可达带宽，以及**多个单元同时运行时的共享带宽上限**（按 Gables 模型：各单元带宽之和 ≤ 总线带宽）。结果写成 `bench-roofline-m2pro.md`，作为 `RooflineModel` 的参数。
+2. **代价表**（每个模型离线校准一次）：对每个「算子 × 形状桶 × 单元」实测耗时（HELIX 的 profiling 思路），roofline 只用来估算没测到的组合并给搜索剪枝。
+3. **Planner 搜索**：
+   - 粒度：算子级放置（HELIX）+ GEMM 沿 M/N 维按比例切分（HeteroMosaic）。
+   - 算法：在层内算子 DAG 上做 DP，代价包括计算时间、跨单元同步开销、共享带宽约束，内存占用用 Pareto 剪枝。之后可选做 **trace 引导的局部搜索**：只接受在本机实测更快的改动。
+   - 目标函数随档位不同（§6）：dedicated 追求**最小延迟**；companion 在满足延迟上限的前提下**最小化 GPU 占用和功耗**。
+   - 输出 `PlacementPlan`，和 ExecutionPlan 一起在加载期固定下来，运行期不做搜索。
+4. **调度执行**：Scheduler 按 PlacementPlan 发射各单元的任务。Metal 用 `MTLSharedEvent` 做依赖；Core ML 调用放在专门的 ANE 线程里，合并请求（HeteroMosaic 的 NPU 管理线程思路）；Prefill 分块之间做**因果流水**，让 GPU 算第 i 块时 ANE 算第 i+1 块的部分算子。
+
+### 5.3 ANE 子系统（NPUMoE 思路）
+
+- **形状固定**：Prefill 分块大小取一组固定的桶（如 64/128/256/512）；Linear 改写成 1×1 Conv2d；FP16 激活，INT8 权重。所有子图由 `tools/ane/` 用 coremltools **离线生成和编译**，缓存到 `$SYDRIX_HOME/calib/<chip>/<model>/ane/`。
+- **MoE 离线校准**：在校准语料上跑一遍，记录每层专家的路由频次 → 给专家分配**静态容量等级**（容量约为 `r·B/E`），把多个专家**打包成分组 FFN 图**，**热专家常驻 ANE**。
+- **溢出处理比 NPUMoE 更好**：NPUMoE 的路由在 Core ML 图外，超出容量的 token 只能被剪掉（损失约 10–20% token）或补零。我们的路由在 Core ML 图外由 CPU/GPU 完成，**超出容量的 token 交给 GPU 的 Indexed GEMV 路径**，不丢 token。冷专家也走 GPU 路径（NPUMoE 是回退到 CPU）。
+- **Decode 阶段**：先实测 ANE 处理 M=1 的效率，再决定 companion 档位里哪些算子交给 ANE。
+
+### 5.4 CPU 的角色
+
+- Rust 侧：分词、约束 mask 计算（和 GPU Decode 重叠执行）。
+- C++ 侧：MoE 路由和 scatter/gather（给 ANE 路径用）、SSM 的 fp32 小状态运算（BaseRT 也把 SSM_A 放在 CPU）、companion 档位下的冷专家，以及 Accelerate（AMX）能赢的小矩阵。
+- PhaseGate 的结论：CPU 侧的内存密集任务会拖慢 GPU Decode。所以 CPU 任务要避开 Decode 的关键窗口，由 Scheduler 统一排期。
+
+---
+
+## 6. 资源档位与资源调控器
+
+### 6.1 原则
+
+16 GB 的 M2 Pro 上，日常使用时**最稀缺的是内存容量和内存带宽**，其次才是 GPU 时间片。异构计算让我们多了一个调节维度：**companion 档位里尽量把工作放到 ANE（和少量 CPU），给前台应用留出 GPU**。但 ANE 也吃总线带宽，所以带宽占空比节流仍然是必需的。这正是你设想的「ANE 跑满、CPU/GPU 留余量」，再加上带宽约束。
+
+### 6.2 两个档位（`configs/profiles/*.toml`）
+
+| 维度 | `dedicated`（整机） | `companion`（日常） |
+| :--- | :--- | :--- |
+| 设计意图 | 机器只跑推理，追求最高吞吐和最长上下文 | 给 IDE、浏览器等前台应用留余量，体感不卡 |
+| Planner 目标 | 最小延迟：GPU + ANE + CPU AMX 全部参与 | 在延迟上限内**最小化 GPU 占用**：ANE 优先，GPU 补位，CPU 只用少量线程 |
+| ANE | Prefill 与 GPU 并行切分 | **尽量满载**：Prefill 和适合的 Decode 算子优先放 ANE |
+| GPU | 满载 | 设占用上限：单个 CommandBuffer 时长上限约几 ms，避免挤占 WindowServer 渲染 |
+| CPU | 线程不限，QoS 为 user-initiated | 最少线程，QoS 为 utility；避开 Decode 关键窗口 |
+| 内存预算 | 约 `recommendedMaxWorkingSetSize` 的 90%，可选 mlock；文档提示用户可自行调整 `iogpu.wired_limit_mb`（需 sudo，引擎不代办） | 默认 **≈ 7 GB**（可配置），超预算拒绝加载并给出建议 |
+| 默认模型 | Mellum2.1-12B（Q4 约 8 GB）等大模型 | Qwen3-4B / Ling-3.0-tiny / Nemotron-Nano-4B 这类 ≤ 5 GB 的模型 |
+| KV / 状态 | FP16 KV，大上下文 | KV 用 Q8，上下文上限更低 |
+| 带宽节流 | 不节流 | token 速率上限或占空比；检测到前台压力时主动让出（EdgePace 思路） |
+| 内存压力 | 记录告警 | 监听 `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`：先缩 KV，再暂停，最后卸载 |
+| 空闲 | 常驻 | 空闲 N 分钟后释放 KV 和 scratch，权重页交给系统回收 |
+
+- **加载时固定**：内存预算、KV 精度、最大上下文、PlacementPlan（每个档位一份，切换档位需要重新加载）。
+- **运行时可调**：节流、分块大小、线程数（`sdx_runtime_set_pacing`、服务端 `/sydrix/v1/profile`）。
+- 验收方法：companion 档位下同时运行固定的前台基准负载，对比推理开启前后前台负载的退化率，以及 GPU 占用率。
+
+---
+
+## 7. 分阶段里程碑
+
+每个阶段都有**退出标准**，不满足就不进入下一阶段。
+
+### P0 工程基建 + 本机 roofline
+
+- 目录骨架、CMake + Cargo 工作区、`scripts/dev` 统一入口、uv 管理的 Python 工具环境、git + GitHub 私有仓库。
+- vendor metal-cpp；构建期把 `.metal` 编译成 `sydrix.metallib`。
+- 定稿规范：`docs/specs/c-abi.md`、`sdx-format.md`、`arch-descriptor.md`。
+- **roofline 微基准**：`tools/bench/roofline/` 测 CPU/GPU/ANE 的峰值算力、可达带宽和共享带宽上限，输出 `bench-roofline-m2pro.md`。
+- **退出标准**：`scripts/dev build && scripts/dev test` 通过；Rust 能调用 C ABI；`.sdx` 头部能写入并读回；roofline 报告完成。
+
+### P1 稠密模型闭环：Qwen3-0.6B（GPU 单单元）
+
+- 转换器：safetensors → `.sdx`（f16、q8 对称 g128、q4 非对称 g64）。
+- 内核：embedding、RMSNorm、RoPE、GEMV（f16/q8/q4）、decode attention（GQA + QK-norm）、SwiGLU、GPU 采样。
+- StatePool + ExecutionPlan，**零分配解码**。
+- Rust：tokenizer、Qwen3 模板、工具调用解析、OpenAI 兼容 SSE 服务；**pi 完成一次带工具调用的对话**。
+- **退出标准**：f16 逐层余弦相似度 ≥ 0.999，top-1 与 HF 一致率 ≥ 99%；q4 困惑度上升 ≤ 3%（阈值在 P1 期间校准）；pi 端到端多轮对话加至少一次工具调用。
+
+### P2 GPU 性能对标
+
+- 一次前向一个 CommandBuffer、多 token 摊薄同步、常见融合；simdgroup_matrix GEMM、FlashAttention、分块 Prefill；前缀缓存。
+- 基准对比：同机 llama.cpp、mlx-lm，Qwen3-0.6B/1.7B/4B/8B，pp128–pp2048、tg128。
+- **退出标准**：q4 Decode **≥ 1.1× llama.cpp**；Decode 有效带宽 ≥ 75%；Prefill 不低于 llama.cpp 的 90%。这是后续异构对比的 **GPU 单单元基线**。
+
+### P3 异构执行 v1：ANE + Planner（稠密模型）
+
+- `backends/ane/`：Core ML 子图执行；`tools/ane/`：静态形状桶子图生成和编译。
+- `backends/cpu/`：Accelerate/NEON 算子。
+- `hetero/`：代价表采集（`sydrix calibrate`）、RooflineModel、DP Planner、PlacementPlan；Scheduler 跨单元依赖和 Prefill 因果流水。
+- **退出标准**：Qwen3（0.6B–8B）Prefill **比 P2 的 GPU 基线快 ≥ 1.3×**（目标值在 roofline 实测后修正写入 ADR），Decode 不退化；数值对拍仍然通过。
+
+### P4 资源档位与调控器
+
+- dedicated / companion 两档：每个档位的 Planner 目标函数、内存预算、KV 精度、节流、QoS、内存压力响应、空闲释放。
+- **退出标准**：companion 档位下前台基准负载退化 ≤ 10–15%，GPU 占用明显低于 dedicated（具体阈值在本阶段定基线后写入 ADR）；内存不超预算；内存压力事件 1 秒内响应。
+
+### P5 MoE + MTP + ANE-MoE：Mellum2.1-12B-A2.5B
+
+- GPU：MoE 路由、零重排 Indexed GEMV/GEMM、滑动窗口注意力（3:1）、MTP 自投机解码（草稿 k 个 → 一次 M=k+1 的验证）。
+- ANE：NPUMoE 式离线校准、容量分级、分组专家、热专家常驻；溢出 token 和冷专家走 GPU。
+- **退出标准**：Golden 对拍通过；MTP 让 Decode 提速 ≥ 1.4×；ANE-MoE 让 Prefill 比纯 GPU 更快，且不丢 token；pi 终端排障场景工具调用稳定。
+
+### P6 混合架构：SSM 与线性注意力
+
+- Nemotron-3-Nano-4B：Mamba-2 Selective Scan、1D 因果卷积、无 RoPE 的 GQA，SSM 状态用 fp32。
+- Ling-3.0-tiny：KDA、Gated MLA、细粒度 MoE + 共享专家（KDA 与 Gated DeltaNet 同族，有望顺带支持 Qwen3.5）。
+- 循环状态在各单元之间的放置纳入 Planner（参考 Empowering Hybrid Attention on NPUs，arXiv:2609.32114）。
+- **退出标准**：两个模型对拍通过；Nemotron 在 64K 上下文下内存基本不增长。
+
+### P7 Gemma E4B
+
+- 接入前先读技术报告，确认版本（Gemma 3n 还是 Gemma 4 的 E 系列）和特殊结构（Per-Layer Embedding 等）。BaseRT 已支持 Gemma 4 E2B，可作可行性参照。
+
+> 模型顺序按「新增算子量从小到大」排：Qwen3 → Mellum → Nemotron → Ling → Gemma。Qwen3 放在最前面，作为快速实验和对标基线。Nemotron 和 Ling 的先后可以互换。
+
+---
+
+## 8. 已确认的决策（详见 ADR-001）
+
+| # | 决策 |
+| :--- | :--- |
+| D1 | C++20 后端 + C ABI + Rust 前端 |
+| D2 | 自有 `.sdx` 权重格式（参考 `.base` v1）；GGUF / safetensors 只作为转换输入 |
+| D3 | `.sdx` 转换器用 Rust；Python 只用于离线工具（Golden、基准、ANE 子图编译），运行期不依赖 Python |
+| D4 | **极致异构**：CPU / GPU / ANE 都是一等后端；GPU 先打基线（P1–P2），异构 v1 紧随其后（P3） |
+| D5 | 约束解码：前端算 token mask，后端在 GPU 采样时应用 |
+| D6 | 内核参考 llama.cpp / MLX Steel / llm.c / Apple MPP 指南 |
+| D7 | 放置方法：本机 roofline + 离线 profiling 代价表 + DP Planner（+ 可选的 trace 引导搜索），加载期固定，运行期不搜索 |
+| D8 | ANE 只通过 Core ML 公开接口使用；Objective-C++ 只允许出现在 `engine/src/backends/ane/` |
+
+---
+
+## 9. 风险与应对
+
+| 风险 | 影响 | 应对 |
+| :--- | :--- | :--- |
+| ANE 经 Core ML 的调度和同步开销吃掉并行收益 | 异构 Prefill 加速不明显 | P0 先测；子图要够大（分组、按层合并）；放置由实测代价决定，收益为负就自动退回 GPU |
+| 三篇异构论文都不是在 M2 Pro 上测的 | 方向判断偏差 | 一切以本机 roofline 和实测为准 |
+| Core ML 图编译慢，形状桶数量膨胀 | 首次加载慢、磁盘占用大 | 离线编译并缓存；桶数量设上限 |
+| 16 GB 内存装 Mellum Q4（约 8 GB）+ KV + ANE 子图权重 | 内存压缩、掉速 | ANE 子图尽量和 GPU 共享同一份权重（如果做不到就只给热专家建 ANE 副本）；KV 量化；只在 dedicated 档位开放 |
+| 新架构公开资料不足 | 对拍困难 | 以 HF transformers 为准，必要时先写 CPU 参考实现 |
+| C ABI 早期定得太死 | 难以扩展 | 不透明句柄 + `struct_size` + 版本号；P1 结束前视为不稳定 |

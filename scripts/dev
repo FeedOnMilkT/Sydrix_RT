@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Single entry point for building, testing and tooling (development-conventions.md §7).
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
+
+usage() {
+  cat <<'USAGE'
+usage: scripts/dev <command> [args]
+
+  build        configure + build the C++ engine (build/dev) and the Rust workspace
+  test         run engine tests (ctest) and Rust tests
+  fmt          format Rust, Python (and C++ if clang-format is installed)
+  lint         clippy -D warnings, ruff check
+  py-sync      create/update the Python tooling env (tools/.venv) with uv
+  golden ...   export HF reference activations   (tools/golden/export_reference.py)
+  ane-probe .. Core ML / Neural Engine smoke + timing (tools/ane/ane_probe.py)
+  info         print detected compute units (sydrix info)
+  clean        remove build/ (keeps .scratch/)
+USAGE
+}
+
+cmd="${1:-}"
+shift || true
+case "$cmd" in
+  build)
+    cmake --preset dev >/dev/null
+    cmake --build --preset dev
+    cargo build --workspace
+    ;;
+  test)
+    cmake --preset dev >/dev/null
+    cmake --build --preset dev
+    ctest --preset dev
+    cargo test --workspace
+    ;;
+  fmt)
+    cargo fmt --all
+    uv run --project tools ruff format tools
+    if command -v clang-format >/dev/null; then
+      find engine \( -name '*.cpp' -o -name '*.hpp' -o -name '*.h' -o -name '*.mm' -o -name '*.metal' \) \
+        -print0 | xargs -0 clang-format -i
+    else
+      echo "clang-format not installed; skipped C++ formatting" >&2
+    fi
+    ;;
+  lint)
+    cargo clippy --workspace --all-targets -- -D warnings
+    uv run --project tools ruff check tools
+    ;;
+  py-sync) uv sync --project tools ;;
+  golden) uv run --project tools python tools/golden/export_reference.py "$@" ;;
+  ane-probe) uv run --project tools python tools/ane/ane_probe.py "$@" ;;
+  info) cargo run -q -p sydrix-cli -- info "$@" ;;
+  clean) rm -rf build ;;
+  ""|-h|--help|help) usage ;;
+  *) echo "unknown command: $cmd" >&2; usage; exit 2 ;;
+esac

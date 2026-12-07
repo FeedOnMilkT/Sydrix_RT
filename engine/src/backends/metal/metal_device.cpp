@@ -1,0 +1,124 @@
+#include "backends/metal/metal_device.hpp"
+
+#include <cmath>
+#include <filesystem>
+#include <vector>
+
+#include "common/sdx_shared.h"
+
+namespace sydrix::backends::metal {
+
+namespace {
+
+// RAII autorelease pool for metal-cpp calls that return autoreleased objects.
+class ScopedPool {
+ public:
+  ScopedPool() : pool_(NS::AutoreleasePool::alloc()->init()) {}
+  ~ScopedPool() { pool_->release(); }
+  ScopedPool(const ScopedPool&) = delete;
+  ScopedPool& operator=(const ScopedPool&) = delete;
+
+ private:
+  NS::AutoreleasePool* pool_;
+};
+
+std::string describe(const NS::Error* error) {
+  if (error == nullptr || error->localizedDescription() == nullptr) {
+    return "unknown Metal error";
+  }
+  return error->localizedDescription()->utf8String();
+}
+
+}  // namespace
+
+Result<MetalDevice*> MetalDevice::create(const std::string& metallib_path) {
+  ScopedPool pool;
+  auto* self = new MetalDevice();
+  self->device_ = NS::TransferPtr(MTL::CreateSystemDefaultDevice());
+  if (!self->device_) {
+    delete self;
+    return Status(Code::kDevice, "no Metal device available");
+  }
+  self->queue_ = NS::TransferPtr(self->device_->newCommandQueue());
+  if (!self->queue_) {
+    delete self;
+    return Status(Code::kDevice, "cannot create Metal command queue");
+  }
+
+  // A missing metallib is not fatal at this stage: the runtime still reports device info.
+  if (!metallib_path.empty() && std::filesystem::exists(metallib_path)) {
+    NS::Error* error = nullptr;
+    auto* path = NS::String::string(metallib_path.c_str(), NS::UTF8StringEncoding);
+    self->library_ = NS::TransferPtr(self->device_->newLibrary(path, &error));
+    if (!self->library_) {
+      self->library_error_ = describe(error);
+    }
+  } else {
+    self->library_error_ = "metallib not found: " + metallib_path;
+  }
+  return self;
+}
+
+std::string MetalDevice::name() const {
+  return device_->name() != nullptr ? device_->name()->utf8String() : "unknown";
+}
+
+uint64_t MetalDevice::recommended_working_set_bytes() const {
+  return device_->recommendedMaxWorkingSetSize();
+}
+
+Status MetalDevice::selftest() {
+  if (!library_) {
+    return Status(Code::kUnsupported, "GPU selftest unavailable: " + library_error_);
+  }
+  ScopedPool pool;
+  NS::Error* error = nullptr;
+  auto fn = NS::TransferPtr(
+      library_->newFunction(NS::String::string("k_add_f32", NS::UTF8StringEncoding)));
+  if (!fn) {
+    return Status(Code::kInternal, "k_add_f32 missing from metallib");
+  }
+  auto pso = NS::TransferPtr(device_->newComputePipelineState(fn.get(), &error));
+  if (!pso) {
+    return Status(Code::kDevice, "pipeline creation failed: " + describe(error));
+  }
+
+  constexpr uint32_t kN = 4096;
+  std::vector<float> a(kN);
+  std::vector<float> b(kN);
+  for (uint32_t i = 0; i < kN; ++i) {
+    a[i] = static_cast<float>(i);
+    b[i] = 0.5F * static_cast<float>(i);
+  }
+  const auto bytes = kN * sizeof(float);
+  auto buf_a = NS::TransferPtr(device_->newBuffer(a.data(), bytes, MTL::ResourceStorageModeShared));
+  auto buf_b = NS::TransferPtr(device_->newBuffer(b.data(), bytes, MTL::ResourceStorageModeShared));
+  auto buf_out = NS::TransferPtr(device_->newBuffer(bytes, MTL::ResourceStorageModeShared));
+  SdxAddParams params{kN};
+
+  auto* cmd = queue_->commandBuffer();
+  auto* enc = cmd->computeCommandEncoder();
+  enc->setComputePipelineState(pso.get());
+  enc->setBuffer(buf_a.get(), 0, 0);
+  enc->setBuffer(buf_b.get(), 0, 1);
+  enc->setBuffer(buf_out.get(), 0, 2);
+  enc->setBytes(&params, sizeof(params), 3);
+  const auto width = pso->threadExecutionWidth();
+  enc->dispatchThreads(MTL::Size(kN, 1, 1), MTL::Size(width, 1, 1));
+  enc->endEncoding();
+  cmd->commit();
+  cmd->waitUntilCompleted();
+  if (cmd->status() != MTL::CommandBufferStatusCompleted) {
+    return Status(Code::kDevice, "selftest command buffer failed");
+  }
+
+  const auto* out = static_cast<const float*>(buf_out->contents());
+  for (uint32_t i = 0; i < kN; ++i) {
+    if (std::fabs(out[i] - (a[i] + b[i])) > 1e-6F) {
+      return Status(Code::kInternal, "selftest mismatch at index " + std::to_string(i));
+    }
+  }
+  return Status::ok();
+}
+
+}  // namespace sydrix::backends::metal

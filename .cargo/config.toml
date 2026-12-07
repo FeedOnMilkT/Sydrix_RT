@@ -1,0 +1,3 @@
+# Keep every build artifact under build/ (development-conventions.md §3).
+[build]
+target-dir = "build/cargo"

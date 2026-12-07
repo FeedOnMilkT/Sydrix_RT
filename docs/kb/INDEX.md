@@ -1,0 +1,54 @@
+# Sydrix_RT Knowledge Base Index
+
+> **Single-page routing index for both Gemini and Claude.** Read this file first before scanning `docs/kb/`.
+>
+> - **Source of Truth (Google Drive)**: [`本地推理引擎研发资料`](https://drive.google.com/drive/folders/1lTLFEP6lAkLHRUUQgHMHPXjDmONOUlPw) (`1lTLFEP6lAkLHRUUQgHMHPXjDmONOUlPw`)
+> - **Sync Manifest**: [`docs/kb/.sync-manifest.json`](.sync-manifest.json)
+> - **Maintenance Rules**: [`AGENTS.md`](../../AGENTS.md)
+> - **Last Synced**: `2026-12-07`
+
+---
+
+## 1. Synced Design & Reference Docs (`docs/kb/docs/`)
+
+| Local File | Original Title | Key Topics / Tags | Summary | Drive Modified |
+| :--- | :--- | :--- | :--- | :--- |
+| [`metal-tech-stack-and-golden-reference.md`](docs/metal-tech-stack-and-golden-reference.md) | 端侧自研 Metal 推理引擎：技术栈全景与 Golden 蓝本参考 | `metal`, `cpp20`, `gguf`, `quantization`, `golden-reference`, `mvp` | M2 Pro (16 GB, 200 GB/s) 四层技术栈全景、Golden 开源蓝本（llama.cpp / mlx / BaseRT / splash / llm.c）与 MVP 工程骨架。 | 2026-11-30 |
+| [`candidate-models-selection-guide.md`](docs/candidate-models-selection-guide.md) | 端侧自研推理引擎：候选特型模型清单与选型指南 | `models`, `moe`, `mamba2`, `linear-attention`, `mtp`, `m2-pro` | 6 个候选特型模型（Mellum2.1、Ling-3.0-tiny、Ring-mini-2.0、Nemotron、Granite-4.0-H-Tiny、Sigma-8B）算子特征与三阶段验证路线。 | 2026-11-30 |
+| [`official-docs-and-papers-index.md`](docs/official-docs-and-papers-index.md) | 端侧自研 Metal 推理引擎：官方文档 PDF 与模型技术报告索引 | `metal`, `specs`, `papers`, `mlsys`, `unified-memory`, `model-reports` | Apple Metal 官方规范 PDF、BaseRT 原生 Metal 论文、候选模型技术报告及 2026 MLSys 统一内存异构推理进阶论文直链。 | 2026-12-01 |
+
+---
+
+## 2. Thesis & Paper Notes (`docs/kb/thesis/`)
+
+- Drive Folder: `thesis/` (`14sczMDUxheul2rJYZB2HS8nP9GhXavXQ`) — currently empty on Drive; notes below marked `local` were written from papers read directly.
+- See [`thesis/README.md`](thesis/README.md) for the `notes/` (Git-tracked Markdown) vs. `raw/` (gitignored PDF cache) convention.
+
+| Local Note | Paper / Report | Tags | Summary |
+| :--- | :--- | :--- | :--- |
+| [`heterogeneous-papers.md`](thesis/notes/heterogeneous-papers.md) | NPUMoE (arXiv:2604.18788) + HeteroMosaic (arXiv:2607.12839, AMD) + HELIX (arXiv:2611.06513) | `heterogeneous`, `ane`, `moe`, `roofline`, `placement` | 异构放置依据：ANE 跑 MoE 的离线校准与静态容量、扩展 roofline 与 GEMM 切分、profiling + DP 算子放置（source: local，非 Drive）。 |
+| [`basert-papers.md`](thesis/notes/basert-papers.md) | BaseRT (arXiv:2607.00501) + M5 follow-up (arXiv:2607.19438) + repo | `baseRT`, `metal`, `arch-descriptor`, `weight-format`, `blueprint` | 项目蓝本：架构描述符、零分配解码、`.base` 格式、GEMV/GEMM 双路径、实测数据与局限；引擎本体闭源（source: local，非 Drive）。 |
+
+---
+
+## 3. Local Architecture Decisions & Benchmarks (`docs/kb/decisions/`)
+
+- Local-only engineering records (never overwritten by Drive sync). See [`decisions/README.md`](decisions/README.md).
+
+| Local File | Topic | Tags | Summary |
+| :--- | :--- | :--- | :--- |
+| [`adr-001-initial-architecture-baseline.md`](decisions/adr-001-initial-architecture-baseline.md) | 初始架构基线 D1–D8 | `adr`, `architecture`, `heterogeneous` | C++20+C ABI+Rust、自有 .sdx、CPU/GPU/ANE 极致异构、roofline+profiling+DP 放置、ANE 仅经 Core ML。 |
+
+---
+
+## 4. Project Engineering Docs (`docs/dev/`, `docs/specs/`)
+
+- Not part of Drive sync. Read these before writing code or creating files.
+
+| Local File | Topic | Status | Summary |
+| :--- | :--- | :--- | :--- |
+| [`../dev/development-plan.md`](../dev/development-plan.md) | 正式开发计划 | `accepted` | BaseRT 蓝本 + CPU/GPU/ANE 极致异构（roofline/profiling/DP 放置、NPUMoE 式 ANE-MoE）、dedicated/companion 档位、模型解耦、P0–P7 里程碑。 |
+| [`../dev/development-conventions.md`](../dev/development-conventions.md) | 开发规范 | `accepted` | 目录归属、持久/临时文件生命周期、命名、C++/Rust/Metal/Python 代码规范、文档、测试与 agent 约束。 |
+| [`../specs/sdx-format.md`](../specs/sdx-format.md) | `.sdx` 权重格式 v1 | `accepted` | 16 字节前导 + JSON 头 + 64 KiB 对齐数据区；C++ 读 / Rust 写已实现并互测。 |
+| [`../specs/c-abi.md`](../specs/c-abi.md) | C ABI | `draft` | 唯一跨语言边界的规则与 P0 函数清单。 |
+| [`../specs/arch-descriptor.md`](../specs/arch-descriptor.md) | ArchDescriptor | `draft` | 模型结构描述符与层 kind 登记表。 |

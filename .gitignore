@@ -1,0 +1,41 @@
+# macOS
+.DS_Store
+
+# Knowledge base raw binary/PDF cache (synced from Google Drive thesis/)
+docs/kb/thesis/raw/*
+!docs/kb/thesis/raw/.gitkeep
+
+# Build artifacts (C++ / Metal / CMake)
+build/
+cmake-build-*/
+*.metallib
+*.air
+
+# Temporary scratch area (experiments, logs, golden dumps, raw bench output)
+.scratch/
+
+# Rust
+target/
+
+# Python tooling (tools/)
+.venv/
+__pycache__/
+*.pyc
+.ruff_cache/
+
+# Model weights & large binaries (live in $SYDRIX_HOME, never in repo)
+*.sdx
+*.gguf
+*.safetensors
+*.bin
+*.npz
+*.npy
+*.mlpackage/
+*.mlmodelc/
+
+# Profiling traces
+*.trace
+*.gputrace
+
+# Claude Code personal overrides
+.claude/settings.local.json
