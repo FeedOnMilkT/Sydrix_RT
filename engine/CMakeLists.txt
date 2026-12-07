@@ -1,48 +1,14 @@
 # ---------------------------------------------------------------------------
-# Metal shaders -> sydrix.metallib (built at configure-detected toolchain only)
+# Metal shaders -> sydrix.metallib (sydrix_add_metallib is defined in the root CMakeLists.txt)
 # ---------------------------------------------------------------------------
-execute_process(
-  COMMAND xcrun -sdk macosx -f metal
-  OUTPUT_VARIABLE SYDRIX_METAL_COMPILER
-  OUTPUT_STRIP_TRAILING_WHITESPACE
-  RESULT_VARIABLE metal_lookup
-  ERROR_QUIET)
-execute_process(
-  COMMAND xcrun -sdk macosx metal --version
-  RESULT_VARIABLE metal_probe OUTPUT_QUIET ERROR_QUIET)
-
 set(SYDRIX_METALLIB "${CMAKE_CURRENT_BINARY_DIR}/sydrix.metallib")
 file(GLOB_RECURSE SYDRIX_SHADERS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.metal")
 file(GLOB_RECURSE SYDRIX_SHADER_HEADERS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.h")
-
-if(metal_lookup EQUAL 0 AND metal_probe EQUAL 0)
-  set(air_files "")
-  foreach(src IN LISTS SYDRIX_SHADERS)
-    file(RELATIVE_PATH rel "${CMAKE_CURRENT_SOURCE_DIR}/shaders" "${src}")
-    string(REPLACE "/" "_" stem "${rel}")
-    set(air "${CMAKE_CURRENT_BINARY_DIR}/air/${stem}.air")
-    add_custom_command(
-      OUTPUT "${air}"
-      COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/air"
-      COMMAND xcrun -sdk macosx metal -std=metal3.1 -O3 -Wall -Werror
-              -I "${CMAKE_CURRENT_SOURCE_DIR}/shaders/common" -c "${src}" -o "${air}"
-      DEPENDS "${src}" ${SYDRIX_SHADER_HEADERS}
-      COMMENT "metal ${rel}"
-      VERBATIM)
-    list(APPEND air_files "${air}")
-  endforeach()
-  add_custom_command(
-    OUTPUT "${SYDRIX_METALLIB}"
-    COMMAND xcrun -sdk macosx metallib ${air_files} -o "${SYDRIX_METALLIB}"
-    DEPENDS ${air_files}
-    COMMENT "metallib sydrix.metallib"
-    VERBATIM)
-  add_custom_target(sydrix_metallib ALL DEPENDS "${SYDRIX_METALLIB}")
-else()
-  message(WARNING "Metal Toolchain not available: GPU kernels will not be built. "
-                  "Run `xcodebuild -downloadComponent MetalToolchain`.")
-  add_custom_target(sydrix_metallib)
-endif()
+sydrix_add_metallib(sydrix_metallib
+  OUTPUT "${SYDRIX_METALLIB}"
+  SOURCES ${SYDRIX_SHADERS}
+  INCLUDE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/common"
+  DEPENDS ${SYDRIX_SHADER_HEADERS})
 
 # ---------------------------------------------------------------------------
 # libsydrix (static) — the engine

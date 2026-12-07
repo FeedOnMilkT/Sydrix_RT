@@ -113,6 +113,17 @@ pub struct Runtime {
 
 impl Runtime {
     pub fn new(options: &RuntimeOptions) -> Result<Self> {
+        // SAFETY: no arguments, no preconditions.
+        let engine_abi = unsafe { sys::sdx_abi_version() };
+        if engine_abi != sys::SDX_ABI_VERSION {
+            return Err(Error {
+                kind: ErrorKind::Unsupported,
+                message: format!(
+                    "engine ABI version {engine_abi} does not match the bindings ({})",
+                    sys::SDX_ABI_VERSION
+                ),
+            });
+        }
         let metallib = options
             .metallib
             .as_ref()

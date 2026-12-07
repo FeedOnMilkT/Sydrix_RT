@@ -14,9 +14,68 @@ set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0" CACHE STRING "Minimum macOS (MLAllCompute
 
 option(SYDRIX_BUILD_TESTS "Build engine unit tests" ON)
 option(SYDRIX_WERROR "Treat warnings as errors in engine sources" ON)
+option(SYDRIX_BUILD_BENCH "Build microbenchmarks (tools/bench/roofline)" ON)
 
 if(SYDRIX_BUILD_TESTS)
   enable_testing()
 endif()
 
+# ---------------------------------------------------------------------------
+# Metal toolchain + sydrix_add_metallib(): shared by the engine and the benchmarks
+# ---------------------------------------------------------------------------
+execute_process(
+  COMMAND xcrun -sdk macosx metal --version
+  RESULT_VARIABLE sydrix_metal_probe OUTPUT_QUIET ERROR_QUIET)
+if(sydrix_metal_probe EQUAL 0)
+  set(SYDRIX_HAVE_METAL ON)
+else()
+  set(SYDRIX_HAVE_METAL OFF)
+  message(WARNING "Metal Toolchain not available: GPU kernels will not be built. "
+                  "Run `xcodebuild -downloadComponent MetalToolchain`.")
+endif()
+
+# sydrix_add_metallib(<target> OUTPUT <path.metallib> SOURCES <a.metal>...
+#                     [INCLUDE_DIRS <dir>...] [DEPENDS <header>...])
+# Compiles each .metal to .air (metal3.1, -O3, warnings are errors) and links one metallib.
+# Without the toolchain the target exists but builds nothing.
+function(sydrix_add_metallib target)
+  cmake_parse_arguments(ARG "" "OUTPUT" "SOURCES;INCLUDE_DIRS;DEPENDS" ${ARGN})
+  if(NOT SYDRIX_HAVE_METAL)
+    add_custom_target(${target})
+    return()
+  endif()
+  set(air_dir "${CMAKE_CURRENT_BINARY_DIR}/air/${target}")
+  set(include_flags "")
+  foreach(dir IN LISTS ARG_INCLUDE_DIRS)
+    list(APPEND include_flags -I "${dir}")
+  endforeach()
+  set(air_files "")
+  foreach(src IN LISTS ARG_SOURCES)
+    file(RELATIVE_PATH rel "${CMAKE_CURRENT_SOURCE_DIR}" "${src}")
+    string(REPLACE "/" "_" stem "${rel}")
+    set(air "${air_dir}/${stem}.air")
+    add_custom_command(
+      OUTPUT "${air}"
+      COMMAND ${CMAKE_COMMAND} -E make_directory "${air_dir}"
+      COMMAND xcrun -sdk macosx metal -std=metal3.1 -O3 -Wall -Werror ${include_flags}
+              -c "${src}" -o "${air}"
+      DEPENDS "${src}" ${ARG_DEPENDS}
+      COMMENT "metal ${rel}"
+      VERBATIM)
+    list(APPEND air_files "${air}")
+  endforeach()
+  get_filename_component(lib_name "${ARG_OUTPUT}" NAME)
+  add_custom_command(
+    OUTPUT "${ARG_OUTPUT}"
+    COMMAND xcrun -sdk macosx metallib ${air_files} -o "${ARG_OUTPUT}"
+    DEPENDS ${air_files}
+    COMMENT "metallib ${lib_name}"
+    VERBATIM)
+  add_custom_target(${target} ALL DEPENDS "${ARG_OUTPUT}")
+endfunction()
+
 add_subdirectory(engine)
+
+if(SYDRIX_BUILD_BENCH)
+  add_subdirectory(tools/bench/roofline)
+endif()

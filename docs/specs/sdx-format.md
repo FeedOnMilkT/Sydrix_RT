@@ -35,8 +35,8 @@ summary: "Sydrix 自有权重格式 v1：16 字节前导 + JSON 头 + 64 KiB 对
   "arch": { "...": "见 arch-descriptor.md" },
   "tokenizer": {"embedded": false},
   "tensors": [
-    {"name": "layers.0.attn.qkv", "dtype": "q4g64", "shape": [3072, 1024],
-     "offset": 0, "bytes": 1769472, "layout": "row_major_tile8x8", "xxh64": "…"}
+    {"name": "layers.0.attn.qkv", "dtype": "q4g64", "shape": [4096, 1024],
+     "offset": 0, "bytes": 2359296, "layout": "row_major_tile8x8", "xxh64": "…"}
   ],
   "metadata": {}
 }

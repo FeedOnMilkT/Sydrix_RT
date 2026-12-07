@@ -17,6 +17,8 @@ usage: scripts/dev <command> [args]
   py-sync      create/update the Python tooling env (tools/.venv) with uv
   golden ...   export HF reference activations   (tools/golden/export_reference.py)
   ane-probe .. Core ML / Neural Engine smoke + timing (tools/ane/ane_probe.py)
+  roofline ..  CPU/GPU/ANE roofline suite -> $SYDRIX_HOME/calib/<chip-id>/roofline.json
+               (release build; --baseline also updates tools/bench/baselines/)
   info         print detected compute units (sydrix info)
   clean        remove build/ (keeps .scratch/)
 USAGE
@@ -53,6 +55,11 @@ case "$cmd" in
   py-sync) uv sync --project tools ;;
   golden) uv run --project tools python tools/golden/export_reference.py "$@" ;;
   ane-probe) uv run --project tools python tools/ane/ane_probe.py "$@" ;;
+  roofline)
+    cmake --preset release >/dev/null
+    cmake --build --preset release --target sydrix_roofline
+    uv run --project tools python tools/bench/roofline/run_roofline.py "$@"
+    ;;
   info) cargo run -q -p sydrix-cli -- info "$@" ;;
   clean) rm -rf build ;;
   ""|-h|--help|help) usage ;;

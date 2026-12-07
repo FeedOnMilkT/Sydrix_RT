@@ -2,38 +2,128 @@
 title: "ArchDescriptor 模型结构描述符"
 slug: "arch-descriptor"
 source: "local"
-status: "draft"
+status: "accepted"
 updated: "2026-12-07"
 tags: [spec, arch-descriptor, model-decoupling]
-summary: "写入 .sdx 头部的规范化模型结构描述：全局参数 + 逐层 mixer/ffn kind，引擎据此组装 Block 与执行计划，从不按模型名分支。"
+summary: "写入 .sdx 头部 arch 字段的规范化模型结构描述 v1：字段定义与默认值、逐层 mixer/ffn kind 登记表、规范张量名、校验规则和 Qwen3-0.6B 完整示例。引擎据此组装 Block 与执行计划，从不按模型名分支。"
 ---
 
-# ArchDescriptor（草案，P1 定稿）
+# ArchDescriptor 模型结构描述符 v1
 
-> 设计背景：development-plan.md §4。由 `sydrix-convert/src/arch/<family>.rs` 从 HF `config.json` 生成，写入 `.sdx` 头部的 `arch` 字段。
+> 设计背景：development-plan.md §4。由 `crates/sydrix-convert/src/arch/<family>.rs` 从 HF `config.json` 生成，写进 `.sdx` 头部的 `arch` 字段（[sdx-format.md](sdx-format.md) §2）。引擎侧由 BlockRegistry 按 `kind` 查找 Block 实现。
+> 状态：**accepted**。v1 的顶层字段与 P1 需要的 kind（`gqa`、`dense_swiglu`）已定稿；登记表里其他 kind 的参数在对应阶段实现时补全——只追加参数，不改已有参数含义，所以不需要升 `arch_version`。
 
-## 1. 顶层字段
+## 1. 原则
 
-| 字段 | 说明 |
-| :--- | :--- |
-| `arch_version` | 描述符版本，当前为 1 |
-| `vocab_size`, `hidden`, `tie_embeddings` | 全局形状 |
-| `norm` | `{kind: rmsnorm \| layernorm, eps}` |
-| `rope` | `{kind: neox \| gptj \| none, theta, scaling}` |
-| `layers` | 逐层数组；也可以用 `{"pattern": [...], "repeat": n}` 压缩表示 |
-| `heads` | `lm_head: tied \| separate`；`mtp: null \| {...}` |
+1. **描述结构，不描述模型名。** 引擎不读 `source.id` 做分支；同结构的不同模型（如 Qwen3 0.6B / 1.7B / 4B）只是数字不同。
+2. **规范化。** 各家 `config.json` 的同义字段（`num_key_value_heads` / `n_kv_heads` / `multi_query_group_num`…）由转换器统一翻译；引擎只认本文件的名字。
+3. **显式优于默认。** 转换器写出所有字段，即使等于默认值；默认值只为手写测试用的小描述符服务。
+4. **加载期失败。** 不认识的 `kind`、缺必填参数、形状对不上，`sdx_model_load` 直接返回 `SDX_ERR_UNSUPPORTED` / `SDX_ERR_FORMAT`，不在运行期才出错。
 
-## 2. 层种类（`kind`）登记表
+## 2. 顶层字段
 
-| 位置 | kind | 首次需要 | 说明 |
+| 字段 | 类型 | 必填 | 说明 |
 | :--- | :--- | :--- | :--- |
-| mixer | `gqa` | P1 Qwen3 | 参数：`n_heads`, `n_kv_heads`, `head_dim`, `qk_norm` |
-| mixer | `swa` | P5 Mellum | 额外参数：`window` |
-| mixer | `mamba2` | P6 Nemotron | 参数：`d_state`, `d_conv`, `n_groups`, `expand`；状态 fp32 |
-| mixer | `kda` | P6 Ling | 线性注意力（门控 delta 规则族） |
-| mixer | `gated_mla` | P6 Ling | 门控多头潜在注意力 |
-| ffn | `dense_swiglu` | P1 | 参数：`intermediate` |
-| ffn | `moe` | P5 | 参数：`n_experts`, `top_k`, `n_shared`, `expert_intermediate`, `router` |
-| head | `mtp` | P5 Mellum | 多 token 预测头 |
+| `arch_version` | int | ✅ | 当前为 `1`；引擎遇到更大的版本返回 `UNSUPPORTED` |
+| `vocab_size` | int | ✅ | 词表大小（嵌入矩阵行数，可能大于 tokenizer 实际词数） |
+| `hidden` | int | ✅ | 残差流宽度 |
+| `n_layers` | int | ✅ | 层数，必须等于 `layers` 展开后的长度 |
+| `context_length` | int | ✅ | 训练时的最大上下文 |
+| `tie_embeddings` | bool | ✅ | `true` 时没有 `lm_head` 张量，输出层复用 `tok_embd` |
+| `norm` | object | ✅ | `{"kind": "rmsnorm" \| "layernorm", "eps": float}`；`rmsnorm` 可带 `"offset": 1.0`（Gemma 式 `x*(1+w)`），默认 `0.0` |
+| `rope` | object | ✅ | `{"kind": "neox" \| "gptj" \| "none", "theta": float, "rotary_dim": int, "scaling": null \| {...}}`；`rotary_dim` 默认等于 `head_dim` |
+| `layers` | array \| object | ✅ | 逐层描述，见 §3 |
+| `final_norm` | bool | ✅ | 输出前是否有 `output_norm` |
+| `heads` | object | ✅ | `{"mtp": null \| {...}}`（`lm_head` 是否独立由 `tie_embeddings` 决定） |
+| `activation_dtype` | string | — | 参考实现的激活精度，`"bf16"` / `"f16"` / `"f32"`，只用于对拍容差，默认 `"bf16"` |
 
-新增 kind 的流程：先在本表登记（同一次提交），再实现 Block，加 Golden 对拍。
+`rope.scaling` 目前支持：`{"kind": "yarn", "factor": float, "original_context": int, "beta_fast": float, "beta_slow": float}`、`{"kind": "linear", "factor": float}`。新增种类按 §5 流程登记。
+
+## 3. 层描述
+
+### 3.1 两种写法
+
+- **完整数组**：`"layers": [ {layer}, {layer}, ... ]`，长度 = `n_layers`。
+- **压缩写法**：`"layers": {"pattern": [ {layer}, ... ], "repeat": r}`，展开为 `pattern` 重复 `r` 次，`len(pattern) * r` 必须等于 `n_layers`。用于 Gemma / Mellum 这类「几层滑窗 + 一层全局」的周期结构。
+
+### 3.2 单层
+
+```json
+{"mixer": {"kind": "<mixer-kind>", ...参数}, "ffn": {"kind": "<ffn-kind>", ...参数}}
+```
+
+每层固定结构为 pre-norm 残差：`x = x + mixer(attn_norm(x))`，`x = x + ffn(ffn_norm(x))`。需要额外 norm 的结构（Gemma 的 post-norm、sandwich norm）用层级字段 `"post_mixer_norm": true` / `"post_ffn_norm": true` 表达，默认 `false`。
+
+## 4. kind 登记表
+
+| 位置 | kind | 状态 | 首次需要 | 参数 |
+| :--- | :--- | :--- | :--- | :--- |
+| mixer | `gqa` | **定稿** | P1 Qwen3 | `n_heads`、`n_kv_heads`、`head_dim`、`qk_norm`（bool，每个 head 上做 RMSNorm）、`bias`（bool，QKV 是否带偏置，默认 `false`） |
+| mixer | `swa` | 登记 | P5 Mellum | `gqa` 的全部参数 + `window` |
+| mixer | `mamba2` | 登记 | P6 Nemotron | `d_state`、`d_conv`、`n_groups`、`expand`、`head_dim`；循环状态 fp32 |
+| mixer | `kda` | 登记 | P6 Ling | 线性注意力（门控 delta 规则族），参数在 P6 定 |
+| mixer | `gated_mla` | 登记 | P6 Ling | 门控多头潜在注意力，参数在 P6 定 |
+| ffn | `dense_swiglu` | **定稿** | P1 | `intermediate`；计算 `down(silu(gate(x)) * up(x))` |
+| ffn | `moe` | 登记 | P5 | `n_experts`、`top_k`、`n_shared`、`expert_intermediate`、`router`（`{"score": "softmax" \| "sigmoid", "norm_topk": bool}`） |
+| head | `mtp` | 登记 | P5 Mellum | 多 token 预测头，参数在 P5 定 |
+
+## 5. 规范张量名（P1 定稿部分）
+
+张量的逻辑形状一律写成 `[out, in]`（行主序意义下），物理布局由 `.sdx` 张量条目的 `layout` 字段说明。`{i}` 是层号，从 0 开始。
+
+| 张量 | 形状 | 说明 |
+| :--- | :--- | :--- |
+| `tok_embd` | `[vocab_size, hidden]` | |
+| `layers.{i}.attn_norm` | `[hidden]` | |
+| `layers.{i}.attn.qkv` | `[(n_heads + 2·n_kv_heads)·head_dim, hidden]` | 转换期融合，顺序 Q、K、V |
+| `layers.{i}.attn.qkv_bias` | `[(n_heads + 2·n_kv_heads)·head_dim]` | 仅 `bias: true` |
+| `layers.{i}.attn.q_norm` / `k_norm` | `[head_dim]` | 仅 `qk_norm: true` |
+| `layers.{i}.attn.o` | `[hidden, n_heads·head_dim]` | |
+| `layers.{i}.ffn_norm` | `[hidden]` | |
+| `layers.{i}.ffn.gate_up` | `[2·intermediate, hidden]` | 转换期融合，前半 gate、后半 up |
+| `layers.{i}.ffn.down` | `[hidden, intermediate]` | |
+| `output_norm` | `[hidden]` | 仅 `final_norm: true` |
+| `lm_head` | `[vocab_size, hidden]` | 仅 `tie_embeddings: false` |
+
+其他 kind 的张量名在 §4 定稿时补进本表。
+
+## 6. 校验规则（引擎加载期）
+
+1. `arch_version == 1`；所有必填字段存在且类型正确。
+2. `layers` 展开后长度等于 `n_layers`；每层的 `mixer.kind`、`ffn.kind` 在 BlockRegistry 里有实现，且该 Block 的 `validate()` 通过（如 `gqa` 要求 `n_heads % n_kv_heads == 0`）。
+3. §5 中该结构需要的每个张量都存在，形状与参数推出的形状一致；多出来的张量报 `WARN` 但不失败。
+4. `rope.rotary_dim` ≤ `head_dim` 且为偶数。
+
+## 7. 完整示例：Qwen3-0.6B
+
+```json
+{
+  "arch_version": 1,
+  "vocab_size": 151936,
+  "hidden": 1024,
+  "n_layers": 28,
+  "context_length": 40960,
+  "tie_embeddings": true,
+  "norm": {"kind": "rmsnorm", "eps": 1e-6, "offset": 0.0},
+  "rope": {"kind": "neox", "theta": 1000000.0, "rotary_dim": 128, "scaling": null},
+  "layers": {
+    "pattern": [
+      {"mixer": {"kind": "gqa", "n_heads": 16, "n_kv_heads": 8, "head_dim": 128, "qk_norm": true, "bias": false},
+       "ffn":   {"kind": "dense_swiglu", "intermediate": 3072}}
+    ],
+    "repeat": 28
+  },
+  "final_norm": true,
+  "heads": {"mtp": null},
+  "activation_dtype": "bf16"
+}
+```
+
+对应张量：`layers.{i}.attn.qkv` 为 `[4096, 1024]`（(16+2·8)·128 = 4096），`attn.o` 为 `[1024, 2048]`，`ffn.gate_up` 为 `[6144, 1024]`，`ffn.down` 为 `[1024, 3072]`；没有 `lm_head`。
+
+## 8. 新增 kind 的流程
+
+1. 在 §4 登记（同一次提交），写清参数和张量名（§5）。
+2. 转换器 `arch/<family>.rs` 生成描述符和规范张量。
+3. 引擎 `engine/src/blocks/<kind>/` 实现 Block（`state_requirements()` / `ops()` / `validate()`），至少有 GPU 实现。
+4. Golden 对拍通过后，把状态从「登记」改为「定稿」。

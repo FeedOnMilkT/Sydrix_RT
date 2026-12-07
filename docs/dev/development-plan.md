@@ -112,19 +112,19 @@ BaseRT 自己承认的短板，正好是我们要用其他论文补的：**Prefi
 - **Rust 前端负责所有「文本世界」的事**：分词、模板、工具调用解析、约束规则、协议、配置、模型管理。
 - **约束解码**：前端算出允许的 token 位图，后端在 GPU 采样内核里应用。
 
-### 3.2 C ABI 草案（P0 定稿到 `docs/specs/c-abi.md`）
+### 3.2 C ABI 概要（已在 P0 定稿，以 [`c-abi.md`](../specs/c-abi.md) 为准）
 
 ```c
 sdx_status sdx_runtime_create(const sdx_runtime_config*, sdx_runtime**);   // 资源档位、可用计算单元
 sdx_status sdx_model_load(sdx_runtime*, const char* sdx_path, const sdx_load_options*, sdx_model**);
-sdx_status sdx_model_info(const sdx_model*, sdx_model_info*);
+sdx_status sdx_model_info_get(const sdx_model*, sdx_model_info*);
 sdx_status sdx_session_create(sdx_model*, const sdx_session_options*, sdx_session**);
 sdx_status sdx_session_prefill(sdx_session*, const int32_t* tokens, size_t n);
 sdx_status sdx_session_decode(sdx_session*, const sdx_sampling*, const uint32_t* allowed_mask,
-                              int32_t* out_tokens, size_t max_tokens, size_t* n_out);
+                              size_t mask_words, int32_t* out_token);   // 每次一个 token
 sdx_status sdx_session_truncate(sdx_session*, size_t keep_tokens);         // 前缀缓存复用
 sdx_status sdx_runtime_set_pacing(sdx_runtime*, const sdx_pacing*);
-sdx_status sdx_runtime_stats(const sdx_runtime*, sdx_stats*);              // 各单元占用、带宽、放置
+sdx_status sdx_runtime_stats(const sdx_runtime*, sdx_stats*, int reset);   // 各单元占用、吞吐
 const char* sdx_last_error(void);
 ```
 
@@ -151,7 +151,7 @@ const char* sdx_last_error(void);
 
 **放置与模型无关**：Planner 只看算子类型、形状和代价表，不看模型名。换模型后只需重新跑一次离线校准（§5.3），不改代码。
 
-### 4.2 ArchDescriptor 草案（P0 定稿到 `docs/specs/arch-descriptor.md`）
+### 4.2 ArchDescriptor 简化示例（已在 P0 定稿，完整字段见 [`arch-descriptor.md`](../specs/arch-descriptor.md) §7）
 
 ```json
 {
@@ -250,12 +250,12 @@ const char* sdx_last_error(void);
 
 每个阶段都有**退出标准**，不满足就不进入下一阶段。
 
-### P0 工程基建 + 本机 roofline
+### P0 工程基建 + 本机 roofline ✅（2026-12-07 完成，结论见 [`bench-roofline-m2pro.md`](../kb/decisions/bench-roofline-m2pro.md)）
 
 - 目录骨架、CMake + Cargo 工作区、`scripts/dev` 统一入口、uv 管理的 Python 工具环境、git + GitHub 私有仓库。
 - vendor metal-cpp；构建期把 `.metal` 编译成 `sydrix.metallib`。
 - 定稿规范：`docs/specs/c-abi.md`、`sdx-format.md`、`arch-descriptor.md`。
-- **roofline 微基准**：`tools/bench/roofline/` 测 CPU/GPU/ANE 的峰值算力、可达带宽和共享带宽上限，输出 `bench-roofline-m2pro.md`。
+- **roofline 微基准**：`tools/bench/roofline/` 测 CPU/GPU/ANE 的峰值算力、可达带宽、共享带宽上限和跨单元同步开销。结果写成机器可读的 `$SYDRIX_HOME/calib/<chip-id>/roofline.json`（不写死芯片常数，为 §10.1 的通用化留口子），结论写成 `docs/kb/decisions/bench-roofline-m2pro.md`。
 - **退出标准**：`scripts/dev build && scripts/dev test` 通过；Rust 能调用 C ABI；`.sdx` 头部能写入并读回；roofline 报告完成。
 
 ### P1 稠密模型闭环：Qwen3-0.6B（GPU 单单元）
@@ -330,3 +330,24 @@ const char* sdx_last_error(void);
 | 16 GB 内存装 Mellum Q4（约 8 GB）+ KV + ANE 子图权重 | 内存压缩、掉速 | ANE 子图尽量和 GPU 共享同一份权重（如果做不到就只给热专家建 ANE 副本）；KV 量化；只在 dedicated 档位开放 |
 | 新架构公开资料不足 | 对拍困难 | 以 HF transformers 为准，必要时先写 CPU 参考实现 |
 | C ABI 早期定得太死 | 难以扩展 | 不透明句柄 + `struct_size` + 版本号；P1 结束前视为不稳定 |
+
+---
+
+## 10. MVP 之后的事项（已记录，暂不排期）
+
+### 10.1 硬件感知通用化：任意 Apple Silicon 跑一遍感知即可正确分配
+
+> 2026-12-07 记录。目标：换到别的 Mac（M1/M3/M4/M5，基础款/Pro/Max/Ultra）上，跑一次硬件感知就能得到正确的放置和资源档位，不改代码、不改常量。
+
+P0 已经为此留好接口，不需要返工：
+
+- roofline 基准**不写死任何 M2 Pro 常数**，结果按芯片 ID 存成 `$SYDRIX_HOME/calib/<chip-id>/roofline.json`（schema `sydrix.roofline/1`）。M2 Pro 的结果另存一份到 `tools/bench/baselines/` 作回归基线。
+- 芯片 ID = `machdep.cpu.brand_string` 规范化 + GPU 核数（IORegistry `gpu-core-count`），如 `apple-m2-pro-16gc`，这样同型号不同 GPU 核数（M2 Pro 有 16/19 核）的机器不会混用校准结果。
+
+MVP 之后要做的：
+
+1. **`sydrix calibrate --hardware`**：把 `tools/bench/roofline/` 的流程搬进 CLI（C++ 部分已在引擎侧；ANE 部分改用 Objective-C++ 直接调 Core ML，去掉 Python 依赖），首次启动时没有 `roofline.json` 就提示运行，或者跑一个 30 秒左右的快速版。
+2. **ChipProfile 只读 `roofline.json`**：Planner、ResourceGovernor 的所有阈值（带宽上限、各单元峰值、同步开销、companion 的内存预算比例）都从这里来；没有校准文件时用按芯片家族给的保守默认值，并在日志里提示。
+3. **代价表按芯片隔离**：`calib/<chip-id>/<model-id>/` 已经是这个结构；换机器后只重跑校准，不复用别的芯片的代价表。
+4. **多芯片验证**：至少在一台基础款（GPU 核少、带宽 100 GB/s 级）和一台 Max/Ultra（带宽 400–800 GB/s、Ultra 是双 die）上跑通；M5 起 GPU 带神经加速器（BaseRT M5 论文 2607.19438），roofline 要多测一项 GPU 矩阵单元峰值。
+5. **漂移检测**：系统升级或温度/电源模式变化会让实测偏离，`roofline.json` 记录 OS 版本和电源状态，差异大时提示重新校准。

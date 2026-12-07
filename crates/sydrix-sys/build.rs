@@ -16,6 +16,7 @@ fn main() {
     let dst = cmake::Config::new(&root)
         .profile(profile)
         .define("SYDRIX_BUILD_TESTS", "OFF")
+        .define("SYDRIX_BUILD_BENCH", "OFF")
         .build_target("sydrix")
         .build();
 
