@@ -49,6 +49,7 @@
 | Local File | Topic | Status | Summary |
 | :--- | :--- | :--- | :--- |
 | [`../dev/development-plan.md`](../dev/development-plan.md) | 正式开发计划 | `accepted` | BaseRT 蓝本 + CPU/GPU/ANE 极致异构（roofline/profiling/DP 放置、NPUMoE 式 ANE-MoE）、dedicated/companion 档位、模型解耦、P0–P7 里程碑。 |
+| [`../dev/handoffs/2026-12-07-p0-complete.md`](../dev/handoffs/2026-12-07-p0-complete.md) | 交接 2026-12-07：P0 完成 | `accepted` | 仓库与环境状态、已完成内容索引、M2 Pro roofline 关键数据、已知局限（roofline 分析模型未实现）、下一步待决（P1 或先做 RooflineModel）。 |
 | [`../dev/development-conventions.md`](../dev/development-conventions.md) | 开发规范 | `accepted` | 目录归属、持久/临时文件生命周期、命名、C++/Rust/Metal/Python 代码规范、文档、测试与 agent 约束。 |
 | [`../specs/sdx-format.md`](../specs/sdx-format.md) | `.sdx` 权重格式 v1 | `accepted` | 16 字节前导 + JSON 头 + 64 KiB 对齐数据区；C++ 读 / Rust 写已实现并互测。 |
 | [`../specs/c-abi.md`](../specs/c-abi.md) | C ABI | `accepted` | 唯一跨语言边界：规则、线程与版本规则、P0 已实现函数、P1 定稿签名（模型/会话/采样/调控/统计）。 |

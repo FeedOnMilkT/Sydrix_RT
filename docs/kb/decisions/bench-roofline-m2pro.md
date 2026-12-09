@@ -18,7 +18,9 @@ summary: "P0 退出项。M2 Pro 16GC 实测：GPU 读 192 GB/s、矩阵 5.6 TFLO
 | :--- | :--- |
 | 机器 | Apple M2 Pro，**16 核 GPU**，6P + 4E CPU，16 核 ANE，16 GB LPDDR5（标称 200 GB/s） |
 | 系统 | macOS 26.5.1，接电源 |
-| 复现 | `scripts/dev roofline [--baseline]`（release 构建；约 4 分钟；原始输出在 `.scratch/bench/<日期>-roofline/`） |
+| 代码 | commit `f8322b7`（测量时的工作树与该提交的基准代码一致） |
+| 原始数据 | `.scratch/bench/20261207-roofline/`（solo.json、ane.json、shared.json、各步日志） |
+| 复现 | `scripts/dev roofline [--baseline]`（release 构建；约 4 分钟） |
 
 - **GPU**（`tools/bench/roofline/roofline.metal` + `gpu_bench.cpp`）：512 MiB 共享缓冲区上的 float4 网格步进读/写/拷贝；每线程 8 条 FMA 依赖链测 ALU 峰值；每个 SIMD-group 8 条 `simdgroup_multiply_accumulate` 链测矩阵峰值；计时用 `GPUStartTime/GPUEndTime`，取 7 次中最快。
 - **CPU**（`cpu_bench.cpp`）：NEON 流式读（1 线程 / 全部 P 核 / 全部 E 核 / 全部核心，用 QoS 引导 P/E 放置）；16 条 NEON FMA 链；Accelerate `cblas_sgemm`（AMX）1024–4096。

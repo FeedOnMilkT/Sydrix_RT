@@ -79,6 +79,7 @@ Sydrix_RT/
 │
 ├── docs/
 │   ├── dev/                    #   开发计划、开发规范等工程治理文档
+│   │   └── handoffs/           #     会话交接记录 YYYY-MM-DD-<topic>.md（只增不改）
 │   ├── specs/                  #   接口与格式规范：c-abi.md、sdx-format.md、arch-descriptor.md
 │   └── kb/                     #   知识库（规则见 AGENTS.md）
 │       ├── docs/               #     Google Drive 镜像（只读，同步会覆盖）
@@ -135,6 +136,7 @@ Sydrix_RT/
 | 文档文件 | 英文小写 `kebab-case.md` | `sdx-format.md` |
 | ADR | `adr-NNN-<slug>.md`，编号三位递增，不复用 | `adr-002-sdx-weight-format.md` |
 | 基准报告 | `bench-<topic>.md` | `bench-qwen3-decode-m2pro.md` |
+| 交接记录 | `YYYY-MM-DD-<topic>.md`（日期在前，便于按时间排序） | `2026-12-07-p0-complete.md` |
 | C++ 文件 | `snake_case.hpp/.cpp`，头文件用 `.hpp`（C ABI 头用 `.h`） | `state_pool.hpp` |
 | C++ 类型 / 函数 / 变量 / 常量 | `PascalCase` / `snake_case` / `snake_case` / `kPascalCase`；成员变量后缀 `_` | `ExecutionPlan`, `build_plan()`, `kMaxLayers`, `pool_` |
 | C++ 命名空间 | `sydrix::<module>` | `sydrix::runtime` |
@@ -196,6 +198,7 @@ Sydrix_RT/
 | 文档类型 | 位置 | 何时写 |
 | :--- | :--- | :--- |
 | 开发治理（计划、规范） | `docs/dev/` | 计划变更时更新，`updated` 字段要同步 |
+| 会话交接 | `docs/dev/handoffs/YYYY-MM-DD-<topic>.md` | 一个阶段完成、或长会话结束换人/换会话时；写成当时的快照，之后不改，有新进展就写新的一份 |
 | 接口 / 格式规范 | `docs/specs/` | 接口落地前定稿；改接口必须同一次提交改规范 |
 | 架构决策 | `docs/kb/decisions/adr-NNN-*.md` | 做出影响多个模块的、或难以回退的决定时 |
 | 基准报告 | `docs/kb/decisions/bench-*.md` | 每个阶段的退出验收、每次重要优化前后 |
