@@ -1,4 +1,5 @@
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -32,7 +33,8 @@ void write_sdx(const fs::path& path, const std::string& header, uint32_t version
   bytes.insert(bytes.end(), header.begin(), header.end());
   bytes.resize(align_up(bytes.size(), kSdxDataAlignment), '\0');
   bytes.resize(bytes.size() + blob_bytes, '\x7f');
-  std::ofstream(path, std::ios::binary).write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+  std::ofstream(path, std::ios::binary)
+      .write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
 }
 
 }  // namespace
@@ -83,4 +85,145 @@ TEST_CASE("sdx: truncated header is rejected") {
   out.close();
   const auto info = sydrix::format::inspect_sdx(path);
   CHECK(info.status().code() == sydrix::Code::kFormat);
+}
+
+// ---------------------------------------------------------------------------
+// JSON header (sdx-format.md §2): read_sdx_header / tensor_bytes
+// ---------------------------------------------------------------------------
+namespace {
+
+using nlohmann::json;
+using sydrix::format::SdxDtype;
+
+json tensor_entry(const char* name, const char* dtype, std::vector<uint64_t> shape, uint64_t offset,
+                  uint64_t bytes) {
+  return json{{"name", name},
+              {"dtype", dtype},
+              {"shape", shape},
+              {"layout", "row_major"},
+              {"offset", offset},
+              {"bytes", bytes},
+              {"xxh64", "0123456789abcdef"}};
+}
+
+json valid_header() {
+  return json{
+      {"format", "sdx"},
+      {"model_id", "tiny-test"},
+      {"converter", {{"name", "test"}, {"version", "0"}}},
+      {"source", {{"kind", "hf"}, {"id", "test/tiny"}, {"revision", nullptr}}},
+      {"arch", {{"arch_version", 1}}},
+      {"tokenizer", {{"embedded", false}, {"files", json::array()}}},
+      {"metadata", json::object()},
+      {"tensors",
+       {tensor_entry("norm", "f32", {64}, 0, 256), tensor_entry("w_f16", "f16", {2, 64}, 256, 256),
+        // q8g128 [2,128]: qs 256 -> scales at 256, 2*1*2 = 4 bytes => 260
+        tensor_entry("w_q8", "q8g128", {2, 128}, 512, 260),
+        // q4g64 [2,128]: qs 128 B; scales at 256 (2 rows x 2 groups x 2 B = 8);
+        // biases at 512 => 520
+        tensor_entry("w_q4", "q4g64", {2, 128}, 1024, 520)}},
+  };
+}
+
+constexpr uint64_t kValidBlobBytes = 1024 + 520;
+
+sydrix::Code header_code(const char* file, const json& header, uint64_t blob = kValidBlobBytes) {
+  const auto path = tmp_file(file);
+  write_sdx(path, header.dump(), 1, blob);
+  return sydrix::format::read_sdx_header(path).status().code();
+}
+
+}  // namespace
+
+TEST_CASE("sdx: tensor_bytes matches spec §2.4") {
+  using sydrix::format::tensor_bytes;
+  const std::vector<uint64_t> embd = {151936, 1024};
+  // Example from sdx-format.md §2.1.
+  CHECK(tensor_bytes(SdxDtype::kQ4G64, embd).value() == 87515136);
+  const std::vector<uint64_t> qkv = {4096, 1024};
+  CHECK(tensor_bytes(SdxDtype::kQ8G128, qkv).value() == 4096ULL * 1024 + 4096ULL * 8 * 2);
+  CHECK(tensor_bytes(SdxDtype::kF16, qkv).value() == 4096ULL * 1024 * 2);
+  const std::vector<uint64_t> vec = {1024};
+  CHECK(tensor_bytes(SdxDtype::kF32, vec).value() == 4096);
+  CHECK(tensor_bytes(SdxDtype::kQ8G128, vec).status().code() == sydrix::Code::kFormat);
+  const std::vector<uint64_t> odd = {8, 96};
+  CHECK(tensor_bytes(SdxDtype::kQ4G64, odd).status().code() == sydrix::Code::kFormat);
+  const std::vector<uint64_t> huge = {1ULL << 40, 1ULL << 40};
+  CHECK(tensor_bytes(SdxDtype::kF16, huge).status().code() == sydrix::Code::kFormat);
+}
+
+TEST_CASE("sdx: valid JSON header parses") {
+  const auto path = tmp_file("header_valid.sdx");
+  write_sdx(path, valid_header().dump(), 1, kValidBlobBytes);
+  const auto header = sydrix::format::read_sdx_header(path);
+  CHECK(header.is_ok());
+  if (!header.is_ok()) {
+    std::fprintf(stderr, "  %s\n", header.status().message().c_str());
+    return;
+  }
+  const auto& h = header.value();
+  CHECK(h.model_id == "tiny-test");
+  CHECK(h.arch.is_object());
+  CHECK(h.tensors.size() == 4);
+  CHECK(h.tensors[2].dtype == SdxDtype::kQ8G128);
+  CHECK(h.tensors[3].dtype == SdxDtype::kQ4G64);
+  CHECK(h.tensors[3].bytes == 520);
+  CHECK(h.tensors[1].shape == (std::vector<uint64_t>{2, 64}));
+}
+
+TEST_CASE("sdx: header format errors") {
+  using sydrix::Code;
+  {
+    const auto path = tmp_file("header_not_json.sdx");
+    write_sdx(path, "{not json", 1, 0);
+    CHECK(sydrix::format::read_sdx_header(path).status().code() == Code::kFormat);
+  }
+  auto h = valid_header();
+  h["format"] = "gguf";
+  CHECK(header_code("header_bad_format.sdx", h) == Code::kFormat);
+
+  h = valid_header();
+  h.erase("model_id");
+  CHECK(header_code("header_no_model_id.sdx", h) == Code::kFormat);
+
+  h = valid_header();
+  h["arch"] = nullptr;
+  CHECK(header_code("header_null_arch.sdx", h) == Code::kFormat);
+
+  h = valid_header();
+  h["tensors"][1]["bytes"] = 255;
+  CHECK(header_code("header_bad_bytes.sdx", h) == Code::kFormat);
+
+  h = valid_header();
+  h["tensors"][1]["offset"] = 300;
+  CHECK(header_code("header_misaligned.sdx", h) == Code::kFormat);
+
+  h = valid_header();
+  h["tensors"][1]["name"] = "norm";
+  CHECK(header_code("header_dup_name.sdx", h) == Code::kFormat);
+
+  h = valid_header();
+  h["tensors"][2]["offset"] = 256;  // overlaps w_f16
+  CHECK(header_code("header_overlap.sdx", h) == Code::kFormat);
+
+  h = valid_header();
+  h["tensors"][0]["xxh64"] = "ABC";
+  CHECK(header_code("header_bad_hash.sdx", h) == Code::kFormat);
+
+  h = valid_header();
+  h["tensors"][0]["shape"] = json::array({0});
+  CHECK(header_code("header_zero_dim.sdx", h) == Code::kFormat);
+
+  CHECK(header_code("header_short_blob.sdx", valid_header(), kValidBlobBytes - 1) == Code::kFormat);
+}
+
+TEST_CASE("sdx: unknown dtype / layout are unsupported") {
+  using sydrix::Code;
+  auto h = valid_header();
+  h["tensors"][1]["dtype"] = "q3k";
+  CHECK(header_code("header_unknown_dtype.sdx", h) == Code::kUnsupported);
+
+  h = valid_header();
+  h["tensors"][1]["layout"] = "tile8x8";
+  CHECK(header_code("header_unknown_layout.sdx", h) == Code::kUnsupported);
 }

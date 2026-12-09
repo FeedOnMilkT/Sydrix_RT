@@ -3,7 +3,7 @@ title: "Sydrix C ABI"
 slug: "c-abi"
 source: "local"
 status: "accepted"
-updated: "2026-12-07"
+updated: "2026-12-09"
 tags: [spec, c-abi, ffi]
 summary: "C++ 引擎与 Rust 前端之间唯一的跨语言边界：设计规则、版本规则、P0 已实现函数与 P1 定稿签名（模型加载、会话、prefill/decode、采样、调控、统计）。"
 ---
@@ -106,7 +106,7 @@ typedef struct sdx_load_options {
 
 typedef struct sdx_model_info {
   uint32_t struct_size;
-  char model_id[128];      /* from the .sdx header (source.id), NUL-terminated, truncated if longer */
+  char model_id[128];      /* .sdx header "model_id" (sdx-format.md §2.2), NUL-terminated, truncated */
   uint32_t vocab_size;
   uint32_t n_layers;
   uint32_t context_length; /* trained maximum, from the ArchDescriptor */

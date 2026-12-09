@@ -11,6 +11,15 @@ sydrix_add_metallib(sydrix_metallib
   DEPENDS ${SYDRIX_SHADER_HEADERS})
 
 # ---------------------------------------------------------------------------
+# Vendored header-only deps (third_party/README.md)
+# ---------------------------------------------------------------------------
+add_library(sydrix_nlohmann_json INTERFACE)
+target_include_directories(sydrix_nlohmann_json SYSTEM INTERFACE
+  "${PROJECT_SOURCE_DIR}/third_party/nlohmann-json/include")
+# Engine code never relies on implicit conversions (json -> T); keep them off.
+target_compile_definitions(sydrix_nlohmann_json INTERFACE JSON_USE_IMPLICIT_CONVERSIONS=0)
+
+# ---------------------------------------------------------------------------
 # libsydrix (static) — the engine
 # ---------------------------------------------------------------------------
 add_library(sydrix STATIC
@@ -34,6 +43,7 @@ target_compile_options(sydrix PRIVATE -Wall -Wextra -Wpedantic $<$<BOOL:${SYDRIX
 set_source_files_properties(src/backends/ane/ane_probe.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 target_link_libraries(sydrix PUBLIC
   "-framework Foundation" "-framework Metal" "-framework CoreML" objc)
+target_link_libraries(sydrix PRIVATE sydrix_nlohmann_json)
 
 # ---------------------------------------------------------------------------
 # Tests
@@ -47,6 +57,6 @@ if(SYDRIX_BUILD_TESTS)
   target_compile_definitions(sydrix_engine_tests PRIVATE
     SYDRIX_TEST_TMP_DIR="${CMAKE_CURRENT_BINARY_DIR}/test-tmp")
   target_compile_options(sydrix_engine_tests PRIVATE -Wall -Wextra $<$<BOOL:${SYDRIX_WERROR}>:-Werror>)
-  target_link_libraries(sydrix_engine_tests PRIVATE sydrix)
+  target_link_libraries(sydrix_engine_tests PRIVATE sydrix sydrix_nlohmann_json)
   add_test(NAME sydrix_engine_tests COMMAND sydrix_engine_tests)
 endif()

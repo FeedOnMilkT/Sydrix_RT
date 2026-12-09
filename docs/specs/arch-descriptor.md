@@ -3,7 +3,7 @@ title: "ArchDescriptor 模型结构描述符"
 slug: "arch-descriptor"
 source: "local"
 status: "accepted"
-updated: "2026-12-07"
+updated: "2026-12-09"
 tags: [spec, arch-descriptor, model-decoupling]
 summary: "写入 .sdx 头部 arch 字段的规范化模型结构描述 v1：字段定义与默认值、逐层 mixer/ffn kind 登记表、规范张量名、校验规则和 Qwen3-0.6B 完整示例。引擎据此组装 Block 与执行计划，从不按模型名分支。"
 ---
@@ -15,7 +15,7 @@ summary: "写入 .sdx 头部 arch 字段的规范化模型结构描述 v1：字�
 
 ## 1. 原则
 
-1. **描述结构，不描述模型名。** 引擎不读 `source.id` 做分支；同结构的不同模型（如 Qwen3 0.6B / 1.7B / 4B）只是数字不同。
+1. **描述结构，不描述模型名。** 引擎不读 `model_id` 或 `source.id` 做分支；同结构的不同模型（如 Qwen3 0.6B / 1.7B / 4B）只是数字不同。
 2. **规范化。** 各家 `config.json` 的同义字段（`num_key_value_heads` / `n_kv_heads` / `multi_query_group_num`…）由转换器统一翻译；引擎只认本文件的名字。
 3. **显式优于默认。** 转换器写出所有字段，即使等于默认值；默认值只为手写测试用的小描述符服务。
 4. **加载期失败。** 不认识的 `kind`、缺必填参数、形状对不上，`sdx_model_load` 直接返回 `SDX_ERR_UNSUPPORTED` / `SDX_ERR_FORMAT`，不在运行期才出错。

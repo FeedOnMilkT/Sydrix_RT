@@ -41,9 +41,16 @@ case "$cmd" in
   fmt)
     cargo fmt --all
     uv run --project tools ruff format tools
+    # Prefer a clang-format on PATH; otherwise use the one shipped in the Xcode toolchain.
+    clang_format=""
     if command -v clang-format >/dev/null; then
+      clang_format="clang-format"
+    elif xcrun --find clang-format >/dev/null 2>&1; then
+      clang_format="$(xcrun --find clang-format)"
+    fi
+    if [[ -n "$clang_format" ]]; then
       find engine \( -name '*.cpp' -o -name '*.hpp' -o -name '*.h' -o -name '*.mm' -o -name '*.metal' \) \
-        -print0 | xargs -0 clang-format -i
+        -print0 | xargs -0 "$clang_format" -i
     else
       echo "clang-format not installed; skipped C++ formatting" >&2
     fi
