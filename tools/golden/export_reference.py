@@ -1,58 +1,235 @@
-"""Export golden reference activations/logits from HF transformers.
+"""Export golden reference data from HF transformers for the cases in a tests/golden/<id>.toml.
 
-Output goes to .scratch/golden/<model-id>/ (temporary area, development-conventions.md §3):
-  logits.npy, hidden_<layer>.npy, tokens.npy, meta.json
+Output (temporary area, development-conventions.md §3): .scratch/golden/<model-id>/
+  <case>.npz   one file per case (keys below)
+  meta.json    model revision, library versions, per-case summary and sanity checks
+
+Keys per case kind (all float arrays are float32; token arrays int32):
+  prefill         tokens [T]; embd [T,H]; layers.{i}.attn_out / ffn_out / out [T,H];
+                  output_norm [T,H]; logits [T,V]
+  teacher_forced  tokens [T]; argmax [T]; topk_ids / topk_logits [T,K]; logsumexp [T];
+                  logits_last [V]                     (position t predicts token t+1)
+  greedy          prompt [P]; generated [N]; step_argmax [N]; step_topk_ids / step_topk_logits
+                  [N,K]; step_logsumexp [N]           (step s = logits that chose generated[s])
+
+`layers.{i}.attn_out` is the mixer output before the residual add, `ffn_out` the FFN output
+before its residual add, `out` the residual stream after layer i (arch-descriptor.md §3.2).
+
+The model runs on CPU with eager attention in the case file's dtype, so results are
+deterministic. Weights come from $HF_HUB_CACHE only (scripts/dev hf-fetch first); no network.
 
 Usage:
-  scripts/dev golden --hf Qwen/Qwen3-0.6B --model-id qwen3-0.6b --prompt "Hello"
+  scripts/dev golden tests/golden/qwen3-0.6b.toml [--cases prefill-en,greedy-chat]
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import subprocess
+import tomllib
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
+import transformers
+from hf_fetch import ALLOW_PATTERNS  # sibling script in tools/golden/
+from huggingface_hub import snapshot_download
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def first_tensor(output: Any) -> torch.Tensor:
+    return output[0] if isinstance(output, tuple) else output
+
+
+def f32(x: torch.Tensor) -> np.ndarray:
+    return x.detach().float().cpu().numpy()
+
+
+class LayerTaps:
+    """Forward hooks on the standard HF decoder layout (model.model.{embed_tokens,layers,norm})."""
+
+    def __init__(self, model: torch.nn.Module) -> None:
+        self.store: dict[str, np.ndarray] = {}
+        self.handles = []
+        inner = model.model
+        self._hook(inner.embed_tokens, "embd")
+        for i, layer in enumerate(inner.layers):
+            self._hook(layer.self_attn, f"layers.{i}.attn_out")
+            self._hook(layer.mlp, f"layers.{i}.ffn_out")
+            self._hook(layer, f"layers.{i}.out")
+        self._hook(inner.norm, "output_norm")
+
+    def _hook(self, module: torch.nn.Module, key: str) -> None:
+        def fn(_module: torch.nn.Module, _inputs: Any, output: Any) -> None:
+            self.store[key] = f32(first_tensor(output)[0])  # drop batch dim
+
+        self.handles.append(module.register_forward_hook(fn))
+
+    def remove(self) -> None:
+        for h in self.handles:
+            h.remove()
+
+
+def topk_summary(logits: torch.Tensor, k: int) -> dict[str, np.ndarray]:
+    """logits [T,V] -> argmax, top-k and logsumexp per row."""
+    logits = logits.float()
+    vals, ids = torch.topk(logits, k, dim=-1)
+    return {
+        "argmax": ids[:, 0].int().numpy(),
+        "topk_ids": ids.int().numpy(),
+        "topk_logits": vals.numpy(),
+        "logsumexp": torch.logsumexp(logits, dim=-1).numpy(),
+    }
+
+
+def run_prefill(model, tokenizer, case: dict) -> tuple[dict, dict]:
+    tokens = tokenizer(case["text"], return_tensors="pt").input_ids
+    taps = LayerTaps(model)
+    try:
+        with torch.no_grad():
+            logits = model(tokens).logits[0]
+    finally:
+        taps.remove()
+    data = {"tokens": tokens[0].int().numpy(), **taps.store, "logits": f32(logits)}
+    return data, {"n_tokens": int(tokens.shape[1]), "top1_last": int(logits[-1].argmax())}
+
+
+def git_show(commit: str, path: str) -> str:
+    return subprocess.run(
+        ["git", "show", f"{commit}:{path}"],
+        cwd=REPO_ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+
+
+def run_teacher_forced(model, tokenizer, case: dict) -> tuple[dict, dict]:
+    text = git_show(case["git_commit"], case["path"])
+    ids = tokenizer(text, return_tensors="pt").input_ids[:, : case["max_tokens"]]
+    with torch.no_grad():
+        logits = model(ids).logits[0]
+    summary = topk_summary(logits, case["topk"])
+    # Self-agreement of the reference with the actual next token (not an engine metric; a
+    # sanity check that the text is ordinary, predictable prose for this model).
+    next_match = float((summary["argmax"][:-1] == ids[0, 1:].numpy()).mean())
+    data = {"tokens": ids[0].int().numpy(), **summary, "logits_last": f32(logits[-1])}
+    meta = {
+        "n_tokens": int(ids.shape[1]),
+        "source": f"{case['git_commit']}:{case['path']}",
+        "text_sha256": hashlib.sha256(text.encode()).hexdigest(),
+        "ref_next_token_accuracy": next_match,
+    }
+    return data, meta
+
+
+def run_greedy(model, tokenizer, case: dict) -> tuple[dict, dict]:
+    prompt_text = tokenizer.apply_chat_template(
+        case["messages"],
+        tokenize=False,
+        add_generation_prompt=True,
+        enable_thinking=case.get("enable_thinking", False),
+    )
+    prompt = tokenizer(prompt_text, return_tensors="pt").input_ids
+    with torch.no_grad():
+        out = model.generate(
+            prompt,
+            max_new_tokens=case["new_tokens"],
+            do_sample=False,
+            temperature=None,
+            top_p=None,
+            top_k=None,
+            output_logits=True,
+            return_dict_in_generate=True,
+        )
+    generated = out.sequences[0, prompt.shape[1] :]
+    step_logits = torch.stack([s[0] for s in out.logits])  # [N, V], raw (unprocessed) logits
+    summary = topk_summary(step_logits, case["topk"])
+
+    # Sanity: the KV-cache path must pick the same tokens as one full teacher-forced pass.
+    with torch.no_grad():
+        full = model(out.sequences).logits[0, prompt.shape[1] - 1 : -1]
+    cache_vs_full = float((full.argmax(-1) == generated).float().mean())
+
+    data = {
+        "prompt": prompt[0].int().numpy(),
+        "generated": generated.int().numpy(),
+        **{f"step_{k}": v for k, v in summary.items()},
+    }
+    meta = {
+        "n_prompt": int(prompt.shape[1]),
+        "n_generated": int(generated.shape[0]),
+        "text": tokenizer.decode(generated, skip_special_tokens=False),
+        "kv_cache_vs_full_argmax_agreement": cache_vs_full,
+    }
+    return data, meta
+
+
+RUNNERS = {"prefill": run_prefill, "teacher_forced": run_teacher_forced, "greedy": run_greedy}
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawTextHelpFormatter
     )
-    parser.add_argument("--hf", required=True, help="HF repo id or local path")
-    parser.add_argument("--model-id", required=True, help="Sydrix model id, e.g. qwen3-0.6b")
-    parser.add_argument("--prompt", default="The capital of France is")
-    parser.add_argument("--dtype", default="float32", choices=["float32", "float16", "bfloat16"])
+    parser.add_argument("cases_file", type=Path, help="tests/golden/<model-id>.toml")
+    parser.add_argument("--cases", default="", help="comma-separated case names (default: all)")
     args = parser.parse_args()
 
-    out_dir = REPO_ROOT / ".scratch" / "golden" / args.model_id
-    out_dir.mkdir(parents=True, exist_ok=True)
+    spec = tomllib.loads(args.cases_file.read_text())
+    model_spec = spec["model"]
+    wanted = {c for c in args.cases.split(",") if c}
+    cases = [c for c in spec["case"] if not wanted or c["name"] in wanted]
+    if wanted - {c["name"] for c in cases}:
+        raise SystemExit(f"unknown cases: {sorted(wanted - {c['name'] for c in cases})}")
 
-    tokenizer = AutoTokenizer.from_pretrained(args.hf)
-    model = AutoModelForCausalLM.from_pretrained(args.hf, torch_dtype=getattr(torch, args.dtype))
+    revision = model_spec.get("revision") or None
+    # Use the download's file filter, or the hub reports the cached snapshot as incomplete.
+    local = Path(
+        snapshot_download(
+            model_spec["hf"],
+            revision=revision,
+            local_files_only=True,
+            allow_patterns=ALLOW_PATTERNS,
+        )
+    )
+    resolved_revision = local.name  # snapshots/<commit sha>
+    if revision and revision != resolved_revision:
+        raise SystemExit(f"cache has {resolved_revision}, case file pins {revision}")
+
+    torch.manual_seed(0)
+    dtype = getattr(torch, model_spec["dtype"])
+    tokenizer = AutoTokenizer.from_pretrained(local)
+    model = AutoModelForCausalLM.from_pretrained(local, dtype=dtype, attn_implementation="eager")
     model.eval()
 
-    tokens = tokenizer(args.prompt, return_tensors="pt").input_ids
-    with torch.no_grad():
-        out = model(tokens, output_hidden_states=True)
+    out_dir = REPO_ROOT / ".scratch" / "golden" / model_spec["id"]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    meta_path = out_dir / "meta.json"
+    meta = json.loads(meta_path.read_text()) if meta_path.exists() else {"cases": {}}
+    meta.update(
+        {
+            "model_id": model_spec["id"],
+            "hf": model_spec["hf"],
+            "revision": resolved_revision,
+            "dtype": model_spec["dtype"],
+            "cases_file": str(args.cases_file),
+            "versions": {"torch": torch.__version__, "transformers": transformers.__version__},
+        }
+    )
 
-    np.save(out_dir / "tokens.npy", tokens.numpy())
-    np.save(out_dir / "logits.npy", out.logits.float().numpy())
-    for i, hidden in enumerate(out.hidden_states):
-        np.save(out_dir / f"hidden_{i:03d}.npy", hidden.float().numpy())
-    meta = {
-        "hf": args.hf,
-        "prompt": args.prompt,
-        "dtype": args.dtype,
-        "num_hidden_states": len(out.hidden_states),
-        "top1": int(out.logits[0, -1].argmax()),
-    }
-    (out_dir / "meta.json").write_text(json.dumps(meta, indent=2))
+    for case in cases:
+        data, case_meta = RUNNERS[case["kind"]](model, tokenizer, case)
+        np.savez(out_dir / f"{case['name']}.npz", **data)
+        meta["cases"][case["name"]] = {"kind": case["kind"], **case_meta}
+        print(f"{case['name']:>14}: {json.dumps(case_meta, ensure_ascii=False)}")
+
+    meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False))
     print(f"wrote {out_dir}")
 
 

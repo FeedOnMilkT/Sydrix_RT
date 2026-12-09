@@ -5,6 +5,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
+# Model downloads go to $SYDRIX_HOME/hf-cache (development-conventions.md §3), never ~/.cache.
+export HF_HUB_CACHE="${HF_HUB_CACHE:-${SYDRIX_HOME:-$HOME/.sydrix}/hf-cache}"
 
 usage() {
   cat <<'USAGE'
@@ -15,6 +17,7 @@ usage: scripts/dev <command> [args]
   fmt          format Rust, Python (and C++ if clang-format is installed)
   lint         clippy -D warnings, ruff check
   py-sync      create/update the Python tooling env (tools/.venv) with uv
+  hf-fetch ..  download a Hugging Face repo into $SYDRIX_HOME/hf-cache (prints path + commit sha)
   golden ...   export HF reference activations   (tools/golden/export_reference.py)
   ane-probe .. Core ML / Neural Engine smoke + timing (tools/ane/ane_probe.py)
   roofline ..  CPU/GPU/ANE roofline suite -> $SYDRIX_HOME/calib/<chip-id>/roofline.json
@@ -60,6 +63,7 @@ case "$cmd" in
     uv run --project tools ruff check tools
     ;;
   py-sync) uv sync --project tools ;;
+  hf-fetch) uv run --project tools python tools/golden/hf_fetch.py "$@" ;;
   golden) uv run --project tools python tools/golden/export_reference.py "$@" ;;
   ane-probe) uv run --project tools python tools/ane/ane_probe.py "$@" ;;
   roofline)

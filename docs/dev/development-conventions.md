@@ -226,7 +226,7 @@ Sydrix_RT/
 - 默认容差（P1 校准后写入 ADR）：f16 逐层余弦相似度 ≥ 0.999；kernel 对拍 f16 最大相对误差 ≤ 1e-2，f32 ≤ 1e-4。
 - 测试不依赖网络。需要模型权重的测试在 `$SYDRIX_HOME` 没有对应模型时自动跳过，并给出明确提示。
 - C++ 测试使用自带的极简测试框架（`engine/tests/test_harness.hpp`），不依赖外部下载；要换成 GoogleTest 等框架需要写 ADR。
-- 统一入口：`scripts/dev build | test | fmt | lint | py-sync | golden | ane-probe | info | clean`（运行 `scripts/dev help` 查看说明）。
+- 统一入口：`scripts/dev build | test | fmt | lint | py-sync | hf-fetch | golden | ane-probe | roofline | info | clean`（运行 `scripts/dev help` 查看说明）。
 
 ---
 
