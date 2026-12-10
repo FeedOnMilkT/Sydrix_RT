@@ -1,0 +1,155 @@
+#include "support/tiny_model.hpp"
+
+#include <cstring>
+#include <fstream>
+#include <random>
+
+#include "core/xxh64.hpp"
+#include "format/sdx_file.hpp"
+
+namespace sydrix::test {
+
+using nlohmann::json;
+
+std::filesystem::path test_tmp_dir() {
+  std::filesystem::path dir(SYDRIX_TEST_TMP_DIR);
+  std::filesystem::create_directories(dir);
+  return dir;
+}
+
+json tiny_arch(const TinyConfig& c) {
+  json rope = {
+      {"kind", c.rope}, {"theta", 10000.0}, {"rotary_dim", c.rotary_dim}, {"scaling", nullptr}};
+  if (c.rope == "none") {
+    rope = {{"kind", "none"}};
+  }
+  return json{
+      {"arch_version", 1},
+      {"vocab_size", c.vocab},
+      {"hidden", c.hidden},
+      {"n_layers", c.n_layers},
+      {"context_length", c.context_length},
+      {"tie_embeddings", c.tie_embeddings},
+      {"norm", {{"kind", "rmsnorm"}, {"eps", 1e-6}, {"offset", c.norm_offset}}},
+      {"rope", rope},
+      {"layers",
+       {{"pattern",
+         {{{"mixer",
+            {{"kind", "gqa"},
+             {"n_heads", c.n_heads},
+             {"n_kv_heads", c.n_kv_heads},
+             {"head_dim", c.head_dim},
+             {"qk_norm", c.qk_norm},
+             {"bias", c.bias}}},
+           {"ffn", {{"kind", "dense_swiglu"}, {"intermediate", c.intermediate}}}}}},
+        {"repeat", c.n_layers}}},
+      {"final_norm", true},
+      {"heads", {{"mtp", nullptr}}},
+      {"activation_dtype", "f32"},
+  };
+}
+
+std::vector<TinyTensor> tiny_tensors(const TinyConfig& c) {
+  std::mt19937_64 rng(c.seed);
+  auto random = [&](std::vector<uint64_t> shape, float lo, float hi) {
+    std::uniform_real_distribution<float> dist(lo, hi);
+    uint64_t n = 1;
+    for (auto d : shape) {
+      n *= d;
+    }
+    std::vector<float> v(n);
+    for (auto& x : v) {
+      x = dist(rng);
+    }
+    return v;
+  };
+  const uint64_t H = c.hidden;
+  const uint64_t qkv = static_cast<uint64_t>(c.n_heads + 2 * c.n_kv_heads) * c.head_dim;
+  const uint64_t q = static_cast<uint64_t>(c.n_heads) * c.head_dim;
+  std::vector<TinyTensor> out;
+  auto add = [&](const std::string& name, std::vector<uint64_t> shape, float lo, float hi) {
+    out.push_back({name, shape, random(shape, lo, hi)});
+  };
+  add("tok_embd", {c.vocab, H}, -1.0F, 1.0F);
+  for (uint32_t i = 0; i < c.n_layers; ++i) {
+    const std::string p = "layers." + std::to_string(i) + ".";
+    add(p + "attn_norm", {H}, 0.8F, 1.2F);
+    add(p + "attn.qkv", {qkv, H}, -0.25F, 0.25F);
+    if (c.bias) {
+      add(p + "attn.qkv_bias", {qkv}, -0.2F, 0.2F);
+    }
+    if (c.qk_norm) {
+      add(p + "attn.q_norm", {c.head_dim}, 0.8F, 1.2F);
+      add(p + "attn.k_norm", {c.head_dim}, 0.8F, 1.2F);
+    }
+    add(p + "attn.o", {H, q}, -0.15F, 0.15F);
+    add(p + "ffn_norm", {H}, 0.8F, 1.2F);
+    add(p + "ffn.gate_up", {2ULL * c.intermediate, H}, -0.25F, 0.25F);
+    add(p + "ffn.down", {H, c.intermediate}, -0.15F, 0.15F);
+  }
+  add("output_norm", {H}, 0.8F, 1.2F);
+  if (!c.tie_embeddings) {
+    add("lm_head", {c.vocab, H}, -0.3F, 0.3F);
+  }
+  return out;
+}
+
+void write_sdx_file(const std::filesystem::path& path, const json& arch,
+                    const std::vector<TinyTensor>& tensors, const std::string& model_id) {
+  std::vector<uint8_t> blob;
+  json entries = json::array();
+  for (const auto& t : tensors) {
+    blob.resize(format::align_up(blob.size(), format::kSdxTensorAlignment), 0);
+    const uint64_t offset = blob.size();
+    const bool vec = t.shape.size() == 1;
+    if (vec) {
+      const auto* p = reinterpret_cast<const uint8_t*>(t.values.data());
+      blob.insert(blob.end(), p, p + t.values.size() * 4);
+    } else {
+      for (const float v : t.values) {
+        const auto h = static_cast<__fp16>(v);
+        uint8_t b[2];
+        std::memcpy(b, &h, 2);
+        blob.insert(blob.end(), b, b + 2);
+      }
+    }
+    const uint64_t bytes = blob.size() - offset;
+    entries.push_back({{"name", t.name},
+                       {"dtype", vec ? "f32" : "f16"},
+                       {"layout", "row_major"},
+                       {"shape", t.shape},
+                       {"offset", offset},
+                       {"bytes", bytes},
+                       {"xxh64", core::xxh64_hex(core::xxh64(blob.data() + offset, bytes))}});
+  }
+  const json header = {
+      {"format", "sdx"},
+      {"model_id", model_id},
+      {"converter", {{"name", "engine-tests"}, {"version", "0"}}},
+      {"source", {{"kind", "hf"}, {"id", "test/tiny"}, {"revision", nullptr}}},
+      {"arch", arch},
+      {"tokenizer", {{"embedded", false}, {"files", json::array()}}},
+      {"metadata", {{"quant", "f16"}}},
+      {"tensors", entries},
+  };
+  const std::string text = header.dump();
+  std::vector<uint8_t> file(format::kSdxPreambleBytes);
+  std::memcpy(file.data(), "SYDX", 4);
+  const uint32_t version = format::kSdxFormatVersion;
+  std::memcpy(file.data() + 4, &version, 4);
+  const uint64_t len = text.size();
+  std::memcpy(file.data() + 8, &len, 8);
+  file.insert(file.end(), text.begin(), text.end());
+  file.resize(format::align_up(file.size(), format::kSdxDataAlignment), 0);
+  file.insert(file.end(), blob.begin(), blob.end());
+  std::ofstream(path, std::ios::binary)
+      .write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
+}
+
+std::filesystem::path write_tiny_model(const TinyConfig& c, const std::string& file_name) {
+  const auto path = test_tmp_dir() / file_name;
+  write_sdx_file(path, tiny_arch(c), tiny_tensors(c));
+  return path;
+}
+
+}  // namespace sydrix::test

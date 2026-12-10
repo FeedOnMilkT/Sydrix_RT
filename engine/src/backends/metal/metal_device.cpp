@@ -10,18 +10,6 @@ namespace sydrix::backends::metal {
 
 namespace {
 
-// RAII autorelease pool for metal-cpp calls that return autoreleased objects.
-class ScopedPool {
- public:
-  ScopedPool() : pool_(NS::AutoreleasePool::alloc()->init()) {}
-  ~ScopedPool() { pool_->release(); }
-  ScopedPool(const ScopedPool&) = delete;
-  ScopedPool& operator=(const ScopedPool&) = delete;
-
- private:
-  NS::AutoreleasePool* pool_;
-};
-
 std::string describe(const NS::Error* error) {
   if (error == nullptr || error->localizedDescription() == nullptr) {
     return "unknown Metal error";
@@ -32,7 +20,7 @@ std::string describe(const NS::Error* error) {
 }  // namespace
 
 Result<MetalDevice*> MetalDevice::create(const std::string& metallib_path) {
-  ScopedPool pool;
+  AutoreleaseScope pool;
   auto* self = new MetalDevice();
   self->device_ = NS::TransferPtr(MTL::CreateSystemDefaultDevice());
   if (!self->device_) {
@@ -67,11 +55,57 @@ uint64_t MetalDevice::recommended_working_set_bytes() const {
   return device_->recommendedMaxWorkingSetSize();
 }
 
+Result<MTL::ComputePipelineState*> MetalDevice::pipeline(const std::string& name) {
+  if (const auto it = pipelines_.find(name); it != pipelines_.end()) {
+    return it->second.get();
+  }
+  if (!library_) {
+    return Status(Code::kUnsupported, "GPU kernels unavailable: " + library_error_);
+  }
+  AutoreleaseScope pool;
+  auto fn = NS::TransferPtr(
+      library_->newFunction(NS::String::string(name.c_str(), NS::UTF8StringEncoding)));
+  if (!fn) {
+    return Status(Code::kInternal, "kernel " + name + " missing from metallib");
+  }
+  NS::Error* error = nullptr;
+  auto pso = NS::TransferPtr(device_->newComputePipelineState(fn.get(), &error));
+  if (!pso) {
+    return Status(Code::kDevice, "pipeline " + name + ": " + describe(error));
+  }
+  auto* raw = pso.get();
+  pipelines_.emplace(name, std::move(pso));
+  return raw;
+}
+
+Result<NS::SharedPtr<MTL::Buffer>> MetalDevice::new_buffer(uint64_t bytes) {
+  auto buf =
+      NS::TransferPtr(device_->newBuffer(bytes == 0 ? 16 : bytes, MTL::ResourceStorageModeShared));
+  if (!buf) {
+    return Status(Code::kOutOfMemory,
+                  "cannot allocate a GPU buffer of " + std::to_string(bytes) + " bytes");
+  }
+  return buf;
+}
+
+Result<NS::SharedPtr<MTL::Buffer>> MetalDevice::wrap_host_memory(const void* data, uint64_t bytes) {
+  if (bytes > device_->maxBufferLength()) {
+    return Status(Code::kUnsupported,
+                  "weights (" + std::to_string(bytes) + " bytes) exceed the largest Metal buffer");
+  }
+  auto buf = NS::TransferPtr(
+      device_->newBuffer(const_cast<void*>(data), bytes, MTL::ResourceStorageModeShared, nullptr));
+  if (!buf) {
+    return Status(Code::kDevice, "cannot wrap mapped weights in a Metal buffer");
+  }
+  return buf;
+}
+
 Status MetalDevice::selftest() {
   if (!library_) {
     return Status(Code::kUnsupported, "GPU selftest unavailable: " + library_error_);
   }
-  ScopedPool pool;
+  AutoreleaseScope pool;
   NS::Error* error = nullptr;
   auto fn = NS::TransferPtr(
       library_->newFunction(NS::String::string("k_add_f32", NS::UTF8StringEncoding)));

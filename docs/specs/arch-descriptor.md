@@ -3,7 +3,7 @@ title: "ArchDescriptor 模型结构描述符"
 slug: "arch-descriptor"
 source: "local"
 status: "accepted"
-updated: "2026-12-09"
+updated: "2026-12-10"
 tags: [spec, arch-descriptor, model-decoupling]
 summary: "写入 .sdx 头部 arch 字段的规范化模型结构描述 v1：字段定义与默认值、逐层 mixer/ffn kind 登记表、规范张量名、校验规则和 Qwen3-0.6B 完整示例。引擎据此组装 Block 与执行计划，从不按模型名分支。"
 ---
@@ -93,6 +93,8 @@ summary: "写入 .sdx 头部 arch 字段的规范化模型结构描述 v1：字�
 2. `layers` 展开后长度等于 `n_layers`；每层的 `mixer.kind`、`ffn.kind` 在 BlockRegistry 里有实现，且该 Block 的 `validate()` 通过（如 `gqa` 要求 `n_heads % n_kv_heads == 0`）。
 3. §5 中该结构需要的每个张量都存在，形状与参数推出的形状一致；多出来的张量报 `WARN` 但不失败。
 4. `rope.rotary_dim` ≤ `head_dim` 且为偶数。
+
+当前内核的额外限制（不满足时返回 `UNSUPPORTED`，随内核扩展放宽）：`head_dim` 是 32 的倍数且 ≤ 256；`hidden`、`n_heads·head_dim`、`intermediate` 是 4 的倍数；所有层的 `rotary_dim` 相同；`norm.kind = layernorm`、`rope.scaling` 非空、`post_mixer_norm` / `post_ffn_norm` 尚未实现。`heads.mtp` 非空时只报 `WARN`（P1 不用 MTP）。
 
 ## 7. 完整示例：Qwen3-0.6B
 

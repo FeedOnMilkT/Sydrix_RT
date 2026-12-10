@@ -48,7 +48,7 @@ Sydrix_RT/
 │   │   │   └── cpu/            #     Accelerate / NEON / sysctl
 │   │   └── capi/               #   C ABI 实现
 │   ├── shaders/                #   .metal，按类别分子目录：common/ gemv/ gemm/ attention/ norm/ rope/ moe/ ssm/ linear_attn/ sampling/
-│   └── tests/                  #   C++ 单元测试和 kernel 对拍（CPU 参考实现放 tests/reference/）
+│   └── tests/                  #   C++ 单元测试和 kernel 对拍（CPU 参考实现放 tests/reference/，npz 读取与合成模型等测试辅助放 tests/support/）
 │
 ├── crates/                     # Rust 前端（Cargo workspace members）
 │   ├── sydrix-sys/             #   bindgen FFI + build.rs 调用 CMake

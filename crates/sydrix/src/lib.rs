@@ -2,6 +2,7 @@
 #![allow(unsafe_code)]
 
 use std::ffi::{CStr, CString};
+use std::marker::PhantomData;
 use std::path::Path;
 use std::ptr::NonNull;
 
@@ -23,6 +24,10 @@ pub enum ErrorKind {
     Unsupported,
     Device,
     Internal,
+    /// Over the profile's memory budget, or the system is out of memory.
+    OutOfMemory,
+    /// The session's `max_context` would be exceeded; the session is unchanged.
+    ContextFull,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -37,6 +42,8 @@ fn check(status: sys::sdx_status) -> Result<()> {
         sys::SDX_ERR_FORMAT => ErrorKind::Format,
         sys::SDX_ERR_UNSUPPORTED => ErrorKind::Unsupported,
         sys::SDX_ERR_DEVICE => ErrorKind::Device,
+        sys::SDX_ERR_OUT_OF_MEMORY => ErrorKind::OutOfMemory,
+        sys::SDX_ERR_CONTEXT_FULL => ErrorKind::ContextFull,
         _ => ErrorKind::Internal,
     };
     // SAFETY: sdx_last_error never returns NULL and points at thread-local storage that stays
@@ -177,12 +184,260 @@ impl Runtime {
         // SAFETY: self.raw is a live runtime handle, exclusively borrowed.
         check(unsafe { sys::sdx_runtime_selftest(self.raw.as_ptr()) })
     }
+
+    /// Maps a `.sdx` file, validates its ArchDescriptor and prepares the execution plan.
+    pub fn load_model(&self, path: &Path, options: &LoadOptions) -> Result<Model<'_>> {
+        let c_path = path_to_cstring(path)?;
+        // SAFETY: zeroed is valid for this POD struct; init fills every field.
+        let mut opts: sys::sdx_load_options = unsafe { std::mem::zeroed() };
+        // SAFETY: opts is a valid, writable sdx_load_options.
+        unsafe { sys::sdx_load_options_init(&mut opts) };
+        if options.verify_checksums {
+            opts.flags |= sys::SDX_LOAD_VERIFY_CHECKSUMS;
+        }
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: the runtime handle is live; c_path and opts outlive the call. `Runtime` is not
+        // Sync, so no other thread uses this runtime concurrently (c-abi.md §1.1).
+        check(unsafe { sys::sdx_model_load(self.raw.as_ptr(), c_path.as_ptr(), &opts, &mut raw) })?;
+        NonNull::new(raw)
+            .map(|raw| Model {
+                raw,
+                _runtime: PhantomData,
+            })
+            .ok_or_else(|| internal("null model"))
+    }
+
+    /// Engine counters since the last reset; `reset` starts a new measurement window.
+    pub fn stats(&self, reset: bool) -> Result<Stats> {
+        let mut s = sys::sdx_stats::default();
+        // SAFETY: live runtime handle; s is writable.
+        check(unsafe { sys::sdx_runtime_stats(self.raw.as_ptr(), &mut s, i32::from(reset)) })?;
+        Ok(Stats {
+            prefill_tokens: s.prefill_tokens,
+            decode_tokens: s.decode_tokens,
+            prefill_seconds: s.prefill_seconds,
+            decode_seconds: s.decode_seconds,
+            resident_bytes: s.resident_bytes,
+            gpu_busy_fraction: s.unit_busy_fraction[1],
+        })
+    }
+
+    /// Adjusts the resource controls of the runtime (c-abi.md §4.5).
+    pub fn set_pacing(&mut self, pacing: &Pacing) -> Result<()> {
+        let mut p = sys::sdx_pacing::default();
+        // SAFETY: p is a valid, writable sdx_pacing.
+        unsafe { sys::sdx_pacing_init(&mut p) };
+        p.max_command_buffer_us = pacing.max_command_buffer_us;
+        p.gpu_duty_cycle_pct = pacing.gpu_duty_cycle_pct;
+        p.memory_budget_bytes = pacing.memory_budget_bytes;
+        // SAFETY: live runtime handle, exclusively borrowed; p outlives the call.
+        check(unsafe { sys::sdx_runtime_set_pacing(self.raw.as_ptr(), &p) })
+    }
 }
 
 impl Drop for Runtime {
     fn drop(&mut self) {
         // SAFETY: raw came from sdx_runtime_create and is destroyed exactly once.
         unsafe { sys::sdx_runtime_destroy(self.raw.as_ptr()) }
+    }
+}
+
+fn internal(message: &str) -> Error {
+    Error {
+        kind: ErrorKind::Internal,
+        message: message.into(),
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LoadOptions {
+    /// Hash every tensor (xxh64) against the header; slow.
+    pub verify_checksums: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelInfo {
+    pub model_id: String,
+    pub vocab_size: u32,
+    pub n_layers: u32,
+    pub context_length: u32,
+    pub placed_units: Units,
+    pub weight_bytes: u64,
+}
+
+/// A loaded model. Borrows the runtime; sessions borrow the model, so the compiler enforces the
+/// destruction order the C ABI requires.
+pub struct Model<'rt> {
+    raw: NonNull<sys::sdx_model>,
+    _runtime: PhantomData<&'rt Runtime>,
+}
+
+impl Model<'_> {
+    pub fn info(&self) -> Result<ModelInfo> {
+        // SAFETY: POD struct; fully written on success.
+        let mut info: sys::sdx_model_info = unsafe { std::mem::zeroed() };
+        // SAFETY: live model handle; info is writable.
+        check(unsafe { sys::sdx_model_info_get(self.raw.as_ptr(), &mut info) })?;
+        // SAFETY: the engine NUL-terminates model_id within its 128 bytes.
+        let model_id = unsafe { CStr::from_ptr(info.model_id.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        Ok(ModelInfo {
+            model_id,
+            vocab_size: info.vocab_size,
+            n_layers: info.n_layers,
+            context_length: info.context_length,
+            placed_units: Units(info.placed_units),
+            weight_bytes: info.weight_bytes,
+        })
+    }
+
+    pub fn session(&self, options: &SessionOptions) -> Result<Session<'_>> {
+        let mut opts = sys::sdx_session_options::default();
+        // SAFETY: opts is a valid, writable sdx_session_options.
+        unsafe { sys::sdx_session_options_init(&mut opts) };
+        opts.max_context = options.max_context;
+        opts.kv_dtype = match options.kv_dtype {
+            KvDtype::Default => sys::SDX_KV_DEFAULT,
+            KvDtype::F16 => sys::SDX_KV_F16,
+            KvDtype::Q8 => sys::SDX_KV_Q8,
+        };
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: live model handle; opts outlives the call; raw is a valid out-pointer.
+        check(unsafe { sys::sdx_session_create(self.raw.as_ptr(), &opts, &mut raw) })?;
+        NonNull::new(raw)
+            .map(|raw| Session {
+                raw,
+                _model: PhantomData,
+            })
+            .ok_or_else(|| internal("null session"))
+    }
+}
+
+impl Drop for Model<'_> {
+    fn drop(&mut self) {
+        // SAFETY: raw came from sdx_model_load; every Session borrowing it has been dropped.
+        unsafe { sys::sdx_model_destroy(self.raw.as_ptr()) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KvDtype {
+    /// The profile decides (P1: f16 everywhere).
+    #[default]
+    Default,
+    F16,
+    /// Not implemented yet: `ErrorKind::Unsupported`.
+    Q8,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SessionOptions {
+    /// 0 = min(context_length, what the memory budget allows).
+    pub max_context: u32,
+    pub kv_dtype: KvDtype,
+}
+
+/// Sampling parameters (c-abi.md §4.4). `Default` is greedy.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sampling {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: u32,
+    pub min_p: f32,
+    pub repetition_penalty: f32,
+    pub seed: u64,
+}
+
+impl Default for Sampling {
+    fn default() -> Self {
+        Self {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            seed: 0,
+        }
+    }
+}
+
+/// One conversation's KV cache and token history.
+pub struct Session<'m> {
+    raw: NonNull<sys::sdx_session>,
+    _model: PhantomData<&'m ()>,
+}
+
+impl Session<'_> {
+    /// Appends tokens and runs them; `ErrorKind::ContextFull` leaves the session unchanged.
+    pub fn prefill(&mut self, tokens: &[i32]) -> Result<()> {
+        // SAFETY: live session, exclusively borrowed; the slice is valid for its length.
+        check(unsafe { sys::sdx_session_prefill(self.raw.as_ptr(), tokens.as_ptr(), tokens.len()) })
+    }
+
+    /// Samples one token from the pending logits, appends it and runs it.
+    /// `allowed_mask`: ceil(vocab_size / 32) words, bit t%32 of word t/32 = token t allowed.
+    pub fn decode(&mut self, sampling: &Sampling, allowed_mask: Option<&[u32]>) -> Result<i32> {
+        let mut s = sys::sdx_sampling::default();
+        // SAFETY: s is a valid, writable sdx_sampling.
+        unsafe { sys::sdx_sampling_init(&mut s) };
+        s.temperature = sampling.temperature;
+        s.top_p = sampling.top_p;
+        s.top_k = sampling.top_k;
+        s.min_p = sampling.min_p;
+        s.repetition_penalty = sampling.repetition_penalty;
+        s.seed = sampling.seed;
+        let (mask, words) = allowed_mask.map_or((std::ptr::null(), 0), |m| (m.as_ptr(), m.len()));
+        let mut token = -1;
+        // SAFETY: live session, exclusively borrowed; s and the mask outlive the call.
+        check(unsafe { sys::sdx_session_decode(self.raw.as_ptr(), &s, mask, words, &mut token) })?;
+        Ok(token)
+    }
+
+    /// Keeps the first `keep_tokens` tokens (prefix KV reuse).
+    pub fn truncate(&mut self, keep_tokens: usize) -> Result<()> {
+        // SAFETY: live session, exclusively borrowed.
+        check(unsafe { sys::sdx_session_truncate(self.raw.as_ptr(), keep_tokens) })
+    }
+
+    pub fn n_tokens(&self) -> usize {
+        // SAFETY: live session handle.
+        unsafe { sys::sdx_session_n_tokens(self.raw.as_ptr()) }
+    }
+}
+
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        // SAFETY: raw came from sdx_session_create and is destroyed exactly once.
+        unsafe { sys::sdx_session_destroy(self.raw.as_ptr()) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Stats {
+    pub prefill_tokens: u64,
+    pub decode_tokens: u64,
+    pub prefill_seconds: f64,
+    pub decode_seconds: f64,
+    pub resident_bytes: u64,
+    pub gpu_busy_fraction: f64,
+}
+
+/// Resource controls; stored by the engine now, enforced from P4.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pacing {
+    pub max_command_buffer_us: u32,
+    pub gpu_duty_cycle_pct: u32,
+    pub memory_budget_bytes: u64,
+}
+
+impl Default for Pacing {
+    fn default() -> Self {
+        Self {
+            max_command_buffer_us: 0,
+            gpu_duty_cycle_pct: 100,
+            memory_budget_bytes: 0,
+        }
     }
 }
 

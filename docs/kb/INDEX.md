@@ -53,5 +53,5 @@
 | [`../dev/handoffs/2026-12-07-p0-complete.md`](../dev/handoffs/2026-12-07-p0-complete.md) | 交接 2026-12-07：P0 完成 | `accepted` | 仓库与环境状态、已完成内容索引、M2 Pro roofline 关键数据、已知局限（roofline 分析模型未实现）、下一步待决（P1 或先做 RooflineModel）。 |
 | [`../dev/development-conventions.md`](../dev/development-conventions.md) | 开发规范 | `accepted` | 目录归属、持久/临时文件生命周期、命名、C++/Rust/Metal/Python 代码规范、文档、测试与 agent 约束。 |
 | [`../specs/sdx-format.md`](../specs/sdx-format.md) | `.sdx` 权重格式 v1 | `accepted` | 16 字节前导 + JSON 头 + 64 KiB 对齐数据区；JSON 头字段、张量条目、dtype（f32/f16/q8g128/q4g64）平面排布与读取校验于 P1.0 定稿；C++ 读（含头部校验）/ Rust 写已实现。 |
-| [`../specs/c-abi.md`](../specs/c-abi.md) | C ABI | `accepted` | 唯一跨语言边界：规则、线程与版本规则、P0 已实现函数、P1 定稿签名（模型/会话/采样/调控/统计）。 |
-| [`../specs/arch-descriptor.md`](../specs/arch-descriptor.md) | ArchDescriptor | `accepted` | 模型结构描述符 v1：字段、kind 登记表、规范张量名、校验规则、Qwen3-0.6B 示例。 |
+| [`../specs/c-abi.md`](../specs/c-abi.md) | C ABI | `accepted` | 唯一跨语言边界：规则、线程与版本规则、P0 函数、P1 签名（模型/会话/采样/调控/统计，P1.3–1.5 已实现）与当前实现限制。 |
+| [`../specs/arch-descriptor.md`](../specs/arch-descriptor.md) | ArchDescriptor | `accepted` | 模型结构描述符 v1：字段、kind 登记表、规范张量名、校验规则（含当前内核限制）、Qwen3-0.6B 示例。 |

@@ -1,0 +1,78 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <span>
+#include <vector>
+
+#include "backends/metal/gpu_forward.hpp"
+#include "core/status.hpp"
+#include "runtime/model.hpp"
+#include "runtime/state_pool.hpp"
+#include "sampling/sampler.hpp"
+
+namespace sydrix::runtime {
+
+enum class KvDtype : uint8_t { kDefault = 0, kF16 = 1, kQ8 = 2 };
+
+struct SessionOptions {
+  uint32_t max_context = 0;  // 0 = min(context_length, what the memory budget allows)
+  KvDtype kv_dtype = KvDtype::kDefault;
+  uint32_t max_chunk = 512;     // tokens per prefill forward (internal)
+  uint32_t max_logit_rows = 1;  // >1 only for teacher-forced evaluation (internal)
+};
+
+// One conversation's state: token history, KV cache and pending logits (c-abi.md §4.3).
+// Not thread-safe; one thread at a time.
+class Session {
+ public:
+  using LogitsFn = std::function<void(size_t first_token, uint32_t rows, const float* logits)>;
+
+  static Result<std::unique_ptr<Session>> create(Model& model, const SessionOptions& options);
+  ~Session();
+  Session(const Session&) = delete;
+  Session& operator=(const Session&) = delete;
+
+  // kContextFull leaves the session unchanged; kInvalidArgument for out-of-vocab ids.
+  Status prefill(std::span<const int32_t> tokens);
+
+  // Teacher-forced evaluation: like prefill, but computes logits for every token and hands them
+  // to `fn` chunk by chunk (needs max_logit_rows > 1 for efficiency).
+  Status prefill_all_logits(std::span<const int32_t> tokens, const LogitsFn& fn);
+
+  // Samples one token from the pending logits, appends it and runs its forward pass.
+  Result<int32_t> decode(const sampling::SamplingParams& params, std::span<const uint32_t> mask);
+
+  Status truncate(size_t keep_tokens);
+
+  [[nodiscard]] size_t n_tokens() const { return history_.size(); }
+  [[nodiscard]] uint32_t max_context() const { return max_ctx_; }
+  [[nodiscard]] std::span<const int32_t> tokens() const { return history_; }
+
+  // Logits of the last token; empty when none are pending (fresh or truncated session).
+  [[nodiscard]] std::span<const float> pending_logits() const;
+
+  [[nodiscard]] const StatePool& state_pool() const { return *pool_; }
+  void set_tap(backends::metal::ForwardTap* tap) { tap_ = tap; }
+
+ private:
+  Session(Model& model, uint32_t vocab) : model_(model), sampler_(vocab) {}
+
+  Status check_tokens(std::span<const int32_t> tokens) const;
+  // One forward chunk (rows <= max_rows; <= max_logit_rows when all_logits).
+  Status forward(std::span<const int32_t> tokens, bool all_logits);
+  Status ensure_logits();
+
+  Model& model_;
+  std::unique_ptr<StatePool> pool_;
+  sampling::Sampler sampler_;
+  std::vector<int32_t> history_;  // capacity max_ctx_, reserved up front
+  uint32_t max_ctx_ = 0;
+  bool logits_valid_ = false;
+  uint32_t logits_row_ = 0;
+  backends::metal::ForwardTap* tap_ = nullptr;
+};
+
+}  // namespace sydrix::runtime

@@ -1,10 +1,10 @@
 //! Raw bindings to `engine/include/sydrix/sydrix.h`.
 //!
-//! Hand-written while the ABI is tiny; switch to bindgen in P1 (development-plan.md §3.2).
+//! Hand-written; the C++ side static_asserts the same struct sizes (sydrix_capi.cpp).
 //! Every struct here must match the C header byte for byte; `tests` check the sizes.
 #![allow(non_camel_case_types, unsafe_code)]
 
-use std::os::raw::c_char;
+use std::os::raw::{c_char, c_int, c_void};
 
 pub const SDX_ABI_VERSION: u32 = 1;
 
@@ -16,6 +16,8 @@ pub const SDX_ERR_FORMAT: sdx_status = 3;
 pub const SDX_ERR_UNSUPPORTED: sdx_status = 4;
 pub const SDX_ERR_DEVICE: sdx_status = 5;
 pub const SDX_ERR_INTERNAL: sdx_status = 6;
+pub const SDX_ERR_OUT_OF_MEMORY: sdx_status = 7;
+pub const SDX_ERR_CONTEXT_FULL: sdx_status = 8;
 
 pub type sdx_profile = u32;
 pub const SDX_PROFILE_DEDICATED: sdx_profile = 0;
@@ -63,6 +65,92 @@ pub struct sdx_file_info {
     pub file_bytes: u64,
 }
 
+pub type sdx_log_level = u32;
+pub const SDX_LOG_DEBUG: sdx_log_level = 0;
+pub const SDX_LOG_INFO: sdx_log_level = 1;
+pub const SDX_LOG_WARN: sdx_log_level = 2;
+pub const SDX_LOG_ERROR: sdx_log_level = 3;
+pub type sdx_log_fn =
+    Option<unsafe extern "C" fn(level: sdx_log_level, message: *const c_char, user: *mut c_void)>;
+
+#[repr(C)]
+pub struct sdx_model {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct sdx_session {
+    _private: [u8; 0],
+}
+
+pub const SDX_LOAD_VERIFY_CHECKSUMS: u32 = 1 << 0;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct sdx_load_options {
+    pub struct_size: u32,
+    pub flags: u32,
+    pub calib_dir: *const c_char,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct sdx_model_info {
+    pub struct_size: u32,
+    pub model_id: [c_char; 128],
+    pub vocab_size: u32,
+    pub n_layers: u32,
+    pub context_length: u32,
+    pub placed_units: u32,
+    pub weight_bytes: u64,
+}
+
+pub type sdx_kv_dtype = u32;
+pub const SDX_KV_DEFAULT: sdx_kv_dtype = 0;
+pub const SDX_KV_F16: sdx_kv_dtype = 1;
+pub const SDX_KV_Q8: sdx_kv_dtype = 2;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct sdx_session_options {
+    pub struct_size: u32,
+    pub max_context: u32,
+    pub kv_dtype: sdx_kv_dtype,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct sdx_sampling {
+    pub struct_size: u32,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: u32,
+    pub min_p: f32,
+    pub repetition_penalty: f32,
+    pub seed: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct sdx_pacing {
+    pub struct_size: u32,
+    pub max_command_buffer_us: u32,
+    pub gpu_duty_cycle_pct: u32,
+    pub memory_budget_bytes: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct sdx_stats {
+    pub struct_size: u32,
+    pub prefill_tokens: u64,
+    pub decode_tokens: u64,
+    pub prefill_seconds: f64,
+    pub decode_seconds: f64,
+    pub resident_bytes: u64,
+    pub unit_busy_fraction: [f64; 3],
+}
+
 unsafe extern "C" {
     pub fn sdx_abi_version() -> u32;
     pub fn sdx_version_string() -> *const c_char;
@@ -79,6 +167,53 @@ unsafe extern "C" {
     pub fn sdx_runtime_selftest(runtime: *mut sdx_runtime) -> sdx_status;
     pub fn sdx_file_inspect(path: *const c_char, out_info: *mut sdx_file_info) -> sdx_status;
     pub fn sdx_last_error() -> *const c_char;
+
+    pub fn sdx_set_log_callback(fn_: sdx_log_fn, user: *mut c_void, min_level: sdx_log_level);
+
+    pub fn sdx_load_options_init(options: *mut sdx_load_options);
+    pub fn sdx_model_load(
+        runtime: *mut sdx_runtime,
+        sdx_path: *const c_char,
+        options: *const sdx_load_options,
+        out_model: *mut *mut sdx_model,
+    ) -> sdx_status;
+    pub fn sdx_model_destroy(model: *mut sdx_model);
+    pub fn sdx_model_info_get(model: *const sdx_model, out_info: *mut sdx_model_info)
+    -> sdx_status;
+
+    pub fn sdx_sampling_init(sampling: *mut sdx_sampling);
+    pub fn sdx_session_options_init(options: *mut sdx_session_options);
+    pub fn sdx_session_create(
+        model: *mut sdx_model,
+        options: *const sdx_session_options,
+        out_session: *mut *mut sdx_session,
+    ) -> sdx_status;
+    pub fn sdx_session_destroy(session: *mut sdx_session);
+    pub fn sdx_session_prefill(
+        session: *mut sdx_session,
+        tokens: *const i32,
+        n_tokens: usize,
+    ) -> sdx_status;
+    pub fn sdx_session_decode(
+        session: *mut sdx_session,
+        sampling: *const sdx_sampling,
+        allowed_mask: *const u32,
+        mask_words: usize,
+        out_token: *mut i32,
+    ) -> sdx_status;
+    pub fn sdx_session_truncate(session: *mut sdx_session, keep_tokens: usize) -> sdx_status;
+    pub fn sdx_session_n_tokens(session: *const sdx_session) -> usize;
+
+    pub fn sdx_pacing_init(pacing: *mut sdx_pacing);
+    pub fn sdx_runtime_set_pacing(
+        runtime: *mut sdx_runtime,
+        pacing: *const sdx_pacing,
+    ) -> sdx_status;
+    pub fn sdx_runtime_stats(
+        runtime: *const sdx_runtime,
+        out_stats: *mut sdx_stats,
+        reset: c_int,
+    ) -> sdx_status;
 }
 
 #[cfg(test)]
@@ -96,5 +231,11 @@ mod tests {
         assert_eq!(std::mem::size_of::<sdx_runtime_config>(), 24);
         assert_eq!(std::mem::size_of::<sdx_device_info>(), 104);
         assert_eq!(std::mem::size_of::<sdx_file_info>(), 32);
+        assert_eq!(std::mem::size_of::<sdx_load_options>(), 16);
+        assert_eq!(std::mem::size_of::<sdx_model_info>(), 160);
+        assert_eq!(std::mem::size_of::<sdx_session_options>(), 12);
+        assert_eq!(std::mem::size_of::<sdx_sampling>(), 32);
+        assert_eq!(std::mem::size_of::<sdx_pacing>(), 24);
+        assert_eq!(std::mem::size_of::<sdx_stats>(), 72);
     }
 }

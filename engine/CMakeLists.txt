@@ -25,11 +25,24 @@ target_compile_definitions(sydrix_nlohmann_json INTERFACE JSON_USE_IMPLICIT_CONV
 add_library(sydrix STATIC
   src/backends/ane/ane_probe.mm
   src/backends/cpu/cpu_info.cpp
+  src/backends/metal/gpu_forward.cpp
   src/backends/metal/metal_device.cpp
   src/backends/metal/metal_impl.cpp
+  src/blocks/attention/gqa.cpp
+  src/blocks/ffn/dense_swiglu.cpp
+  src/blocks/registry.cpp
   src/capi/sydrix_capi.cpp
+  src/core/arch_descriptor.cpp
+  src/core/log.cpp
+  src/core/xxh64.cpp
+  src/format/mapped_file.cpp
   src/format/sdx_file.cpp
-  src/runtime/runtime.cpp)
+  src/runtime/execution_plan.cpp
+  src/runtime/model.cpp
+  src/runtime/runtime.cpp
+  src/runtime/session.cpp
+  src/runtime/state_pool.cpp
+  src/sampling/sampler.cpp)
 add_dependencies(sydrix sydrix_metallib)
 
 target_include_directories(sydrix
@@ -52,11 +65,26 @@ if(SYDRIX_BUILD_TESTS)
   add_executable(sydrix_engine_tests
     tests/test_main.cpp
     tests/test_sdx_file.cpp
-    tests/test_capi.cpp)
-  target_include_directories(sydrix_engine_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    tests/test_capi.cpp
+    tests/test_model_load.cpp
+    tests/test_sampler.cpp
+    tests/test_forward.cpp
+    tests/test_golden_qwen3.cpp
+    tests/reference/ref_forward.cpp
+    tests/support/npz.cpp
+    tests/support/tiny_model.cpp)
+  target_include_directories(sydrix_engine_tests PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/tests"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders")
+  target_include_directories(sydrix_engine_tests SYSTEM PRIVATE
+    "${PROJECT_SOURCE_DIR}/third_party/metal-cpp")
   target_compile_definitions(sydrix_engine_tests PRIVATE
-    SYDRIX_TEST_TMP_DIR="${CMAKE_CURRENT_BINARY_DIR}/test-tmp")
+    SYDRIX_TEST_TMP_DIR="${CMAKE_CURRENT_BINARY_DIR}/test-tmp"
+    SYDRIX_TEST_METALLIB="${SYDRIX_METALLIB}"
+    SYDRIX_REPO_DIR="${PROJECT_SOURCE_DIR}"
+    ACCELERATE_NEW_LAPACK)
   target_compile_options(sydrix_engine_tests PRIVATE -Wall -Wextra $<$<BOOL:${SYDRIX_WERROR}>:-Werror>)
-  target_link_libraries(sydrix_engine_tests PRIVATE sydrix sydrix_nlohmann_json)
+  target_link_libraries(sydrix_engine_tests PRIVATE sydrix sydrix_nlohmann_json
+    "-framework Accelerate")
   add_test(NAME sydrix_engine_tests COMMAND sydrix_engine_tests)
 endif()

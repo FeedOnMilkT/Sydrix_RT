@@ -1,14 +1,27 @@
 #pragma once
 
-#include <cstdint>
-#include <string>
-
 #include <Foundation/Foundation.hpp>
 #include <Metal/Metal.hpp>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <unordered_map>
 
 #include "core/status.hpp"
 
 namespace sydrix::backends::metal {
+
+// RAII autorelease pool for metal-cpp calls that return autoreleased objects.
+class AutoreleaseScope {
+ public:
+  AutoreleaseScope() : pool_(NS::AutoreleasePool::alloc()->init()) {}
+  ~AutoreleaseScope() { pool_->release(); }
+  AutoreleaseScope(const AutoreleaseScope&) = delete;
+  AutoreleaseScope& operator=(const AutoreleaseScope&) = delete;
+
+ private:
+  NS::AutoreleasePool* pool_;
+};
 
 // Owns the GPU device, its command queue and (optionally) the engine's metallib.
 class MetalDevice {
@@ -22,6 +35,21 @@ class MetalDevice {
   [[nodiscard]] uint64_t recommended_working_set_bytes() const;
   [[nodiscard]] bool has_library() const { return library_.get() != nullptr; }
 
+  [[nodiscard]] MTL::Device* device() const { return device_.get(); }
+  [[nodiscard]] MTL::CommandQueue* queue() const { return queue_.get(); }
+  [[nodiscard]] uint64_t max_buffer_bytes() const { return device_->maxBufferLength(); }
+
+  // Compute pipeline for kernel `name` from the engine metallib, created once and cached.
+  // The returned pointer stays valid for the lifetime of this device.
+  Result<MTL::ComputePipelineState*> pipeline(const std::string& name);
+
+  // Shared-storage buffer (CPU and GPU see the same memory). kOutOfMemory on failure.
+  Result<NS::SharedPtr<MTL::Buffer>> new_buffer(uint64_t bytes);
+
+  // Wraps page-aligned host memory (e.g. an mmap) without copying; the memory must outlive the
+  // buffer and must not be freed by Metal.
+  Result<NS::SharedPtr<MTL::Buffer>> wrap_host_memory(const void* data, uint64_t bytes);
+
   // Runs k_add_f32 from engine/shaders/common/k_selftest.metal and verifies the output.
   Status selftest();
 
@@ -32,6 +60,7 @@ class MetalDevice {
   NS::SharedPtr<MTL::CommandQueue> queue_;
   NS::SharedPtr<MTL::Library> library_;
   std::string library_error_;
+  std::unordered_map<std::string, NS::SharedPtr<MTL::ComputePipelineState>> pipelines_;
 };
 
 }  // namespace sydrix::backends::metal

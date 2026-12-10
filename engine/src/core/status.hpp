@@ -15,6 +15,8 @@ enum class Code : int {
   kUnsupported = 4,
   kDevice = 5,
   kInternal = 6,
+  kOutOfMemory = 7,
+  kContextFull = 8,
 };
 
 class Status {
@@ -43,9 +45,7 @@ class Result {
   [[nodiscard]] bool is_ok() const { return std::holds_alternative<T>(data_); }
   [[nodiscard]] const T& value() const { return std::get<T>(data_); }
   [[nodiscard]] T& value() { return std::get<T>(data_); }
-  [[nodiscard]] Status status() const {
-    return is_ok() ? Status::ok() : std::get<Status>(data_);
-  }
+  [[nodiscard]] Status status() const { return is_ok() ? Status::ok() : std::get<Status>(data_); }
 
  private:
   std::variant<T, Status> data_;

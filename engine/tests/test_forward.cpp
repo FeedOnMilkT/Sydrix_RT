@@ -1,0 +1,366 @@
+// P1.4/P1.5 on synthetic models: GPU forward vs the CPU fp32 reference for every kernel variant,
+// KV-cache consistency, session semantics and the zero-allocation decode loop.
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <numeric>
+#include <string>
+#include <vector>
+
+#include "reference/ref_forward.hpp"
+#include "runtime/model.hpp"
+#include "runtime/runtime.hpp"
+#include "runtime/session.hpp"
+#include "support/tiny_model.hpp"
+#include "sydrix/sydrix.h"
+#include "test_harness.hpp"
+
+namespace {
+
+using sydrix::Code;
+using sydrix::runtime::Model;
+using sydrix::runtime::Runtime;
+using sydrix::runtime::Session;
+using sydrix::runtime::SessionOptions;
+using sydrix::test::TinyConfig;
+
+struct Fixture {
+  std::unique_ptr<Runtime> runtime;
+  std::unique_ptr<Model> model;
+  std::vector<uint8_t> file;  // raw bytes for the CPU reference
+};
+
+std::unique_ptr<Fixture> load(const TinyConfig& c, const std::string& name) {
+  const auto path = sydrix::test::write_tiny_model(c, name);
+  auto fx = std::make_unique<Fixture>();
+  sydrix::runtime::RuntimeConfig cfg;
+  cfg.metallib_path = SYDRIX_TEST_METALLIB;
+  auto rt = Runtime::create(cfg);
+  if (!rt.is_ok()) {
+    return nullptr;
+  }
+  fx->runtime = std::move(rt.value());
+  auto model = Model::load(*fx->runtime, path, {});
+  if (!model.is_ok()) {
+    std::fprintf(stderr, "  load failed: %s\n", model.status().message().c_str());
+    return nullptr;
+  }
+  fx->model = std::move(model.value());
+  std::ifstream in(path, std::ios::binary);
+  fx->file.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  return fx;
+}
+
+std::vector<int32_t> token_seq(size_t n, uint32_t vocab, uint32_t seed) {
+  std::vector<int32_t> t(n);
+  for (size_t i = 0; i < n; ++i) {
+    t[i] = static_cast<int32_t>((i * 37 + seed * 11 + (i * i) % 7) % vocab);
+  }
+  return t;
+}
+
+class Collect : public sydrix::backends::metal::ForwardTap {
+ public:
+  void on_tensor(std::string_view name, const float* data, uint32_t rows, uint32_t width) override {
+    taps[std::string(name)].assign(data, data + static_cast<size_t>(rows) * width);
+  }
+  std::map<std::string, std::vector<float>> taps;
+};
+
+int argmax(std::span<const float> v) {
+  return static_cast<int>(std::max_element(v.begin(), v.end()) - v.begin());
+}
+
+std::unique_ptr<Session> session(Model& m, uint32_t max_ctx, uint32_t chunk = 512,
+                                 uint32_t logit_rows = 1) {
+  SessionOptions o;
+  o.max_context = max_ctx;
+  o.max_chunk = chunk;
+  o.max_logit_rows = logit_rows;
+  auto s = Session::create(m, o);
+  return s.is_ok() ? std::move(s.value()) : nullptr;
+}
+
+// Taps (single chunk) and all-row logits (several chunks) against the CPU reference.
+void check_against_reference(const TinyConfig& c, const std::string& name) {
+  auto fx = load(c, name);
+  if (!fx) {
+    SKIP("GPU runtime / metallib unavailable");
+  }
+  const auto& plan = fx->model->plan();
+  const auto tokens = token_seq(37, c.vocab, static_cast<uint32_t>(c.seed));
+  const auto ref = sydrix::test::ref_forward(plan, fx->file.data(), tokens, true);
+
+  // 1. One chunk with taps: every intermediate activation.
+  auto s = session(*fx->model, 128);
+  CHECK(s != nullptr);
+  Collect tap;
+  s->set_tap(&tap);
+  CHECK(s->prefill(tokens).is_ok());
+  double worst = 1.0;
+  std::string worst_name;
+  for (const auto& [tap_name, want] : ref.taps) {
+    if (tap.taps.count(tap_name) == 0) {
+      std::fprintf(stderr, "  missing tap %s\n", tap_name.c_str());
+      CHECK(false);
+      continue;
+    }
+    std::span<const float> ref_rows(want);
+    if (tap_name == "output_norm") {  // normal prefill normalises the last row only
+      ref_rows = ref_rows.last(c.hidden);
+    }
+    const double cos = sydrix::test::min_row_cosine(tap.taps[tap_name], ref_rows, c.hidden);
+    if (cos < worst) {
+      worst = cos;
+      worst_name = tap_name;
+    }
+  }
+  std::fprintf(stderr, "  [%s] worst tap cosine %.7f (%s)\n", name.c_str(), worst,
+               worst_name.c_str());
+  CHECK(worst >= 0.9999);
+  const auto last = s->pending_logits();
+  const std::span<const float> ref_last(ref.logits.data() + (tokens.size() - 1) * c.vocab, c.vocab);
+  CHECK(sydrix::test::cosine(last, ref_last) >= 0.9999);
+  CHECK(argmax(last) == argmax(ref_last));
+
+  // 2. Teacher-forced logits over several chunks (8 rows each, 37 tokens).
+  auto tf = session(*fx->model, 128, 512, 8);
+  CHECK(tf != nullptr);
+  double worst_logits = 1.0;
+  size_t agree = 0;
+  CHECK(tf->prefill_all_logits(tokens, [&](size_t first, uint32_t rows, const float* logits) {
+            for (uint32_t r = 0; r < rows; ++r) {
+              const std::span<const float> got(logits + static_cast<size_t>(r) * c.vocab, c.vocab);
+              const std::span<const float> want(ref.logits.data() + (first + r) * c.vocab, c.vocab);
+              worst_logits = std::min(worst_logits, sydrix::test::cosine(got, want));
+              agree += argmax(got) == argmax(want) ? 1 : 0;
+            }
+          }).is_ok());
+  std::fprintf(stderr, "  [%s] all-logits worst cosine %.7f, top-1 %zu/%zu\n", name.c_str(),
+               worst_logits, agree, tokens.size());
+  CHECK(worst_logits >= 0.9999);
+  CHECK(agree >= tokens.size() - 1);
+  CHECK(tf->n_tokens() == tokens.size());
+}
+
+}  // namespace
+
+TEST_CASE("forward: gptj partial rope, qkv bias, untied head vs CPU reference") {
+  TinyConfig c;  // defaults: gptj, rotary_dim 16 of 32, bias, qk_norm, untied
+  check_against_reference(c, "fwd_gptj.sdx");
+}
+
+TEST_CASE("forward: neox half rope, tied head, MQA, norm offset vs CPU reference") {
+  TinyConfig c;
+  c.rope = "neox";
+  c.rotary_dim = 32;
+  c.bias = false;
+  c.tie_embeddings = true;
+  c.n_kv_heads = 1;
+  c.head_dim = 64;
+  c.norm_offset = 1.0F;
+  c.seed = 7;
+  check_against_reference(c, "fwd_neox.sdx");
+}
+
+TEST_CASE("forward: no rope, no qk-norm, wide heads vs CPU reference") {
+  TinyConfig c;
+  c.rope = "none";
+  c.qk_norm = false;
+  c.n_heads = 2;
+  c.n_kv_heads = 2;
+  c.head_dim = 256;
+  c.hidden = 128;
+  c.n_layers = 3;
+  c.seed = 3;
+  check_against_reference(c, "fwd_norope.sdx");
+}
+
+TEST_CASE("session: incremental KV cache matches one-shot prefill") {
+  TinyConfig c;
+  c.rope = "neox";
+  c.rotary_dim = 32;
+  auto fx = load(c, "kv_tiny.sdx");
+  if (!fx) {
+    SKIP("GPU runtime / metallib unavailable");
+  }
+  const auto tokens = token_seq(70, c.vocab, 5);
+  auto whole = session(*fx->model, 128);
+  CHECK(whole->prefill(tokens).is_ok());
+  const std::vector<float> want(whole->pending_logits().begin(), whole->pending_logits().end());
+
+  // Chunk size 16 with a ragged split, then one token at a time (decode-shaped forwards).
+  auto parts = session(*fx->model, 128, 16);
+  const std::span<const int32_t> all(tokens);
+  CHECK(parts->prefill(all.first(45)).is_ok());
+  for (size_t i = 45; i < tokens.size(); ++i) {
+    CHECK(parts->prefill(all.subspan(i, 1)).is_ok());
+  }
+  const auto got = parts->pending_logits();
+  float max_diff = 0.0F;
+  for (size_t i = 0; i < want.size(); ++i) {
+    max_diff = std::max(max_diff, std::fabs(got[i] - want[i]));
+  }
+  std::fprintf(stderr, "  incremental vs one-shot max |dlogit| %.3g\n", max_diff);
+  CHECK(max_diff < 1e-3F);
+}
+
+TEST_CASE("session: truncate, context limit and argument errors") {
+  TinyConfig c;
+  auto fx = load(c, "sess_tiny.sdx");
+  if (!fx) {
+    SKIP("GPU runtime / metallib unavailable");
+  }
+  const auto tokens = token_seq(12, c.vocab, 9);
+  const auto ref = sydrix::test::ref_forward(fx->model->plan(), fx->file.data(), tokens, false);
+  auto s = session(*fx->model, 16);
+  const sydrix::sampling::SamplingParams greedy;
+
+  CHECK(s->decode(greedy, {}).status().code() == Code::kInvalidArgument);  // nothing prefilled
+  CHECK(s->prefill(tokens).is_ok());
+  // Truncate to 6 tokens: the next greedy token is the argmax at position 5.
+  CHECK(s->truncate(6).is_ok());
+  CHECK(s->pending_logits().empty());
+  const auto t = s->decode(greedy, {});
+  CHECK(t.is_ok());
+  CHECK(t.value() == argmax(std::span<const float>(ref.logits.data() + 5 * c.vocab, c.vocab)));
+  CHECK(s->n_tokens() == 7);
+  CHECK(s->truncate(8).code() == Code::kInvalidArgument);
+
+  // Fill to the limit: prefill 9 more -> 16 = max_context; then everything is CONTEXT_FULL.
+  CHECK(s->prefill(std::span<const int32_t>(tokens).first(9)).is_ok());
+  CHECK(s->n_tokens() == 16);
+  CHECK(s->decode(greedy, {}).status().code() == Code::kContextFull);
+  const int32_t one = 1;
+  CHECK(s->prefill(std::span<const int32_t>(&one, 1)).code() == Code::kContextFull);
+  CHECK(s->n_tokens() == 16);
+  CHECK(!s->pending_logits().empty());
+
+  CHECK(s->truncate(4).is_ok());
+  const int32_t bad = static_cast<int32_t>(c.vocab);
+  CHECK(s->prefill(std::span<const int32_t>(&bad, 1)).code() == Code::kInvalidArgument);
+  CHECK(s->n_tokens() == 4);
+
+  // Mask allowing a single token forces it.
+  std::vector<uint32_t> mask((c.vocab + 31) / 32, 0U);
+  mask[17 / 32] |= 1U << (17 % 32);
+  const auto forced = s->decode(greedy, mask);
+  CHECK(forced.is_ok() && forced.value() == 17);
+  std::vector<uint32_t> short_mask(1, ~0U);
+  CHECK(s->decode(greedy, short_mask).status().code() == Code::kInvalidArgument);
+}
+
+TEST_CASE("session: decode loop performs no heap allocation") {
+  TinyConfig c;
+  auto fx = load(c, "alloc_tiny.sdx");
+  if (!fx) {
+    SKIP("GPU runtime / metallib unavailable");
+  }
+  auto s = session(*fx->model, 128);
+  const auto tokens = token_seq(8, c.vocab, 2);
+  CHECK(s->prefill(tokens).is_ok());
+  sydrix::sampling::SamplingParams sampled;
+  sampled.temperature = 0.8F;
+  sampled.top_k = 20;
+  sampled.top_p = 0.9F;
+  sampled.min_p = 0.01F;
+  sampled.repetition_penalty = 1.1F;
+  const auto buffers = s->state_pool().buffer_count();
+  CHECK(s->decode(sampled, {}).is_ok());  // warm-up (pipeline/driver first use)
+
+  sydrix::test::classify_allocations(true);
+  const auto before_all = sydrix::test::heap_allocations();
+  const auto before_own = sydrix::test::own_heap_allocations();
+  for (int i = 0; i < 32; ++i) {
+    sampled.seed = static_cast<uint64_t>(i);
+    CHECK(s->decode(sampled, {}).is_ok());
+  }
+  const auto own = sydrix::test::own_heap_allocations() - before_own;
+  const auto all = sydrix::test::heap_allocations() - before_all;
+  sydrix::test::classify_allocations(false);
+  // The Metal driver allocates internally per command buffer and per bound resource; that is
+  // outside our control. Everything Sydrix itself does on the decode path must not allocate.
+  std::fprintf(stderr,
+               "  32 decode steps: %llu engine heap allocations, %llu in system "
+               "frameworks\n",
+               own, all - own);
+  CHECK(own == 0);
+
+  // The classifier itself must see allocations made from our code.
+  sydrix::test::classify_allocations(true);
+  const auto probe_before = sydrix::test::own_heap_allocations();
+  auto probe = std::make_unique<std::vector<int>>(100);
+  const auto probe_count = sydrix::test::own_heap_allocations() - probe_before;
+  sydrix::test::classify_allocations(false);
+  CHECK(probe_count >= 1);
+  CHECK(s->state_pool().buffer_count() == buffers);
+}
+
+TEST_CASE("capi: session lifecycle, greedy decode and stats") {
+  TinyConfig c;
+  const auto path = sydrix::test::write_tiny_model(c, "capi_tiny.sdx");
+  sdx_runtime_config cfg;
+  sdx_runtime_config_init(&cfg);
+  sdx_runtime* rt = nullptr;
+  CHECK(sdx_runtime_create(&cfg, &rt) == SDX_OK);
+  sdx_model* model = nullptr;
+  if (sdx_model_load(rt, path.c_str(), nullptr, &model) != SDX_OK) {
+    sdx_runtime_destroy(rt);
+    SKIP("model load failed (metallib?)");
+  }
+  sdx_session_options so;
+  sdx_session_options_init(&so);
+  so.max_context = 64;
+  sdx_session* s = nullptr;
+  CHECK(sdx_session_create(model, &so, &s) == SDX_OK);
+  so.kv_dtype = SDX_KV_Q8;
+  sdx_session* q8 = nullptr;
+  CHECK(sdx_session_create(model, &so, &q8) == SDX_ERR_UNSUPPORTED);
+  so.kv_dtype = SDX_KV_F16;
+  so.max_context = c.context_length + 1;
+  CHECK(sdx_session_create(model, &so, &q8) == SDX_ERR_INVALID_ARGUMENT);
+
+  const auto tokens = token_seq(10, c.vocab, 4);
+  CHECK(sdx_session_prefill(s, tokens.data(), tokens.size()) == SDX_OK);
+  sdx_sampling greedy;
+  sdx_sampling_init(&greedy);
+  int32_t a = -1;
+  int32_t b = -1;
+  CHECK(sdx_session_decode(s, &greedy, nullptr, 0, &a) == SDX_OK);
+  CHECK(sdx_session_n_tokens(s) == 11);
+  // Same prefix again via truncate -> same greedy token.
+  CHECK(sdx_session_truncate(s, 10) == SDX_OK);
+  CHECK(sdx_session_decode(s, nullptr, nullptr, 0, &b) == SDX_OK);
+  CHECK(a == b);
+
+  // Seeded sampling is reproducible.
+  sdx_sampling hot;
+  sdx_sampling_init(&hot);
+  hot.temperature = 1.5F;
+  hot.seed = 1234;
+  CHECK(sdx_session_truncate(s, 10) == SDX_OK);
+  CHECK(sdx_session_decode(s, &hot, nullptr, 0, &a) == SDX_OK);
+  CHECK(sdx_session_truncate(s, 10) == SDX_OK);
+  CHECK(sdx_session_decode(s, &hot, nullptr, 0, &b) == SDX_OK);
+  CHECK(a == b);
+  hot.top_p = 0.0F;
+  CHECK(sdx_session_decode(s, &hot, nullptr, 0, &b) == SDX_ERR_INVALID_ARGUMENT);
+
+  sdx_stats stats;
+  CHECK(sdx_runtime_stats(rt, &stats, 1) == SDX_OK);
+  CHECK(stats.prefill_tokens == 10);
+  CHECK(stats.decode_tokens == 4);
+  CHECK(stats.resident_bytes > 0);
+  CHECK(stats.unit_busy_fraction[1] > 0.0);
+  CHECK(sdx_runtime_stats(rt, &stats, 0) == SDX_OK);
+  CHECK(stats.decode_tokens == 0);
+
+  sdx_session_destroy(s);
+  sdx_model_destroy(model);
+  CHECK(sdx_runtime_stats(rt, &stats, 0) == SDX_OK);
+  CHECK(stats.resident_bytes == 0);
+  sdx_runtime_destroy(rt);
+}

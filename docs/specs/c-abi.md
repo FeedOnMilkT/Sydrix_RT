@@ -3,15 +3,15 @@ title: "Sydrix C ABI"
 slug: "c-abi"
 source: "local"
 status: "accepted"
-updated: "2026-12-09"
+updated: "2026-12-10"
 tags: [spec, c-abi, ffi]
-summary: "C++ 引擎与 Rust 前端之间唯一的跨语言边界：设计规则、版本规则、P0 已实现函数与 P1 定稿签名（模型加载、会话、prefill/decode、采样、调控、统计）。"
+summary: "C++ 引擎与 Rust 前端之间唯一的跨语言边界：设计规则、版本规则、P0 已实现函数与 P1 签名（模型加载、会话、prefill/decode、采样、调控、统计，P1.3–1.5 已实现）及当前实现限制。"
 ---
 
 # Sydrix C ABI
 
 > 头文件：`engine/include/sydrix/sydrix.h`（实现以头文件为准，本文件是它的设计说明）。Rust 侧：`crates/sydrix-sys`（原始声明）+ `crates/sydrix`（安全封装）。
-> 状态：**accepted**（P0 定稿）。§3 是已实现的函数；§4 是 P1 要实现的签名，已定稿，P1 实现时如需改动，在同一次提交里先改本文件。
+> 状态：**accepted**（P0 定稿）。§3 是 P0 实现的函数；§4 的签名已在 P1.3–1.5 全部实现（实现现状与限制见 §4.7）。P1 实现时如需改动，在同一次提交里先改本文件。
 
 ## 1. 规则
 
@@ -176,7 +176,9 @@ typedef struct sdx_sampling {
 void sdx_sampling_init(sdx_sampling* sampling);  /* greedy */
 ```
 
-采样在 GPU 上完成（D5）；mask 先于温度和截断应用。
+mask 先于温度和截断应用。处理顺序：mask → 重复惩罚（HF 式，history 中每个不同 token 只罚一次）→ `temperature == 0` 时取 argmax（并列取最小 id），否则温度 → top-k → top-p → min-p → 用 `seed` 初始化的 splitmix64 抽样。
+
+D5 原定在 GPU 上采样。P1 先在 CPU 上对共享内存中的 logits 采样（零拷贝，不分配内存）；移到 GPU 与 P2 的性能工作一起做，接口不变。
 
 ### 4.5 资源调控与统计
 
@@ -207,6 +209,21 @@ sdx_status sdx_runtime_stats(const sdx_runtime* runtime, sdx_stats* out_stats, i
 | :--- | :--- |
 | `SDX_ERR_OUT_OF_MEMORY = 7` | 超出档位内存预算或系统内存不足 |
 | `SDX_ERR_CONTEXT_FULL = 8` | `prefill`/`decode` 会超过 session 的 `max_context`；session 不变 |
+
+### 4.7 P1 实现现状与限制
+
+| 项 | 现状 |
+| :--- | :--- |
+| 放置 | 只用 GPU；`placed_units` 恒为 `SDX_UNIT_GPU`，`calib_dir` 暂被忽略（P3 起生效） |
+| 权重 | 2-D 张量只支持 `f16`（其他 dtype 返回 `UNSUPPORTED`）；整个 `.sdx` 文件 mmap 后零拷贝包成一个 Metal buffer |
+| 激活 / KV | 激活 f32，KV cache f16；`SDX_KV_Q8` 返回 `UNSUPPORTED`，`SDX_KV_DEFAULT` 在两个档位都是 f16 |
+| 内存预算 | dedicated 为 GPU 推荐工作集的 90%，companion 为 7 GiB，`sdx_pacing.memory_budget_bytes` 可覆盖；模型或 KV 超预算返回 `OUT_OF_MEMORY` |
+| `max_context = 0` | 取 `min(context_length, 预算扣除已驻留字节和 scratch 后能放下的 token 数)`；显式值大于 `context_length` 返回 `INVALID_ARGUMENT` |
+| `truncate` | 截断后待用 logits 失效；下一次 `decode` 会先重算最后一个保留 token（KV 写入相同值） |
+| `sdx_pacing` | 校验后保存；节流与命令缓冲时长上限从 P4 起生效 |
+| `sdx_stats` | `unit_busy_fraction` 只统计 GPU（命令缓冲的 GPU 时间 / 墙钟时间）；CPU、ANE 为 0 |
+| 零分配 | 解码路径上引擎自身不做堆分配（测试按调用方镜像区分统计）；Metal 驱动内部每个命令缓冲仍有少量分配，不在我们控制内 |
+| 结构体布局 | `sydrix_capi.cpp` 的 `static_assert` 与 `crates/sydrix-sys` 的测试检查同一组大小 |
 
 ## 5. 不在 ABI 里的东西
 

@@ -1,6 +1,7 @@
 /*
  * Sydrix_RT public C ABI — the ONLY boundary between the C++ engine and any other language.
- * Spec: docs/specs/c-abi.md. Unstable until the end of P1 (SDX_ABI_VERSION will be bumped on change).
+ * Spec: docs/specs/c-abi.md. Unstable until the end of P1 (SDX_ABI_VERSION will be bumped on
+ * change).
  *
  * Rules: no exceptions cross this boundary; all objects are opaque handles; every struct passed in
  * or out starts with `struct_size` so it can grow without breaking callers.
@@ -25,6 +26,8 @@ typedef enum sdx_status {
   SDX_ERR_UNSUPPORTED = 4,
   SDX_ERR_DEVICE = 5,
   SDX_ERR_INTERNAL = 6,
+  SDX_ERR_OUT_OF_MEMORY = 7, /* over the profile's memory budget, or the system is out of memory */
+  SDX_ERR_CONTEXT_FULL = 8,  /* prefill/decode would exceed max_context; session unchanged */
 } sdx_status;
 
 /* Resource profile, see docs/dev/development-plan.md §6. Fixed at runtime creation. */
@@ -44,8 +47,8 @@ typedef struct sdx_runtime sdx_runtime;
 typedef struct sdx_runtime_config {
   uint32_t struct_size;
   sdx_profile profile;
-  uint32_t allowed_units;     /* SDX_UNIT_* mask; units not present on the machine are ignored */
-  const char* metallib_path;  /* NULL = built-in default path */
+  uint32_t allowed_units;    /* SDX_UNIT_* mask; units not present on the machine are ignored */
+  const char* metallib_path; /* NULL = built-in default path */
 } sdx_runtime_config;
 
 typedef struct sdx_device_info {
@@ -55,8 +58,8 @@ typedef struct sdx_device_info {
   uint64_t gpu_recommended_working_set_bytes;
   uint32_t cpu_performance_cores;
   uint32_t cpu_efficiency_cores;
-  uint32_t ane_cores;        /* 0 if the Neural Engine is not reachable through Core ML */
-  uint32_t available_units;  /* SDX_UNIT_* mask, intersected with allowed_units */
+  uint32_t ane_cores;       /* 0 if the Neural Engine is not reachable through Core ML */
+  uint32_t available_units; /* SDX_UNIT_* mask, intersected with allowed_units */
 } sdx_device_info;
 
 typedef struct sdx_file_info {
@@ -84,6 +87,115 @@ sdx_status sdx_file_inspect(const char* path, sdx_file_info* out_info);
 
 /* Message for the last non-OK status returned on the calling thread. Never NULL. */
 const char* sdx_last_error(void);
+
+/* ---- Logging (c-abi.md §4.1) ------------------------------------------------------------- */
+
+typedef enum sdx_log_level {
+  SDX_LOG_DEBUG = 0,
+  SDX_LOG_INFO = 1,
+  SDX_LOG_WARN = 2,
+  SDX_LOG_ERROR = 3,
+} sdx_log_level;
+typedef void (*sdx_log_fn)(sdx_log_level level, const char* message, void* user);
+
+/* Process-wide. NULL restores the default (stderr, WARN and above). The callback may be called
+ * from engine-internal threads and must be thread-safe. */
+void sdx_set_log_callback(sdx_log_fn fn, void* user, sdx_log_level min_level);
+
+/* ---- Models (c-abi.md §4.2) -------------------------------------------------------------- */
+
+typedef struct sdx_model sdx_model;
+
+#define SDX_LOAD_VERIFY_CHECKSUMS (1u << 0) /* xxh64 of every tensor (slow) */
+
+typedef struct sdx_load_options {
+  uint32_t struct_size;
+  uint32_t flags;        /* SDX_LOAD_* */
+  const char* calib_dir; /* NULL = $SYDRIX_HOME/calib/<chip-id>/<model-id>/ ; missing => GPU-only */
+} sdx_load_options;
+
+typedef struct sdx_model_info {
+  uint32_t struct_size;
+  char model_id[128]; /* .sdx header "model_id" (sdx-format.md §2.2), NUL-terminated, truncated */
+  uint32_t vocab_size;
+  uint32_t n_layers;
+  uint32_t context_length; /* trained maximum, from the ArchDescriptor */
+  uint32_t placed_units;   /* SDX_UNIT_* actually used by the loaded PlacementPlan */
+  uint64_t weight_bytes;   /* mapped weight bytes */
+} sdx_model_info;
+
+void sdx_load_options_init(sdx_load_options* options);
+sdx_status sdx_model_load(sdx_runtime* runtime, const char* sdx_path,
+                          const sdx_load_options* options /* NULL = defaults */,
+                          sdx_model** out_model);
+void sdx_model_destroy(sdx_model* model); /* all its sessions must be destroyed first */
+sdx_status sdx_model_info_get(const sdx_model* model, sdx_model_info* out_info);
+
+/* ---- Sessions (c-abi.md §4.3) ------------------------------------------------------------ */
+
+typedef struct sdx_session sdx_session;
+
+typedef enum sdx_kv_dtype { SDX_KV_DEFAULT = 0, SDX_KV_F16 = 1, SDX_KV_Q8 = 2 } sdx_kv_dtype;
+
+typedef struct sdx_session_options {
+  uint32_t struct_size;
+  uint32_t max_context;  /* 0 = min(model context_length, profile budget) */
+  sdx_kv_dtype kv_dtype; /* DEFAULT = profile decides */
+} sdx_session_options;
+
+/* ---- Sampling (c-abi.md §4.4) ------------------------------------------------------------ */
+
+typedef struct sdx_sampling {
+  uint32_t struct_size;
+  float temperature;        /* 0 = greedy (argmax), other fields ignored */
+  float top_p;              /* 1 = off */
+  uint32_t top_k;           /* 0 = off */
+  float min_p;              /* 0 = off */
+  float repetition_penalty; /* 1 = off; applied over the session's tokens */
+  uint64_t seed;            /* per-call RNG seed; same seed + same state = same token */
+} sdx_sampling;
+
+void sdx_sampling_init(sdx_sampling* sampling); /* greedy */
+
+void sdx_session_options_init(sdx_session_options* options);
+sdx_status sdx_session_create(sdx_model* model, const sdx_session_options* options /* NULL ok */,
+                              sdx_session** out_session);
+void sdx_session_destroy(sdx_session* session);
+
+/* Appends tokens to the context and runs the forward pass; the logits of the last token are kept
+ * for the next decode call. SDX_ERR_CONTEXT_FULL leaves the session unchanged. */
+sdx_status sdx_session_prefill(sdx_session* session, const int32_t* tokens, size_t n_tokens);
+
+/* Samples ONE token from the pending logits, appends it and runs its forward pass.
+ * allowed_mask: NULL = unconstrained; otherwise a bitmap of ceil(vocab_size / 32) words,
+ * bit (t % 32) of word (t / 32) set = token t allowed. */
+sdx_status sdx_session_decode(sdx_session* session, const sdx_sampling* sampling,
+                              const uint32_t* allowed_mask, size_t mask_words, int32_t* out_token);
+
+/* Prefix KV reuse: keep the first keep_tokens tokens, drop the rest (keep_tokens <= n_tokens). */
+sdx_status sdx_session_truncate(sdx_session* session, size_t keep_tokens);
+size_t sdx_session_n_tokens(const sdx_session* session);
+
+/* ---- Resource control and statistics (c-abi.md §4.5) ------------------------------------- */
+
+typedef struct sdx_pacing {
+  uint32_t struct_size;
+  uint32_t max_command_buffer_us; /* 0 = profile default (companion 4000) */
+  uint32_t gpu_duty_cycle_pct;    /* 100 = no throttling */
+  uint64_t memory_budget_bytes;   /* 0 = profile default */
+} sdx_pacing;
+
+typedef struct sdx_stats {
+  uint32_t struct_size;
+  uint64_t prefill_tokens, decode_tokens;
+  double prefill_seconds, decode_seconds;
+  uint64_t resident_bytes;      /* weights + KV/state + scratch currently resident */
+  double unit_busy_fraction[3]; /* [cpu, gpu, ane], since the last stats reset */
+} sdx_stats;
+
+void sdx_pacing_init(sdx_pacing* pacing);
+sdx_status sdx_runtime_set_pacing(sdx_runtime* runtime, const sdx_pacing* pacing);
+sdx_status sdx_runtime_stats(const sdx_runtime* runtime, sdx_stats* out_stats, int reset);
 
 #ifdef __cplusplus
 } /* extern "C" */
