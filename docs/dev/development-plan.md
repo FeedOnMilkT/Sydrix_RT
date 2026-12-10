@@ -132,8 +132,9 @@ const char* sdx_last_error(void);
 
 ### 3.3 pi agent 接入
 
-- 在 `~/.pi/agent/models.json` 加自定义 provider：`api: "openai-completions"`，`baseUrl: "http://127.0.0.1:<port>/v1"`；模板放在 `configs/pi/models.json`。
-- 服务端要实现：SSE 流式输出、`tools` / `tool_calls`、`finish_reason`、`stream_options.include_usage`、思考内容字段（兼容选项接入时实测确定）。
+- 启动服务：`sydrix serve <model>`（默认 `127.0.0.1:8765`，如 `sydrix serve qwen3-4b`）。
+- 把 `configs/pi/models.json` 复制为 `~/.pi/agent/models.json`（已有文件时合并 `providers.sydrix`），然后 `pi --model sydrix/qwen3-4b`。模板里的 `compat` 是实测确定的：`thinkingFormat: "qwen-chat-template"`（思考开关走 `chat_template_kwargs.enable_thinking`）、不用 `developer` 角色、`max_tokens` 字段。
+- 服务端已实现（`crates/sydrix-server/src/api.rs`）：SSE 流式输出、`tools` / `tool_calls`、`finish_reason`、`stream_options.include_usage`（`prompt_tokens_details.cached_tokens` = 前缀复用的 token 数）、思考内容放在 `reasoning_content`。
 - **前缀 KV 复用是第一优先级**：pi 每轮重发整段历史（arXiv:2610.31479 在 M2 Pro 上测得多轮加速 33%–57%）。这也意味着 pi 场景的 **Prefill 占比高**，正是异构计算最能发挥作用的阶段。
 
 ---
@@ -258,17 +259,18 @@ const char* sdx_last_error(void);
 - **roofline 微基准**：`tools/bench/roofline/` 测 CPU/GPU/ANE 的峰值算力、可达带宽、共享带宽上限和跨单元同步开销。结果写成机器可读的 `$SYDRIX_HOME/calib/<chip-id>/roofline.json`（不写死芯片常数，为 §10.1 的通用化留口子），结论写成 `docs/kb/decisions/bench-roofline-m2pro.md`。
 - **退出标准**：`scripts/dev build && scripts/dev test` 通过；Rust 能调用 C ABI；`.sdx` 头部能写入并读回；roofline 报告完成。
 
-### P1 稠密模型闭环：Qwen3-0.6B（GPU 单单元）
+### P1 稠密模型闭环：Qwen3-0.6B（GPU 单单元）✅（2026-12-10 完成）
 
 - 转换器：HF 上的量化 GGUF → `.sdx`（`q8_0`、`q4_k`、`q6_k`，无损保留源量化，见 [ADR-002](../kb/decisions/adr-002-gguf-input-lossless-quant.md)；只接入量化模型，见 [ADR-004](../kb/decisions/adr-004-quantized-models-only.md)）。
-- 内核：embedding、RMSNorm、RoPE、GEMV（f16 / q8_0 / q4_k / q6_k）、decode attention（GQA + QK-norm）、SwiGLU、GPU 采样。
+- 内核：embedding、RMSNorm、RoPE、GEMV（f16 / q8_0 / q4_k / q6_k）、decode attention（GQA + QK-norm）、SwiGLU。采样在 P1 走 CPU（直接读共享内存），GPU 采样移到 P2。
 - StatePool + ExecutionPlan，**零分配解码**。
-- Rust：tokenizer、Qwen3 模板、工具调用解析、OpenAI 兼容 SSE 服务；**pi 完成一次带工具调用的对话**。
+- Rust：tokenizer、Qwen3 模板、工具调用解析、OpenAI 兼容 SSE 服务；**pi 完成一次带工具调用的对话**。约束解码（`sydrix-guide`）pi 不需要，推迟到需要结构化输出的阶段再做。
+- 实测（2026-12-10）：pi + Qwen3-4B Q4_K_M 两轮会话、两次工具调用（读文件、追加一行）结果正确，每轮只重算 25–53 个新 token。长上下文解码偏慢（4B 在 1.4K 上下文 7 tok/s、prefill 66 tok/s），由 P2 解决。
 - **退出标准**：Qwen3-0.6B 的 Q8_0 与 Q4_K_M 与同一份 GGUF 解量化后的 HF 参考对拍：逐层余弦相似度 ≥ 0.999，top-1 一致率 ≥ 99%；Qwen3-4B 的 Q8_0 与 Q4_K_M 通过固定问题冒烟测试（验证分档见 [ADR-003](../kb/decisions/adr-003-validation-tiers.md)）；pi 端到端多轮对话加至少一次工具调用。
 
 ### P2 GPU 性能对标
 
-- 一次前向一个 CommandBuffer、多 token 摊薄同步、常见融合；simdgroup_matrix GEMM、FlashAttention、分块 Prefill；前缀缓存。
+- 一次前向一个 CommandBuffer、多 token 摊薄同步、常见融合；simdgroup_matrix GEMM、FlashAttention（长上下文解码）、分块 Prefill、GPU 采样；前缀缓存（P1 已有单会话最长公共前缀复用）。
 - 基准对比：同机 llama.cpp、mlx-lm，Qwen3-0.6B/1.7B/4B/8B，pp128–pp2048、tg128。
 - **退出标准**：q4 Decode **≥ 1.1× llama.cpp**；Decode 有效带宽 ≥ 75%；Prefill 不低于 llama.cpp 的 90%。这是后续异构对比的 **GPU 单单元基线**。
 

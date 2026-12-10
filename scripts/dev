@@ -19,6 +19,7 @@ usage: scripts/dev <command> [args]
   py-sync      create/update the Python tooling env (tools/.venv) with uv
   hf-fetch ..  download a Hugging Face repo into $SYDRIX_HOME/hf-cache (prints path + commit sha)
   golden ...   export HF reference activations   (tools/golden/export_reference.py)
+  chat-golden  export transformers chat template / tokenizer reference (tools/golden/chat_reference.py)
   ane-probe .. Core ML / Neural Engine smoke + timing (tools/ane/ane_probe.py)
   roofline ..  CPU/GPU/ANE roofline suite -> $SYDRIX_HOME/calib/<chip-id>/roofline.json
                (release build; --baseline also updates tools/bench/baselines/)
@@ -65,6 +66,7 @@ case "$cmd" in
   py-sync) uv sync --project tools ;;
   hf-fetch) uv run --project tools python tools/golden/hf_fetch.py "$@" ;;
   golden) uv run --project tools python tools/golden/export_reference.py "$@" ;;
+  chat-golden) uv run --project tools python -I tools/golden/chat_reference.py "$@" ;;
   ane-probe) uv run --project tools python tools/ane/ane_probe.py "$@" ;;
   roofline)
     cmake --preset release >/dev/null

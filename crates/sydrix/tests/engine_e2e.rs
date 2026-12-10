@@ -1,8 +1,7 @@
 //! Rust converter -> C++ engine -> Rust session, end to end:
 //! a synthetic Qwen3 Q8_0 GGUF is converted by `sydrix-convert`, loaded through the C ABI and run
 //! (prefill, greedy and sampled decode, truncate, context limit, stats).
-//! The smoke test on real models (ADR-003) runs for every `$SYDRIX_HOME/models/<model>/*.sdx`
-//! it knows prompts for.
+//! The smoke test on real models (ADR-003) lives in crates/sydrix-server/tests/smoke_models.rs.
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
@@ -216,89 +215,5 @@ fn converted_model_runs_through_the_engine() -> TestResult {
     let stats = rt.stats(false)?;
     assert!(stats.decode_tokens >= 14);
     assert!(stats.resident_bytes > 0);
-    Ok(())
-}
-
-/// One fixed smoke question (ADR-003): greedy decode must produce `expect` within the first
-/// `SMOKE_STEPS` tokens. Token ids are for the Qwen3 tokenizer (shared by every Qwen3 size).
-struct Smoke {
-    name: &'static str,
-    prompt: &'static [i32],
-    expect: i32,
-}
-
-const SMOKE_STEPS: usize = 4;
-
-const QWEN3_SMOKE: &[Smoke] = &[
-    // "The capital of France is" -> " Paris"
-    Smoke {
-        name: "en-fact",
-        prompt: &[785, 6722, 315, 9625, 374],
-        expect: 12095,
-    },
-    // "法国的首都是巴黎，中国的首都是" -> "北京" (one-shot: the bare question reads as a
-    // fill-in-the-blank to 0.6B, which answers "____")
-    Smoke {
-        name: "zh-fact",
-        prompt: &[
-            104328, 9370, 59975, 100132, 106004, 3837, 105538, 59975, 100132,
-        ],
-        expect: 68990,
-    },
-    // "def add(a, b):\n    return" -> " a"
-    Smoke {
-        name: "code",
-        prompt: &[750, 912, 2877, 11, 293, 982, 262, 470],
-        expect: 264,
-    },
-];
-
-/// Smoke test for every converted Qwen3 model present under `$SYDRIX_HOME/models` (ADR-003: each
-/// new model / quant file gets this, not an HF golden check). Missing files are skipped.
-#[test]
-fn real_qwen3_smoke() -> TestResult {
-    let home = std::env::var_os("SYDRIX_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".sydrix")))
-        .ok_or("no HOME")?;
-    let mut failures = Vec::new();
-    for file in [
-        "qwen3-0.6b/q8_0.sdx",
-        "qwen3-0.6b/q4_k_m.sdx",
-        "qwen3-4b/q8_0.sdx",
-        "qwen3-4b/q4_k_m.sdx",
-    ] {
-        let sdx = home.join("models").join(file);
-        if !sdx.exists() {
-            eprintln!("skip: {} not present", sdx.display());
-            continue;
-        }
-        let rt = Runtime::new(&RuntimeOptions::default())?;
-        let model = rt.load_model(&sdx, &LoadOptions::default())?;
-        for case in QWEN3_SMOKE {
-            let mut s = model.session(&SessionOptions {
-                max_context: 64,
-                ..SessionOptions::default()
-            })?;
-            s.prefill(case.prompt)?;
-            let mut out = Vec::with_capacity(SMOKE_STEPS);
-            for _ in 0..SMOKE_STEPS {
-                out.push(s.decode(&Sampling::default(), None)?);
-            }
-            let ok = out.contains(&case.expect);
-            eprintln!(
-                "{file} {}: {out:?} {}",
-                case.name,
-                if ok { "ok" } else { "MISSING" }
-            );
-            if !ok {
-                failures.push(format!(
-                    "{file} {}: {out:?}, expected {}",
-                    case.name, case.expect
-                ));
-            }
-        }
-    }
-    assert!(failures.is_empty(), "smoke failures: {failures:#?}");
     Ok(())
 }

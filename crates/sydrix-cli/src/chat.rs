@@ -1,0 +1,261 @@
+//! `sydrix run` (interactive chat), `sydrix smoke` (ADR-003 fixed questions) and `sydrix serve`.
+
+use std::io::{BufRead, IsTerminal, Write};
+
+use anyhow::Context;
+use sydrix::Sampling;
+use sydrix_chat::{OutputEvent, RenderOptions};
+use sydrix_server::card::{self, ModelCard, ResolvedModel};
+use sydrix_server::worker::{ChatRequest, GenEvent, GenParams, Usage, Worker, WorkerOptions};
+use tokio::sync::mpsc::unbounded_channel;
+
+/// Which resource profile's context size to use.
+#[derive(Clone, Copy)]
+pub enum Profile {
+    Dedicated,
+    Companion,
+}
+
+pub struct ModelArgs {
+    pub model: String,
+    pub quant: Option<String>,
+    /// 0 = the card's value for the profile.
+    pub ctx: u32,
+    pub profile: Profile,
+}
+
+pub fn start_worker(args: &ModelArgs) -> anyhow::Result<Worker> {
+    let model = card::resolve(&args.model, args.quant.as_deref())?;
+    let ctx = if args.ctx > 0 {
+        args.ctx
+    } else {
+        match args.profile {
+            Profile::Dedicated => model.card.profiles.dedicated.max_context,
+            Profile::Companion => model.card.profiles.companion.max_context,
+        }
+    };
+    eprintln!("loading  {} ({})", model.name, model.sdx.display());
+    let started = std::time::Instant::now();
+    let worker = Worker::start(model, &WorkerOptions { max_context: ctx })?;
+    eprintln!(
+        "ready    context {} tokens, {:.1} s",
+        worker.max_context,
+        started.elapsed().as_secs_f64()
+    );
+    Ok(worker)
+}
+
+/// The card's recommended sampling for the thinking mode, `temperature` overriding.
+pub fn card_sampling(
+    card: &ModelCard,
+    thinking: bool,
+    temperature: Option<f32>,
+    seed: u64,
+) -> Sampling {
+    let s = if thinking {
+        card.sampling.think
+    } else {
+        card.sampling.no_think.unwrap_or(card.sampling.think)
+    };
+    Sampling {
+        temperature: temperature.unwrap_or(s.temperature),
+        top_p: s.top_p,
+        top_k: s.top_k,
+        min_p: s.min_p,
+        repetition_penalty: 1.0,
+        seed,
+    }
+}
+
+pub struct RunArgs {
+    pub model: ModelArgs,
+    pub no_think: bool,
+    pub prompt: Option<String>,
+    pub max_tokens: Option<u32>,
+    pub temperature: Option<f32>,
+    pub seed: u64,
+}
+
+fn print_usage(usage: &Usage) {
+    let rate = |n: u32, s: f64| if s > 0.0 { f64::from(n) / s } else { 0.0 };
+    eprintln!(
+        "\n[prompt {} tokens ({} cached), prefill {:.0} ms; {} tokens at {:.1} tok/s]",
+        usage.prompt_tokens,
+        usage.cached_tokens,
+        usage.prefill_seconds * 1e3,
+        usage.completion_tokens,
+        rate(usage.completion_tokens, usage.decode_seconds)
+    );
+}
+
+/// One chat turn: streams to stdout, returns the assistant message to append to the history.
+fn turn(
+    worker: &Worker,
+    messages: &[serde_json::Value],
+    thinking: bool,
+    params: &GenParams,
+) -> anyhow::Result<serde_json::Value> {
+    let (tx, mut rx) = unbounded_channel();
+    worker.chat(ChatRequest {
+        messages: serde_json::from_value(serde_json::Value::Array(messages.to_vec()))?,
+        render: RenderOptions {
+            tools: None,
+            add_generation_prompt: true,
+            extra: vec![("enable_thinking".into(), thinking.into())],
+        },
+        params: params.clone(),
+        events: tx,
+    })?;
+    let tty = std::io::stdout().is_terminal();
+    let (dim, reset) = if tty {
+        ("\x1b[2m", "\x1b[0m")
+    } else {
+        ("", "")
+    };
+    let mut out = std::io::stdout().lock();
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    while let Some(ev) = rx.blocking_recv() {
+        match ev {
+            GenEvent::Output(OutputEvent::Reasoning(t)) => {
+                if reasoning.is_empty() {
+                    write!(out, "{dim}[thinking] ")?;
+                }
+                reasoning.push_str(&t);
+                write!(out, "{dim}{t}{reset}")?;
+            }
+            GenEvent::Output(OutputEvent::Content(t)) => {
+                if content.is_empty() && !reasoning.is_empty() {
+                    writeln!(out, "{reset}\n")?;
+                }
+                content.push_str(&t);
+                write!(out, "{t}")?;
+            }
+            GenEvent::Output(OutputEvent::ToolCall(c)) => {
+                writeln!(out, "\n[tool call] {}({})", c.name, c.arguments)?;
+            }
+            GenEvent::Done { finish, usage } => {
+                writeln!(out, "{reset}")?;
+                if finish.as_openai() == "length" {
+                    eprintln!("[stopped: token limit]");
+                }
+                print_usage(&usage);
+                break;
+            }
+            GenEvent::Error(e) => anyhow::bail!(e),
+        }
+        out.flush()?;
+    }
+    let mut msg = serde_json::json!({"role": "assistant", "content": content});
+    if !reasoning.is_empty() {
+        msg["reasoning_content"] = reasoning.into();
+    }
+    Ok(msg)
+}
+
+pub fn run(args: RunArgs) -> anyhow::Result<()> {
+    let worker = start_worker(&args.model)?;
+    let mut thinking = !args.no_think;
+    let params = |thinking: bool| GenParams {
+        sampling: card_sampling(&worker.model.card, thinking, args.temperature, args.seed),
+        max_tokens: args.max_tokens,
+        stop: Vec::new(),
+    };
+    let mut messages: Vec<serde_json::Value> = Vec::new();
+    if let Some(prompt) = args.prompt {
+        messages.push(serde_json::json!({"role": "user", "content": prompt}));
+        turn(&worker, &messages, thinking, &params(thinking))?;
+        return Ok(());
+    }
+    eprintln!("commands: /think on|off, /reset, /exit");
+    let stdin = std::io::stdin();
+    loop {
+        eprint!("> ");
+        std::io::stderr().flush()?;
+        let mut line = String::new();
+        if stdin.lock().read_line(&mut line)? == 0 {
+            break;
+        }
+        let line = line.trim();
+        match line {
+            "" => continue,
+            "/exit" | "/quit" => break,
+            "/reset" => {
+                messages.clear();
+                eprintln!("[history cleared]");
+                continue;
+            }
+            "/think on" | "/think off" => {
+                thinking = line.ends_with("on");
+                eprintln!("[thinking {}]", if thinking { "on" } else { "off" });
+                continue;
+            }
+            _ => {}
+        }
+        messages.push(serde_json::json!({"role": "user", "content": line}));
+        let reply = turn(&worker, &messages, thinking, &params(thinking))?;
+        messages.push(reply);
+    }
+    Ok(())
+}
+
+/// Runs the fixed smoke questions on each model; fails if any answer is missing.
+pub fn smoke(models: &[ModelArgs]) -> anyhow::Result<()> {
+    let mut failed = 0;
+    for m in models {
+        let worker = start_worker(m)?;
+        for o in sydrix_server::smoke::run(&worker)? {
+            println!(
+                "{:28} {:8} {:4}  {:?}",
+                worker.model.name,
+                o.name,
+                if o.ok { "ok" } else { "FAIL" },
+                o.answer
+            );
+            failed += usize::from(!o.ok);
+        }
+    }
+    anyhow::ensure!(failed == 0, "{failed} smoke case(s) failed");
+    Ok(())
+}
+
+/// Every converted model of every known card under `$SYDRIX_HOME/models` (for `smoke --all`).
+pub fn all_models(profile: Profile) -> anyhow::Result<Vec<ModelArgs>> {
+    let home = card::sydrix_home()?;
+    let mut out = Vec::new();
+    for id in ModelCard::ids() {
+        let dir = home.join("models").join(id);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut quants: Vec<String> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "sdx"))
+            .filter_map(|p| Some(p.file_stem()?.to_string_lossy().into_owned()))
+            .collect();
+        quants.sort();
+        out.extend(quants.into_iter().map(|q| ModelArgs {
+            model: id.to_string(),
+            quant: Some(q),
+            ctx: 512,
+            profile,
+        }));
+    }
+    anyhow::ensure!(
+        !out.is_empty(),
+        "no converted models under {}",
+        home.join("models").display()
+    );
+    Ok(out)
+}
+
+pub fn serve(model: &ModelArgs, host: &str, port: u16) -> anyhow::Result<()> {
+    let worker = start_worker(model)?;
+    let resolved: &ResolvedModel = &worker.model;
+    eprintln!("serving  {} on http://{host}:{port}/v1", resolved.name);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("starting tokio")?;
+    rt.block_on(sydrix_server::api::serve(worker, host, port))
+}

@@ -27,7 +27,7 @@ summary: "2026-12-10 决定（全局标准）：每个新模型只做固定问�
 | 3 新架构 | 第一次接入某个架构或新的 Block kind（如 Mamba2、MoE、SWA、线性注意力） | 与 HF 逐层对拍一次（参考是该量化 GGUF 解量化后的 HF 模型，ADR-004）：用该家族**最小**的模型；家族没有小模型（如 Mellum 12B）时，把 `num_hidden_layers` 截到 2–4 层，转换器与 HF 两边用同样的截断模型 | 分钟级 |
 
 - **不再做**：同一架构换尺寸（Qwen3 0.6B → 4B → 8B）或换已验证过的量化类型时与 HF 对拍；大模型上的逐词生成对拍。
-- 冒烟用例与期望答案集中维护在一处（P1 期间是 `crates/sydrix/tests/engine_e2e.rs` 里按 token id 写的用例；P1.7 有分词器之后改成文本提示，并提供 `sydrix smoke <model>` 命令）。
+- 冒烟用例与期望答案集中维护在一处：`crates/sydrix-server/src/smoke.rs`（文本提示：3 道续写题 + 2 道走聊天模板的问答题）。运行：`sydrix smoke <model>` 或 `sydrix smoke --all`；`cargo test` 里的 `crates/sydrix-server/tests/smoke_models.rs` 对 `$SYDRIX_HOME/models` 下所有已转换模型跑同一组题。
 - 档位 2、3 的数据和阈值沿用 P1：逐层余弦 ≥ 0.999，top-1 一致率 ≥ 99%（`tests/golden/*.toml`）。
 - 改动已有 kernel / Block / 转换器时，重跑已有的档位 2、3 用例（只涉及小模型，分钟级）。
 

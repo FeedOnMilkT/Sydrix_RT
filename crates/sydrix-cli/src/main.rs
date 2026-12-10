@@ -1,5 +1,7 @@
-//! `sydrix` CLI. Commands: `info`, `selftest`, `inspect`, `convert`. Later: serve, run, bench,
-//! calibrate, profile (development-plan.md §3).
+//! `sydrix` CLI. Commands: `info`, `selftest`, `inspect`, `convert`, `run`, `smoke`, `serve`.
+//! Later: bench, calibrate, profile (development-plan.md §3).
+mod chat;
+
 use std::path::PathBuf;
 
 use anyhow::Context;
@@ -21,10 +23,59 @@ enum ProfileArg {
     Companion,
 }
 
+/// Which model to load.
+#[derive(clap::Args, Clone)]
+struct ModelOpt {
+    /// Model id (qwen3-4b, looked up in $SYDRIX_HOME/models/<id>/) or a .sdx path.
+    model: String,
+    /// Quant file under the model directory (default: the model card's default_quant).
+    #[arg(long)]
+    quant: Option<String>,
+    /// Context length in tokens (default: the model card's value for --profile).
+    #[arg(long, default_value_t = 0)]
+    ctx: u32,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Show compute units detected on this machine.
     Info,
+    /// Chat with a model in the terminal (or answer one --prompt and exit).
+    Run {
+        #[command(flatten)]
+        model: ModelOpt,
+        /// Start with thinking off (Qwen3 enable_thinking = false); toggle with /think.
+        #[arg(long)]
+        no_think: bool,
+        /// Answer this one message and exit.
+        #[arg(long, short)]
+        prompt: Option<String>,
+        #[arg(long)]
+        max_tokens: Option<u32>,
+        /// Override the model card's temperature (0 = greedy).
+        #[arg(long)]
+        temperature: Option<f32>,
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+    },
+    /// Fixed smoke questions (ADR-003) on one model, or on every converted model with --all.
+    Smoke {
+        /// Model id or .sdx path (omit with --all).
+        model: Option<String>,
+        #[arg(long)]
+        quant: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// OpenAI-compatible HTTP server (/v1/chat/completions, /v1/models) for pi agent.
+    Serve {
+        #[command(flatten)]
+        model: ModelOpt,
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(long, default_value_t = 8765)]
+        port: u16,
+    },
     /// Run the GPU smoke kernel.
     Selftest,
     /// Validate the preamble of a .sdx file.
@@ -143,7 +194,46 @@ fn main() -> anyhow::Result<()> {
         ..Default::default()
     };
 
+    let profile = match cli.profile {
+        ProfileArg::Dedicated => chat::Profile::Dedicated,
+        ProfileArg::Companion => chat::Profile::Companion,
+    };
+    let model_args = |m: ModelOpt| chat::ModelArgs {
+        model: m.model,
+        quant: m.quant,
+        ctx: m.ctx,
+        profile,
+    };
     match cli.command {
+        Command::Run {
+            model,
+            no_think,
+            prompt,
+            max_tokens,
+            temperature,
+            seed,
+        } => chat::run(chat::RunArgs {
+            model: model_args(model),
+            no_think,
+            prompt,
+            max_tokens,
+            temperature,
+            seed,
+        })?,
+        Command::Smoke { model, quant, all } => {
+            let models = match (model, all) {
+                (_, true) => chat::all_models(profile)?,
+                (Some(model), false) => vec![chat::ModelArgs {
+                    model,
+                    quant,
+                    ctx: 512,
+                    profile,
+                }],
+                (None, false) => anyhow::bail!("give a model or --all"),
+            };
+            chat::smoke(&models)?;
+        }
+        Command::Serve { model, host, port } => chat::serve(&model_args(model), &host, port)?,
         Command::Info => {
             let rt = sydrix::Runtime::new(&options).context("creating runtime")?;
             let info = rt.device_info()?;
