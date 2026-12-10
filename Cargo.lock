@@ -1073,6 +1073,7 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
  "sydrix-convert",
+ "sydrix-format",
  "sydrix-sys",
  "thiserror",
 ]
@@ -1099,6 +1100,7 @@ dependencies = [
  "sydrix",
  "sydrix-chat",
  "sydrix-convert",
+ "sydrix-format",
  "sydrix-server",
  "tokio",
 ]
@@ -1111,13 +1113,19 @@ dependencies = [
  "memmap2",
  "serde",
  "serde_json",
+ "sydrix-convert",
+ "sydrix-format",
  "thiserror",
- "xxhash-rust",
 ]
 
 [[package]]
-name = "sydrix-guide"
+name = "sydrix-format"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "thiserror",
+ "xxhash-rust",
+]
 
 [[package]]
 name = "sydrix-server"
@@ -1130,6 +1138,7 @@ dependencies = [
  "serde_json",
  "sydrix",
  "sydrix-chat",
+ "sydrix-format",
  "tokio",
  "tokio-stream",
  "toml",

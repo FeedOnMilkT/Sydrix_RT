@@ -4,9 +4,9 @@ members = [
   "crates/sydrix-sys",
   "crates/sydrix",
   "crates/sydrix-chat",
-  "crates/sydrix-guide",
   "crates/sydrix-server",
   "crates/sydrix-convert",
+  "crates/sydrix-format",
   "crates/sydrix-cli",
 ]
 
@@ -37,6 +37,7 @@ xxhash-rust = { version = "0.8", features = ["xxh64"] }
 sydrix-sys = { path = "crates/sydrix-sys" }
 sydrix = { path = "crates/sydrix" }
 sydrix-convert = { path = "crates/sydrix-convert" }
+sydrix-format = { path = "crates/sydrix-format" }
 sydrix-chat = { path = "crates/sydrix-chat" }
 sydrix-server = { path = "crates/sydrix-server" }
 

@@ -175,17 +175,6 @@ Result<SdxFileInfo> inspect_sdx(const std::filesystem::path& path) {
   return info;
 }
 
-std::optional<SdxDtype> parse_dtype(std::string_view name) {
-  if (name == "f32") return SdxDtype::kF32;
-  if (name == "f16") return SdxDtype::kF16;
-  if (name == "q8_0") return SdxDtype::kQ8_0;
-  if (name == "q4_k") return SdxDtype::kQ4K;
-  if (name == "q6_k") return SdxDtype::kQ6K;
-  if (name == "q8g128") return SdxDtype::kQ8G128;
-  if (name == "q4g64") return SdxDtype::kQ4G64;
-  return std::nullopt;
-}
-
 std::optional<SdxLayout> parse_layout(std::string_view name) {
   if (name == "row_major") return SdxLayout::kRowMajor;
   return std::nullopt;
@@ -204,47 +193,37 @@ Result<uint64_t> tensor_bytes(SdxDtype dtype, std::span<const uint64_t> shape) {
   }
 
   uint64_t out = 0;
-  switch (dtype) {
-    case SdxDtype::kF32:
-    case SdxDtype::kF16: {
-      if (shape.size() != 1 && shape.size() != 2) {
-        return Status(Code::kFormat, "f32/f16 tensors must be 1-D or 2-D");
-      }
-      const uint64_t elem = dtype == SdxDtype::kF32 ? 4 : 2;
-      if (!mul_ok(n, elem, &out)) {
-        return overflow;
-      }
-      return out;
+  const DtypeTraits& t = traits(dtype);
+  if (t.elem_bytes != 0) {
+    if (shape.size() != 1 && shape.size() != 2) {
+      return Status(Code::kFormat, "f32/f16 tensors must be 1-D or 2-D");
     }
-    case SdxDtype::kQ8_0:
-    case SdxDtype::kQ4K:
-    case SdxDtype::kQ6K:
-    case SdxDtype::kQ8G128:
-    case SdxDtype::kQ4G64: {
-      const SdxPlanes planes = planes_of(dtype);
-      if (shape.size() != 2) {
-        return Status(Code::kFormat, "quantized tensors must be 2-D");
-      }
-      const uint64_t cols = shape[1];
-      if (cols % planes.group != 0) {
-        return Status(Code::kFormat, "inner dim " + std::to_string(cols) +
-                                         " is not a multiple of " + std::to_string(planes.group));
-      }
-      // Every plane holds at most 1 byte per weight plus alignment padding, so no term below
-      // overflows unless the total does.
-      const uint64_t groups = n / planes.group;
-      for (uint32_t i = 0; i < planes.count; ++i) {
-        uint64_t plane = 0;
-        if (!mul_ok(groups, planes.bytes[i], &plane) ||
-            out > UINT64_MAX - plane - kSdxTensorAlignment) {
-          return overflow;
-        }
-        out = (i == 0 ? 0 : align_up(out, kSdxTensorAlignment)) + plane;
-      }
-      return out;
+    if (!mul_ok(n, t.elem_bytes, &out)) {
+      return overflow;
     }
+    return out;
   }
-  return Status(Code::kInternal, "unhandled dtype");
+  const SdxPlanes planes = t.planes;
+  if (shape.size() != 2) {
+    return Status(Code::kFormat, "quantized tensors must be 2-D");
+  }
+  const uint64_t cols = shape[1];
+  if (cols % planes.group != 0) {
+    return Status(Code::kFormat, "inner dim " + std::to_string(cols) + " is not a multiple of " +
+                                     std::to_string(planes.group));
+  }
+  // Every plane holds at most 1 byte per weight plus alignment padding, so no term below
+  // overflows unless the total does.
+  const uint64_t groups = n / planes.group;
+  for (uint32_t i = 0; i < planes.count; ++i) {
+    uint64_t plane = 0;
+    if (!mul_ok(groups, planes.bytes[i], &plane) ||
+        out > UINT64_MAX - plane - kSdxTensorAlignment) {
+      return overflow;
+    }
+    out = (i == 0 ? 0 : align_up(out, kSdxTensorAlignment)) + plane;
+  }
+  return out;
 }
 
 Result<SdxHeader> read_sdx_header(const std::filesystem::path& path) {

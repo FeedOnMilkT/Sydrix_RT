@@ -171,24 +171,13 @@ fn template_messages(messages: &[Value]) -> Result<minijinja::Value, String> {
                     minijinja::Value::from(if role == "developer" { "system" } else { role })
                 }
                 "content" => to_mj(&text_of(v).map_err(|e| format!("messages[{i}]: {e}"))?)?,
-                "tool_calls" => {
-                    let calls = v.as_array().ok_or(format!("messages[{i}].tool_calls"))?;
-                    let mut list = Vec::new();
-                    for c in calls {
-                        let mut call = c.clone();
-                        let args = &c["function"]["arguments"];
-                        let parsed = args.as_str().and_then(|s| json_to_value(s).ok());
-                        let mut mj = to_mj(&call)?;
-                        if let Some(obj_args) =
-                            parsed.filter(|p| p.kind() == minijinja::value::ValueKind::Map)
-                        {
-                            call["function"]["arguments"] = Value::Null;
-                            mj = with_arguments(&to_mj(&call)?, obj_args);
-                        }
-                        list.push(mj);
-                    }
-                    minijinja::Value::from(list)
-                }
+                "tool_calls" => minijinja::Value::from(
+                    v.as_array()
+                        .ok_or(format!("messages[{i}].tool_calls"))?
+                        .iter()
+                        .map(tool_call_value)
+                        .collect::<Result<Vec<_>, _>>()?,
+                ),
                 _ => to_mj(v)?,
             };
             msg.push((k.clone(), value));
@@ -202,32 +191,38 @@ fn to_mj(v: &Value) -> Result<minijinja::Value, String> {
     serde_json::from_value(v.clone()).map_err(|e| e.to_string())
 }
 
-/// `call` with `function.arguments` replaced.
-fn with_arguments(call: &minijinja::Value, arguments: minijinja::Value) -> minijinja::Value {
-    let mut pairs = Vec::new();
-    if let Ok(keys) = call.try_iter() {
-        for key in keys {
-            let k = key.to_string();
-            let v = call.get_item(&key).unwrap_or_default();
-            if k == "function" {
-                let mut f = Vec::new();
-                if let Ok(fkeys) = v.try_iter() {
-                    for fk in fkeys {
-                        let fv = if fk.as_str() == Some("arguments") {
-                            arguments.clone()
-                        } else {
-                            v.get_item(&fk).unwrap_or_default()
-                        };
-                        f.push((fk.to_string(), fv));
-                    }
-                }
-                pairs.push((k, minijinja::Value::from_pairs(f)));
-            } else {
-                pairs.push((k, v));
-            }
+/// A tool call with `function.arguments` (a JSON string on the wire) parsed into an ordered
+/// map, so the template re-serializes it Python-style; other arguments pass through.
+fn tool_call_value(call: &Value) -> Result<minijinja::Value, String> {
+    let Value::Object(obj) = call else {
+        return to_mj(call);
+    };
+    let arguments = |v: &Value| -> Result<minijinja::Value, String> {
+        match v.as_str().and_then(|s| json_to_value(s).ok()) {
+            Some(m) if m.kind() == minijinja::value::ValueKind::Map => Ok(m),
+            _ => to_mj(v),
         }
+    };
+    let mut pairs = Vec::with_capacity(obj.len());
+    for (k, v) in obj {
+        let value = match (k.as_str(), v) {
+            ("function", Value::Object(f)) => {
+                let mut fp = Vec::with_capacity(f.len());
+                for (fk, fv) in f {
+                    let fv = if fk == "arguments" {
+                        arguments(fv)?
+                    } else {
+                        to_mj(fv)?
+                    };
+                    fp.push((fk.clone(), fv));
+                }
+                minijinja::Value::from_pairs(fp)
+            }
+            _ => to_mj(v)?,
+        };
+        pairs.push((k.clone(), value));
     }
-    minijinja::Value::from_pairs(pairs)
+    Ok(minijinja::Value::from_pairs(pairs))
 }
 
 fn usage_json(u: &Usage) -> Value {

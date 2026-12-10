@@ -83,9 +83,10 @@ BaseRT 自己承认的短板，正好是我们要用其他论文补的：**Prefi
 ┌──────────────────────────── Rust 前端 (crates/) ───────────────────────────┐
 │ sydrix-server : axum/tokio，OpenAI 兼容接口，请求串行化，前缀缓存匹配         │
 │ sydrix-chat   : HF tokenizers、chat template (minijinja)、各家族工具调用解析器 │
-│ sydrix-guide  : 结构化约束（JSON Schema / 语法 → token mask，候选 llguidance） │
+│ sydrix-guide  : （未建）结构化约束（JSON Schema / 语法 → token mask，候选 llguidance）│
 │ sydrix-cli    : sydrix serve | run | bench | convert | calibrate | profile    │
 │ sydrix-convert: HF 上的量化 GGUF → .sdx（融合、重排，量化无损保留）          │
+│ sydrix-format : .sdx 读写、dtype 表、模型库路径（转换器 / 服务 / CLI 共用）   │
 │ sydrix / sydrix-sys : C ABI 的安全封装 / bindgen FFI                         │
 └───────────────────────────────────┬────────────────────────────────────────┘
                                     │ C ABI：engine/include/sydrix/sydrix.h（唯一边界）
@@ -270,6 +271,7 @@ const char* sdx_last_error(void);
 
 ### P2 GPU 性能对标
 
+- 开头先按 [ADR-005](../kb/decisions/adr-005-structure-consolidation.md) 把 `GpuForward::run()` 拆成算子层 + Block（数值逐位不变），并补完 dtype 表。
 - 一次前向一个 CommandBuffer、多 token 摊薄同步、常见融合；simdgroup_matrix GEMM、FlashAttention（长上下文解码）、分块 Prefill、GPU 采样；前缀缓存（P1 已有单会话最长公共前缀复用）。
 - 基准对比：同机 llama.cpp、mlx-lm，Qwen3-0.6B/1.7B/4B/8B，pp128–pp2048、tg128。
 - **退出标准**：q4 Decode **≥ 1.1× llama.cpp**；Decode 有效带宽 ≥ 75%；Prefill 不低于 llama.cpp 的 90%。这是后续异构对比的 **GPU 单单元基线**。
@@ -322,6 +324,7 @@ const char* sdx_last_error(void);
 | ADR-002 | 量化模型以 HF 上的 GGUF 为主输入；`.sdx` 无损保留源量化（只重排不改数值），首批 `q8_0` / `q4_k` / `q6_k` |
 | ADR-003 | 正确性验证分档（全局标准）：每个模型只做固定问题冒烟测试；新量化类型、新架构第一次出现时用小模型（或截断层数的模型）与 HF 对拍一次 |
 | ADR-004 | 只接入量化模型：转换器只接受量化 GGUF，不再有 safetensors / f16 模型的转换、对拍和测试 |
+| ADR-005 | 结构收敛：每份知识只放一处（sydrix-format、测试夹具、引擎 dtype 表）；P2 开头把前向拆成算子层 + Block |
 
 ---
 

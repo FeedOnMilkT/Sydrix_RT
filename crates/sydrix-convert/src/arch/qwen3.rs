@@ -378,7 +378,7 @@ mod tests {
 
     #[test]
     fn gguf_metadata_gives_the_same_descriptor() -> Result<(), Box<dyn std::error::Error>> {
-        use crate::gguf::build::{Tensor, Value as V, gguf};
+        use crate::testing::{Tensor, Value as V, gguf};
         let u = |x: u32| V::U32(x);
         let tensor = |name: &str, dims: Vec<u64>| Tensor {
             name: name.into(),

@@ -16,6 +16,7 @@ clap.workspace = true
 sydrix.workspace = true
 sydrix-chat.workspace = true
 sydrix-convert.workspace = true
+sydrix-format.workspace = true
 sydrix-server.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

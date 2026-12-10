@@ -11,8 +11,15 @@ half.workspace = true
 memmap2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sydrix-format.workspace = true
 thiserror.workspace = true
-xxhash-rust.workspace = true
+
+[features]
+# Test fixtures (crate::testing) for this crate's and dependent crates' tests.
+test-support = []
+
+[dev-dependencies]
+sydrix-convert = { path = ".", features = ["test-support"] }
 
 [lints]
 workspace = true

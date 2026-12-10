@@ -5,6 +5,7 @@ use std::io::{BufRead, IsTerminal, Write};
 use anyhow::Context;
 use sydrix::Sampling;
 use sydrix_chat::{OutputEvent, RenderOptions};
+use sydrix_format::store::ModelStore;
 use sydrix_server::card::{self, ModelCard, ResolvedModel};
 use sydrix_server::worker::{ChatRequest, GenEvent, GenParams, Usage, Worker, WorkerOptions};
 use tokio::sync::mpsc::unbounded_channel;
@@ -221,30 +222,21 @@ pub fn smoke(models: &[ModelArgs]) -> anyhow::Result<()> {
 
 /// Every converted model of every known card under `$SYDRIX_HOME/models` (for `smoke --all`).
 pub fn all_models(profile: Profile) -> anyhow::Result<Vec<ModelArgs>> {
-    let home = card::sydrix_home()?;
-    let mut out = Vec::new();
-    for id in ModelCard::ids() {
-        let dir = home.join("models").join(id);
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut quants: Vec<String> = entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|x| x == "sdx"))
-            .filter_map(|p| Some(p.file_stem()?.to_string_lossy().into_owned()))
-            .collect();
-        quants.sort();
-        out.extend(quants.into_iter().map(|q| ModelArgs {
-            model: id.to_string(),
-            quant: Some(q),
-            ctx: 512,
-            profile,
-        }));
-    }
+    let store = ModelStore::open()?;
+    let out: Vec<ModelArgs> = ModelCard::ids()
+        .flat_map(|id| {
+            store.quants(id).into_iter().map(move |q| ModelArgs {
+                model: id.to_string(),
+                quant: Some(q),
+                ctx: 512,
+                profile,
+            })
+        })
+        .collect();
     anyhow::ensure!(
         !out.is_empty(),
         "no converted models under {}",
-        home.join("models").display()
+        store.root().display()
     );
     Ok(out)
 }

@@ -41,6 +41,7 @@
 | [`adr-002-gguf-input-lossless-quant.md`](decisions/adr-002-gguf-input-lossless-quant.md) | 量化模型输入与 `.sdx` 量化格式 | `adr`, `gguf`, `quantization`, `converter` | 各目标模型官方量化版都是 GGUF：转换器以 GGUF 为输入（ADR-004 起是唯一输入），`.sdx` 无损保留源量化（只重排），首批 q8_0/q4_k/q6_k；golden 用同一份 GGUF 解量化的 HF 模型。 |
 | [`adr-003-validation-tiers.md`](decisions/adr-003-validation-tiers.md) | 正确性验证分档（全局标准） | `adr`, `validation`, `golden`, `smoke-test` | 每个模型只做固定问题冒烟测试，出问题再深查；新量化类型、新架构第一次出现时用小模型或截断层数的模型与 HF 对拍一次；同架构换尺寸 / 量化不再对拍。 |
 | [`adr-004-quantized-models-only.md`](decisions/adr-004-quantized-models-only.md) | 只接入量化模型 | `adr`, `quantization`, `converter`, `gguf` | 浮点模型不会去跑：转换器只接受量化 GGUF，删掉 safetensors 输入、bf16→f16 转换和 f16 的对拍 / 测试；引擎保留 f16 dtype 只为 GGUF 里个别 F16 矩阵。 |
+| [`adr-005-structure-consolidation.md`](decisions/adr-005-structure-consolidation.md) | P1 之后的结构收敛 | `adr`, `architecture`, `refactor`, `dtype`, `blocks` | 每份知识只放一处：sydrix-format（.sdx 读写、dtype 表、模型库）、测试夹具收进 sydrix_convert::testing、引擎 dtype 表 kDtypes；P2 完成 dtype 表其余部分与前向拆成算子层 + Block。 |
 | [`bench-roofline-m2pro.md`](decisions/bench-roofline-m2pro.md) | M2 Pro CPU/GPU/ANE roofline（P0） | `bench`, `roofline`, `ane`, `shared-bandwidth` | GPU 读 192 GB/s、矩阵 5.6 TF；ANE 8.7 TF（M≥256）但带宽 59 GB/s、调用 50 µs；AMX 2.65 TF；总线上限约 187 GB/s。Prefill 异构理论约 3 倍，Decode 归 GPU。 |
 
 ---
@@ -52,6 +53,7 @@
 | Local File | Topic | Status | Summary |
 | :--- | :--- | :--- | :--- |
 | [`../dev/development-plan.md`](../dev/development-plan.md) | 正式开发计划 | `accepted` | BaseRT 蓝本 + CPU/GPU/ANE 极致异构（roofline/profiling/DP 放置、NPUMoE 式 ANE-MoE）、dedicated/companion 档位、模型解耦、P0–P7 里程碑；P0、P1 已完成（P1：量化 GGUF 闭环 + pi 工具调用对话，§3.3 有 pi 接入步骤）。 |
+| [`../dev/handoffs/2026-12-10-p1-complete.md`](../dev/handoffs/2026-12-10-p1-complete.md) | 交接 2026-12-10：P1 完成 | `accepted` | P1 位置索引、实测速度（长上下文解码掉速、prefill 慢的原因）、已知局限、P2 建议顺序（先按 ADR-005 拆前向接缝，再做性能）。 |
 | [`../dev/handoffs/2026-12-07-p0-complete.md`](../dev/handoffs/2026-12-07-p0-complete.md) | 交接 2026-12-07：P0 完成 | `accepted` | 仓库与环境状态、已完成内容索引、M2 Pro roofline 关键数据、已知局限（roofline 分析模型未实现）、下一步待决（P1 或先做 RooflineModel）。 |
 | [`../dev/development-conventions.md`](../dev/development-conventions.md) | 开发规范 | `accepted` | 目录归属、持久/临时文件生命周期、命名、C++/Rust/Metal/Python 代码规范、文档、测试与 agent 约束。 |
 | [`../specs/sdx-format.md`](../specs/sdx-format.md) | `.sdx` 权重格式 v1 | `accepted` | 16 字节前导 + JSON 头 + 64 KiB 对齐数据区；JSON 头字段、张量条目、dtype（f32/f16/q8_0/q4_k/q6_k/q8g128/q4g64）平面排布与读取校验；`source.file` 与 GGUF 来源 dtype（ADR-002）、类型不同的融合张量按行分段；C++ 读 / Rust 写已实现。 |

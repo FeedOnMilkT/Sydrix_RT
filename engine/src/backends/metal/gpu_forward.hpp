@@ -7,6 +7,7 @@
 
 #include "backends/metal/metal_device.hpp"
 #include "core/status.hpp"
+#include "format/dtype.hpp"
 #include "runtime/execution_plan.hpp"
 
 namespace sydrix::backends::metal {
@@ -63,8 +64,9 @@ class GpuForward {
  private:
   struct Pipelines {
     // Per weight dtype, indexed by weight_kind() in the .cpp: f16, q8_0, q4_k, q6_k.
-    MTL::ComputePipelineState* embed[4] = {};
-    MTL::ComputePipelineState* matmul[4] = {};
+    // Indexed by format::index_of(dtype); set for dtypes with matrix_kernels.
+    MTL::ComputePipelineState* embed[format::kDtypeCount] = {};
+    MTL::ComputePipelineState* matmul[format::kDtypeCount] = {};
     MTL::ComputePipelineState* rmsnorm = nullptr;
     MTL::ComputePipelineState* bias = nullptr;
     MTL::ComputePipelineState* rope = nullptr;

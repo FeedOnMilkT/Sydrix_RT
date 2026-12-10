@@ -2,129 +2,44 @@
 //! a synthetic Qwen3 Q8_0 GGUF is converted by `sydrix-convert`, loaded through the C ABI and run
 //! (prefill, greedy and sampled decode, truncate, context limit, stats).
 //! The smoke test on real models (ADR-003) lives in crates/sydrix-server/tests/smoke_models.rs.
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use serde_json::json;
 use sydrix::{ErrorKind, LoadOptions, Runtime, RuntimeOptions, Sampling, SessionOptions};
-use sydrix_convert::gguf::build::{Tensor, Value as V, gguf, q8_0};
+use sydrix_convert::testing::{Hub, TinyQwen3};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-const SHA_GGUF: &str = "89abcdef0123456789abcdef0123456789abcdef";
-const SHA_BASE: &str = "0123456789abcdef0123456789abcdef01234567";
 // Shapes the P1 kernels support: head_dim multiple of 32; Q8_0 needs inner dims % 32.
-const H: usize = 64;
-const HEADS: usize = 4;
-const KV_HEADS: usize = 2;
-const HEAD_DIM: usize = 32;
-const FF: usize = 96;
-const VOCAB: usize = 128;
-const LAYERS: usize = 2;
+const TINY: TinyQwen3 = TinyQwen3 {
+    vocab: 128,
+    hidden: 64,
+    layers: 2,
+    heads: 4,
+    kv_heads: 2,
+    head_dim: 32,
+    ff: 96,
+    context: 64,
+};
+const VOCAB: usize = TINY.vocab as usize;
 
 fn tmp(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name)
 }
 
-/// Deterministic pseudo-random values in [-scale, scale] (no RNG crate needed).
-fn values(n: usize, seed: u64, scale: f32, center: f32) -> Vec<f32> {
-    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-    (0..n)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            let u = (state >> 40) as f32 / (1u64 << 24) as f32; // [0, 1)
-            center + scale * (2.0 * u - 1.0)
-        })
-        .collect()
-}
-
-/// A GGUF repo (Q8_0 matrices, F32 norms) plus the base repo with config.json + tokenizer.json.
-fn write_repos(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let _ = std::fs::remove_dir_all(root);
-    let gguf_dir = root.join("models--Test--E2e-GGUF/snapshots").join(SHA_GGUF);
-    let base_dir = root.join("models--Test--E2e/snapshots").join(SHA_BASE);
-    std::fs::create_dir_all(&gguf_dir)?;
-    std::fs::create_dir_all(&base_dir)?;
-    let config = json!({
-        "model_type": "qwen3", "vocab_size": VOCAB, "hidden_size": H,
-        "num_hidden_layers": LAYERS, "num_attention_heads": HEADS,
-        "num_key_value_heads": KV_HEADS, "head_dim": HEAD_DIM, "intermediate_size": FF,
-        "rms_norm_eps": 1e-6, "rope_theta": 1_000_000, "max_position_embeddings": 64,
-        "tie_word_embeddings": true, "attention_bias": false, "rope_scaling": null,
-        "hidden_act": "silu", "torch_dtype": "bfloat16"
-    });
-    std::fs::write(base_dir.join("config.json"), config.to_string())?;
-    std::fs::write(base_dir.join("tokenizer.json"), "{}")?;
-
-    // (GGUF name, shape [out, in], scale, center); 1-D tensors are norms near 1.
-    let mut tensors: Vec<(String, Vec<usize>, f32, f32)> =
-        vec![("token_embd.weight".into(), vec![VOCAB, H], 1.0, 0.0)];
-    for i in 0..LAYERS {
-        let b = |s: &str| format!("blk.{i}.{s}.weight");
-        tensors.extend([
-            (b("attn_norm"), vec![H], 0.2, 1.0),
-            (b("attn_q"), vec![HEADS * HEAD_DIM, H], 0.25, 0.0),
-            (b("attn_k"), vec![KV_HEADS * HEAD_DIM, H], 0.25, 0.0),
-            (b("attn_v"), vec![KV_HEADS * HEAD_DIM, H], 0.25, 0.0),
-            (b("attn_output"), vec![H, HEADS * HEAD_DIM], 0.15, 0.0),
-            (b("attn_q_norm"), vec![HEAD_DIM], 0.2, 1.0),
-            (b("attn_k_norm"), vec![HEAD_DIM], 0.2, 1.0),
-            (b("ffn_norm"), vec![H], 0.2, 1.0),
-            (b("ffn_gate"), vec![FF, H], 0.25, 0.0),
-            (b("ffn_up"), vec![FF, H], 0.25, 0.0),
-            (b("ffn_down"), vec![H, FF], 0.15, 0.0),
-        ]);
-    }
-    tensors.push(("output_norm.weight".into(), vec![H], 0.2, 1.0));
-
-    let built: Vec<Tensor> = tensors
-        .into_iter()
-        .enumerate()
-        .map(|(k, (name, shape, scale, center))| {
-            let v = values(shape.iter().product(), k as u64 + 1, scale, center);
-            let (ggml_type, data) = if shape.len() == 2 {
-                (8, q8_0(&v))
-            } else {
-                (0, v.iter().flat_map(|x| x.to_le_bytes()).collect())
-            };
-            Tensor {
-                name,
-                dims: shape.iter().rev().map(|&d| d as u64).collect(),
-                ggml_type,
-                data,
-            }
-        })
-        .collect();
-    let u = |x: usize| V::U32(x as u32);
-    let file = gguf(
-        &[
-            ("general.architecture", V::Str("qwen3".into())),
-            ("general.file_type", V::U32(7)),
-            ("qwen3.block_count", u(LAYERS)),
-            ("qwen3.context_length", u(64)),
-            ("qwen3.embedding_length", u(H)),
-            ("qwen3.feed_forward_length", u(FF)),
-            ("qwen3.attention.head_count", u(HEADS)),
-            ("qwen3.attention.head_count_kv", u(KV_HEADS)),
-            ("qwen3.attention.key_length", u(HEAD_DIM)),
-            ("qwen3.attention.value_length", u(HEAD_DIM)),
-            ("qwen3.rope.freq_base", V::F32(1e6)),
-            ("qwen3.attention.layer_norm_rms_epsilon", V::F32(1e-6)),
-            (
-                "tokenizer.ggml.tokens",
-                V::StrArray(vec!["x".into(); VOCAB]),
-            ),
-        ],
-        &built,
-    );
-    std::fs::write(gguf_dir.join("E2e-Q8_0.gguf"), file)?;
-    Ok(())
-}
-
+/// The synthetic Q8_0 GGUF (plus base repo) converted to `.sdx`.
 fn convert_synthetic() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let root = tmp("e2e-hub");
-    write_repos(&root)?;
+    let _ = std::fs::remove_dir_all(&root);
+    let hub = Hub { root: &root };
+    let (sha_gguf, sha_base) = ("89abcdef".repeat(5), "01234567".repeat(5));
+    hub.write_base_repo("Test/E2e", &sha_base, &TINY.config())?;
+    hub.write_gguf_repo(
+        "Test/E2e-GGUF",
+        &sha_gguf,
+        "E2e-Q8_0.gguf",
+        &TINY.metadata(7),
+        &TINY.tensors(&|_| 8),
+    )?;
     let resolve = |repo| sydrix_convert::source::resolve(repo, None, &root);
     let out_path = tmp("e2e-out").join("q8_0.sdx");
     std::fs::create_dir_all(tmp("e2e-out"))?;
@@ -158,7 +73,7 @@ fn converted_model_runs_through_the_engine() -> TestResult {
     let info = model.info()?;
     assert_eq!(info.model_id, "e2e-tiny");
     assert_eq!(info.vocab_size as usize, VOCAB);
-    assert_eq!(info.n_layers as usize, LAYERS);
+    assert_eq!(u64::from(info.n_layers), TINY.layers);
     assert_eq!(info.context_length, 64);
     assert!(info.placed_units.contains(sydrix::Units::GPU));
 

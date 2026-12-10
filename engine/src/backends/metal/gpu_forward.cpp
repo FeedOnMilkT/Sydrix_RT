@@ -62,20 +62,6 @@ void bytes(MTL::ComputeCommandEncoder* enc, const P& params, NS::UInteger index)
   enc->setBytes(&params, sizeof(P), index);
 }
 
-// Index into Pipelines::embed / matmul; ExecutionPlan only admits these four matrix dtypes.
-size_t weight_kind(format::SdxDtype d) {
-  switch (d) {
-    case format::SdxDtype::kQ8_0:
-      return 1;
-    case format::SdxDtype::kQ4K:
-      return 2;
-    case format::SdxDtype::kQ6K:
-      return 3;
-    default:
-      return 0;  // f16
-  }
-}
-
 // Binds a weight matrix of `elements` weights: plane 0 (or the f16 data) at buffer(1), further
 // planes of a quantized dtype at buffer(4), (5), (6) — the convention of every embed / matmul
 // kernel.
@@ -94,22 +80,19 @@ Result<std::unique_ptr<GpuForward>> GpuForward::create(MetalDevice& gpu,
                                                        const runtime::ExecutionPlan& plan,
                                                        MTL::Buffer* weights) {
   std::unique_ptr<GpuForward> fwd(new GpuForward(gpu, plan, weights));
-  const std::pair<const char*, MTL::ComputePipelineState**> wanted[] = {
-      {"k_embed_f16", &fwd->pso_.embed[0]},
-      {"k_embed_q8_0", &fwd->pso_.embed[1]},
-      {"k_embed_q4_k", &fwd->pso_.embed[2]},
-      {"k_embed_q6_k", &fwd->pso_.embed[3]},
-      {"k_rmsnorm", &fwd->pso_.rmsnorm},
-      {"k_matmul_f16", &fwd->pso_.matmul[0]},
-      {"k_matmul_q8_0", &fwd->pso_.matmul[1]},
-      {"k_matmul_q4_k", &fwd->pso_.matmul[2]},
-      {"k_matmul_q6_k", &fwd->pso_.matmul[3]},
-      {"k_add_bias_f32", &fwd->pso_.bias},
-      {"k_rope", &fwd->pso_.rope},
-      {"k_kv_store", &fwd->pso_.kv_store},
-      {"k_attention", &fwd->pso_.attention},
-      {"k_add_inplace_f32", &fwd->pso_.add},
+  std::vector<std::pair<std::string, MTL::ComputePipelineState**>> wanted = {
+      {"k_rmsnorm", &fwd->pso_.rmsnorm},     {"k_add_bias_f32", &fwd->pso_.bias},
+      {"k_rope", &fwd->pso_.rope},           {"k_kv_store", &fwd->pso_.kv_store},
+      {"k_attention", &fwd->pso_.attention}, {"k_add_inplace_f32", &fwd->pso_.add},
       {"k_swiglu_f32", &fwd->pso_.swiglu}};
+  for (const auto& t : format::kDtypes) {  // matrix kernels per dtype (ADR-005 A)
+    if (t.matrix_kernels) {
+      wanted.emplace_back("k_embed_" + std::string(t.name),
+                          &fwd->pso_.embed[format::index_of(t.id)]);
+      wanted.emplace_back("k_matmul_" + std::string(t.name),
+                          &fwd->pso_.matmul[format::index_of(t.id)]);
+    }
+  }
   for (const auto& [name, slot] : wanted) {
     auto pso = gpu.pipeline(name);
     if (!pso.is_ok()) {
@@ -163,7 +146,7 @@ Status GpuForward::run(const GpuState& s, uint32_t rows, uint32_t pos0, bool all
       bind_weight(enc, weights_, part.w, static_cast<uint64_t>(part.rows) * k);
       enc->setBuffer(y, static_cast<NS::UInteger>(part.row0) * kF32, 2);
       bytes(enc, p, 3);
-      groups(enc, pso_.matmul[weight_kind(part.w.dtype)],
+      groups(enc, pso_.matmul[format::index_of(part.w.dtype)],
              MTL::Size(ceil_div(part.rows, SDX_MATMUL_ROWS_PER_TG),
                        ceil_div(n_rows, SDX_MATMUL_TOKENS), 1),
              tg_matmul);
@@ -207,7 +190,7 @@ Status GpuForward::run(const GpuState& s, uint32_t rows, uint32_t pos0, bool all
     bind_weight(enc, weights_, e, static_cast<uint64_t>(a.vocab_size) * H);
     enc->setBuffer(s.x, 0, 2);
     bytes(enc, p, 3);
-    threads(enc, pso_.embed[weight_kind(e.dtype)], MTL::Size(H, rows, 1),
+    threads(enc, pso_.embed[format::index_of(e.dtype)], MTL::Size(H, rows, 1),
             MTL::Size(std::min(H, 256U), 1, 1));
   }
   if (tap != nullptr) {

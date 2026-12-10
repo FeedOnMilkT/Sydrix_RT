@@ -11,10 +11,10 @@ fn rust_writer_cpp_reader_roundtrip() -> Result<(), Box<dyn std::error::Error>> 
     let path = tmp("roundtrip.sdx");
     let header = serde_json::json!({"format": "sdx", "arch": null, "tensors": []});
     let blob = vec![0xAB_u8; 300];
-    let written = sydrix_convert::sdx::write_file(&path, &header, &blob)?;
+    let written = sydrix_format::sdx::write_file(&path, &header, &blob)?;
 
     let info = sydrix::inspect_file(&path)?;
-    assert_eq!(info.format_version, sydrix_convert::sdx::FORMAT_VERSION);
+    assert_eq!(info.format_version, sydrix_format::sdx::FORMAT_VERSION);
     assert_eq!(info.header_bytes, written.header_bytes);
     assert_eq!(info.data_offset, written.data_offset);
     assert_eq!(info.file_bytes, written.data_offset + blob.len() as u64);

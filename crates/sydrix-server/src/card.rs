@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail};
 use serde::Deserialize;
 use sydrix_chat::ChatFormat;
+use sydrix_format::store::ModelStore;
 
 const CARDS: &[(&str, &str)] = &[
     (
@@ -87,15 +88,6 @@ impl ModelCard {
     }
 }
 
-/// `$SYDRIX_HOME`, default `~/.sydrix` (development-conventions.md §3).
-pub fn sydrix_home() -> anyhow::Result<PathBuf> {
-    if let Some(home) = std::env::var_os("SYDRIX_HOME") {
-        return Ok(PathBuf::from(home));
-    }
-    let home = std::env::var_os("HOME").context("neither SYDRIX_HOME nor HOME is set")?;
-    Ok(PathBuf::from(home).join(".sydrix"))
-}
-
 /// A model to serve: the `.sdx`, its directory (tokenizer files) and card.
 #[derive(Debug, Clone)]
 pub struct ResolvedModel {
@@ -117,23 +109,11 @@ pub fn resolve(model: &str, quant: Option<&str>) -> anyhow::Result<ResolvedModel
         as_path.to_path_buf()
     } else {
         let card = ModelCard::get(model)?;
-        let dir = sydrix_home()?.join("models").join(model);
+        let store = ModelStore::open()?;
         let quant = quant.unwrap_or(&card.model.default_quant);
-        let sdx = dir.join(format!("{quant}.sdx"));
+        let sdx = store.sdx_path(model, quant);
         if !sdx.is_file() {
-            let available: Vec<String> = std::fs::read_dir(&dir)
-                .map(|it| {
-                    it.filter_map(|e| e.ok())
-                        .filter_map(|e| {
-                            let p = e.path();
-                            if p.extension()? != "sdx" {
-                                return None;
-                            }
-                            Some(p.file_stem()?.to_string_lossy().into_owned())
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            let available = store.quants(model);
             bail!(
                 "{} not found (available quants: {}); convert it with `sydrix convert`",
                 sdx.display(),
@@ -167,20 +147,8 @@ pub fn resolve(model: &str, quant: Option<&str>) -> anyhow::Result<ResolvedModel
 
 /// The `.sdx` header's `model_id` (sdx-format.md §2.2) without loading weights.
 fn model_id_of(sdx: &Path) -> anyhow::Result<String> {
-    use std::io::Read;
-    let mut f = std::fs::File::open(sdx).with_context(|| format!("opening {}", sdx.display()))?;
-    let mut pre = [0u8; 16];
-    f.read_exact(&mut pre)?;
-    let header_len = u64::from_le_bytes(pre[8..16].try_into()?);
-    if header_len > 64 << 20 {
-        bail!("{}: implausible header length {header_len}", sdx.display());
-    }
-    let mut header = vec![0u8; usize::try_from(header_len)?];
-    f.read_exact(&mut header)?;
-    let json: serde_json::Value = serde_json::from_slice(&header)
-        .with_context(|| format!("{}: header is not JSON", sdx.display()))?;
-    json["model_id"]
-        .as_str()
+    sydrix_format::sdx::read_header(sdx)?
+        .model_id()
         .map(str::to_string)
         .with_context(|| format!("{}: header has no model_id", sdx.display()))
 }

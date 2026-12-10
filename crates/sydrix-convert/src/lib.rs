@@ -5,14 +5,18 @@
 //! - [`gguf`]: GGUF header / tensor-table reader
 //! - [`arch`]: per-family mapping to canonical tensors + ArchDescriptor (arch-descriptor.md)
 //! - [`dtype`]: lossless element handling (1-D -> f32) and quant-block re-layout into planes
-//! - [`sdx`]: the `.sdx` writer (sdx-format.md)
+//! - [`sdx`]: re-export of [`sydrix_format::sdx`] (writer, dtype table)
 //! - [`convert`]: the pipeline tying them together
+//! - `testing` (feature `test-support`): GGUF writer and tiny-Qwen3 hub fixture for tests
 
 pub mod arch;
 pub mod convert;
 pub mod dtype;
 pub mod gguf;
-pub mod sdx;
 pub mod source;
+#[cfg(any(test, feature = "test-support"))]
+pub mod testing;
+
+pub use sydrix_format::sdx;
 
 pub use convert::{ConvertError, ConvertOptions, ConvertReport, convert};

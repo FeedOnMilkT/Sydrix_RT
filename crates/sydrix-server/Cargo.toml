@@ -14,6 +14,7 @@ serde.workspace = true
 serde_json.workspace = true
 sydrix.workspace = true
 sydrix-chat.workspace = true
+sydrix-format.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 toml.workspace = true

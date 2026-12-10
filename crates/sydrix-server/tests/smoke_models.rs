@@ -1,24 +1,19 @@
 //! ADR-003 smoke test on every converted model of every known model card under
 //! `$SYDRIX_HOME/models` (same cases as `sydrix smoke --all`). Missing models are skipped.
+use sydrix_format::store::ModelStore;
 use sydrix_server::card::{self, ModelCard};
 use sydrix_server::worker::{Worker, WorkerOptions};
 
 #[test]
 fn converted_models_answer_the_smoke_questions() -> anyhow::Result<()> {
-    let home = card::sydrix_home()?;
+    let store = ModelStore::open()?;
     let mut failures = Vec::new();
     let mut ran = 0;
     for id in ModelCard::ids() {
-        let Ok(entries) = std::fs::read_dir(home.join("models").join(id)) else {
+        let quants = store.quants(id);
+        if quants.is_empty() {
             eprintln!("skip: no {id} models");
-            continue;
-        };
-        let mut quants: Vec<String> = entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|x| x == "sdx"))
-            .filter_map(|p| Some(p.file_stem()?.to_string_lossy().into_owned()))
-            .collect();
-        quants.sort();
+        }
         for quant in quants {
             let model = card::resolve(id, Some(&quant))?;
             let name = model.name.clone();

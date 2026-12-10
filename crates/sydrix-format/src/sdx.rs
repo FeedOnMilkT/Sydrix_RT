@@ -1,5 +1,6 @@
-//! Writer for the fixed `.sdx` v1 layout (docs/specs/sdx-format.md):
-//! `"SYDX"` | u32 version | u64 header_len | JSON header | zero pad to 64 KiB | tensor blob.
+//! The fixed `.sdx` v1 layout (docs/specs/sdx-format.md), Rust side: dtype table, writer and
+//! header reader. `"SYDX"` | u32 version | u64 header_len | JSON header | zero pad to 64 KiB |
+//! tensor blob. The C++ reader is engine/src/format/sdx_file.cpp.
 
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -293,13 +294,117 @@ where
     })
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum ReadError {
+    #[error("io error on {path}: {source}")]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("{path}: {reason}")]
+    Format { path: PathBuf, reason: String },
+}
+
+/// Largest JSON header we accept (the C++ reader has the same bound, sdx-format.md §2.6).
+const MAX_HEADER_BYTES: u64 = 64 << 20;
+
+/// A parsed `.sdx` header (without the tensor data).
+#[derive(Debug, Clone)]
+pub struct Header {
+    pub json: Value,
+    /// Absolute file offset of the tensor blob.
+    pub data_offset: u64,
+}
+
+/// One `tensors[]` entry (sdx-format.md §2.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TensorEntry {
+    pub name: String,
+    pub dtype: String,
+    pub shape: Vec<u64>,
+    /// Relative to the data blob.
+    pub offset: u64,
+    pub bytes: u64,
+}
+
+impl Header {
+    pub fn model_id(&self) -> Option<&str> {
+        self.json["model_id"].as_str()
+    }
+
+    pub fn tensors(&self) -> Vec<TensorEntry> {
+        self.json["tensors"]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .filter_map(|e| {
+                        Some(TensorEntry {
+                            name: e["name"].as_str()?.to_string(),
+                            dtype: e["dtype"].as_str()?.to_string(),
+                            shape: serde_json::from_value(e["shape"].clone()).ok()?,
+                            offset: e["offset"].as_u64()?,
+                            bytes: e["bytes"].as_u64()?,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn tensor(&self, name: &str) -> Option<TensorEntry> {
+        self.tensors().into_iter().find(|t| t.name == name)
+    }
+}
+
+/// Reads and checks the preamble and JSON header (not the tensor data, nor the deep checks of
+/// sdx-format.md §2.6, which the engine does at load).
+pub fn read_header(path: &Path) -> Result<Header, ReadError> {
+    use std::io::Read;
+    let io = |source| ReadError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let bad = |reason: String| ReadError::Format {
+        path: path.to_path_buf(),
+        reason,
+    };
+    let mut f = std::fs::File::open(path).map_err(io)?;
+    let mut pre = [0u8; PREAMBLE_BYTES as usize];
+    f.read_exact(&mut pre).map_err(io)?;
+    if pre[0..4] != MAGIC {
+        return Err(bad("not a .sdx file (bad magic)".into()));
+    }
+    let version = u32::from_le_bytes([pre[4], pre[5], pre[6], pre[7]]);
+    if version != FORMAT_VERSION {
+        return Err(bad(format!(
+            "format_version {version}, expected {FORMAT_VERSION}"
+        )));
+    }
+    let header_len = u64::from_le_bytes([
+        pre[8], pre[9], pre[10], pre[11], pre[12], pre[13], pre[14], pre[15],
+    ]);
+    if header_len == 0 || header_len > MAX_HEADER_BYTES {
+        return Err(bad(format!("implausible header length {header_len}")));
+    }
+    let mut buf = vec![0u8; header_len as usize];
+    f.read_exact(&mut buf).map_err(io)?;
+    let json: Value = serde_json::from_slice(&buf).map_err(|e| bad(format!("header: {e}")))?;
+    if !json.is_object() {
+        return Err(bad("header is not a JSON object".into()));
+    }
+    Ok(Header {
+        json,
+        data_offset: align_up(PREAMBLE_BYTES + header_len, DATA_ALIGNMENT),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Read;
 
     fn tmp(name: &str) -> Result<PathBuf, std::io::Error> {
-        let dir = std::env::temp_dir().join("sydrix-convert-test");
+        let dir = std::env::temp_dir().join("sydrix-format-test");
         std::fs::create_dir_all(&dir)?;
         Ok(dir.join(name))
     }
@@ -418,6 +523,22 @@ mod tests {
         assert!(matches!(result, Err(WriteError::BadTensor { .. })));
         assert!(!path.exists());
         assert!(!PathBuf::from(format!("{}.partial", path.display())).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn header_reader_round_trips() -> Result<(), Box<dyn std::error::Error>> {
+        let path = tmp("read.sdx")?;
+        let header = json!({"model_id": "m", "tensors": [
+            {"name": "w", "dtype": "f32", "shape": [2], "offset": 0, "bytes": 8}
+        ]});
+        let written = write_file(&path, &header, &[0u8; 8])?;
+        let h = read_header(&path)?;
+        assert_eq!(h.model_id(), Some("m"));
+        assert_eq!(h.data_offset, written.data_offset);
+        assert_eq!(h.tensor("w").map(|t| t.shape), Some(vec![2]));
+        std::fs::write(&path, b"NOPE0000000000000000")?;
+        assert!(read_header(&path).is_err());
         Ok(())
     }
 }

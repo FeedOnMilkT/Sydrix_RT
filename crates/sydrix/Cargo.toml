@@ -11,7 +11,8 @@ sydrix-sys.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-sydrix-convert.workspace = true
+sydrix-convert = { workspace = true, features = ["test-support"] }
+sydrix-format.workspace = true
 serde_json.workspace = true
 
 [lints]

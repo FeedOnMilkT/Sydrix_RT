@@ -22,7 +22,8 @@ T sysctl_value(const char* name) {
 CpuInfo query_cpu_info() {
   CpuInfo info;
   // perflevel0 = performance cluster, perflevel1 = efficiency cluster on Apple Silicon.
-  info.performance_cores = static_cast<uint32_t>(sysctl_value<int32_t>("hw.perflevel0.physicalcpu"));
+  info.performance_cores =
+      static_cast<uint32_t>(sysctl_value<int32_t>("hw.perflevel0.physicalcpu"));
   info.efficiency_cores = static_cast<uint32_t>(sysctl_value<int32_t>("hw.perflevel1.physicalcpu"));
   info.physical_memory_bytes = sysctl_value<uint64_t>("hw.memsize");
   return info;

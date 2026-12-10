@@ -54,9 +54,9 @@ Sydrix_RT/
 │   ├── sydrix-sys/             #   bindgen FFI + build.rs 调用 CMake
 │   ├── sydrix/                 #   安全封装
 │   ├── sydrix-chat/            #   tokenizer、chat template、formats/<family>.rs 工具调用解析
-│   ├── sydrix-guide/           #   约束解码（token mask）
-│   ├── sydrix-server/          #   OpenAI 兼容 HTTP/SSE
-│   ├── sydrix-convert/         #   HF/GGUF → .sdx；src/arch/<family>.rs
+│   ├── sydrix-server/          #   模型卡、引擎工作线程、OpenAI 兼容 HTTP/SSE、冒烟用例
+│   ├── sydrix-format/          #   .sdx 读写与 dtype 表、$SYDRIX_HOME 模型库（纯 Rust，不链接引擎）
+│   ├── sydrix-convert/         #   GGUF → .sdx；src/arch/<family>.rs；testing（test-support 特性）
 │   └── sydrix-cli/             #   `sydrix` 可执行文件
 │
 ├── configs/                    # 持久配置（小、可审阅的文本）

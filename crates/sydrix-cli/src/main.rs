@@ -84,44 +84,29 @@ enum Command {
     /// bit-exact (default output: $SYDRIX_HOME/models/<model-id>/<quant>.sdx, tokenizer files
     /// alongside; <quant> is the GGUF quant label in lowercase, e.g. q4_k_m). Float models are
     /// not converted (ADR-004).
-    Convert {
-        /// Hub repo id of the GGUF repo (looked up in $HF_HUB_CACHE, default
-        /// $SYDRIX_HOME/hf-cache) or a snapshot directory.
-        model: String,
-        /// Sydrix model id, e.g. qwen3-0.6b.
-        #[arg(long)]
-        model_id: String,
-        /// The GGUF file of the repo to convert, e.g. Qwen3-4B-Q4_K_M.gguf.
-        #[arg(long)]
-        gguf: String,
-        /// Take tokenizer files from this repo id / directory (GGUF repos rarely ship
-        /// tokenizer.json); its config.json must describe the same model.
-        #[arg(long)]
-        tokenizer_from: Option<String>,
-        /// Commit sha or branch of the cached snapshot (repo ids only).
-        #[arg(long)]
-        revision: Option<String>,
-        /// Output path instead of the default.
-        #[arg(long)]
-        out: Option<PathBuf>,
-    },
+    Convert(ConvertArgs),
 }
 
-/// `$SYDRIX_HOME`, default `~/.sydrix` (development-conventions.md §3).
-fn sydrix_home() -> anyhow::Result<PathBuf> {
-    if let Some(home) = std::env::var_os("SYDRIX_HOME") {
-        return Ok(PathBuf::from(home));
-    }
-    let home = std::env::var_os("HOME").context("neither SYDRIX_HOME nor HOME is set")?;
-    Ok(PathBuf::from(home).join(".sydrix"))
-}
-
+#[derive(clap::Args)]
 struct ConvertArgs {
+    /// Hub repo id of the GGUF repo (looked up in $HF_HUB_CACHE, default
+    /// $SYDRIX_HOME/hf-cache) or a snapshot directory.
     model: String,
+    /// Sydrix model id, e.g. qwen3-0.6b.
+    #[arg(long)]
     model_id: String,
+    /// The GGUF file of the repo to convert, e.g. Qwen3-4B-Q4_K_M.gguf.
+    #[arg(long)]
     gguf: String,
+    /// Take tokenizer files from this repo id / directory (GGUF repos rarely ship
+    /// tokenizer.json); its config.json must describe the same model.
+    #[arg(long)]
     tokenizer_from: Option<String>,
+    /// Commit sha or branch of the cached snapshot (repo ids only).
+    #[arg(long)]
     revision: Option<String>,
+    /// Output path instead of the default.
+    #[arg(long)]
     out: Option<PathBuf>,
 }
 
@@ -140,7 +125,7 @@ fn convert(args: ConvertArgs) -> anyhow::Result<()> {
         revision,
         out,
     } = args;
-    let home = sydrix_home()?;
+    let home = sydrix_format::store::sydrix_home()?;
     let hub_cache = std::env::var_os("HF_HUB_CACHE")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join("hf-cache"));
@@ -154,9 +139,7 @@ fn convert(args: ConvertArgs) -> anyhow::Result<()> {
         .transpose()?;
     let out_name = gguf_quant_label(&snapshot.dir.join(&gguf))?.to_lowercase();
     let out_path = out.unwrap_or_else(|| {
-        home.join("models")
-            .join(&model_id)
-            .join(format!("{out_name}.sdx"))
+        sydrix_format::store::ModelStore::at(home.join("models")).sdx_path(&model_id, &out_name)
     });
     println!("source   {}", snapshot.dir.display());
     let started = std::time::Instant::now();
@@ -267,21 +250,7 @@ fn main() -> anyhow::Result<()> {
                 .with_context(|| format!("inspecting {}", path.display()))?;
             println!("{info:#?}");
         }
-        Command::Convert {
-            model,
-            model_id,
-            gguf,
-            tokenizer_from,
-            revision,
-            out,
-        } => convert(ConvertArgs {
-            model,
-            model_id,
-            gguf,
-            tokenizer_from,
-            revision,
-            out,
-        })?,
+        Command::Convert(args) => convert(args)?,
     }
     Ok(())
 }

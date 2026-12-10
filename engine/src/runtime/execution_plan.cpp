@@ -27,16 +27,11 @@ Status check_dtype(const format::SdxTensor& t) {
     }
     return Status::ok();
   }
-  switch (t.dtype) {
-    case SdxDtype::kF16:
-    case SdxDtype::kQ8_0:
-    case SdxDtype::kQ4K:
-    case SdxDtype::kQ6K:
-      return Status::ok();
-    default:
-      return {Code::kUnsupported,
-              "tensor \"" + t.name + "\": only f16, q8_0, q4_k and q6_k matrices have kernels"};
+  if (!format::traits(t.dtype).matrix_kernels) {
+    return {Code::kUnsupported, "tensor \"" + t.name + "\": no matrix kernels for dtype " +
+                                    std::string(format::traits(t.dtype).name)};
   }
+  return Status::ok();
 }
 
 class Binder {
