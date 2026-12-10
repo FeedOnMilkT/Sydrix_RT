@@ -3,7 +3,7 @@ title: "Sydrix_RT 开发规范"
 slug: "development-conventions"
 source: "local"
 status: "accepted"
-updated: "2026-12-07"
+updated: "2026-12-10"
 tags: [conventions, repo-layout, file-lifecycle, cpp20, rust, metal, testing, docs]
 summary: "仓库目录分类与归属、持久/临时文件生命周期、命名、C++/Rust/Metal/Python 代码规范、文档规范、测试与基准、版本管理及 AI agent 行为约束。"
 ---
@@ -145,7 +145,7 @@ Sydrix_RT/
 | Metal kernel 函数 | `k_<op>_<dtype>[_<variant>]`，变体优先用 function constants | `k_gemv_q4g64`, `k_rmsnorm_f16` |
 | Rust crate / 模块 | `sydrix-<name>` / `snake_case` | `sydrix-chat` |
 | 模型 ID | `<family>-<size>[-<variant>]`，全小写 | `qwen3-0.6b`, `mellum2.1-12b-a2.5b-instruct` |
-| 量化标识 | `<type><bits>g<group>` | `q4g64`, `q8g128`, `f16` |
+| 量化标识 | 源自 GGUF 的类型沿用 llama.cpp 名字转小写；自定义仿射格式用 `<type><bits>g<group>`（ADR-002 Q4） | `q4_k`, `q6_k`, `q8_0`；`q4g64`, `q8g128`；`f16` |
 
 ---
 

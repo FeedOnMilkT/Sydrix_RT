@@ -38,6 +38,7 @@
 | Local File | Topic | Tags | Summary |
 | :--- | :--- | :--- | :--- |
 | [`adr-001-initial-architecture-baseline.md`](decisions/adr-001-initial-architecture-baseline.md) | 初始架构基线 D1–D8 | `adr`, `architecture`, `heterogeneous` | C++20+C ABI+Rust、自有 .sdx、CPU/GPU/ANE 极致异构、roofline+profiling+DP 放置、ANE 仅经 Core ML。 |
+| [`adr-002-gguf-input-lossless-quant.md`](decisions/adr-002-gguf-input-lossless-quant.md) | 量化模型输入与 `.sdx` 量化格式 | `adr`, `gguf`, `quantization`, `converter` | 各目标模型官方量化版都是 GGUF：转换器以 GGUF 为量化模型主输入，`.sdx` 无损保留源量化（只重排），首批 q8_0/q4_k/q6_k；golden 用同一份 GGUF 解量化的 HF 模型。 |
 | [`bench-roofline-m2pro.md`](decisions/bench-roofline-m2pro.md) | M2 Pro CPU/GPU/ANE roofline（P0） | `bench`, `roofline`, `ane`, `shared-bandwidth` | GPU 读 192 GB/s、矩阵 5.6 TF；ANE 8.7 TF（M≥256）但带宽 59 GB/s、调用 50 µs；AMX 2.65 TF；总线上限约 187 GB/s。Prefill 异构理论约 3 倍，Decode 归 GPU。 |
 
 ---

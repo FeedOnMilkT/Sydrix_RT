@@ -3,7 +3,7 @@ title: "Sydrix_RT 正式开发计划"
 slug: "development-plan"
 source: "local"
 status: "accepted"
-updated: "2026-12-07"
+updated: "2026-12-09"
 tags: [plan, architecture, baseRT, heterogeneous, ane, roofline, resource-profile, rust, cpp20, pi-agent, roadmap]
 summary: "以 BaseRT 为蓝本、面向 CPU+GPU+ANE 极致异构计算的 C++20 推理后端 + Rust 前端：整体架构、异构放置设计、双资源档位、模型解耦、P0–P7 里程碑与验收标准。"
 ---
@@ -85,7 +85,7 @@ BaseRT 自己承认的短板，正好是我们要用其他论文补的：**Prefi
 │ sydrix-chat   : HF tokenizers、chat template (minijinja)、各家族工具调用解析器 │
 │ sydrix-guide  : 结构化约束（JSON Schema / 语法 → token mask，候选 llguidance） │
 │ sydrix-cli    : sydrix serve | run | bench | convert | calibrate | profile    │
-│ sydrix-convert: HF safetensors / GGUF → .sdx（量化、融合、重排）             │
+│ sydrix-convert: HF safetensors / GGUF → .sdx（融合、重排，量化无损保留）     │
 │ sydrix / sydrix-sys : C ABI 的安全封装 / bindgen FFI                         │
 └───────────────────────────────────┬────────────────────────────────────────┘
                                     │ C ABI：engine/include/sydrix/sydrix.h（唯一边界）
@@ -260,11 +260,11 @@ const char* sdx_last_error(void);
 
 ### P1 稠密模型闭环：Qwen3-0.6B（GPU 单单元）
 
-- 转换器：safetensors → `.sdx`（f16、q8 对称 g128、q4 非对称 g64）。
-- 内核：embedding、RMSNorm、RoPE、GEMV（f16/q8/q4）、decode attention（GQA + QK-norm）、SwiGLU、GPU 采样。
+- 转换器：HF safetensors → `.sdx`（f16 基线）；HF 上的 GGUF → `.sdx`（`q8_0`、`q4_k`、`q6_k`，无损保留源量化，见 [ADR-002](../kb/decisions/adr-002-gguf-input-lossless-quant.md)）。
+- 内核：embedding、RMSNorm、RoPE、GEMV（f16 / q8_0 / q4_k / q6_k）、decode attention（GQA + QK-norm）、SwiGLU、GPU 采样。
 - StatePool + ExecutionPlan，**零分配解码**。
 - Rust：tokenizer、Qwen3 模板、工具调用解析、OpenAI 兼容 SSE 服务；**pi 完成一次带工具调用的对话**。
-- **退出标准**：f16 逐层余弦相似度 ≥ 0.999，top-1 与 HF 一致率 ≥ 99%；q4 困惑度上升 ≤ 3%（阈值在 P1 期间校准）；pi 端到端多轮对话加至少一次工具调用。
+- **退出标准**：f16 逐层余弦相似度 ≥ 0.999，top-1 与 HF 一致率 ≥ 99%；量化模型（Qwen3-4B 的 Q8_0 与 Q4_K_M）与同一份 GGUF 解量化后的参考输出对拍，阈值同 f16（P1 期间校准），相对 bf16 的困惑度变化只报告；pi 端到端多轮对话加至少一次工具调用。
 
 ### P2 GPU 性能对标
 
@@ -305,7 +305,7 @@ const char* sdx_last_error(void);
 
 ---
 
-## 8. 已确认的决策（详见 ADR-001）
+## 8. 已确认的决策（详见 ADR-001；量化与转换输入见 ADR-002）
 
 | # | 决策 |
 | :--- | :--- |
@@ -317,6 +317,7 @@ const char* sdx_last_error(void);
 | D6 | 内核参考 llama.cpp / MLX Steel / llm.c / Apple MPP 指南 |
 | D7 | 放置方法：本机 roofline + 离线 profiling 代价表 + DP Planner（+ 可选的 trace 引导搜索），加载期固定，运行期不搜索 |
 | D8 | ANE 只通过 Core ML 公开接口使用；Objective-C++ 只允许出现在 `engine/src/backends/ane/` |
+| ADR-002 | 量化模型以 HF 上的 GGUF 为主输入；`.sdx` 无损保留源量化（只重排不改数值），首批 `q8_0` / `q4_k` / `q6_k` |
 
 ---
 
