@@ -1,4 +1,5 @@
-//! Conversion input: a Hugging Face model snapshot (config.json + safetensors shards).
+//! Conversion input: one GGUF file in a Hugging Face model snapshot (ADR-002, ADR-004: only
+//! quantized models are converted), plus the original repo for config.json / tokenizer files.
 //!
 //! Models come from Hugging Face (`scripts/dev hf-fetch` downloads into `$SYDRIX_HOME/hf-cache`).
 //! The hub cache layout is `models--<org>--<name>/{refs/<branch>, snapshots/<sha>/...}`.
@@ -8,7 +9,8 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use memmap2::Mmap;
-use safetensors::{Dtype as SrcDtype, SafeTensors, tensor::Metadata};
+
+use crate::gguf::{GgmlType, GgufFile};
 
 #[derive(Debug, thiserror::Error)]
 pub enum SourceError {
@@ -19,9 +21,9 @@ pub enum SourceError {
     },
     #[error("{0}")]
     Resolve(String),
-    #[error("bad safetensors file {path}: {reason}")]
-    Safetensors { path: PathBuf, reason: String },
-    #[error("tensor '{0}' appears in more than one shard")]
+    #[error("bad GGUF file {path}: {reason}")]
+    Gguf { path: PathBuf, reason: String },
+    #[error("tensor '{0}' appears more than once")]
     DuplicateTensor(String),
 }
 
@@ -154,6 +156,15 @@ pub fn resolve(
     })
 }
 
+/// Parses only the header of a GGUF file (memory-mapped, nothing copied).
+pub fn read_gguf_header(path: &Path) -> Result<GgufFile, SourceError> {
+    let map = map_file(path)?;
+    GgufFile::parse(&map).map_err(|e| SourceError::Gguf {
+        path: path.to_path_buf(),
+        reason: e.0,
+    })
+}
+
 /// Maps a file read-only.
 #[allow(unsafe_code)]
 fn map_file(path: &Path) -> Result<Mmap, SourceError> {
@@ -164,86 +175,106 @@ fn map_file(path: &Path) -> Result<Mmap, SourceError> {
     unsafe { Mmap::map(&file) }.map_err(io_err(path))
 }
 
-struct Shard {
-    path: PathBuf,
-    map: Mmap,
-    data_start: usize,
-    metadata: Metadata,
+/// Element type of a GGUF source tensor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SrcType {
+    F32,
+    F16,
+    BF16,
+    /// GGUF `Q8_0`: blocks of 32 = f16 scale + 32 x i8.
+    Q8_0,
+    /// Any other GGUF tensor type.
+    Ggml(GgmlType),
 }
 
-/// One source tensor: its dtype, shape and raw little-endian bytes inside the mapping.
+impl SrcType {
+    fn from_ggml(t: GgmlType) -> Self {
+        match t {
+            GgmlType::F32 => Self::F32,
+            GgmlType::F16 => Self::F16,
+            GgmlType::BF16 => Self::BF16,
+            GgmlType::Q8_0 => Self::Q8_0,
+            other => Self::Ggml(other),
+        }
+    }
+}
+
+impl std::fmt::Display for SrcType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::F32 => f.write_str("F32"),
+            Self::F16 => f.write_str("F16"),
+            Self::BF16 => f.write_str("BF16"),
+            Self::Q8_0 => f.write_str("Q8_0"),
+            Self::Ggml(t) => f.write_str(&t.name()),
+        }
+    }
+}
+
+/// One source tensor: its type, logical shape (outermost first, `[out, in]` for a matrix) and
+/// raw little-endian bytes inside the mapping.
 #[derive(Debug, Clone, Copy)]
 pub struct SourceTensor<'a> {
-    pub dtype: SrcDtype,
+    pub dtype: SrcType,
     pub shape: &'a [usize],
     pub data: &'a [u8],
 }
 
-/// All safetensors shards of a snapshot, memory-mapped.
+struct Entry {
+    file: usize,
+    range: std::ops::Range<usize>,
+    dtype: SrcType,
+    shape: Vec<usize>,
+}
+
+/// The weights of one model, memory-mapped from one GGUF file (tensors renamed to the HF names
+/// the family modules plan with).
 pub struct WeightSet {
-    shards: Vec<Shard>,
-    index: BTreeMap<String, usize>,
+    files: Vec<(PathBuf, Mmap)>,
+    index: BTreeMap<String, Entry>,
 }
 
 impl WeightSet {
-    /// Opens `model.safetensors.index.json`'s shards when present, otherwise every
-    /// `*.safetensors` file in `dir` (sorted, for determinism).
-    pub fn open(dir: &Path) -> Result<Self, SourceError> {
-        let index_path = dir.join("model.safetensors.index.json");
-        let mut files: Vec<PathBuf> = if index_path.is_file() {
-            let text = std::fs::read_to_string(&index_path).map_err(io_err(&index_path))?;
-            let json: serde_json::Value =
-                serde_json::from_str(&text).map_err(|e| SourceError::Safetensors {
-                    path: index_path.clone(),
-                    reason: e.to_string(),
-                })?;
-            let map = json["weight_map"]
-                .as_object()
-                .ok_or_else(|| SourceError::Safetensors {
-                    path: index_path.clone(),
-                    reason: "missing weight_map".into(),
-                })?;
-            let mut names: Vec<&str> = map.values().filter_map(|v| v.as_str()).collect();
-            names.sort_unstable();
-            names.dedup();
-            names.into_iter().map(|n| dir.join(n)).collect()
-        } else {
-            std::fs::read_dir(dir)
-                .map_err(io_err(dir))?
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| p.extension().is_some_and(|x| x == "safetensors"))
-                .collect()
-        };
-        files.sort();
-        if files.is_empty() {
-            return Err(SourceError::Resolve(format!(
-                "no .safetensors files in {}",
-                dir.display()
-            )));
-        }
-
-        let mut shards = Vec::with_capacity(files.len());
+    /// Opens one GGUF file under its GGUF tensor names; returns the parsed header too.
+    pub fn open_gguf(path: &Path) -> Result<(Self, GgufFile), SourceError> {
+        let map = map_file(path)?;
+        let file = GgufFile::parse(&map).map_err(|e| SourceError::Gguf {
+            path: path.to_path_buf(),
+            reason: e.0,
+        })?;
         let mut index = BTreeMap::new();
-        for path in files {
-            let map = map_file(&path)?;
-            let (header_len, metadata) =
-                SafeTensors::read_metadata(&map).map_err(|e| SourceError::Safetensors {
-                    path: path.clone(),
-                    reason: e.to_string(),
-                })?;
-            for name in metadata.tensors().into_keys() {
-                if index.insert(name.clone(), shards.len()).is_some() {
-                    return Err(SourceError::DuplicateTensor(name));
-                }
+        for t in &file.tensors {
+            let name = t.name.clone();
+            let entry = Entry {
+                file: 0,
+                range: t.range.clone(),
+                dtype: SrcType::from_ggml(t.ggml_type),
+                shape: t.shape(),
+            };
+            if index.insert(name.clone(), entry).is_some() {
+                return Err(SourceError::DuplicateTensor(name));
             }
-            shards.push(Shard {
-                path,
-                map,
-                data_start: 8 + header_len,
-                metadata,
-            });
         }
-        Ok(Self { shards, index })
+        Ok((
+            Self {
+                files: vec![(path.to_path_buf(), map)],
+                index,
+            },
+            file,
+        ))
+    }
+
+    /// Renames every tensor with `f` (GGUF names -> the HF names a family module plans with).
+    pub fn rename(&mut self, f: impl Fn(&str) -> String) -> Result<(), SourceError> {
+        let mut index = BTreeMap::new();
+        for (name, entry) in std::mem::take(&mut self.index) {
+            let new = f(&name);
+            if index.insert(new.clone(), entry).is_some() {
+                return Err(SourceError::DuplicateTensor(new));
+            }
+        }
+        self.index = index;
+        Ok(())
     }
 
     /// Tensor names in sorted order.
@@ -252,22 +283,18 @@ impl WeightSet {
     }
 
     pub fn get(&self, name: &str) -> Option<SourceTensor<'_>> {
-        let shard = &self.shards[*self.index.get(name)?];
-        let info = shard.metadata.info(name)?;
-        let (begin, end) = info.data_offsets;
-        let data = shard
-            .map
-            .get(shard.data_start + begin..shard.data_start + end)?;
+        let e = self.index.get(name)?;
+        let data = self.files.get(e.file)?.1.get(e.range.clone())?;
         Some(SourceTensor {
-            dtype: info.dtype,
-            shape: &info.shape,
+            dtype: e.dtype,
+            shape: &e.shape,
             data,
         })
     }
 
-    /// Paths of the mapped shards (for messages).
-    pub fn shard_paths(&self) -> impl Iterator<Item = &Path> {
-        self.shards.iter().map(|s| s.path.as_path())
+    /// Paths of the mapped files (for messages).
+    pub fn file_paths(&self) -> impl Iterator<Item = &Path> {
+        self.files.iter().map(|(p, _)| p.as_path())
     }
 }
 

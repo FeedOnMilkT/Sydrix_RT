@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{ArchError, ArchPlan, OutTensor};
+use crate::gguf::{GgufFile, GgufValue};
 
 #[derive(Debug, Deserialize)]
 struct Config {
@@ -200,6 +201,116 @@ pub fn plan(config: &Value) -> Result<ArchPlan, ArchError> {
     })
 }
 
+/// GGUF stores float hyperparameters as f32; the shortest decimal that round-trips through f32
+/// recovers what config.json says (1e-6, not 9.999999974752427e-7).
+fn f32_decimal(x: f64) -> f64 {
+    (x as f32).to_string().parse().unwrap_or(x)
+}
+
+/// Rebuilds the config.json fields [`plan`] reads from GGUF metadata (llama.cpp
+/// `convert_hf_to_gguf.py`, Qwen3Model). Structure that GGUF expresses through tensors (tied
+/// output, attention bias) is read from the tensor table.
+pub fn config_from_gguf(file: &GgufFile) -> Result<Value, ArchError> {
+    let key = |k: &str| format!("qwen3.{k}");
+    let get = |k: &str| file.get(&key(k));
+    let int = |k: &str| {
+        get(k)
+            .and_then(GgufValue::as_u64)
+            .ok_or_else(|| ArchError::Config(format!("GGUF missing integer {}", key(k))))
+    };
+    let float = |k: &str| {
+        get(k)
+            .and_then(GgufValue::as_f64)
+            .map(f32_decimal)
+            .ok_or_else(|| ArchError::Config(format!("GGUF missing float {}", key(k))))
+    };
+    let has = |name: &str| file.tensors.iter().any(|t| t.name == name);
+    let embd = file
+        .tensors
+        .iter()
+        .find(|t| t.name == "token_embd.weight")
+        .ok_or_else(|| ArchError::Config("GGUF has no token_embd.weight".into()))?;
+    let vocab_size = *embd
+        .dims
+        .get(1)
+        .ok_or_else(|| ArchError::Config("token_embd.weight is not 2-D".into()))?;
+    let n_heads = int("attention.head_count")?;
+    let hidden = int("embedding_length")?;
+    let head_dim = match get("attention.key_length") {
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| ArchError::Config("attention.key_length is not an integer".into()))?,
+        None => hidden / n_heads.max(1),
+    };
+    if get("attention.value_length")
+        .and_then(GgufValue::as_u64)
+        .is_some_and(|v| v != head_dim)
+    {
+        return Err(ArchError::Unsupported(
+            "attention.value_length differs from key_length".into(),
+        ));
+    }
+    // Any RoPE scaling makes the plan reject the model (same as a config.json with it set).
+    let rope_scaling = match get("rope.scaling.type").and_then(GgufValue::as_str) {
+        None | Some("none") => Value::Null,
+        Some(kind) => json!({"rope_type": kind}),
+    };
+    Ok(json!({
+        "model_type": "qwen3",
+        "vocab_size": vocab_size,
+        "hidden_size": hidden,
+        "num_hidden_layers": int("block_count")?,
+        "num_attention_heads": n_heads,
+        "num_key_value_heads": int("attention.head_count_kv")?,
+        "head_dim": head_dim,
+        "intermediate_size": int("feed_forward_length")?,
+        "rms_norm_eps": float("attention.layer_norm_rms_epsilon")?,
+        "rope_theta": float("rope.freq_base")?,
+        "max_position_embeddings": int("context_length")?,
+        "tie_word_embeddings": !has("output.weight"),
+        "attention_bias": has("blk.0.attn_q.bias"),
+        "rope_scaling": rope_scaling,
+        "use_sliding_window": false,
+        "hidden_act": "silu",
+    }))
+}
+
+/// llama.cpp tensor name -> HF name (`gguf-py` `TensorNameMap` for Qwen3). Unknown names are
+/// returned unchanged so the converter reports them as unmapped.
+pub fn hf_name(gguf: &str) -> String {
+    match gguf {
+        "token_embd.weight" => return "model.embed_tokens.weight".into(),
+        "output_norm.weight" => return "model.norm.weight".into(),
+        "output.weight" => return "lm_head.weight".into(),
+        _ => {}
+    }
+    let Some((layer, rest)) = gguf
+        .strip_prefix("blk.")
+        .and_then(|r| r.split_once('.'))
+        .filter(|(l, _)| l.parse::<u64>().is_ok())
+    else {
+        return gguf.to_string();
+    };
+    let Some((part, suffix)) = rest.rsplit_once('.') else {
+        return gguf.to_string();
+    };
+    let hf = match part {
+        "attn_norm" => "input_layernorm",
+        "attn_q" => "self_attn.q_proj",
+        "attn_k" => "self_attn.k_proj",
+        "attn_v" => "self_attn.v_proj",
+        "attn_output" => "self_attn.o_proj",
+        "attn_q_norm" => "self_attn.q_norm",
+        "attn_k_norm" => "self_attn.k_norm",
+        "ffn_norm" => "post_attention_layernorm",
+        "ffn_gate" => "mlp.gate_proj",
+        "ffn_up" => "mlp.up_proj",
+        "ffn_down" => "mlp.down_proj",
+        _ => return gguf.to_string(),
+    };
+    format!("model.layers.{layer}.{hf}.{suffix}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,6 +374,63 @@ mod tests {
             vec![("lm_head.weight".into(), "model.embed_tokens.weight".into())]
         );
         Ok(())
+    }
+
+    #[test]
+    fn gguf_metadata_gives_the_same_descriptor() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::gguf::build::{Tensor, Value as V, gguf};
+        let u = |x: u32| V::U32(x);
+        let tensor = |name: &str, dims: Vec<u64>| Tensor {
+            name: name.into(),
+            data: vec![0; 4 * dims.iter().product::<u64>() as usize],
+            dims,
+            ggml_type: 0,
+        };
+        // Metadata of Qwen/Qwen3-0.6B-GGUF (Q8_0); tensors are stand-ins (only names / dims of
+        // token_embd are read).
+        let buf = gguf(
+            &[
+                ("general.architecture", V::Str("qwen3".into())),
+                ("qwen3.block_count", u(28)),
+                ("qwen3.context_length", u(40960)),
+                ("qwen3.embedding_length", u(1024)),
+                ("qwen3.feed_forward_length", u(3072)),
+                ("qwen3.attention.head_count", u(16)),
+                ("qwen3.attention.head_count_kv", u(8)),
+                ("qwen3.rope.freq_base", V::F32(1_000_000.0)),
+                ("qwen3.attention.layer_norm_rms_epsilon", V::F32(1e-6)),
+                ("qwen3.attention.key_length", u(128)),
+                ("qwen3.attention.value_length", u(128)),
+            ],
+            &[
+                tensor("token_embd.weight", vec![1, 151936]),
+                tensor("blk.0.attn_q.weight", vec![1]),
+            ],
+        );
+        let file = GgufFile::parse(&buf)?;
+        let from_gguf = plan(&config_from_gguf(&file)?)?;
+        assert_eq!(from_gguf.arch, plan(&qwen3_0_6b())?.arch);
+        Ok(())
+    }
+
+    #[test]
+    fn gguf_names_map_to_hf_names() {
+        assert_eq!(hf_name("token_embd.weight"), "model.embed_tokens.weight");
+        assert_eq!(hf_name("output.weight"), "lm_head.weight");
+        assert_eq!(
+            hf_name("blk.12.attn_k_norm.weight"),
+            "model.layers.12.self_attn.k_norm.weight"
+        );
+        assert_eq!(
+            hf_name("blk.0.attn_q.bias"),
+            "model.layers.0.self_attn.q_proj.bias"
+        );
+        assert_eq!(
+            hf_name("blk.3.ffn_down.weight"),
+            "model.layers.3.mlp.down_proj.weight"
+        );
+        assert_eq!(hf_name("blk.3.mystery.weight"), "blk.3.mystery.weight");
+        assert_eq!(hf_name("rope_freqs.weight"), "rope_freqs.weight");
     }
 
     #[test]

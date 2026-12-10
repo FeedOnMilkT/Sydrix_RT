@@ -45,7 +45,9 @@ std::unique_ptr<Fixture> load(const TinyConfig& c, const std::string& name) {
   fx->runtime = std::move(rt.value());
   auto model = Model::load(*fx->runtime, path, {});
   if (!model.is_ok()) {
+    // A synthetic model that does not load is a bug, not a missing GPU: fail, then skip.
     std::fprintf(stderr, "  load failed: %s\n", model.status().message().c_str());
+    CHECK(false);
     return nullptr;
   }
   fx->model = std::move(model.value());
@@ -149,7 +151,7 @@ void check_against_reference(const TinyConfig& c, const std::string& name) {
 }  // namespace
 
 TEST_CASE("forward: gptj partial rope, qkv bias, untied head vs CPU reference") {
-  TinyConfig c;  // defaults: gptj, rotary_dim 16 of 32, bias, qk_norm, untied
+  TinyConfig c;  // defaults: q8_0, gptj, rotary_dim 16 of 32, bias, qk_norm, untied
   check_against_reference(c, "fwd_gptj.sdx");
 }
 
@@ -177,6 +179,58 @@ TEST_CASE("forward: no rope, no qk-norm, wide heads vs CPU reference") {
   c.n_layers = 3;
   c.seed = 3;
   check_against_reference(c, "fwd_norope.sdx");
+}
+
+TEST_CASE("forward: f16 matrices (F16 tensors inside a quantized GGUF) vs CPU reference") {
+  TinyConfig c;  // gptj partial rope, bias; every matrix f16 incl. tok_embd and lm_head
+  c.matrix_dtype = "f16";
+  c.seed = 11;
+  check_against_reference(c, "fwd_f16.sdx");
+}
+
+TEST_CASE("forward: q8_0 tied embedding as output head vs CPU reference") {
+  TinyConfig c;
+  c.rope = "neox";
+  c.rotary_dim = 32;
+  c.bias = false;
+  c.tie_embeddings = true;
+  c.seed = 13;
+  check_against_reference(c, "fwd_q8_0_tied.sdx");
+}
+
+// K-quant super-blocks are 256 wide: every matmul inner dim (hidden, n_heads·head_dim,
+// intermediate) must be a multiple of 256.
+TinyConfig k_quant_config() {
+  TinyConfig c;
+  c.hidden = 256;
+  c.n_heads = 4;
+  c.n_kv_heads = 2;
+  c.head_dim = 64;
+  c.intermediate = 512;
+  c.rotary_dim = 64;
+  return c;
+}
+
+TEST_CASE("forward: q4_k_m-like mix (q4_k, q6_k V rows / down / untied head) vs CPU reference") {
+  TinyConfig c = k_quant_config();  // gptj rope, bias; qkv stored as q4_k + q6_k row parts
+  c.matrix_dtype = "q4_k";
+  c.v_dtype = "q6_k";
+  c.down_dtype = "q6_k";
+  c.head_dtype = "q6_k";
+  c.seed = 17;
+  check_against_reference(c, "fwd_q4_k_m.sdx");
+}
+
+TEST_CASE("forward: q6_k / q4_k tied embedding as output head vs CPU reference") {
+  for (const char* dtype : {"q6_k", "q4_k"}) {
+    TinyConfig c = k_quant_config();
+    c.matrix_dtype = dtype;
+    c.rope = "neox";
+    c.bias = false;
+    c.tie_embeddings = true;
+    c.seed = 19;
+    check_against_reference(c, std::string("fwd_tied_") + dtype + ".sdx");
+  }
 }
 
 TEST_CASE("session: incremental KV cache matches one-shot prefill") {

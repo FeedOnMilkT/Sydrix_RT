@@ -35,7 +35,46 @@ constexpr uint64_t align_up(uint64_t value, uint64_t alignment) {
 Result<SdxFileInfo> inspect_sdx(const std::filesystem::path& path);
 
 // sdx-format.md §2.4.
-enum class SdxDtype : uint8_t { kF32, kF16, kQ8G128, kQ4G64 };
+enum class SdxDtype : uint8_t { kF32, kF16, kQ8G128, kQ4G64, kQ8_0, kQ4K, kQ6K };
+
+// Plane layout of a quantized dtype (sdx-format.md §2.4): every row is cut into groups of
+// `group` weights and each group contributes `bytes[i]` bytes to plane i. Plane 0 starts at
+// offset 0, plane i + 1 at the 256-aligned end of plane i. count == 0 for f32 / f16.
+struct SdxPlanes {
+  uint32_t group = 0;
+  uint32_t count = 0;
+  uint32_t bytes[4] = {};
+};
+
+constexpr SdxPlanes planes_of(SdxDtype d) {
+  switch (d) {
+    case SdxDtype::kQ8_0:
+      return {32, 2, {32, 2}};  // qs, scales
+    case SdxDtype::kQ4K:
+      return {256, 3, {128, 12, 4}};  // qs, scales (6-bit packed), dm (d, dmin)
+    case SdxDtype::kQ6K:
+      return {256, 4, {128, 64, 16, 2}};  // ql, qh, scales (int8), d
+    case SdxDtype::kQ8G128:
+      return {128, 2, {128, 2}};  // qs, scales
+    case SdxDtype::kQ4G64:
+      return {64, 3, {32, 2, 2}};  // qs, scales, biases
+    default:
+      return {};
+  }
+}
+
+// Byte offset of plane `plane` (< planes_of(d).count) inside a quantized tensor of `elements`
+// weights (rows * cols; rows are whole groups). No overflow checks: use it on tensors that
+// passed tensor_bytes().
+constexpr uint64_t plane_offset(SdxDtype d, uint64_t elements, uint32_t plane) {
+  const SdxPlanes p = planes_of(d);
+  const uint64_t groups = elements / p.group;
+  uint64_t off = 0;
+  for (uint32_t i = 0; i < plane; ++i) {
+    off = align_up(off + groups * p.bytes[i], kSdxTensorAlignment);
+  }
+  return off;
+}
 enum class SdxLayout : uint8_t { kRowMajor };
 
 std::optional<SdxDtype> parse_dtype(std::string_view name);

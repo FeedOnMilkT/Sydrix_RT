@@ -2,10 +2,16 @@
 //! (arch-descriptor.md). Each family module turns `config.json` into an ArchDescriptor and a
 //! list of canonical tensors built from source tensors; the rest of the converter is
 //! family-agnostic. Adding a family = one new module + one `match` arm in [`plan`].
+//!
+//! GGUF input (ADR-002 Q6) reuses the same plan: the family module rebuilds a config.json from
+//! the GGUF metadata and maps llama.cpp tensor names back to HF names, so a model converted from
+//! safetensors or from GGUF gets the same ArchDescriptor and fusion.
 
 pub mod qwen3;
 
 use serde_json::Value;
+
+use crate::gguf::GgufFile;
 
 /// One canonical output tensor (arch-descriptor.md §5).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +55,26 @@ pub fn plan(config: &Value) -> Result<ArchPlan, ArchError> {
         .ok_or_else(|| ArchError::Config("missing model_type".into()))?;
     match model_type {
         "qwen3" => qwen3::plan(config),
+        other => Err(ArchError::UnsupportedModelType(other.to_string())),
+    }
+}
+
+/// GGUF -> (config.json equivalent, tensor-name map to HF names), dispatched on
+/// `general.architecture`.
+pub struct GgufMapping {
+    pub config: Value,
+    pub rename: fn(&str) -> String,
+}
+
+pub fn gguf_mapping(file: &GgufFile) -> Result<GgufMapping, ArchError> {
+    let arch = file
+        .architecture()
+        .ok_or_else(|| ArchError::Config("GGUF has no general.architecture".into()))?;
+    match arch {
+        "qwen3" => Ok(GgufMapping {
+            config: qwen3::config_from_gguf(file)?,
+            rename: qwen3::hf_name,
+        }),
         other => Err(ArchError::UnsupportedModelType(other.to_string())),
     }
 }

@@ -62,9 +62,10 @@ class GpuForward {
 
  private:
   struct Pipelines {
-    MTL::ComputePipelineState* embed = nullptr;
+    // Per weight dtype, indexed by weight_kind() in the .cpp: f16, q8_0, q4_k, q6_k.
+    MTL::ComputePipelineState* embed[4] = {};
+    MTL::ComputePipelineState* matmul[4] = {};
     MTL::ComputePipelineState* rmsnorm = nullptr;
-    MTL::ComputePipelineState* matmul = nullptr;
     MTL::ComputePipelineState* bias = nullptr;
     MTL::ComputePipelineState* rope = nullptr;
     MTL::ComputePipelineState* kv_store = nullptr;

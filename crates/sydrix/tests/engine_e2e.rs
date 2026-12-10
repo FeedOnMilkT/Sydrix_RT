@@ -1,18 +1,19 @@
 //! Rust converter -> C++ engine -> Rust session, end to end:
-//! a synthetic Qwen3 safetensors checkpoint is converted by `sydrix-convert`, loaded through the
-//! C ABI and run (prefill, greedy and sampled decode, truncate, context limit, stats).
-//! The real Qwen3-0.6B check runs only when `$SYDRIX_HOME/models/qwen3-0.6b/f16.sdx` exists.
+//! a synthetic Qwen3 Q8_0 GGUF is converted by `sydrix-convert`, loaded through the C ABI and run
+//! (prefill, greedy and sampled decode, truncate, context limit, stats).
+//! The smoke test on real models (ADR-003) runs for every `$SYDRIX_HOME/models/<model>/*.sdx`
+//! it knows prompts for.
 use std::path::{Path, PathBuf};
 
-use half::bf16;
-use safetensors::{Dtype, tensor::TensorView};
 use serde_json::json;
 use sydrix::{ErrorKind, LoadOptions, Runtime, RuntimeOptions, Sampling, SessionOptions};
+use sydrix_convert::gguf::build::{Tensor, Value as V, gguf, q8_0};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-const SHA: &str = "89abcdef0123456789abcdef0123456789abcdef";
-// Shapes the P1 kernels support: head_dim multiple of 32.
+const SHA_GGUF: &str = "89abcdef0123456789abcdef0123456789abcdef";
+const SHA_BASE: &str = "0123456789abcdef0123456789abcdef01234567";
+// Shapes the P1 kernels support: head_dim multiple of 32; Q8_0 needs inner dims % 32.
 const H: usize = 64;
 const HEADS: usize = 4;
 const KV_HEADS: usize = 2;
@@ -39,10 +40,13 @@ fn values(n: usize, seed: u64, scale: f32, center: f32) -> Vec<f32> {
         .collect()
 }
 
-fn write_checkpoint(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let dir = root.join("models--Test--E2e").join("snapshots").join(SHA);
+/// A GGUF repo (Q8_0 matrices, F32 norms) plus the base repo with config.json + tokenizer.json.
+fn write_repos(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let _ = std::fs::remove_dir_all(root);
-    std::fs::create_dir_all(&dir)?;
+    let gguf_dir = root.join("models--Test--E2e-GGUF/snapshots").join(SHA_GGUF);
+    let base_dir = root.join("models--Test--E2e/snapshots").join(SHA_BASE);
+    std::fs::create_dir_all(&gguf_dir)?;
+    std::fs::create_dir_all(&base_dir)?;
     let config = json!({
         "model_type": "qwen3", "vocab_size": VOCAB, "hidden_size": H,
         "num_hidden_layers": LAYERS, "num_attention_heads": HEADS,
@@ -51,83 +55,85 @@ fn write_checkpoint(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
         "tie_word_embeddings": true, "attention_bias": false, "rope_scaling": null,
         "hidden_act": "silu", "torch_dtype": "bfloat16"
     });
-    std::fs::write(dir.join("config.json"), config.to_string())?;
-    std::fs::write(dir.join("tokenizer.json"), "{}")?;
+    std::fs::write(base_dir.join("config.json"), config.to_string())?;
+    std::fs::write(base_dir.join("tokenizer.json"), "{}")?;
 
+    // (GGUF name, shape [out, in], scale, center); 1-D tensors are norms near 1.
     let mut tensors: Vec<(String, Vec<usize>, f32, f32)> =
-        vec![("model.embed_tokens.weight".into(), vec![VOCAB, H], 1.0, 0.0)];
+        vec![("token_embd.weight".into(), vec![VOCAB, H], 1.0, 0.0)];
     for i in 0..LAYERS {
-        let p = |s: &str| format!("model.layers.{i}.{s}");
+        let b = |s: &str| format!("blk.{i}.{s}.weight");
         tensors.extend([
-            (p("input_layernorm.weight"), vec![H], 0.2, 1.0),
-            (
-                p("self_attn.q_proj.weight"),
-                vec![HEADS * HEAD_DIM, H],
-                0.25,
-                0.0,
-            ),
-            (
-                p("self_attn.k_proj.weight"),
-                vec![KV_HEADS * HEAD_DIM, H],
-                0.25,
-                0.0,
-            ),
-            (
-                p("self_attn.v_proj.weight"),
-                vec![KV_HEADS * HEAD_DIM, H],
-                0.25,
-                0.0,
-            ),
-            (
-                p("self_attn.o_proj.weight"),
-                vec![H, HEADS * HEAD_DIM],
-                0.15,
-                0.0,
-            ),
-            (p("self_attn.q_norm.weight"), vec![HEAD_DIM], 0.2, 1.0),
-            (p("self_attn.k_norm.weight"), vec![HEAD_DIM], 0.2, 1.0),
-            (p("post_attention_layernorm.weight"), vec![H], 0.2, 1.0),
-            (p("mlp.gate_proj.weight"), vec![FF, H], 0.25, 0.0),
-            (p("mlp.up_proj.weight"), vec![FF, H], 0.25, 0.0),
-            (p("mlp.down_proj.weight"), vec![H, FF], 0.15, 0.0),
+            (b("attn_norm"), vec![H], 0.2, 1.0),
+            (b("attn_q"), vec![HEADS * HEAD_DIM, H], 0.25, 0.0),
+            (b("attn_k"), vec![KV_HEADS * HEAD_DIM, H], 0.25, 0.0),
+            (b("attn_v"), vec![KV_HEADS * HEAD_DIM, H], 0.25, 0.0),
+            (b("attn_output"), vec![H, HEADS * HEAD_DIM], 0.15, 0.0),
+            (b("attn_q_norm"), vec![HEAD_DIM], 0.2, 1.0),
+            (b("attn_k_norm"), vec![HEAD_DIM], 0.2, 1.0),
+            (b("ffn_norm"), vec![H], 0.2, 1.0),
+            (b("ffn_gate"), vec![FF, H], 0.25, 0.0),
+            (b("ffn_up"), vec![FF, H], 0.25, 0.0),
+            (b("ffn_down"), vec![H, FF], 0.15, 0.0),
         ]);
     }
-    tensors.push(("model.norm.weight".into(), vec![H], 0.2, 1.0));
+    tensors.push(("output_norm.weight".into(), vec![H], 0.2, 1.0));
 
-    let bytes: Vec<Vec<u8>> = tensors
-        .iter()
+    let built: Vec<Tensor> = tensors
+        .into_iter()
         .enumerate()
-        .map(|(k, (_, shape, scale, center))| {
-            values(shape.iter().product(), k as u64 + 1, *scale, *center)
-                .iter()
-                .flat_map(|&x| bf16::from_f32(x).to_bits().to_le_bytes())
-                .collect()
+        .map(|(k, (name, shape, scale, center))| {
+            let v = values(shape.iter().product(), k as u64 + 1, scale, center);
+            let (ggml_type, data) = if shape.len() == 2 {
+                (8, q8_0(&v))
+            } else {
+                (0, v.iter().flat_map(|x| x.to_le_bytes()).collect())
+            };
+            Tensor {
+                name,
+                dims: shape.iter().rev().map(|&d| d as u64).collect(),
+                ggml_type,
+                data,
+            }
         })
         .collect();
-    let views = tensors
-        .iter()
-        .zip(&bytes)
-        .map(|((name, shape, _, _), b)| {
-            Ok((
-                name.clone(),
-                TensorView::new(Dtype::BF16, shape.clone(), b)?,
-            ))
-        })
-        .collect::<Result<Vec<_>, safetensors::SafeTensorError>>()?;
-    safetensors::serialize_to_file(views, None, &dir.join("model.safetensors"))?;
+    let u = |x: usize| V::U32(x as u32);
+    let file = gguf(
+        &[
+            ("general.architecture", V::Str("qwen3".into())),
+            ("general.file_type", V::U32(7)),
+            ("qwen3.block_count", u(LAYERS)),
+            ("qwen3.context_length", u(64)),
+            ("qwen3.embedding_length", u(H)),
+            ("qwen3.feed_forward_length", u(FF)),
+            ("qwen3.attention.head_count", u(HEADS)),
+            ("qwen3.attention.head_count_kv", u(KV_HEADS)),
+            ("qwen3.attention.key_length", u(HEAD_DIM)),
+            ("qwen3.attention.value_length", u(HEAD_DIM)),
+            ("qwen3.rope.freq_base", V::F32(1e6)),
+            ("qwen3.attention.layer_norm_rms_epsilon", V::F32(1e-6)),
+            (
+                "tokenizer.ggml.tokens",
+                V::StrArray(vec!["x".into(); VOCAB]),
+            ),
+        ],
+        &built,
+    );
+    std::fs::write(gguf_dir.join("E2e-Q8_0.gguf"), file)?;
     Ok(())
 }
 
 fn convert_synthetic() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let root = tmp("e2e-hub");
-    write_checkpoint(&root)?;
-    let snapshot = sydrix_convert::source::resolve("Test/E2e", None, &root)?;
-    let out_path = tmp("e2e-out").join("f16.sdx");
+    write_repos(&root)?;
+    let resolve = |repo| sydrix_convert::source::resolve(repo, None, &root);
+    let out_path = tmp("e2e-out").join("q8_0.sdx");
     std::fs::create_dir_all(tmp("e2e-out"))?;
     sydrix_convert::convert(&sydrix_convert::ConvertOptions {
-        snapshot,
+        snapshot: resolve("Test/E2e-GGUF")?,
+        gguf_file: "E2e-Q8_0.gguf".into(),
+        tokenizer_from: Some(resolve("Test/E2e")?),
         model_id: "e2e-tiny".into(),
-        quant: sydrix_convert::Quant::F16,
         out_path: out_path.clone(),
     })?;
     Ok(out_path)
@@ -213,25 +219,86 @@ fn converted_model_runs_through_the_engine() -> TestResult {
     Ok(())
 }
 
+/// One fixed smoke question (ADR-003): greedy decode must produce `expect` within the first
+/// `SMOKE_STEPS` tokens. Token ids are for the Qwen3 tokenizer (shared by every Qwen3 size).
+struct Smoke {
+    name: &'static str,
+    prompt: &'static [i32],
+    expect: i32,
+}
+
+const SMOKE_STEPS: usize = 4;
+
+const QWEN3_SMOKE: &[Smoke] = &[
+    // "The capital of France is" -> " Paris"
+    Smoke {
+        name: "en-fact",
+        prompt: &[785, 6722, 315, 9625, 374],
+        expect: 12095,
+    },
+    // "法国的首都是巴黎，中国的首都是" -> "北京" (one-shot: the bare question reads as a
+    // fill-in-the-blank to 0.6B, which answers "____")
+    Smoke {
+        name: "zh-fact",
+        prompt: &[
+            104328, 9370, 59975, 100132, 106004, 3837, 105538, 59975, 100132,
+        ],
+        expect: 68990,
+    },
+    // "def add(a, b):\n    return" -> " a"
+    Smoke {
+        name: "code",
+        prompt: &[750, 912, 2877, 11, 293, 982, 262, 470],
+        expect: 264,
+    },
+];
+
+/// Smoke test for every converted Qwen3 model present under `$SYDRIX_HOME/models` (ADR-003: each
+/// new model / quant file gets this, not an HF golden check). Missing files are skipped.
 #[test]
-fn real_qwen3_answers_paris() -> TestResult {
+fn real_qwen3_smoke() -> TestResult {
     let home = std::env::var_os("SYDRIX_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".sydrix")))
         .ok_or("no HOME")?;
-    let sdx = home.join("models/qwen3-0.6b/f16.sdx");
-    if !sdx.exists() {
-        eprintln!("skip: {} not present", sdx.display());
-        return Ok(());
+    let mut failures = Vec::new();
+    for file in [
+        "qwen3-0.6b/q8_0.sdx",
+        "qwen3-0.6b/q4_k_m.sdx",
+        "qwen3-4b/q8_0.sdx",
+        "qwen3-4b/q4_k_m.sdx",
+    ] {
+        let sdx = home.join("models").join(file);
+        if !sdx.exists() {
+            eprintln!("skip: {} not present", sdx.display());
+            continue;
+        }
+        let rt = Runtime::new(&RuntimeOptions::default())?;
+        let model = rt.load_model(&sdx, &LoadOptions::default())?;
+        for case in QWEN3_SMOKE {
+            let mut s = model.session(&SessionOptions {
+                max_context: 64,
+                ..SessionOptions::default()
+            })?;
+            s.prefill(case.prompt)?;
+            let mut out = Vec::with_capacity(SMOKE_STEPS);
+            for _ in 0..SMOKE_STEPS {
+                out.push(s.decode(&Sampling::default(), None)?);
+            }
+            let ok = out.contains(&case.expect);
+            eprintln!(
+                "{file} {}: {out:?} {}",
+                case.name,
+                if ok { "ok" } else { "MISSING" }
+            );
+            if !ok {
+                failures.push(format!(
+                    "{file} {}: {out:?}, expected {}",
+                    case.name, case.expect
+                ));
+            }
+        }
     }
-    let rt = Runtime::new(&RuntimeOptions::default())?;
-    let model = rt.load_model(&sdx, &LoadOptions::default())?;
-    let mut s = model.session(&SessionOptions {
-        max_context: 256,
-        ..SessionOptions::default()
-    })?;
-    // "The capital of France is" (golden case prefill-en) -> " Paris" (12095).
-    s.prefill(&[785, 6722, 315, 9625, 374])?;
-    assert_eq!(s.decode(&Sampling::default(), None)?, 12095);
+    assert!(failures.is_empty(), "smoke failures: {failures:#?}");
     Ok(())
 }

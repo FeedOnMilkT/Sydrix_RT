@@ -219,7 +219,8 @@ Sydrix_RT/
 | Kernel 单测 | 每个 kernel 与 CPU 参考实现对拍 | `engine/tests/` | 每次提交 |
 | 引擎单测 | 格式解析、StatePool、零分配断言、描述符校验 | `engine/tests/` | 每次提交 |
 | Rust 单测 | 模板、工具调用解析、token mask、协议序列化 | 各 crate 内 `#[cfg(test)]` / `tests/` | 每次提交 |
-| 模型 Golden 对拍 | 逐层激活和 logits 与 HF transformers 对齐 | `tests/golden/`（数据在 `.scratch/golden/`） | 改 kernel / Block / 转换器时，以及阶段验收时 |
+| 模型冒烟 | 固定问题（英文事实、中文事实、代码补全）贪心解码，检查答案 | `crates/sydrix/tests/engine_e2e.rs`（P1.7 后 `sydrix smoke`） | **每个**新模型 / 尺寸 / 量化文件，以及每次提交 |
+| 模型 Golden 对拍 | 逐层激活和 logits 与 HF transformers 对齐；只在新架构 / 新 Block / 新量化类型第一次出现时新增用例，用最小模型或截断层数的模型（[ADR-003](../kb/decisions/adr-003-validation-tiers.md)） | `tests/golden/`（数据在 `.scratch/golden/`） | 改 kernel / Block / 转换器时，以及阶段验收时 |
 | 端到端 | 服务端 + pi 风格多轮请求回放（含工具调用、流式、前缀复用） | `tests/e2e/` | 改前端或 C ABI 时，以及阶段验收时 |
 | 性能回归 | tg128 / pp512 与 `tools/bench/baselines/` 比较，退化 > 5% 报警 | `tools/bench/` | 性能相关改动、阶段验收时 |
 

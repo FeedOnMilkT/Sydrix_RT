@@ -3,9 +3,9 @@ title: ".sdx 权重文件格式 v1"
 slug: "sdx-format"
 source: "local"
 status: "accepted"
-updated: "2026-12-09"
+updated: "2026-12-10"
 tags: [spec, sdx, weight-format, mmap]
-summary: "Sydrix 自有权重格式 v1：16 字节前导 + JSON 头 + 64 KiB 对齐的张量数据区，mmap 零拷贝；JSON 头字段、张量条目、dtype（f32/f16/q8g128/q4g64）平面排布与读取校验已于 P1.0 定稿。参考 BaseRT .base v1。"
+summary: "Sydrix 自有权重格式 v1：16 字节前导 + JSON 头 + 64 KiB 对齐的张量数据区，mmap 零拷贝；JSON 头字段、张量条目、dtype（f32/f16/q8_0/q4_k/q6_k/q8g128/q4g64）平面排布与读取校验已于 P1.0 定稿，GGUF 来源的 dtype 随实现增补（ADR-002）。参考 BaseRT .base v1。"
 ---
 
 # `.sdx` 权重文件格式 v1
@@ -54,11 +54,11 @@ summary: "Sydrix 自有权重格式 v1：16 字节前导 + JSON 头 + 64 KiB 对
 | `format` | string | ✅ | 固定为 `"sdx"` |
 | `model_id` | string | ✅ | Sydrix 模型 ID（[development-conventions.md](../dev/development-conventions.md) §4 命名：`<family>-<size>[-<variant>]`，全小写），不含量化标识。C ABI `sdx_model_info.model_id` 取这里 |
 | `converter` | object | ✅ | `{"name": string, "version": string}` |
-| `source` | object | ✅ | `{"kind": "hf", "id": string, "revision": string \| null}`。模型权重统一从 Hugging Face 获取：`id` 是 HF repo id（如 `Qwen/Qwen3-0.6B`），`revision` 是下载时的 HF commit sha（从无法确定 sha 的本地目录转换时为 `null`）。v1 只有 `"hf"`，其他来源以后按 §3 新增取值。只用于溯源，引擎不据此分支 |
+| `source` | object | ✅ | `{"kind": "hf", "id": string, "revision": string \| null, "file"?: string}`。模型权重统一从 Hugging Face 获取：`id` 是 HF repo id（如 `Qwen/Qwen3-0.6B`），`revision` 是下载时的 HF commit sha（从无法确定 sha 的本地目录转换时为 `null`）。`file` 可选：权重来自仓库里的单个文件时（GGUF，一个仓库每种量化一个文件）记录文件名，如 `Qwen3-0.6B-Q8_0.gguf`（ADR-002）。v1 只有 `"hf"`，其他来源以后按 §3 新增取值。只用于溯源，引擎不据此分支 |
 | `arch` | object | ✅ | ArchDescriptor（[arch-descriptor.md](arch-descriptor.md)）。格式层只检查它是对象，内容由加载期 §6 校验 |
 | `tokenizer` | object | ✅ | v1 只允许 `{"embedded": false, "files": [string, ...]}`：分词器不进 `.sdx`，转换器把 `files` 里列出的文件原样复制到 `.sdx` 所在目录，Rust 前端从那里读取。引擎不读这个字段 |
 | `tensors` | array | ✅ | 张量条目，见 §2.3 |
-| `metadata` | object | ✅ | 自由键值，可为空对象。引擎忽略；转换器可写量化配置等说明 |
+| `metadata` | object | ✅ | 自由键值，可为空对象。引擎忽略。`sydrix-convert` 写入：`quant`（源 GGUF 的量化类型名，如 `"Q8_0"`、`"Q4_K_M"`；只转换量化模型，[ADR-004](../kb/decisions/adr-004-quantized-models-only.md)）；分词器文件不是从 `source` 那个仓库复制来时，`tokenizer_source: {"id", "revision"}` 记录实际来源（GGUF 仓库通常不带 `tokenizer.json`，转换器从原 HF 仓库取） |
 
 ### 2.3 张量条目
 
@@ -83,18 +83,24 @@ summary: "Sydrix 自有权重格式 v1：16 字节前导 + JSON 头 + 64 KiB 对
 | `f32` | 1、2 | IEEE binary32，`bytes = 4N` |
 | `f16` | 1、2 | IEEE binary16，`bytes = 2N` |
 | `q8g128` | 2，且 `in % 128 == 0` | **对称**，每行沿 `in` 每 128 个一组。两个平面：① `qs`：`int8 [out][in]`，偏移 0；② `scales`：`f16 [out][in/128]`，偏移 `S = align256(out·in)`。`bytes = S + out·(in/128)·2`。反量化 `w = scale · q` |
+| `q8_0` | 2，且 `in % 32 == 0` | GGUF / llama.cpp 的 `Q8_0`，**对称**，每行沿 `in` 每 32 个一组。两个平面：① `qs`：`int8 [out][in]`，偏移 0；② `scales`：`f16 [out][in/32]`，偏移 `S = align256(out·in)`。`bytes = S + out·(in/32)·2`。反量化 `w = scale · q`。与 `block_q8_0`（`f16 d` + `int8 qs[32]`）逐位对应，转换只拆平面、不改数值 |
+| `q4_k` | 2，且 `in % 256 == 0` | GGUF / llama.cpp 的 `Q4_K`，**非对称**，每行沿 `in` 每 256 个一个超块（8 个 32 元子块）。三个平面，每个超块依次贡献：① `qs`：128 字节（偏移 0），即 `block_q4_K.qs` 原样：第 `c` 个 64 元段（`c = 0..3`）占 32 字节，字节 `32c + l` 的低 4 位是元素 `64c + l`、高 4 位是元素 `64c + 32 + l`；② `scales`：12 字节（偏移 `S = align256(out·(in/256)·128)`），即 `block_q4_K.scales` 原样（8 个 6 位 scale + 8 个 6 位 min 的打包，解法同 llama.cpp `get_scale_min_k4`）；③ `dm`：`f16 d, dmin` 共 4 字节（偏移 `D = S + align256(out·(in/256)·12)`）。`bytes = D + out·(in/256)·4`。反量化 `w = (d · sc) · q − (dmin · m)`，`q ∈ [0, 15]`，`sc`、`m` 是元素所在子块的 6 位值 |
+| `q6_k` | 2，且 `in % 256 == 0` | GGUF / llama.cpp 的 `Q6_K`，**对称**，每行沿 `in` 每 256 个一个超块（16 个 16 元子块）。四个平面，每个超块依次贡献：① `ql`：128 字节（偏移 0）；② `qh`：64 字节（偏移 `H = align256(out·(in/256)·128)`）；③ `scales`：16 个 `int8`（偏移 `S = H + align256(out·(in/256)·64)`）；④ `d`：`f16` 2 字节（偏移 `D = S + align256(out·(in/256)·16)`）。`bytes = D + out·(in/256)·2`。`ql`、`qh`、`scales` 都是 `block_q6_K` 对应字段原样：超块分两个 128 元半块 `h`，半块内 `l = 0..31` 的 `ql[64h + l]`、`ql[64h + 32 + l]`、`qh[32h + l]` 合出元素 `128h + l`、`+32`、`+64`、`+96` 的 6 位值 `q`（低 4 位依次取前者低位、后者低位、前者高位、后者高位，高 2 位依次取 `qh` 的第 0–1、2–3、4–5、6–7 位）。反量化 `w = (d · sc) · (q − 32)`，`sc = scales[元素序号 / 16]` |
 | `q4g64` | 2，且 `in % 64 == 0` | **非对称**，每行沿 `in` 每 64 个一组。三个平面：① `qs`：`uint8 [out][in/2]`，偏移 0，元素 `2j` 在低 4 位、`2j+1` 在高 4 位；② `scales`：`f16 [out][in/64]`，偏移 `S = align256(out·in/2)`；③ `biases`：`f16 [out][in/64]`，偏移 `B = S + align256(out·(in/64)·2)`。`bytes = B + out·(in/64)·2`。反量化 `w = scale · q + bias`，`q ∈ [0, 15]` |
 
 - 用平面而不是交错块（如 llama.cpp 的 `block_q8_0`）：每个平面都 256 字节对齐，GPU 内核可以做对齐的向量化读取；需要更适合某个内核的排布时，用新的 `layout` 取值表达。
 - **1 维张量（norm 权重、偏置）一律 `f32`**：体积可忽略，省掉精度问题。
 - `tok_embd` 可以量化；`tie_embeddings: true` 时它同时充当输出层。
+- 量化 dtype 的平面统一这样排：每行切成若干组（`q8_0` 32、`q4_k` / `q6_k` 256、`q8g128` 128、`q4g64` 64），每组给每个平面贡献固定字节数，平面 0 从偏移 0 开始，后一个平面从前一个平面末尾向上取整到 256 处开始。三种 GGUF dtype 的大张量和 GGUF 文件里一样大（`q8_0` 每 32 个 34 字节、`q4_k` 每 256 个 144 字节、`q6_k` 每 256 个 210 字节），小张量多出的只是平面间的对齐填充。
+- 源自 GGUF 的 dtype（`q8_0`、`q4_k`、`q6_k`，以后的 `q5_k` 等）沿用 llama.cpp 的名字转小写（[ADR-002](../kb/decisions/adr-002-gguf-input-lossless-quant.md) Q4），反量化结果与 GGUF 文件逐位相同；自定义仿射格式（`q8g128`、`q4g64`）保留给没有现成量化版本的模型。
 - 参考量化方法（转换器实现，不属于格式本身）：`q8g128` 取 `scale = max|w| / 127`、`q = round(w / scale)`；`q4g64` 取 `bias = min(w)`、`scale = (max(w) − min(w)) / 15`、`q = round((w − bias) / scale)`。全零组 `scale = 0`。
-- bf16 源权重转 `f16` 时，转换器检查数值范围，超出 `±65504` 直接报错，不静默截断；落入 f16 subnormal 区间或被舍入成 0 的数量会在转换报告里打印（Qwen3-0.6B：0.199% 成为 subnormal，573 个刷成 0；正常范围内的值逐位不变）。
+- `f16` 矩阵只来自量化 GGUF 里留成 `F16` 的张量，按位照搬；不从 bf16 / f32 浮点模型转换（[ADR-004](../kb/decisions/adr-004-quantized-models-only.md)）。
 
 ### 2.5 转换器的职责与确定性
 
 - 张量名使用规范名，不保留原始框架的名字。
 - 转换期完成：QKV 融合、gate+up 融合、量化。HF 的 `Linear.weight` 本来就是 `[out, in]`，`row_major` 下不需要转置。
+- 输入只有 HF 上的量化 GGUF（ADR-004）。每个张量保留源文件里的类型（ADR-002 Q2、Q5），只做平面重排；1 维张量转成 `f32`（无损）。GGML 的维度顺序是 `ne[0] = in`，转换器换成 `[out, in]`。融合张量的各来源类型不同时（如 Q4_K_M 里 Q、K 是 `Q4_K`、V 是 `Q6_K`），不为凑成同一类型而重新量化，而是按行切成分段 `<名字>.part0`、`.part1`…（[arch-descriptor.md](arch-descriptor.md) §5），每段各自 dtype。矩阵类型目前支持 `Q8_0`、`Q4_K`、`Q6_K`、`F16`；`BF16` / `F32` 矩阵（浮点模型）和其他 GGUF 类型报错。
 - 输出**可复现**：同样的输入和转换器版本产生逐字节相同的文件。JSON 头用紧凑格式、键按字典序，不写时间戳等易变字段。
 
 ### 2.6 读取方校验（格式层）

@@ -13,29 +13,116 @@ namespace {
 
 using runtime::WeightRef;
 
-std::vector<float> load(const uint8_t* base, const WeightRef& w) {
+float f16_at(const uint8_t* p, size_t i) {
+  return static_cast<float>(reinterpret_cast<const __fp16*>(p)[i]);
+}
+
+// Dequantizes a whole tensor to f32, written straight from the GGML reference dequantizers
+// (dequantize_row_q8_0 / q4_K / q6_K) over the .sdx planes. n = element count, needed for the
+// quantized dtypes, whose byte size includes plane padding; rows are whole groups.
+std::vector<float> load(const uint8_t* base, const WeightRef& w, size_t n = 0) {
+  using format::SdxDtype;
   const uint8_t* p = base + w.offset;
-  if (w.dtype == format::SdxDtype::kF32) {
+  auto plane = [&](uint32_t i) { return p + format::plane_offset(w.dtype, n, i); };
+  if (w.dtype == SdxDtype::kQ8_0) {
+    const auto* qs = reinterpret_cast<const int8_t*>(p);
+    const uint8_t* scales = plane(1);
+    std::vector<float> v(n);
+    for (size_t i = 0; i < n; ++i) {
+      v[i] = static_cast<float>(qs[i]) * f16_at(scales, i / 32);
+    }
+    return v;
+  }
+  if (w.dtype == SdxDtype::kQ4K) {
+    const uint8_t* qs = p;
+    const uint8_t* scales = plane(1);
+    const uint8_t* dm = plane(2);
+    std::vector<float> v(n);
+    for (size_t b = 0; b < n / 256; ++b) {
+      const uint8_t* q = qs + b * 128;
+      const uint8_t* sc = scales + b * 12;
+      const float d = f16_at(dm, 2 * b);
+      const float dmin = f16_at(dm, 2 * b + 1);
+      float* y = v.data() + b * 256;
+      for (int j = 0; j < 8; j += 2) {  // 64 weights per step, as get_scale_min_k4 pairs them
+        auto scale_min = [&](int k, int* s, int* m) {
+          if (k < 4) {
+            *s = sc[k] & 63;
+            *m = sc[k + 4] & 63;
+          } else {
+            *s = (sc[k + 4] & 0xF) | ((sc[k - 4] >> 6) << 4);
+            *m = (sc[k + 4] >> 4) | ((sc[k] >> 6) << 4);
+          }
+        };
+        int s1 = 0, m1 = 0, s2 = 0, m2 = 0;
+        scale_min(j, &s1, &m1);
+        scale_min(j + 1, &s2, &m2);
+        const float d1 = d * static_cast<float>(s1), mn1 = dmin * static_cast<float>(m1);
+        const float d2 = d * static_cast<float>(s2), mn2 = dmin * static_cast<float>(m2);
+        for (int l = 0; l < 32; ++l) {
+          y[l] = d1 * static_cast<float>(q[l] & 0xF) - mn1;
+          y[l + 32] = d2 * static_cast<float>(q[l] >> 4) - mn2;
+        }
+        q += 32;
+        y += 64;
+      }
+    }
+    return v;
+  }
+  if (w.dtype == SdxDtype::kQ6K) {
+    const uint8_t* qh_all = plane(1);
+    const auto* sc_all = reinterpret_cast<const int8_t*>(plane(2));
+    const uint8_t* d_all = plane(3);
+    std::vector<float> v(n);
+    for (size_t b = 0; b < n / 256; ++b) {
+      const uint8_t* ql = p + b * 128;
+      const uint8_t* qh = qh_all + b * 64;
+      const int8_t* sc = sc_all + b * 16;
+      const float d = f16_at(d_all, b);
+      float* y = v.data() + b * 256;
+      for (int half = 0; half < 2; ++half) {
+        for (int l = 0; l < 32; ++l) {
+          const int is = l / 16;
+          const int q1 = static_cast<int>((ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
+          const int q2 = static_cast<int>((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+          const int q3 = static_cast<int>((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+          const int q4 = static_cast<int>((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+          y[l + 0] = d * static_cast<float>(sc[is + 0]) * static_cast<float>(q1);
+          y[l + 32] = d * static_cast<float>(sc[is + 2]) * static_cast<float>(q2);
+          y[l + 64] = d * static_cast<float>(sc[is + 4]) * static_cast<float>(q3);
+          y[l + 96] = d * static_cast<float>(sc[is + 6]) * static_cast<float>(q4);
+        }
+        y += 128;
+        ql += 64;
+        qh += 32;
+        sc += 8;
+      }
+    }
+    return v;
+  }
+  if (w.dtype == SdxDtype::kF32) {
     std::vector<float> v(w.bytes / 4);
     std::memcpy(v.data(), p, w.bytes);
     return v;
   }
-  const auto* h = reinterpret_cast<const __fp16*>(p);
   std::vector<float> v(w.bytes / 2);
   for (size_t i = 0; i < v.size(); ++i) {
-    v[i] = static_cast<float>(h[i]);
+    v[i] = f16_at(p, i);
   }
   return v;
 }
 
-// y[T, N] = x[T, K] . W[N, K]^T
+// y[T, N] = x[T, K] . W[N, K]^T, one sgemm per row part of W (into columns row0.. of y).
 std::vector<float> matmul(const std::vector<float>& x, size_t T, size_t K, const uint8_t* base,
-                          const WeightRef& w, size_t N) {
-  const auto W = load(base, w);
+                          const runtime::MatrixRef& w, size_t N) {
   std::vector<float> y(T * N);
-  cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, static_cast<int>(T), static_cast<int>(N),
-              static_cast<int>(K), 1.0F, x.data(), static_cast<int>(K), W.data(),
-              static_cast<int>(K), 0.0F, y.data(), static_cast<int>(N));
+  for (const auto& part : w.parts) {
+    const auto W = load(base, part.w, static_cast<size_t>(part.rows) * K);
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, static_cast<int>(T),
+                static_cast<int>(part.rows), static_cast<int>(K), 1.0F, x.data(),
+                static_cast<int>(K), W.data(), static_cast<int>(K), 0.0F, y.data() + part.row0,
+                static_cast<int>(N));
+  }
   return y;
 }
 
@@ -65,10 +152,10 @@ RefOutput ref_forward(const runtime::ExecutionPlan& plan, const uint8_t* base,
 
   std::vector<float> x(T * H);
   {
-    const auto* emb = reinterpret_cast<const __fp16*>(base + plan.tok_embd.offset);
+    const auto emb = load(base, plan.tok_embd, static_cast<size_t>(a.vocab_size) * H);
     for (size_t t = 0; t < T; ++t) {
       for (size_t i = 0; i < H; ++i) {
-        x[t * H + i] = static_cast<float>(emb[static_cast<size_t>(tokens[t]) * H + i]);
+        x[t * H + i] = emb[static_cast<size_t>(tokens[t]) * H + i];
       }
     }
   }

@@ -1,4 +1,4 @@
-"""Export golden reference data from HF transformers for the cases in a tests/golden/<id>.toml.
+"""Export golden reference data from HF transformers for a quantized GGUF (tests/golden/<id>.toml).
 
 Output (temporary area, development-conventions.md §3): .scratch/golden/<model-id>/
   <case>.npz   one file per case (keys below)
@@ -15,11 +15,16 @@ Keys per case kind (all float arrays are float32; token arrays int32):
 `layers.{i}.attn_out` is the mixer output before the residual add, `ffn_out` the FFN output
 before its residual add, `out` the residual stream after layer i (arch-descriptor.md §3.2).
 
-The model runs on CPU with eager attention in the case file's dtype, so results are
-deterministic. Weights come from $HF_HUB_CACHE only (scripts/dev hf-fetch first); no network.
+The reference is the HF architecture with the GGUF's dequantized weights (ADR-002 Q7, see
+gguf_reference.py): the HF repo in [model] supplies config and tokenizer only, the GGUF file in
+[model.gguf] supplies the (memory-mapped) weights. Float models are not a target (ADR-004).
+`cases_from` names the shared case file. It runs on CPU with eager attention in the case
+file's dtype, so results are deterministic; files come from $HF_HUB_CACHE only
+(scripts/dev hf-fetch first), no network.
+Which models get a golden check at all is decided by ADR-003 (validation tiers).
 
 Usage:
-  scripts/dev golden tests/golden/qwen3-0.6b.toml [--cases prefill-en,greedy-chat]
+  scripts/dev golden tests/golden/qwen3-0.6b-q4_k_m.toml [--cases prefill-en,greedy-chat]
 """
 
 from __future__ import annotations
@@ -35,9 +40,10 @@ from typing import Any
 import numpy as np
 import torch
 import transformers
-from hf_fetch import ALLOW_PATTERNS  # sibling script in tools/golden/
+from gguf_reference import build_model  # sibling scripts in tools/golden/
+from hf_fetch import ALLOW_PATTERNS
 from huggingface_hub import snapshot_download
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoTokenizer
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -183,29 +189,44 @@ def main() -> None:
 
     spec = tomllib.loads(args.cases_file.read_text())
     model_spec = spec["model"]
+    if "cases_from" in model_spec:
+        spec["case"] = tomllib.loads(
+            (args.cases_file.parent / model_spec["cases_from"]).read_text()
+        )["case"]
     wanted = {c for c in args.cases.split(",") if c}
     cases = [c for c in spec["case"] if not wanted or c["name"] in wanted]
     if wanted - {c["name"] for c in cases}:
         raise SystemExit(f"unknown cases: {sorted(wanted - {c['name'] for c in cases})}")
 
-    revision = model_spec.get("revision") or None
-    # Use the download's file filter, or the hub reports the cached snapshot as incomplete.
-    local = Path(
-        snapshot_download(
-            model_spec["hf"],
-            revision=revision,
-            local_files_only=True,
-            allow_patterns=ALLOW_PATTERNS,
+    def cached(repo: str, revision: str | None, extra: list[str]) -> Path:
+        # Use the download's file filter, or the hub reports the cached snapshot as incomplete.
+        local = Path(
+            snapshot_download(
+                repo,
+                revision=revision,
+                local_files_only=True,
+                allow_patterns=ALLOW_PATTERNS + extra,
+            )
         )
-    )
-    resolved_revision = local.name  # snapshots/<commit sha>
-    if revision and revision != resolved_revision:
-        raise SystemExit(f"cache has {resolved_revision}, case file pins {revision}")
+        if revision and revision != local.name:  # snapshots/<commit sha>
+            raise SystemExit(f"cache has {repo}@{local.name}, case file pins {revision}")
+        return local
+
+    gguf_spec = model_spec.get("gguf")
+    if not gguf_spec:
+        raise SystemExit(f"{args.cases_file}: no [model.gguf] table (only GGUF models, ADR-004)")
+    local = cached(model_spec["hf"], model_spec.get("revision") or None, [])
+    resolved_revision = local.name
 
     torch.manual_seed(0)
     dtype = getattr(torch, model_spec["dtype"])
     tokenizer = AutoTokenizer.from_pretrained(local)
-    model = AutoModelForCausalLM.from_pretrained(local, dtype=dtype, attn_implementation="eager")
+    gguf_dir = cached(gguf_spec["hf"], gguf_spec.get("revision") or None, [gguf_spec["file"]])
+    stem = Path(gguf_spec["file"]).stem
+    cache = REPO_ROOT / ".scratch" / "gguf-f32" / f"{stem}-{gguf_dir.name[:12]}"
+    model, summary = build_model(local, gguf_dir / gguf_spec["file"], cache, dtype)
+    gguf_meta = {**gguf_spec, "revision": gguf_dir.name, **summary}
+    print(f"weights from {gguf_spec['hf']}/{gguf_spec['file']}: {summary['tensor_types']}")
     model.eval()
 
     out_dir = REPO_ROOT / ".scratch" / "golden" / model_spec["id"]
@@ -218,6 +239,7 @@ def main() -> None:
             "hf": model_spec["hf"],
             "revision": resolved_revision,
             "dtype": model_spec["dtype"],
+            "gguf": gguf_meta,
             "cases_file": str(args.cases_file),
             "versions": {"torch": torch.__version__, "transformers": transformers.__version__},
         }

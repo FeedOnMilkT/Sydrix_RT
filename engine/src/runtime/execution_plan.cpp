@@ -19,6 +19,26 @@ std::string shape_text(const std::vector<uint64_t>& shape) {
   return s + "]";
 }
 
+Status check_dtype(const format::SdxTensor& t) {
+  using format::SdxDtype;
+  if (t.shape.size() == 1) {
+    if (t.dtype != SdxDtype::kF32) {
+      return {Code::kFormat, "1-D tensor \"" + t.name + "\" must be f32"};
+    }
+    return Status::ok();
+  }
+  switch (t.dtype) {
+    case SdxDtype::kF16:
+    case SdxDtype::kQ8_0:
+    case SdxDtype::kQ4K:
+    case SdxDtype::kQ6K:
+      return Status::ok();
+    default:
+      return {Code::kUnsupported,
+              "tensor \"" + t.name + "\": only f16, q8_0, q4_k and q6_k matrices have kernels"};
+  }
+}
+
 class Binder {
  public:
   explicit Binder(const format::SdxHeader& header) : header_(header) {
@@ -27,7 +47,7 @@ class Binder {
     }
   }
 
-  // 1-D tensors must be f32; matrices f16 (the only matrix dtype with kernels in P1).
+  // 1-D tensors must be f32; matrices one of the dtypes with matmul / embedding kernels.
   Status bind(const blocks::TensorRequirement& req, WeightRef& out) {
     const auto it = by_name_.find(req.name);
     if (it == by_name_.end()) {
@@ -38,16 +58,55 @@ class Binder {
       return {Code::kFormat, "tensor \"" + req.name + "\" has shape " + shape_text(t.shape) +
                                  ", expected " + shape_text(req.shape)};
     }
-    const bool vector = req.shape.size() == 1;
-    if (vector && t.dtype != format::SdxDtype::kF32) {
-      return {Code::kFormat, "1-D tensor \"" + req.name + "\" must be f32"};
-    }
-    if (!vector && t.dtype != format::SdxDtype::kF16) {
-      return {Code::kUnsupported,
-              "tensor \"" + req.name + "\": only f16 matrices have kernels so far"};
+    if (auto st = check_dtype(t); !st.is_ok()) {
+      return st;
     }
     used_.insert(req.name);
     out = {header_.file.data_offset + t.offset, t.bytes, t.dtype, true};
+    return Status::ok();
+  }
+
+  // A matrix stored whole as `name`, or as row parts `name.part0`, `name.part1`, ... whose
+  // rows add up to the required shape (arch-descriptor.md §5).
+  Status bind_matrix(const blocks::TensorRequirement& req, MatrixRef& out) {
+    out.parts.clear();
+    if (by_name_.count(req.name) != 0) {
+      if (by_name_.count(req.name + ".part0") != 0) {
+        return {Code::kFormat, "\"" + req.name + "\" is stored both whole and as row parts"};
+      }
+      MatrixPart part{{}, 0, static_cast<uint32_t>(req.shape[0])};
+      if (auto st = bind(req, part.w); !st.is_ok()) {
+        return st;
+      }
+      out.parts.push_back(part);
+      return Status::ok();
+    }
+    uint64_t rows = 0;
+    for (uint32_t k = 0;; ++k) {
+      const std::string name = req.name + ".part" + std::to_string(k);
+      const auto it = by_name_.find(name);
+      if (it == by_name_.end()) {
+        break;
+      }
+      const auto& shape = it->second->shape;
+      if (shape.size() != 2 || shape[1] != req.shape[1] || rows + shape[0] > req.shape[0]) {
+        return {Code::kFormat, "row part \"" + name + "\" has shape " + shape_text(shape) +
+                                   ", which does not fit " + shape_text(req.shape)};
+      }
+      MatrixPart part{{}, static_cast<uint32_t>(rows), static_cast<uint32_t>(shape[0])};
+      if (auto st = bind({name, shape}, part.w); !st.is_ok()) {
+        return st;
+      }
+      out.parts.push_back(part);
+      rows += shape[0];
+    }
+    if (out.parts.empty()) {
+      return {Code::kFormat, "missing tensor \"" + req.name + "\""};
+    }
+    if (rows != req.shape[0]) {
+      return {Code::kFormat, "row parts of \"" + req.name + "\" have " + std::to_string(rows) +
+                                 " rows, expected " + std::to_string(req.shape[0])};
+    }
     return Status::ok();
   }
 
@@ -100,8 +159,8 @@ Result<ExecutionPlan> build_execution_plan(const format::SdxHeader& header) {
     }
   }
   if (a.tie_embeddings) {
-    plan.lm_head = plan.tok_embd;
-  } else if (auto st = binder.bind({"lm_head", {a.vocab_size, hidden}}, plan.lm_head);
+    plan.lm_head.parts = {{plan.tok_embd, 0, a.vocab_size}};
+  } else if (auto st = binder.bind_matrix({"lm_head", {a.vocab_size, hidden}}, plan.lm_head);
              !st.is_ok()) {
     return st;
   }
@@ -119,18 +178,27 @@ Result<ExecutionPlan> build_execution_plan(const format::SdxHeader& header) {
     blocks::layer_tensors(layer.blocks, a.hidden, i, reqs);
 
     const std::string prefix = "layers." + std::to_string(i) + ".";
-    const std::unordered_map<std::string, WeightRef*> slots = {
-        {prefix + "attn_norm", &layer.attn_norm},    {prefix + "attn.qkv", &layer.qkv},
-        {prefix + "attn.qkv_bias", &layer.qkv_bias}, {prefix + "attn.q_norm", &layer.q_norm},
-        {prefix + "attn.k_norm", &layer.k_norm},     {prefix + "attn.o", &layer.o},
-        {prefix + "ffn_norm", &layer.ffn_norm},      {prefix + "ffn.gate_up", &layer.gate_up},
+    const std::unordered_map<std::string, WeightRef*> vectors = {
+        {prefix + "attn_norm", &layer.attn_norm},
+        {prefix + "attn.qkv_bias", &layer.qkv_bias},
+        {prefix + "attn.q_norm", &layer.q_norm},
+        {prefix + "attn.k_norm", &layer.k_norm},
+        {prefix + "ffn_norm", &layer.ffn_norm}};
+    const std::unordered_map<std::string, MatrixRef*> matrices = {
+        {prefix + "attn.qkv", &layer.qkv},
+        {prefix + "attn.o", &layer.o},
+        {prefix + "ffn.gate_up", &layer.gate_up},
         {prefix + "ffn.down", &layer.down}};
     for (const auto& req : reqs) {
-      const auto slot = slots.find(req.name);
-      if (slot == slots.end()) {
+      Status st = Status::ok();
+      if (const auto v = vectors.find(req.name); v != vectors.end()) {
+        st = binder.bind(req, *v->second);
+      } else if (const auto m = matrices.find(req.name); m != matrices.end()) {
+        st = binder.bind_matrix(req, *m->second);
+      } else {
         return Status(Code::kInternal, "no weight slot for " + req.name);
       }
-      if (auto st = binder.bind(req, *slot->second); !st.is_ok()) {
+      if (!st.is_ok()) {
         return st;
       }
     }

@@ -18,10 +18,25 @@ struct WeightRef {
   bool present = false;
 };
 
+// Rows [row0, row0 + rows) of a matrix, stored as one tensor.
+struct MatrixPart {
+  WeightRef w;
+  uint32_t row0 = 0;
+  uint32_t rows = 0;
+};
+
+// A matrix multiplied by the activations: one tensor, or row parts of different dtypes when the
+// converter could not fuse sources of different quant types into one (arch-descriptor.md §5,
+// `<name>.part<k>`). Each part is its own matmul dispatch writing its rows of the output.
+struct MatrixRef {
+  std::vector<MatrixPart> parts;
+};
+
 struct LayerPlan {
   blocks::LayerBlocks blocks;
-  WeightRef attn_norm, qkv, qkv_bias, q_norm, k_norm, o;
-  WeightRef ffn_norm, gate_up, down;
+  WeightRef attn_norm, qkv_bias, q_norm, k_norm;
+  WeightRef ffn_norm;
+  MatrixRef qkv, o, gate_up, down;
 };
 
 // Fixed at load time (development-plan.md §4): resolved Blocks, every weight bound to its place
@@ -30,7 +45,7 @@ struct ExecutionPlan {
   core::ArchDescriptor arch;
   WeightRef tok_embd;
   WeightRef output_norm;  // present iff arch.final_norm
-  WeightRef lm_head;      // == tok_embd when arch.tie_embeddings
+  MatrixRef lm_head;      // one part == tok_embd when arch.tie_embeddings
   std::vector<LayerPlan> layers;
 
   uint32_t max_qkv_width = 0;

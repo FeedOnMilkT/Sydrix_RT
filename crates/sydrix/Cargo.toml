@@ -13,8 +13,6 @@ thiserror.workspace = true
 [dev-dependencies]
 sydrix-convert.workspace = true
 serde_json.workspace = true
-half.workspace = true
-safetensors.workspace = true
 
 [lints]
 workspace = true

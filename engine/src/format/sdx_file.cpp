@@ -178,6 +178,9 @@ Result<SdxFileInfo> inspect_sdx(const std::filesystem::path& path) {
 std::optional<SdxDtype> parse_dtype(std::string_view name) {
   if (name == "f32") return SdxDtype::kF32;
   if (name == "f16") return SdxDtype::kF16;
+  if (name == "q8_0") return SdxDtype::kQ8_0;
+  if (name == "q4_k") return SdxDtype::kQ4K;
+  if (name == "q6_k") return SdxDtype::kQ6K;
   if (name == "q8g128") return SdxDtype::kQ8G128;
   if (name == "q4g64") return SdxDtype::kQ4G64;
   return std::nullopt;
@@ -213,31 +216,32 @@ Result<uint64_t> tensor_bytes(SdxDtype dtype, std::span<const uint64_t> shape) {
       }
       return out;
     }
+    case SdxDtype::kQ8_0:
+    case SdxDtype::kQ4K:
+    case SdxDtype::kQ6K:
     case SdxDtype::kQ8G128:
     case SdxDtype::kQ4G64: {
-      const bool q8 = dtype == SdxDtype::kQ8G128;
-      const uint64_t group = q8 ? 128 : 64;
+      const SdxPlanes planes = planes_of(dtype);
       if (shape.size() != 2) {
-        return Status(Code::kFormat, std::string(q8 ? "q8g128" : "q4g64") + " tensors must be 2-D");
+        return Status(Code::kFormat, "quantized tensors must be 2-D");
       }
-      const uint64_t rows = shape[0];
       const uint64_t cols = shape[1];
-      if (cols % group != 0) {
+      if (cols % planes.group != 0) {
         return Status(Code::kFormat, "inner dim " + std::to_string(cols) +
-                                         " is not a multiple of " + std::to_string(group));
+                                         " is not a multiple of " + std::to_string(planes.group));
       }
-      // n = rows * cols already checked for overflow; every term below is <= 2n.
-      const uint64_t qs = q8 ? n : n / 2;
-      const uint64_t plane = rows * (cols / group) * 2;  // one f16 per group
-      if (qs > UINT64_MAX - 2 * kSdxTensorAlignment - 2 * plane) {
-        return overflow;
+      // Every plane holds at most 1 byte per weight plus alignment padding, so no term below
+      // overflows unless the total does.
+      const uint64_t groups = n / planes.group;
+      for (uint32_t i = 0; i < planes.count; ++i) {
+        uint64_t plane = 0;
+        if (!mul_ok(groups, planes.bytes[i], &plane) ||
+            out > UINT64_MAX - plane - kSdxTensorAlignment) {
+          return overflow;
+        }
+        out = (i == 0 ? 0 : align_up(out, kSdxTensorAlignment)) + plane;
       }
-      const uint64_t scales_off = align_up(qs, kSdxTensorAlignment);
-      if (q8) {
-        return scales_off + plane;
-      }
-      const uint64_t biases_off = scales_off + align_up(plane, kSdxTensorAlignment);
-      return biases_off + plane;
+      return out;
     }
   }
   return Status(Code::kInternal, "unhandled dtype");
@@ -289,6 +293,9 @@ Result<SdxHeader> read_sdx_header(const std::filesystem::path& path) {
   if (source == nullptr || !source->is_object() || string_field(*source, "kind") == nullptr ||
       string_field(*source, "id") == nullptr) {
     return format_error("\"source\" must be {kind: string, id: string, revision: string|null}");
+  }
+  if (const json* file = field(*source, "file"); file != nullptr && !file->is_string()) {
+    return format_error("\"source.file\" must be a string");
   }
   for (const char* key : {"arch", "tokenizer", "metadata"}) {
     const json* v = field(root, key);

@@ -3,7 +3,7 @@ title: "ADR-002: 量化模型以 HF 上的 GGUF 为主输入，.sdx 无损保留
 slug: "adr-002-gguf-input-lossless-quant"
 source: "local"
 status: "accepted"
-updated: "2026-12-09"
+updated: "2026-12-10"
 tags: [adr, gguf, quantization, converter, sdx, golden]
 summary: "2026-12-09 决定：项目主要使用 Hugging Face 上别人量化好的模型，而各目标模型的官方量化版都是 GGUF。因此转换器以 GGUF 为量化模型的主输入，.sdx 原样保留源量化的数学定义（反量化逐位相同、位宽与 llama.cpp 一致），只做排布重排，不二次量化；首批 dtype 为 q8_0、q4_k、q6_k。"
 ---
@@ -30,14 +30,14 @@ summary: "2026-12-09 决定：项目主要使用 Hugging Face 上别人量化好
 
 | # | 决策 |
 | :--- | :--- |
-| Q1 | **量化模型的主输入是 HF 上的 GGUF 文件。** HF safetensors（bf16）输入保留，用于 f16 基线、golden 对拍和没有 GGUF 的模型。MLX / AWQ / FP8 暂不支持，需要时另写 ADR。 |
+| Q1 | **量化模型的主输入是 HF 上的 GGUF 文件。** ~~HF safetensors（bf16）输入保留，用于 f16 基线、golden 对拍和没有 GGUF 的模型。~~ **2026-12-10 由 [ADR-004](adr-004-quantized-models-only.md) 取代：只接入量化模型，GGUF 是唯一输入。** MLX / AWQ / FP8 暂不支持，需要时另写 ADR。 |
 | Q2 | **不二次量化。** `.sdx` 原样保留源量化的数学定义：反量化结果与源文件逐位相同，每权重位数与源文件（也即 llama.cpp）相同。转换期只允许**重排**（拆成 256 字节对齐的平面、按内核需要交织），不改数值。 |
 | Q3 | **首批 dtype**：`q8_0`、`q4_k`、`q6_k`（覆盖 Q8_0 和 Q4_K_M，P1.6）；`q4_0`（Gemma QAT，P7）；`mxfp4`（Mellum MoE，P5）；`q5_k` / `q5_0` 按需。每种 dtype 的平面排布在实现时写进 `sdx-format.md` §2.4（只增不改，不升 `format_version`）。 |
 | Q4 | **dtype 命名**：源自 GGUF 的类型沿用 llama.cpp 的名字转小写（`q4_k`、`q6_k`、`q8_0`），一眼能对应源格式；我们自定义的仿射格式保留 `<type><bits>g<group>`（`q8g128`、`q4g64`）。两者不混用。 |
 | Q5 | **每个张量各自的 dtype。** Q4_K_M 这类"混合"文件里不同张量类型不同（主要是 Q4_K 与 Q6_K，norm 为 F32），`.sdx` 本来就按张量记录 `dtype`，照搬即可。头部 `metadata.quant` 记录源文件的类型名（如 `"Q4_K_M"`）。 |
 | Q6 | **映射层多一种输入，描述符不变。** 每个家族模块（`crates/sydrix-convert/src/arch/<family>.rs`）增加 GGUF 路径：从 GGUF 元数据（`<arch>.attention.head_count` 等）生成 ArchDescriptor，把 llama.cpp 张量名（`blk.{i}.attn_q.weight` 等）映射到规范名并照常融合。同一模型从 safetensors 或 GGUF 转出的 `arch` 必须相同（测试保证）。llama.cpp 转换脚本对某些架构做过的权重变换（如 LLaMA 式 RoPE 的 Q/K 行重排）在映射里显式处理，并由 golden 对拍兜底。 |
 | Q7 | **量化模型的 golden 参考 = 同一份 GGUF 解量化后的 HF 模型。** 用 `gguf` Python 包把 GGUF 张量解成浮点，映射回 HF 名字，装进原始 HF 仓库 config 构建的模型，再跑 `export_reference.py`。transformers 原生支持 `gguf_file=` 的架构（已核实 qwen3、gemma3、gemma4）可以直接用；不支持的（如 Ling 的 bailing 架构）走前一种方式。`gguf` 包加入 `tools/pyproject.toml`。 |
-| Q8 | **P1 验收调整**：量化模型与"同一份 GGUF 的参考输出"对拍，阈值同 f16（逐层余弦 ≥ 0.999、top-1 一致率 ≥ 99%，P1 期间校准）；相对 bf16 的困惑度变化只报告，不作为门槛（它衡量的是上游量化质量，不是我们的实现）。P1.6 首个目标：`Qwen/Qwen3-4B-GGUF` 的 Q8_0 与 Q4_K_M；快速迭代可用第三方的 `unsloth/Qwen3-0.6B-GGUF` Q4_K_M。 |
+| Q8 | **P1 验收调整**：量化模型与"同一份 GGUF 的参考输出"对拍，阈值同 f16（逐层余弦 ≥ 0.999、top-1 一致率 ≥ 99%，P1 期间校准）；相对 bf16 的困惑度变化只报告，不作为门槛（它衡量的是上游量化质量，不是我们的实现）。P1.6 首个目标：`Qwen/Qwen3-4B-GGUF` 的 Q8_0 与 Q4_K_M；快速迭代可用第三方的 `unsloth/Qwen3-0.6B-GGUF` Q4_K_M。**2026-12-10 由 [ADR-003](adr-003-validation-tiers.md) 调整**：对拍在 Qwen3-0.6B 的 Q8_0、Q4_K_M 上做，4B 只做冒烟测试。 |
 
 本 ADR 是对 ADR-001 D2 的细化，不是推翻：D2 已规定"GGUF / safetensors 只作为转换输入"，引擎仍只读 `.sdx`（不直接读 GGUF 的理由见 ADR-001「备选方案」）。
 

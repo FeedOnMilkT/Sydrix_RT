@@ -42,8 +42,23 @@ pub const fn align_up(value: u64, alignment: u64) -> u64 {
 pub enum Dtype {
     F32,
     F16,
+    /// GGUF `Q8_0` re-laid out as planes (bit-exact, ADR-002).
+    Q8_0,
+    /// GGUF `Q4_K` re-laid out as planes (bit-exact, ADR-002).
+    Q4K,
+    /// GGUF `Q6_K` re-laid out as planes (bit-exact, ADR-002).
+    Q6K,
     Q8G128,
     Q4G64,
+}
+
+/// Plane layout of a quantized dtype (§2.4): every row of a `[out, in]` tensor is cut into
+/// groups of `group` weights, and each group contributes `bytes[i]` bytes to plane `i`. Plane 0
+/// starts at offset 0, plane `i + 1` at the 256-aligned end of plane `i`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Planes {
+    pub group: u64,
+    pub bytes: &'static [u64],
 }
 
 impl Dtype {
@@ -51,9 +66,30 @@ impl Dtype {
         match self {
             Dtype::F32 => "f32",
             Dtype::F16 => "f16",
+            Dtype::Q8_0 => "q8_0",
+            Dtype::Q4K => "q4_k",
+            Dtype::Q6K => "q6_k",
             Dtype::Q8G128 => "q8g128",
             Dtype::Q4G64 => "q4g64",
         }
+    }
+
+    /// Plane layout of the quantized dtypes (sdx-format.md §2.4); `None` for f32 / f16.
+    pub const fn planes(self) -> Option<Planes> {
+        let (group, bytes): (u64, &'static [u64]) = match self {
+            Dtype::F32 | Dtype::F16 => return None,
+            // qs, scales
+            Dtype::Q8_0 => (32, &[32, 2]),
+            // qs, scales (6-bit packed), dm (d, dmin)
+            Dtype::Q4K => (256, &[128, 12, 4]),
+            // ql, qh, scales (int8), d
+            Dtype::Q6K => (256, &[128, 64, 16, 2]),
+            // qs, scales
+            Dtype::Q8G128 => (128, &[128, 2]),
+            // qs, scales, biases
+            Dtype::Q4G64 => (64, &[32, 2, 2]),
+        };
+        Some(Planes { group, bytes })
     }
 
     /// Byte size of a `row_major` tensor of this dtype, or `None` when the shape violates the
@@ -67,20 +103,23 @@ impl Dtype {
             Dtype::F32 | Dtype::F16 if shape.len() <= 2 => {
                 n.checked_mul(if self == Dtype::F32 { 4 } else { 2 })
             }
-            Dtype::Q8G128 | Dtype::Q4G64 if shape.len() == 2 => {
+            _ if shape.len() == 2 => {
+                let p = self.planes()?;
                 let (rows, cols) = (shape[0], shape[1]);
-                let group = if self == Dtype::Q8G128 { 128 } else { 64 };
-                if cols % group != 0 {
+                if cols % p.group != 0 {
                     return None;
                 }
-                let plane = rows.checked_mul(cols / group)?.checked_mul(2)?;
-                if self == Dtype::Q8G128 {
-                    align_up(n, TENSOR_ALIGNMENT).checked_add(plane)
-                } else {
-                    let scales = align_up(n / 2, TENSOR_ALIGNMENT);
-                    let biases = scales.checked_add(align_up(plane, TENSOR_ALIGNMENT))?;
-                    biases.checked_add(plane)
+                let groups = rows.checked_mul(cols / p.group)?;
+                let mut end = 0_u64;
+                for (i, &b) in p.bytes.iter().enumerate() {
+                    let start = if i == 0 {
+                        0
+                    } else {
+                        align_up(end, TENSOR_ALIGNMENT)
+                    };
+                    end = start.checked_add(groups.checked_mul(b)?)?;
                 }
+                Some(end)
             }
             _ => None,
         }
@@ -298,6 +337,23 @@ mod tests {
         assert_eq!(Dtype::Q4G64.tensor_bytes(&[151936, 1024]), Some(87_515_136));
         assert_eq!(Dtype::Q4G64.tensor_bytes(&[2, 128]), Some(520));
         assert_eq!(Dtype::Q8G128.tensor_bytes(&[2, 128]), Some(260));
+        // q8_0: qs 256 (already aligned) + 2 rows x 4 groups x 2 bytes; the Qwen3-0.6B
+        // embedding is exactly as large as its GGUF block_q8_0 form (34 bytes per 32).
+        assert_eq!(Dtype::Q8_0.tensor_bytes(&[2, 128]), Some(272));
+        assert_eq!(Dtype::Q8_0.tensor_bytes(&[151936, 1024]), Some(165_306_368));
+        assert_eq!(Dtype::Q8_0.tensor_bytes(&[2, 48]), None);
+        // K-quants: one 256-weight super-block per row here, so planes need padding:
+        // q4_k qs 2x128 = 256 | scales 24 -> pad to 512 | dm 8 = 520.
+        assert_eq!(Dtype::Q4K.tensor_bytes(&[2, 256]), Some(520));
+        // q6_k ql 256 | qh 128 -> 512 | scales 32 -> 768 | d 4 = 772.
+        assert_eq!(Dtype::Q6K.tensor_bytes(&[2, 256]), Some(772));
+        assert_eq!(Dtype::Q6K.tensor_bytes(&[2, 128]), None);
+        // Big tensors keep the GGUF size: Q6_K is 210 bytes and Q4_K 144 bytes per 256.
+        assert_eq!(
+            Dtype::Q6K.tensor_bytes(&[151936, 1024]),
+            Some(151936 * 4 * 210)
+        );
+        assert_eq!(Dtype::Q4K.tensor_bytes(&[4096, 1024]), Some(4096 * 4 * 144));
         assert_eq!(Dtype::F16.tensor_bytes(&[4096, 1024]), Some(8_388_608));
         assert_eq!(Dtype::F32.tensor_bytes(&[1024]), Some(4096));
         assert_eq!(Dtype::Q8G128.tensor_bytes(&[1024]), None);

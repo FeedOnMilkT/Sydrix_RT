@@ -24,13 +24,23 @@ struct TinyConfig {
   std::string rope = "gptj";  // "neox" | "gptj" | "none"
   uint32_t rotary_dim = 16;
   float norm_offset = 0.0F;
+  // Quantized by default, like every real model (ADR-004); f16 stays a supported stored dtype
+  // for the occasional F16 matrix inside a quantized GGUF.
+  std::string matrix_dtype = "q8_0";  // "q8_0" | "q4_k" | "q6_k" | "f16"
+  // Per-tensor overrides (empty = matrix_dtype), to build Q4_K_M-like mixes: tok_embd / lm_head,
+  // the V rows of attn.qkv (a different dtype makes the writer store attn.qkv as row parts
+  // .part0 = Q+K, .part1 = V, like the converter does), and ffn.down.
+  std::string head_dtype;
+  std::string v_dtype;
+  std::string down_dtype;
   uint64_t seed = 1;
 };
 
 struct TinyTensor {
   std::string name;
   std::vector<uint64_t> shape;
-  std::vector<float> values;  // stored f32 if 1-D, else f16
+  std::vector<float> values;  // stored f32 if 1-D, else `dtype`
+  std::string dtype = "f16";  // of 2-D tensors: "f16" | "q8_0" | "q4_k" | "q6_k"
 };
 
 nlohmann::json tiny_arch(const TinyConfig& c);

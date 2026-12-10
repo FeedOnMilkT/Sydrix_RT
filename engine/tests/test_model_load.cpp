@@ -1,4 +1,5 @@
 // P1.3: ArchDescriptor parsing, ExecutionPlan validation, xxh64 and model loading via the C ABI.
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <string>
@@ -107,6 +108,33 @@ TEST_CASE("plan: kinds, parameters and tensors are validated at load") {
   auto extra = tensors;
   extra.push_back({"mtp.extra", {4}, {0, 0, 0, 0}});
   CHECK(plan_code(arch, extra, "plan_extra.sdx") == Code::kOk);  // warning only
+}
+
+TEST_CASE("plan: matrices stored as row parts (arch-descriptor.md §5)") {
+  TinyConfig c;
+  c.v_dtype = "f16";  // q8_0 Q+K rows, f16 V rows: attn.qkv.part0 / .part1 in every layer
+  const auto arch = sydrix::test::tiny_arch(c);
+  const auto tensors = sydrix::test::tiny_tensors(c);
+  CHECK(plan_code(arch, tensors, "parts_ok.sdx") == Code::kOk);
+
+  auto find = [](std::vector<sydrix::test::TinyTensor>& ts, const std::string& name) {
+    return std::find_if(ts.begin(), ts.end(), [&](const auto& t) { return t.name == name; });
+  };
+  // A missing last part leaves the rows short.
+  auto short_rows = tensors;
+  short_rows.erase(find(short_rows, "layers.0.attn.qkv.part1"));
+  CHECK(plan_code(arch, short_rows, "parts_short.sdx") == Code::kFormat);
+  // Parts must share the inner dimension.
+  auto inner = tensors;
+  auto part = find(inner, "layers.1.attn.qkv.part1");
+  part->shape = {part->shape[0] / 2, part->shape[1] * 2};
+  CHECK(plan_code(arch, inner, "parts_inner.sdx") == Code::kFormat);
+  // Whole tensor and parts at the same time.
+  auto both = tensors;
+  const auto whole = sydrix::test::tiny_tensors(TinyConfig{});
+  both.push_back(*std::find_if(whole.begin(), whole.end(),
+                               [](const auto& t) { return t.name == "layers.0.attn.qkv"; }));
+  CHECK(plan_code(arch, both, "parts_both.sdx") == Code::kFormat);
 }
 
 TEST_CASE("capi: model load, info and checksum verification") {

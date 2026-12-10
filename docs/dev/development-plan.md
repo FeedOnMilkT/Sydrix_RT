@@ -3,7 +3,7 @@ title: "Sydrix_RT 正式开发计划"
 slug: "development-plan"
 source: "local"
 status: "accepted"
-updated: "2026-12-09"
+updated: "2026-12-10"
 tags: [plan, architecture, baseRT, heterogeneous, ane, roofline, resource-profile, rust, cpp20, pi-agent, roadmap]
 summary: "以 BaseRT 为蓝本、面向 CPU+GPU+ANE 极致异构计算的 C++20 推理后端 + Rust 前端：整体架构、异构放置设计、双资源档位、模型解耦、P0–P7 里程碑与验收标准。"
 ---
@@ -85,7 +85,7 @@ BaseRT 自己承认的短板，正好是我们要用其他论文补的：**Prefi
 │ sydrix-chat   : HF tokenizers、chat template (minijinja)、各家族工具调用解析器 │
 │ sydrix-guide  : 结构化约束（JSON Schema / 语法 → token mask，候选 llguidance） │
 │ sydrix-cli    : sydrix serve | run | bench | convert | calibrate | profile    │
-│ sydrix-convert: HF safetensors / GGUF → .sdx（融合、重排，量化无损保留）     │
+│ sydrix-convert: HF 上的量化 GGUF → .sdx（融合、重排，量化无损保留）          │
 │ sydrix / sydrix-sys : C ABI 的安全封装 / bindgen FFI                         │
 └───────────────────────────────────┬────────────────────────────────────────┘
                                     │ C ABI：engine/include/sydrix/sydrix.h（唯一边界）
@@ -260,11 +260,11 @@ const char* sdx_last_error(void);
 
 ### P1 稠密模型闭环：Qwen3-0.6B（GPU 单单元）
 
-- 转换器：HF safetensors → `.sdx`（f16 基线）；HF 上的 GGUF → `.sdx`（`q8_0`、`q4_k`、`q6_k`，无损保留源量化，见 [ADR-002](../kb/decisions/adr-002-gguf-input-lossless-quant.md)）。
+- 转换器：HF 上的量化 GGUF → `.sdx`（`q8_0`、`q4_k`、`q6_k`，无损保留源量化，见 [ADR-002](../kb/decisions/adr-002-gguf-input-lossless-quant.md)；只接入量化模型，见 [ADR-004](../kb/decisions/adr-004-quantized-models-only.md)）。
 - 内核：embedding、RMSNorm、RoPE、GEMV（f16 / q8_0 / q4_k / q6_k）、decode attention（GQA + QK-norm）、SwiGLU、GPU 采样。
 - StatePool + ExecutionPlan，**零分配解码**。
 - Rust：tokenizer、Qwen3 模板、工具调用解析、OpenAI 兼容 SSE 服务；**pi 完成一次带工具调用的对话**。
-- **退出标准**：f16 逐层余弦相似度 ≥ 0.999，top-1 与 HF 一致率 ≥ 99%；量化模型（Qwen3-4B 的 Q8_0 与 Q4_K_M）与同一份 GGUF 解量化后的参考输出对拍，阈值同 f16（P1 期间校准），相对 bf16 的困惑度变化只报告；pi 端到端多轮对话加至少一次工具调用。
+- **退出标准**：Qwen3-0.6B 的 Q8_0 与 Q4_K_M 与同一份 GGUF 解量化后的 HF 参考对拍：逐层余弦相似度 ≥ 0.999，top-1 一致率 ≥ 99%；Qwen3-4B 的 Q8_0 与 Q4_K_M 通过固定问题冒烟测试（验证分档见 [ADR-003](../kb/decisions/adr-003-validation-tiers.md)）；pi 端到端多轮对话加至少一次工具调用。
 
 ### P2 GPU 性能对标
 
@@ -295,7 +295,7 @@ const char* sdx_last_error(void);
 - Nemotron-3-Nano-4B：Mamba-2 Selective Scan、1D 因果卷积、无 RoPE 的 GQA，SSM 状态用 fp32。
 - Ling-3.0-tiny：KDA、Gated MLA、细粒度 MoE + 共享专家（KDA 与 Gated DeltaNet 同族，有望顺带支持 Qwen3.5）。
 - 循环状态在各单元之间的放置纳入 Planner（参考 Empowering Hybrid Attention on NPUs，arXiv:2609.32114）。
-- **退出标准**：两个模型对拍通过；Nemotron 在 64K 上下文下内存基本不增长。
+- **退出标准**：两个模型对拍通过（新 Block 用小模型或截断层数的模型，按 ADR-003）；Nemotron 在 64K 上下文下内存基本不增长。
 
 ### P7 Gemma E4B
 
@@ -305,12 +305,12 @@ const char* sdx_last_error(void);
 
 ---
 
-## 8. 已确认的决策（详见 ADR-001；量化与转换输入见 ADR-002）
+## 8. 已确认的决策（详见 ADR-001；量化与转换输入见 ADR-002、ADR-004；验证分档见 ADR-003）
 
 | # | 决策 |
 | :--- | :--- |
 | D1 | C++20 后端 + C ABI + Rust 前端 |
-| D2 | 自有 `.sdx` 权重格式（参考 `.base` v1）；GGUF / safetensors 只作为转换输入 |
+| D2 | 自有 `.sdx` 权重格式（参考 `.base` v1）；GGUF / safetensors 只作为转换输入（ADR-004 起只接受量化 GGUF） |
 | D3 | `.sdx` 转换器用 Rust；Python 只用于离线工具（Golden、基准、ANE 子图编译），运行期不依赖 Python |
 | D4 | **极致异构**：CPU / GPU / ANE 都是一等后端；GPU 先打基线（P1–P2），异构 v1 紧随其后（P3） |
 | D5 | 约束解码：前端算 token mask，后端在 GPU 采样时应用 |
@@ -318,6 +318,8 @@ const char* sdx_last_error(void);
 | D7 | 放置方法：本机 roofline + 离线 profiling 代价表 + DP Planner（+ 可选的 trace 引导搜索），加载期固定，运行期不搜索 |
 | D8 | ANE 只通过 Core ML 公开接口使用；Objective-C++ 只允许出现在 `engine/src/backends/ane/` |
 | ADR-002 | 量化模型以 HF 上的 GGUF 为主输入；`.sdx` 无损保留源量化（只重排不改数值），首批 `q8_0` / `q4_k` / `q6_k` |
+| ADR-003 | 正确性验证分档（全局标准）：每个模型只做固定问题冒烟测试；新量化类型、新架构第一次出现时用小模型（或截断层数的模型）与 HF 对拍一次 |
+| ADR-004 | 只接入量化模型：转换器只接受量化 GGUF，不再有 safetensors / f16 模型的转换、对拍和测试 |
 
 ---
 

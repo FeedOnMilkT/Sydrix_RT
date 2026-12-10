@@ -215,7 +215,7 @@ sdx_status sdx_runtime_stats(const sdx_runtime* runtime, sdx_stats* out_stats, i
 | 项 | 现状 |
 | :--- | :--- |
 | 放置 | 只用 GPU；`placed_units` 恒为 `SDX_UNIT_GPU`，`calib_dir` 暂被忽略（P3 起生效） |
-| 权重 | 2-D 张量只支持 `f16`（其他 dtype 返回 `UNSUPPORTED`）；整个 `.sdx` 文件 mmap 后零拷贝包成一个 Metal buffer |
+| 权重 | 2-D 张量支持 `f16`、`q8_0`、`q4_k`、`q6_k`（后三种来自 GGUF，P1.6），其他 dtype 返回 `UNSUPPORTED`；同一模型里各张量可以不同，融合矩阵可以按行分段（[arch-descriptor.md](arch-descriptor.md) §5）；整个 `.sdx` 文件 mmap 后零拷贝包成一个 Metal buffer |
 | 激活 / KV | 激活 f32，KV cache f16；`SDX_KV_Q8` 返回 `UNSUPPORTED`，`SDX_KV_DEFAULT` 在两个档位都是 f16 |
 | 内存预算 | dedicated 为 GPU 推荐工作集的 90%，companion 为 7 GiB，`sdx_pacing.memory_budget_bytes` 可覆盖；模型或 KV 超预算返回 `OUT_OF_MEMORY` |
 | `max_context = 0` | 取 `min(context_length, 预算扣除已驻留字节和 scratch 后能放下的 token 数)`；显式值大于 `context_length` 返回 `INVALID_ARGUMENT` |

@@ -1,12 +1,20 @@
-// P1 exit criteria on the real Qwen3-0.6B f16 conversion against the HF fp32 golden dumps
-// (tests/golden/qwen3-0.6b.toml): per-layer cosine >= 0.999 and top-1 agreement >= 99%.
-// Skipped when $SYDRIX_HOME/models/qwen3-0.6b/f16.sdx or .scratch/golden/qwen3-0.6b is absent.
+// P1 exit criteria on real Qwen3 models against HF fp32 golden dumps: per-layer cosine >= 0.999
+// and top-1 agreement >= 99%, for every conversion below (tests/golden/<golden id>.toml). The
+// references are the HF model running the GGUF's dequantized weights (ADR-002 Q7; only quantized
+// models are a target, ADR-004):
+//   qwen3-0.6b  q8_0    official Qwen/Qwen3-0.6B-GGUF Q8_0
+//   qwen3-0.6b  q4_k_m  unsloth/Qwen3-0.6B-GGUF Q4_K_M (Q4_K + Q6_K, QKV row parts)
+// Other Qwen3 sizes / quant files only get the smoke test (ADR-003): they run the same code.
+// Each variant is skipped when $SYDRIX_HOME/models/<model>/<file> or its .scratch/golden/<id>/
+// dumps are absent.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -33,14 +41,29 @@ using sydrix::test::Npz;
 constexpr double kLayerCosineMin = 0.999;  // f16_layer_cosine_min
 constexpr double kTop1Min = 0.99;          // top1_agreement_min
 
-fs::path model_path() {
+struct Variant {
+  const char* model;      // $SYDRIX_HOME/models/<model>/
+  const char* label;      // quant; also the .sdx file name stem
+  const char* golden_id;  // .scratch/golden/<id>/
+};
+constexpr Variant kVariants[] = {
+    {"qwen3-0.6b", "q8_0", "qwen3-0.6b-q8_0"},
+    {"qwen3-0.6b", "q4_k_m", "qwen3-0.6b-q4_k_m"},  // keep one variant per line
+};
+
+fs::path model_path(const Variant& v) {
   const char* home = std::getenv("SYDRIX_HOME");
   const fs::path base =
       home != nullptr ? fs::path(home) : fs::path(std::getenv("HOME")) / ".sydrix";
-  return base / "models" / "qwen3-0.6b" / "f16.sdx";
+  return base / "models" / v.model / (std::string(v.label) + ".sdx");
 }
 
-fs::path golden_dir() { return fs::path(SYDRIX_REPO_DIR) / ".scratch" / "golden" / "qwen3-0.6b"; }
+// "qwen3-0.6b q8_0", for log lines.
+std::string tag(const Variant& v) { return std::string(v.model) + " " + v.label; }
+
+fs::path golden_dir(const Variant& v) {
+  return fs::path(SYDRIX_REPO_DIR) / ".scratch" / "golden" / v.golden_id;
+}
 
 struct Shared {
   std::unique_ptr<Runtime> runtime;
@@ -48,15 +71,17 @@ struct Shared {
   std::unique_ptr<sydrix::format::MappedFile> file;
 };
 
-// Loaded once for all golden cases (1.2 GB).
-Shared* shared() {
+// The model of one variant stays loaded for all of its cases (they run consecutively); asking
+// for another variant unloads it first, so at most one model is resident.
+Shared* shared(const Variant& v) {
+  static const Variant* current = nullptr;
   static std::unique_ptr<Shared> s;
-  static bool tried = false;
-  if (tried) {
+  if (current == &v) {
     return s.get();
   }
-  tried = true;
-  if (!fs::exists(model_path()) || !fs::exists(golden_dir() / "meta.json")) {
+  current = &v;
+  s.reset();
+  if (!fs::exists(model_path(v)) || !fs::exists(golden_dir(v) / "meta.json")) {
     return nullptr;
   }
   auto fx = std::make_unique<Shared>();
@@ -67,13 +92,14 @@ Shared* shared() {
     return nullptr;
   }
   fx->runtime = std::move(rt.value());
-  auto model = Model::load(*fx->runtime, model_path(), {});
+  auto model = Model::load(*fx->runtime, model_path(v), {});
   if (!model.is_ok()) {
     std::fprintf(stderr, "  load failed: %s\n", model.status().message().c_str());
+    CHECK(false);  // the file exists, so this is a bug, not a missing model
     return nullptr;
   }
   fx->model = std::move(model.value());
-  auto file = sydrix::format::MappedFile::open(model_path());
+  auto file = sydrix::format::MappedFile::open(model_path(v));
   if (!file.is_ok()) {
     return nullptr;
   }
@@ -106,12 +132,15 @@ std::unique_ptr<Session> new_session(Model& m, uint32_t ctx, uint32_t logit_rows
   return std::move(s.value());
 }
 
-void check_prefill_case(const char* name) {
-  auto* fx = shared();
-  if (fx == nullptr) {
-    SKIP("qwen3-0.6b f16.sdx or golden dumps not present");
+#define SHARED_OR_SKIP(fx, v)                                   \
+  auto* fx = shared(v);                                         \
+  if ((fx) == nullptr) {                                        \
+    SKIP("model file or golden dumps not present for variant"); \
   }
-  const auto npz = Npz::open(golden_dir() / (std::string(name) + ".npz"));
+
+void check_prefill_case(const Variant& v, const char* name) {
+  SHARED_OR_SKIP(fx, v);
+  const auto npz = Npz::open(golden_dir(v) / (std::string(name) + ".npz"));
   CHECK(npz.has_value());
   if (!npz) {
     return;
@@ -152,9 +181,10 @@ void check_prefill_case(const char* name) {
     agree += argmax(logits.data() + t * V, V) == argmax(want_logits.data() + t * V, V) ? 1 : 0;
   }
   std::fprintf(stderr,
-               "  [%s] %zu tokens: worst layer cosine %.6f (%s), logits cosine %.6f, top-1 "
+               "  [%s %s] %zu tokens: worst layer cosine %.6f (%s), logits cosine %.6f, top-1 "
                "%zu/%zu\n",
-               name, tokens.size(), worst, worst_name.c_str(), logit_cos, agree, tokens.size());
+               tag(v).c_str(), name, tokens.size(), worst, worst_name.c_str(), logit_cos, agree,
+               tokens.size());
   CHECK(tap.taps.size() == 2 + 3 * fx->model->plan().layers.size());
   CHECK(worst >= kLayerCosineMin);
   CHECK(logit_cos >= kLayerCosineMin);
@@ -163,14 +193,11 @@ void check_prefill_case(const char* name) {
         argmax(want_logits.data() + (tokens.size() - 1) * V, V));
 }
 
-}  // namespace
-
-TEST_CASE("golden qwen3-0.6b: CPU reference reproduces the HF dump (oracle check)") {
-  auto* fx = shared();
-  if (fx == nullptr) {
-    SKIP("qwen3-0.6b f16.sdx or golden dumps not present");
-  }
-  const auto npz = Npz::open(golden_dir() / "prefill-en.npz");
+// The CPU reference forward on the .sdx weights must reproduce the HF dump: this validates the
+// oracle, and for GGUF conversions that the .sdx planes hold exactly the GGUF values.
+void check_oracle(const Variant& v) {
+  SHARED_OR_SKIP(fx, v);
+  const auto npz = Npz::open(golden_dir(v) / "prefill-en.npz");
   CHECK(npz.has_value());
   const auto tokens = npz->at("tokens").i32();
   const auto ref = sydrix::test::ref_forward(fx->model->plan(), fx->file->data(), tokens, true);
@@ -181,20 +208,14 @@ TEST_CASE("golden qwen3-0.6b: CPU reference reproduces the HF dump (oracle check
                                                            fx->model->plan().arch.hidden));
     }
   }
-  std::fprintf(stderr, "  CPU fp32 reference vs HF: worst cosine %.8f\n", worst);
+  std::fprintf(stderr, "  [%s] CPU fp32 reference vs HF: worst cosine %.8f\n", tag(v).c_str(),
+               worst);
   CHECK(worst >= 0.99999);
 }
 
-TEST_CASE("golden qwen3-0.6b: prefill-en per-layer") { check_prefill_case("prefill-en"); }
-TEST_CASE("golden qwen3-0.6b: prefill-zh per-layer") { check_prefill_case("prefill-zh"); }
-TEST_CASE("golden qwen3-0.6b: prefill-code per-layer") { check_prefill_case("prefill-code"); }
-
-TEST_CASE("golden qwen3-0.6b: tf-devplan top-1 agreement over 1024 tokens") {
-  auto* fx = shared();
-  if (fx == nullptr) {
-    SKIP("qwen3-0.6b f16.sdx or golden dumps not present");
-  }
-  const auto npz = Npz::open(golden_dir() / "tf-devplan.npz");
+void check_teacher_forced(const Variant& v) {
+  SHARED_OR_SKIP(fx, v);
+  const auto npz = Npz::open(golden_dir(v) / "tf-devplan.npz");
   CHECK(npz.has_value());
   const auto tokens = npz->at("tokens").i32();
   const auto want = npz->at("argmax").i32();
@@ -217,17 +238,14 @@ TEST_CASE("golden qwen3-0.6b: tf-devplan top-1 agreement over 1024 tokens") {
            }
          }).is_ok());
   const double rate = static_cast<double>(agree) / static_cast<double>(tokens.size());
-  std::fprintf(stderr, "  tf-devplan: top-1 %zu/%zu = %.4f, max |logsumexp diff| %.4f\n", agree,
-               tokens.size(), rate, max_lse);
+  std::fprintf(stderr, "  [%s] tf-devplan: top-1 %zu/%zu = %.4f, max |logsumexp diff| %.4f\n",
+               tag(v).c_str(), agree, tokens.size(), rate, max_lse);
   CHECK(rate >= kTop1Min);
 }
 
-TEST_CASE("golden qwen3-0.6b: greedy-chat via the decode path") {
-  auto* fx = shared();
-  if (fx == nullptr) {
-    SKIP("qwen3-0.6b f16.sdx or golden dumps not present");
-  }
-  const auto npz = Npz::open(golden_dir() / "greedy-chat.npz");
+void check_greedy(const Variant& v) {
+  SHARED_OR_SKIP(fx, v);
+  const auto npz = Npz::open(golden_dir(v) / "greedy-chat.npz");
   CHECK(npz.has_value());
   const auto prompt = npz->at("prompt").i32();
   const auto generated = npz->at("generated").i32();
@@ -243,8 +261,8 @@ TEST_CASE("golden qwen3-0.6b: greedy-chat via the decode path") {
     agree += argmax(l.data(), V) == step_argmax[i] ? 1 : 0;
     CHECK(s->prefill(std::span<const int32_t>(&generated[i], 1)).is_ok());
   }
-  std::fprintf(stderr, "  greedy-chat teacher-forced decode top-1 %zu/%zu\n", agree,
-               generated.size());
+  std::fprintf(stderr, "  [%s] greedy-chat teacher-forced decode top-1 %zu/%zu\n", tag(v).c_str(),
+               agree, generated.size());
   CHECK(static_cast<double>(agree) >= kTop1Min * static_cast<double>(generated.size()));
 
   // 2. Free-running greedy decode through the C ABI path (sampler included).
@@ -264,7 +282,29 @@ TEST_CASE("golden qwen3-0.6b: greedy-chat via the decode path") {
     }
   }
   const double dt = sydrix::runtime::monotonic_seconds() - t0;
-  std::fprintf(stderr, "  greedy-chat free-running: identical for %zu/%zu tokens (%.1f tok/s)\n",
-               prefix, generated.size(), static_cast<double>(generated.size()) / dt);
+  std::fprintf(
+      stderr, "  [%s] greedy-chat free-running: identical for %zu/%zu tokens (%.1f tok/s)\n",
+      tag(v).c_str(), prefix, generated.size(), static_cast<double>(generated.size()) / dt);
   CHECK(prefix == generated.size());
 }
+
+// TEST_CASE names functions by __LINE__, so the per-variant cases are registered here.
+const bool kRegistered = [] {
+  static std::deque<std::string> names;  // registry() keeps const char*
+  for (const Variant& v : kVariants) {
+    const Variant* p = &v;
+    auto add = [&](const std::string& what, std::function<void()> fn) {
+      names.push_back("golden " + std::string(v.model) + " " + v.label + ": " + what);
+      sydrix::test::registry().push_back({names.back().c_str(), std::move(fn)});
+    };
+    add("CPU reference reproduces the HF dump (oracle check)", [p] { check_oracle(*p); });
+    for (const char* c : {"prefill-en", "prefill-zh", "prefill-code"}) {
+      add(std::string(c) + " per-layer", [p, c] { check_prefill_case(*p, c); });
+    }
+    add("tf-devplan top-1 over 1024 tokens", [p] { check_teacher_forced(*p); });
+    add("greedy-chat via the decode path", [p] { check_greedy(*p); });
+  }
+  return true;
+}();
+
+}  // namespace

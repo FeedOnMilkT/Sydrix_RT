@@ -1,35 +1,17 @@
-//! Family-agnostic conversion pipeline: snapshot -> ArchPlan -> checked, fused, converted
-//! tensors -> `.sdx` (sdx-format.md §2.5).
+//! Family-agnostic conversion pipeline: one GGUF file -> ArchPlan -> checked, fused, re-laid
+//! out tensors -> `.sdx` (sdx-format.md §2.5). Only quantized models are converted (ADR-002,
+//! ADR-004): every value is kept bit-exact.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
-use crate::arch::{self, ArchError, ArchPlan, OutTensor};
-use crate::dtype::{self, DtypeError, F16Stats};
-use crate::sdx::{self, Dtype, TensorSpec, WriteError};
-use crate::source::{HfSnapshot, SourceError, WeightSet};
-
-/// Storage choice for 2-D tensors (1-D tensors are always f32, §2.4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Quant {
-    F16,
-}
-
-impl Quant {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Quant::F16 => "f16",
-        }
-    }
-
-    const fn matrix_dtype(self) -> Dtype {
-        match self {
-            Quant::F16 => Dtype::F16,
-        }
-    }
-}
+use crate::arch::{self, ArchError, ArchPlan};
+use crate::dtype::{self, DtypeError};
+use crate::gguf::GgmlType;
+use crate::sdx::{self, Dtype, TENSOR_ALIGNMENT, TensorSpec, WriteError, align_up};
+use crate::source::{HfSnapshot, SourceError, SrcType, WeightSet};
 
 /// Tokenizer files copied next to the `.sdx` (sdx-format.md §2.2 `tokenizer`), if present.
 const TOKENIZER_FILES: &[&str] = &[
@@ -61,10 +43,16 @@ pub enum ConvertError {
 
 #[derive(Debug, Clone)]
 pub struct ConvertOptions {
+    /// The repo holding the GGUF file.
     pub snapshot: HfSnapshot,
+    /// File name of the GGUF file inside `snapshot` (one repo holds one file per quant).
+    pub gguf_file: String,
+    /// Repo to take tokenizer files from instead of `snapshot` (GGUF repos rarely ship
+    /// tokenizer.json). When it has a config.json, its ArchDescriptor must match the converted
+    /// one, which catches pairing a GGUF with the wrong base model.
+    pub tokenizer_from: Option<HfSnapshot>,
     /// Sydrix model id written to the header (e.g. `qwen3-0.6b`).
     pub model_id: String,
-    pub quant: Quant,
     /// Output `.sdx` path; tokenizer files go to the same directory.
     pub out_path: PathBuf,
 }
@@ -72,9 +60,10 @@ pub struct ConvertOptions {
 #[derive(Debug, Clone)]
 pub struct ConvertReport {
     pub out_path: PathBuf,
+    /// `metadata.quant`: the GGUF file's quant label such as `Q4_K_M`.
+    pub quant: String,
     pub tensors: usize,
     pub file_bytes: u64,
-    pub f16: F16Stats,
     pub tokenizer_files: Vec<String>,
 }
 
@@ -139,32 +128,123 @@ fn check_plan(plan: &ArchPlan, weights: &WeightSet) -> Result<(), ConvertError> 
     Ok(())
 }
 
-fn produce(
-    out: &OutTensor,
+/// The stored dtype of one source matrix: its own GGUF quantization, kept bit-exact. F16
+/// matrices (occasionally left unquantized inside quantized files) are copied as f16; BF16 /
+/// F32 matrices mean a float model, which is not converted (ADR-004).
+fn matrix_dtype(name: &str, src: SrcType) -> Result<Dtype, ConvertError> {
+    match src {
+        SrcType::F16 => Ok(Dtype::F16),
+        SrcType::Q8_0 => Ok(Dtype::Q8_0),
+        SrcType::Ggml(GgmlType::Q4K) => Ok(Dtype::Q4K),
+        SrcType::Ggml(GgmlType::Q6K) => Ok(Dtype::Q6K),
+        SrcType::BF16 | SrcType::F32 => Err(ConvertError::Check(format!(
+            "'{name}': {src} matrix — float models are not supported, use a quantized GGUF \
+             (ADR-004)"
+        ))),
+        other => Err(ConvertError::Check(format!(
+            "'{name}': source type {other} is not supported yet (so far: Q8_0, Q4_K, Q6_K, F16)"
+        ))),
+    }
+}
+
+/// One tensor as written to the file: a planned output tensor, or a row part of one.
+struct Segment {
+    name: String,
     dtype: Dtype,
-    weights: &WeightSet,
-    stats: &mut F16Stats,
-) -> Result<Vec<u8>, ConvertError> {
+    shape: Vec<u64>,
+    sources: Vec<String>,
+}
+
+/// Splits the planned tensors into what is written. 1-D tensors are f32. A matrix whose sources
+/// all store as the same dtype is one tensor; otherwise (e.g. Q4_K_M: Q/K in Q4_K, V in Q6_K)
+/// each run of consecutive same-dtype sources becomes a row part `<name>.part<k>`
+/// (arch-descriptor.md §5) — no source is ever re-quantized to make the types match.
+fn segments(plan: &ArchPlan, weights: &WeightSet) -> Result<Vec<Segment>, ConvertError> {
+    let mut out = Vec::new();
+    for t in &plan.tensors {
+        if t.shape.len() == 1 {
+            out.push(Segment {
+                name: t.name.clone(),
+                dtype: Dtype::F32,
+                shape: t.shape.clone(),
+                sources: t.sources.clone(),
+            });
+            continue;
+        }
+        // (dtype, rows, sources) per run of consecutive sources with the same stored dtype.
+        let mut runs: Vec<(Dtype, u64, Vec<String>)> = Vec::new();
+        for name in &t.sources {
+            let src = weights
+                .get(name)
+                .ok_or_else(|| ConvertError::Check(format!("missing source '{name}'")))?;
+            let dtype = matrix_dtype(name, src.dtype)?;
+            let rows = src.shape[0] as u64;
+            match runs.last_mut() {
+                Some((d, r, names)) if *d == dtype => {
+                    *r += rows;
+                    names.push(name.clone());
+                }
+                _ => runs.push((dtype, rows, vec![name.clone()])),
+            }
+        }
+        let single = runs.len() == 1;
+        for (k, (dtype, rows, sources)) in runs.into_iter().enumerate() {
+            out.push(Segment {
+                name: if single {
+                    t.name.clone()
+                } else {
+                    format!("{}.part{k}", t.name)
+                },
+                dtype,
+                shape: vec![rows, t.shape[1]],
+                sources,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn produce(seg: &Segment, weights: &WeightSet) -> Result<Vec<u8>, ConvertError> {
+    let tag = |source| ConvertError::Dtype {
+        tensor: seg.name.clone(),
+        source,
+    };
     let mut bytes = Vec::new();
-    for name in &out.sources {
+    // Quantized dtypes: one Vec per plane, filled source by source, concatenated at the end.
+    let mut planes: Vec<Vec<u8>> = seg
+        .dtype
+        .planes()
+        .map_or_else(Vec::new, |p| vec![Vec::new(); p.bytes.len()]);
+    for name in &seg.sources {
         let src = weights
             .get(name)
             .ok_or_else(|| ConvertError::Check(format!("missing source '{name}'")))?;
-        let tag = |source| ConvertError::Dtype {
-            tensor: out.name.clone(),
-            source,
-        };
-        // Row-major [out, in] sources stack along dim 0 by plain concatenation.
-        match dtype {
+        // Row-major [out, in] sources stack along dim 0 by plain concatenation (per plane).
+        match seg.dtype {
             Dtype::F32 => dtype::append_f32(src.dtype, src.data, &mut bytes).map_err(tag)?,
-            Dtype::F16 => dtype::append_f16(src.dtype, src.data, &mut bytes, stats).map_err(tag)?,
+            Dtype::F16 => {
+                if src.dtype != SrcType::F16 {
+                    return Err(tag(DtypeError::Unsupported(src.dtype)));
+                }
+                bytes.extend_from_slice(src.data); // bit-exact copy
+            }
+            Dtype::Q8_0 | Dtype::Q4K | Dtype::Q6K => {
+                if dtype::gguf_source(seg.dtype) != Some(src.dtype) {
+                    return Err(tag(DtypeError::Unsupported(src.dtype)));
+                }
+                dtype::split_blocks(seg.dtype, src.data, &mut planes).map_err(tag)?;
+            }
             Dtype::Q8G128 | Dtype::Q4G64 => {
                 return Err(ConvertError::Check(format!(
-                    "{} is not implemented yet (P1.6)",
-                    dtype.as_str()
+                    "{} is not implemented yet",
+                    seg.dtype.as_str()
                 )));
             }
         }
+    }
+    for plane in planes {
+        bytes.resize(align_up(bytes.len() as u64, TENSOR_ALIGNMENT) as usize, 0);
+        bytes.extend_from_slice(&plane);
     }
     Ok(bytes)
 }
@@ -179,29 +259,76 @@ fn read_config(dir: &Path) -> Result<Value, ConvertError> {
 /// give a byte-identical file (§2.5).
 pub fn convert(opts: &ConvertOptions) -> Result<ConvertReport, ConvertError> {
     let dir = &opts.snapshot.dir;
-    let plan = arch::plan(&read_config(dir)?)?;
-    let weights = WeightSet::open(dir)?;
+    let repo_id = |s: &HfSnapshot| {
+        s.repo_id.clone().unwrap_or_else(|| {
+            s.dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        })
+    };
+    let file = &opts.gguf_file;
+    let path = dir.join(file);
+    if !path.is_file() {
+        return Err(ConvertError::Check(format!(
+            "{file} is not in {} — fetch it with `scripts/dev hf-fetch <repo> --include '{file}'`",
+            dir.display()
+        )));
+    }
+    let (mut weights, gguf) = WeightSet::open_gguf(&path)?;
+    let mapping = arch::gguf_mapping(&gguf)?;
+    weights.rename(mapping.rename)?;
+    let plan = arch::plan(&mapping.config)?;
+    let quant_label = gguf.quant_label().unwrap_or_else(|| "GGUF".into());
+    let source = json!({
+        "kind": "hf",
+        "id": repo_id(&opts.snapshot),
+        "revision": opts.snapshot.revision,
+        "file": file,
+    });
     check_plan(&plan, &weights)?;
 
-    let specs: Vec<TensorSpec> = plan
-        .tensors
+    let tok_dir = opts
+        .tokenizer_from
+        .as_ref()
+        .map_or(dir.as_path(), |s| s.dir.as_path());
+    if let Some(base) = &opts.tokenizer_from
+        && base.dir.join("config.json").is_file()
+    {
+        let base_arch = arch::plan(&read_config(&base.dir)?)?.arch;
+        if base_arch != plan.arch {
+            return Err(ConvertError::Check(format!(
+                "{} describes a different model than the weights:\n  weights: {}\n  {}: {}",
+                repo_id(base),
+                plan.arch,
+                repo_id(base),
+                base_arch
+            )));
+        }
+    }
+
+    let segments = segments(&plan, &weights)?;
+    let specs: Vec<TensorSpec> = segments
         .iter()
-        .map(|t| TensorSpec {
-            name: t.name.clone(),
-            dtype: if t.shape.len() == 1 {
-                Dtype::F32
-            } else {
-                opts.quant.matrix_dtype()
-            },
-            shape: t.shape.clone(),
+        .map(|s| TensorSpec {
+            name: s.name.clone(),
+            dtype: s.dtype,
+            shape: s.shape.clone(),
         })
         .collect();
 
     let tokenizer_files: Vec<String> = TOKENIZER_FILES
         .iter()
-        .filter(|f| dir.join(f).is_file())
+        .filter(|f| tok_dir.join(f).is_file())
         .map(|f| (*f).to_string())
         .collect();
+    if !tokenizer_files.iter().any(|f| f == "tokenizer.json") {
+        return Err(ConvertError::Check(format!(
+            "no tokenizer.json in {} — GGUF repos usually lack one; pass the original HF repo \
+             as tokenizer source (CLI: --tokenizer-from)",
+            tok_dir.display()
+        )));
+    }
 
     let mut header = Map::new();
     header.insert("format".into(), json!("sdx"));
@@ -210,22 +337,17 @@ pub fn convert(opts: &ConvertOptions) -> Result<ConvertReport, ConvertError> {
         "converter".into(),
         json!({"name": "sydrix-convert", "version": env!("CARGO_PKG_VERSION")}),
     );
-    header.insert(
-        "source".into(),
-        json!({
-            "kind": "hf",
-            "id": opts.snapshot.repo_id.clone().unwrap_or_else(|| {
-                dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-            }),
-            "revision": opts.snapshot.revision,
-        }),
-    );
+    header.insert("source".into(), source);
     header.insert("arch".into(), plan.arch.clone());
     header.insert(
         "tokenizer".into(),
         json!({"embedded": false, "files": tokenizer_files}),
     );
-    header.insert("metadata".into(), json!({"quant": opts.quant.as_str()}));
+    let mut metadata = json!({"quant": quant_label});
+    if let Some(base) = &opts.tokenizer_from {
+        metadata["tokenizer_source"] = json!({"id": repo_id(base), "revision": base.revision});
+    }
+    header.insert("metadata".into(), metadata);
 
     let out_dir = opts
         .out_path
@@ -234,19 +356,15 @@ pub fn convert(opts: &ConvertOptions) -> Result<ConvertReport, ConvertError> {
         .unwrap_or(Path::new("."));
     std::fs::create_dir_all(out_dir).map_err(io(out_dir))?;
 
-    let mut stats = F16Stats::default();
-    let by_name = |name: &str| plan.tensors.iter().find(|t| t.name == name);
+    let by_name = |name: &str| segments.iter().find(|s| s.name == name);
     sdx::write_streaming::<ConvertError, _>(&opts.out_path, &header, &specs, |spec| {
-        let out = by_name(&spec.name)
+        let seg = by_name(&spec.name)
             .ok_or_else(|| ConvertError::Check(format!("unplanned tensor '{}'", spec.name)))?;
-        let mut tensor_stats = F16Stats::default();
-        let bytes = produce(out, spec.dtype, &weights, &mut tensor_stats)?;
-        stats.add(&tensor_stats);
-        Ok(bytes)
+        produce(seg, &weights)
     })?;
 
     for f in &tokenizer_files {
-        let (from, to) = (dir.join(f), out_dir.join(f));
+        let (from, to) = (tok_dir.join(f), out_dir.join(f));
         // Not fs::copy: hub-cache blobs are read-only and copy() keeps that mode, which would
         // make the next conversion into this directory fail to overwrite the file.
         let data = std::fs::read(&from).map_err(io(&from))?;
@@ -262,9 +380,9 @@ pub fn convert(opts: &ConvertOptions) -> Result<ConvertReport, ConvertError> {
         .len();
     Ok(ConvertReport {
         out_path: opts.out_path.clone(),
+        quant: quant_label,
         tensors: specs.len(),
         file_bytes,
-        f16: stats,
         tokenizer_files,
     })
 }

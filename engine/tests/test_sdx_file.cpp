@@ -144,6 +144,25 @@ TEST_CASE("sdx: tensor_bytes matches spec §2.4") {
   const std::vector<uint64_t> qkv = {4096, 1024};
   CHECK(tensor_bytes(SdxDtype::kQ8G128, qkv).value() == 4096ULL * 1024 + 4096ULL * 8 * 2);
   CHECK(tensor_bytes(SdxDtype::kF16, qkv).value() == 4096ULL * 1024 * 2);
+  // q8_0: same numbers as crates/sydrix-convert/src/sdx.rs; the Qwen3-0.6B embedding is exactly
+  // as large as its GGUF block_q8_0 form (34 bytes per 32 weights).
+  const std::vector<uint64_t> small = {2, 128};
+  CHECK(tensor_bytes(SdxDtype::kQ8_0, small).value() == 272);
+  CHECK(tensor_bytes(SdxDtype::kQ8_0, embd).value() == 165306368);
+  CHECK(tensor_bytes(SdxDtype::kQ8_0, std::vector<uint64_t>{2, 48}).status().code() ==
+        sydrix::Code::kFormat);
+  CHECK(sydrix::format::parse_dtype("q8_0") == SdxDtype::kQ8_0);
+  // K-quants (same numbers as sdx.rs): padded planes for one super-block per row, GGUF size
+  // (Q4_K 144 / Q6_K 210 bytes per 256 weights) for real tensors.
+  const std::vector<uint64_t> one_block = {2, 256};
+  CHECK(tensor_bytes(SdxDtype::kQ4K, one_block).value() == 520);
+  CHECK(tensor_bytes(SdxDtype::kQ6K, one_block).value() == 772);
+  CHECK(tensor_bytes(SdxDtype::kQ6K, small).status().code() == sydrix::Code::kFormat);
+  CHECK(tensor_bytes(SdxDtype::kQ6K, embd).value() == 151936ULL * 4 * 210);
+  CHECK(tensor_bytes(SdxDtype::kQ4K, qkv).value() == 4096ULL * 4 * 144);
+  CHECK(sydrix::format::plane_offset(SdxDtype::kQ6K, 2 * 256, 3) == 768);
+  CHECK(sydrix::format::parse_dtype("q4_k") == SdxDtype::kQ4K);
+  CHECK(sydrix::format::parse_dtype("q6_k") == SdxDtype::kQ6K);
   const std::vector<uint64_t> vec = {1024};
   CHECK(tensor_bytes(SdxDtype::kF32, vec).value() == 4096);
   CHECK(tensor_bytes(SdxDtype::kQ8G128, vec).status().code() == sydrix::Code::kFormat);
@@ -230,18 +249,22 @@ TEST_CASE("sdx: unknown dtype / layout are unsupported") {
 }
 
 // ---------------------------------------------------------------------------
-// Real converted model (skipped when $SYDRIX_HOME/models/qwen3-0.6b/f16.sdx is absent):
+// Real converted model (skipped when $SYDRIX_HOME/models/qwen3-0.6b/q4_k_m.sdx is absent):
 // the Rust converter's output must pass the C++ reader's format checks (sdx-format.md §2.6).
+// unsloth's Q4_K_M keeps Q6_K attn_v / ffn_down in 14 of 28 layers, so those layers store QKV as
+// row parts (Q+K q4_k, V q6_k) and down as q6_k.
 // ---------------------------------------------------------------------------
-TEST_CASE("sdx: converted qwen3-0.6b f16 header") {
+TEST_CASE("sdx: converted qwen3-0.6b q4_k_m header") {
   const char* home_env = std::getenv("SYDRIX_HOME");
   const char* user_home = std::getenv("HOME");
   fs::path home = home_env != nullptr    ? fs::path(home_env)
                   : user_home != nullptr ? fs::path(user_home) / ".sydrix"
                                          : fs::path();
-  const fs::path path = home / "models" / "qwen3-0.6b" / "f16.sdx";
+  const fs::path path = home / "models" / "qwen3-0.6b" / "q4_k_m.sdx";
   if (home.empty() || !fs::exists(path)) {
-    std::fprintf(stderr, "  skip: %s not found (run `sydrix convert Qwen/Qwen3-0.6B`)\n",
+    std::fprintf(stderr,
+                 "  skip: %s not found (sydrix convert unsloth/Qwen3-0.6B-GGUF --gguf "
+                 "Qwen3-0.6B-Q4_K_M.gguf)\n",
                  path.c_str());
     return;
   }
@@ -255,16 +278,29 @@ TEST_CASE("sdx: converted qwen3-0.6b f16 header") {
   CHECK(h.model_id == "qwen3-0.6b");
   CHECK(h.arch["hidden"] == 1024);
   CHECK(h.arch["layers"]["repeat"] == 28);
-  CHECK(h.tensors.size() == 1 + 28 * 8 + 1);  // tok_embd, 8 per layer, output_norm (tied)
+  // tok_embd, output_norm (tied); 8 per layer, plus one more where QKV is split into two parts.
+  CHECK(h.tensors.size() == 2 + 28 * 8 + 14);
   bool saw_qkv = false;
+  bool saw_parts = false;
   for (const auto& t : h.tensors) {
     CHECK(t.layout == sydrix::format::SdxLayout::kRowMajor);
-    CHECK(t.dtype == (t.shape.size() == 1 ? SdxDtype::kF32 : SdxDtype::kF16));
-    if (t.name == "layers.27.attn.qkv") {
+    if (t.shape.size() == 1) {
+      CHECK(t.dtype == SdxDtype::kF32);
+    } else {
+      CHECK((t.dtype == SdxDtype::kQ4K || t.dtype == SdxDtype::kQ6K));
+    }
+    if (t.name == "layers.3.attn.qkv") {  // all Q4_K in layer 3
       saw_qkv = true;
       CHECK(t.shape == (std::vector<uint64_t>{4096, 1024}));
+      CHECK(t.dtype == SdxDtype::kQ4K);
+    }
+    if (t.name == "layers.27.attn.qkv.part1") {  // V rows, Q6_K
+      saw_parts = true;
+      CHECK(t.shape == (std::vector<uint64_t>{1024, 1024}));
+      CHECK(t.dtype == SdxDtype::kQ6K);
     }
   }
+  CHECK(saw_parts);
   CHECK(saw_qkv);
   CHECK(h.file.data_offset + h.tensors.back().offset + h.tensors.back().bytes == h.file.file_bytes);
 }

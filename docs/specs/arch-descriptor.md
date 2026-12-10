@@ -5,7 +5,7 @@ source: "local"
 status: "accepted"
 updated: "2026-12-10"
 tags: [spec, arch-descriptor, model-decoupling]
-summary: "写入 .sdx 头部 arch 字段的规范化模型结构描述 v1：字段定义与默认值、逐层 mixer/ffn kind 登记表、规范张量名、校验规则和 Qwen3-0.6B 完整示例。引擎据此组装 Block 与执行计划，从不按模型名分支。"
+summary: "写入 .sdx 头部 arch 字段的规范化模型结构描述 v1：字段定义与默认值、逐层 mixer/ffn kind 登记表、规范张量名（含按行分段存储）、校验规则和 Qwen3-0.6B 完整示例。引擎据此组装 Block 与执行计划，从不按模型名分支。"
 ---
 
 # ArchDescriptor 模型结构描述符 v1
@@ -86,6 +86,8 @@ summary: "写入 .sdx 头部 arch 字段的规范化模型结构描述 v1：字�
 | `lm_head` | `[vocab_size, hidden]` | 仅 `tie_embeddings: false` |
 
 其他 kind 的张量名在 §4 定稿时补进本表。
+
+**行分段**：参与矩阵乘的 2 维张量（`attn.qkv`、`attn.o`、`ffn.gate_up`、`ffn.down`、`lm_head`）可以不存成一个张量，而按行顺序切成分段 `<名字>.part0`、`<名字>.part1`…：每段形状 `[r_k, in]`，各段 `in` 相同，`Σ r_k` 等于上表的行数，每段有自己的 dtype。转换器只在融合的各来源量化类型不同、拼不成一个张量时这样存（如 GGUF Q4_K_M：Q、K 为 `q4_k`，V 为 `q6_k`，则 `attn.qkv.part0` 为 Q+K 行、`attn.qkv.part1` 为 V 行）。引擎对每段各做一次矩阵乘，写到输出的对应列。同一个名字不能既有整张量又有分段；`tok_embd` 不分段。
 
 ## 6. 校验规则（引擎加载期）
 

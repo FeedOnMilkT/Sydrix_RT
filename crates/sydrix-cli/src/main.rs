@@ -29,17 +29,24 @@ enum Command {
     Selftest,
     /// Validate the preamble of a .sdx file.
     Inspect { path: PathBuf },
-    /// Convert a Hugging Face checkpoint to .sdx (default output:
-    /// $SYDRIX_HOME/models/<model-id>/<quant>.sdx, tokenizer files alongside).
+    /// Convert a quantized GGUF file from a Hugging Face repo to .sdx, keeping its quantization
+    /// bit-exact (default output: $SYDRIX_HOME/models/<model-id>/<quant>.sdx, tokenizer files
+    /// alongside; <quant> is the GGUF quant label in lowercase, e.g. q4_k_m). Float models are
+    /// not converted (ADR-004).
     Convert {
-        /// Hub repo id (looked up in $HF_HUB_CACHE, default $SYDRIX_HOME/hf-cache) or a
-        /// snapshot directory.
+        /// Hub repo id of the GGUF repo (looked up in $HF_HUB_CACHE, default
+        /// $SYDRIX_HOME/hf-cache) or a snapshot directory.
         model: String,
         /// Sydrix model id, e.g. qwen3-0.6b.
         #[arg(long)]
         model_id: String,
-        #[arg(long, value_enum, default_value_t = QuantArg::F16)]
-        quant: QuantArg,
+        /// The GGUF file of the repo to convert, e.g. Qwen3-4B-Q4_K_M.gguf.
+        #[arg(long)]
+        gguf: String,
+        /// Take tokenizer files from this repo id / directory (GGUF repos rarely ship
+        /// tokenizer.json); its config.json must describe the same model.
+        #[arg(long)]
+        tokenizer_from: Option<String>,
         /// Commit sha or branch of the cached snapshot (repo ids only).
         #[arg(long)]
         revision: Option<String>,
@@ -47,11 +54,6 @@ enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum QuantArg {
-    F16,
 }
 
 /// `$SYDRIX_HOME`, default `~/.sydrix` (development-conventions.md §3).
@@ -63,37 +65,58 @@ fn sydrix_home() -> anyhow::Result<PathBuf> {
     Ok(PathBuf::from(home).join(".sydrix"))
 }
 
-fn convert(
-    model: &str,
-    model_id: &str,
-    quant: QuantArg,
-    revision: Option<&str>,
+struct ConvertArgs {
+    model: String,
+    model_id: String,
+    gguf: String,
+    tokenizer_from: Option<String>,
+    revision: Option<String>,
     out: Option<PathBuf>,
-) -> anyhow::Result<()> {
+}
+
+/// Quant label of a GGUF file (`general.file_type`), read before converting to name the output.
+fn gguf_quant_label(path: &std::path::Path) -> anyhow::Result<String> {
+    let file = sydrix_convert::source::read_gguf_header(path)?;
+    Ok(file.quant_label().unwrap_or_else(|| "gguf".into()))
+}
+
+fn convert(args: ConvertArgs) -> anyhow::Result<()> {
+    let ConvertArgs {
+        model,
+        model_id,
+        gguf,
+        tokenizer_from,
+        revision,
+        out,
+    } = args;
     let home = sydrix_home()?;
     let hub_cache = std::env::var_os("HF_HUB_CACHE")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join("hf-cache"));
-    let quant = match quant {
-        QuantArg::F16 => sydrix_convert::Quant::F16,
-    };
-    let snapshot = sydrix_convert::source::resolve(model, revision, &hub_cache)
+    let snapshot = sydrix_convert::source::resolve(&model, revision.as_deref(), &hub_cache)
         .with_context(|| format!("resolving {model}"))?;
+    let tokenizer_from = tokenizer_from
+        .map(|t| {
+            sydrix_convert::source::resolve(&t, None, &hub_cache)
+                .with_context(|| format!("resolving {t}"))
+        })
+        .transpose()?;
+    let out_name = gguf_quant_label(&snapshot.dir.join(&gguf))?.to_lowercase();
     let out_path = out.unwrap_or_else(|| {
         home.join("models")
-            .join(model_id)
-            .join(format!("{}.sdx", quant.as_str()))
+            .join(&model_id)
+            .join(format!("{out_name}.sdx"))
     });
     println!("source   {}", snapshot.dir.display());
     let started = std::time::Instant::now();
     let report = sydrix_convert::convert(&sydrix_convert::ConvertOptions {
+        gguf_file: gguf,
+        tokenizer_from,
         snapshot,
-        model_id: model_id.to_string(),
-        quant,
+        model_id: model_id.clone(),
         out_path,
     })
     .with_context(|| format!("converting {model}"))?;
-    let f16 = report.f16;
     println!(
         "wrote    {} ({:.2} GiB, {} tensors, {:.1} s)",
         report.out_path.display(),
@@ -101,17 +124,8 @@ fn convert(
         report.tensors,
         started.elapsed().as_secs_f64()
     );
+    println!("quant    {}", report.quant);
     println!("tokenizer {}", report.tokenizer_files.join(", "));
-    if f16.elements > 0 {
-        println!(
-            "f16      {} elements; {} became subnormal ({:.3}%), {} flushed to zero ({:.4}%)",
-            f16.elements,
-            f16.subnormal,
-            100.0 * f16.subnormal as f64 / f16.elements as f64,
-            f16.flushed_to_zero,
-            100.0 * f16.flushed_to_zero as f64 / f16.elements as f64
-        );
-    }
     Ok(())
 }
 
@@ -166,10 +180,18 @@ fn main() -> anyhow::Result<()> {
         Command::Convert {
             model,
             model_id,
-            quant,
+            gguf,
+            tokenizer_from,
             revision,
             out,
-        } => convert(&model, &model_id, quant, revision.as_deref(), out)?,
+        } => convert(ConvertArgs {
+            model,
+            model_id,
+            gguf,
+            tokenizer_from,
+            revision,
+            out,
+        })?,
     }
     Ok(())
 }

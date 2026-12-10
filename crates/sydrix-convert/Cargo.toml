@@ -1,6 +1,6 @@
 [package]
 name = "sydrix-convert"
-description = "Hugging Face safetensors -> .sdx converter (fusion, dtype conversion, quantization)"
+description = "Quantized GGUF -> .sdx converter (fusion, lossless quant re-layout)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,7 +9,6 @@ publish.workspace = true
 [dependencies]
 half.workspace = true
 memmap2.workspace = true
-safetensors.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
