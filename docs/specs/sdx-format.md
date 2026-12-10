@@ -10,7 +10,7 @@ summary: "Sydrix 自有权重格式 v1：16 字节前导 + JSON 头 + 64 KiB 对
 
 # `.sdx` 权重文件格式 v1
 
-> 实现：写入 `crates/sydrix-convert/src/sdx.rs`；读取 `engine/src/format/sdx_file.cpp`（`inspect_sdx` 只查前导，`read_sdx_header` 按 §2.6 解析并校验 JSON 头）。跨语言往返测试：`crates/sydrix/tests/cross_language.rs`。
+> 实现：写入 `crates/sydrix-convert/src/sdx.rs`（`write_streaming`，由 `sydrix convert` 调用）；读取 `engine/src/format/sdx_file.cpp`（`inspect_sdx` 只查前导，`read_sdx_header` 按 §2.6 解析并校验 JSON 头）。跨语言往返测试：`crates/sydrix/tests/cross_language.rs`。
 
 ## 1. 布局（全部小端）
 
@@ -89,7 +89,7 @@ summary: "Sydrix 自有权重格式 v1：16 字节前导 + JSON 头 + 64 KiB 对
 - **1 维张量（norm 权重、偏置）一律 `f32`**：体积可忽略，省掉精度问题。
 - `tok_embd` 可以量化；`tie_embeddings: true` 时它同时充当输出层。
 - 参考量化方法（转换器实现，不属于格式本身）：`q8g128` 取 `scale = max|w| / 127`、`q = round(w / scale)`；`q4g64` 取 `bias = min(w)`、`scale = (max(w) − min(w)) / 15`、`q = round((w − bias) / scale)`。全零组 `scale = 0`。
-- bf16 源权重转 `f16` 时，转换器检查数值范围，超出 `±65504` 直接报错，不静默截断。
+- bf16 源权重转 `f16` 时，转换器检查数值范围，超出 `±65504` 直接报错，不静默截断；落入 f16 subnormal 区间或被舍入成 0 的数量会在转换报告里打印（Qwen3-0.6B：0.199% 成为 subnormal，573 个刷成 0；正常范围内的值逐位不变）。
 
 ### 2.5 转换器的职责与确定性
 

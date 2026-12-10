@@ -1,5 +1,6 @@
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -226,4 +227,44 @@ TEST_CASE("sdx: unknown dtype / layout are unsupported") {
   h = valid_header();
   h["tensors"][1]["layout"] = "tile8x8";
   CHECK(header_code("header_unknown_layout.sdx", h) == Code::kUnsupported);
+}
+
+// ---------------------------------------------------------------------------
+// Real converted model (skipped when $SYDRIX_HOME/models/qwen3-0.6b/f16.sdx is absent):
+// the Rust converter's output must pass the C++ reader's format checks (sdx-format.md §2.6).
+// ---------------------------------------------------------------------------
+TEST_CASE("sdx: converted qwen3-0.6b f16 header") {
+  const char* home_env = std::getenv("SYDRIX_HOME");
+  const char* user_home = std::getenv("HOME");
+  fs::path home = home_env != nullptr    ? fs::path(home_env)
+                  : user_home != nullptr ? fs::path(user_home) / ".sydrix"
+                                         : fs::path();
+  const fs::path path = home / "models" / "qwen3-0.6b" / "f16.sdx";
+  if (home.empty() || !fs::exists(path)) {
+    std::fprintf(stderr, "  skip: %s not found (run `sydrix convert Qwen/Qwen3-0.6B`)\n",
+                 path.c_str());
+    return;
+  }
+  const auto header = sydrix::format::read_sdx_header(path);
+  CHECK(header.is_ok());
+  if (!header.is_ok()) {
+    std::fprintf(stderr, "  %s\n", header.status().message().c_str());
+    return;
+  }
+  const auto& h = header.value();
+  CHECK(h.model_id == "qwen3-0.6b");
+  CHECK(h.arch["hidden"] == 1024);
+  CHECK(h.arch["layers"]["repeat"] == 28);
+  CHECK(h.tensors.size() == 1 + 28 * 8 + 1);  // tok_embd, 8 per layer, output_norm (tied)
+  bool saw_qkv = false;
+  for (const auto& t : h.tensors) {
+    CHECK(t.layout == sydrix::format::SdxLayout::kRowMajor);
+    CHECK(t.dtype == (t.shape.size() == 1 ? SdxDtype::kF32 : SdxDtype::kF16));
+    if (t.name == "layers.27.attn.qkv") {
+      saw_qkv = true;
+      CHECK(t.shape == (std::vector<uint64_t>{4096, 1024}));
+    }
+  }
+  CHECK(saw_qkv);
+  CHECK(h.file.data_offset + h.tensors.back().offset + h.tensors.back().bytes == h.file.file_bytes);
 }
