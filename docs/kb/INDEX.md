@@ -32,6 +32,7 @@
 | [`llama-cpp-metal-kernels.md`](thesis/notes/llama-cpp-metal-kernels.md) | llama.cpp ggml-metal @ e571a692 | `llama-cpp`, `metal`, `gemv`, `gemm`, `fusion` | decode GEMV 行并行、小 M MMA 选核、mul_mm 瓦片、FA vec/split-K、融合与编码策略（source: local，非 Drive）。 |
 | [`mlx-metal-kernels.md`](thesis/notes/mlx-metal-kernels.md) | MLX @ b38ebf45 | `mlx`, `simdgroup-matrix`, `quantized`, `sdpa` | steel GEMM tile、量化 qmv/qmv_mma/qmm 按 M 分派、decode SDPA 1-pass/2-pass 规则（source: local，非 Drive）。 |
 | [`apple-silicon-inference-optimizations.md`](thesis/notes/apple-silicon-inference-optimizations.md) | arXiv:2610.31479 | `apple-silicon`, `speculative-decoding`, `kv-cache`, `m2-pro` | M2 Pro 实测：投机解码 E2E 为负、split-KV 非免费、字节流量主导、前缀复用有效（source: local，非 Drive）。 |
+| [`kv-cache-ssd-offload.md`](thesis/notes/kv-cache-ssd-offload.md) | KVSwap (arXiv:2511.11907) + Agent Memory (arXiv:2603.04428) + CachedAttention (arXiv:2403.19708) + Gandalf (arXiv:2610.30791) | `kv-cache`, `ssd`, `session-persistence`, `p4` | KV 换出到 SSD：闲置会话整段存取比重算快约 50 倍，解码中流式读盘不划算；建议放 P4，「早写、晚丢」，附本机 SSD 实测（source: local，非 Drive）。 |
 
 ---
 

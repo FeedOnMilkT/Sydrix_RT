@@ -290,6 +290,7 @@ const char* sdx_last_error(void);
 
 ### P4 资源档位与调控器
 
+- **（提议，待确认）闲置会话的 KV 存到 SSD**：恢复时读回，不再重新 prefill；看门狗 L3 只丢弃已写好的部分。依据与分步见 [`kv-cache-ssd-offload.md`](../kb/thesis/notes/kv-cache-ssd-offload.md)。
 - dedicated / companion 两档：每个档位的 Planner 目标函数、内存预算、KV 精度、节流、QoS、内存压力响应、空闲释放。
 - **退出标准**：companion 档位下前台基准负载退化 ≤ 10–15%，GPU 占用明显低于 dedicated（具体阈值在本阶段定基线后写入 ADR）；内存不超预算；内存压力事件 1 秒内响应。
 
