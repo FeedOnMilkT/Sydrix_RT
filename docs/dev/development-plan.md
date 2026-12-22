@@ -3,7 +3,7 @@ title: "Sydrix_RT 正式开发计划"
 slug: "development-plan"
 source: "local"
 status: "accepted"
-updated: "2026-12-10"
+updated: "2026-12-22"
 tags: [plan, architecture, baseRT, heterogeneous, ane, roofline, resource-profile, rust, cpp20, pi-agent, roadmap]
 summary: "以 BaseRT 为蓝本、面向 CPU+GPU+ANE 极致异构计算的 C++20 推理后端 + Rust 前端：整体架构、异构放置设计、双资源档位、模型解耦、P0–P7 里程碑与验收标准。"
 ---
@@ -269,7 +269,9 @@ const char* sdx_last_error(void);
 - 实测（2026-12-10）：pi + Qwen3-4B Q4_K_M 两轮会话、两次工具调用（读文件、追加一行）结果正确，每轮只重算 25–53 个新 token。长上下文解码偏慢（4B 在 1.4K 上下文 7 tok/s、prefill 66 tok/s），由 P2 解决。
 - **退出标准**：Qwen3-0.6B 的 Q8_0 与 Q4_K_M 与同一份 GGUF 解量化后的 HF 参考对拍：逐层余弦相似度 ≥ 0.999，top-1 一致率 ≥ 99%；Qwen3-4B 的 Q8_0 与 Q4_K_M 通过固定问题冒烟测试（验证分档见 [ADR-003](../kb/decisions/adr-003-validation-tiers.md)）；pi 端到端多轮对话加至少一次工具调用。
 
-### P2 GPU 性能对标（进行中，范围与决定见 [ADR-006](../kb/decisions/adr-006-p2-scope-and-decisions.md)）
+### P2 GPU 性能对标（已完成 2026-12-22，范围与决定见 [ADR-006](../kb/decisions/adr-006-p2-scope-and-decisions.md)）
+
+> 验收：[bench-p2-gpu-m2pro](../kb/decisions/bench-p2-gpu-m2pro.md)，门槛全部通过；MLX 对照未测。下面是当时的计划，实际做法见 [ADR-008](../kb/decisions/adr-008-p2-gpu-kernels.md)。
 
 - **P2.0 前置**：论文 / 实现笔记（FlashAttention-2 + Flash-Decoding、llama.cpp Metal 内核、MLX Metal 内核、arXiv:2610.31479）；对照环境（llama.cpp 按固定 release 源码构建到 `$SYDRIX_HOME/tools/`，mlx-lm 进 `tools/` 环境）；补 Qwen3-1.7B 的 q4_k_m（不上 8B dense，见 ADR-006）。
 - **P2.1 B**：按 [ADR-005](../kb/decisions/adr-005-structure-consolidation.md) 把 `GpuForward::run()` 拆成 `MetalOps` 算子层 + 按 kind 创建的 `MixerBlock` / `FfnBlock`，`run()` 只剩层循环；建最小 ChipProfile（线程组大小等不再写死）；数值逐位不变。

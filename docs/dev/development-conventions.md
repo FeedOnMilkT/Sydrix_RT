@@ -67,7 +67,7 @@ Sydrix_RT/
 ├── tools/                      # 离线工具（不参与运行期），一个 uv 项目：pyproject.toml + uv.lock
 │   ├── golden/                 #   HF transformers 参考输出导出
 │   ├── ane/                    #   coremltools 生成和编译 ANE 子图、ANE 探针
-│   └── bench/                  #   基准脚本；roofline/ 微基准；baselines/ 小型回归基线 JSON（持久）
+│   └── bench/                  #   基准脚本；roofline/ 微基准；kernels/ 逐核计时；stress/ 防卡死压测；baselines/ 小型回归基线 JSON（持久）
 │
 ├── tests/                      # 跨语言集成 / 端到端测试
 │   ├── e2e/                    #   server + pi 风格请求回放

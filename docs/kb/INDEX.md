@@ -50,6 +50,7 @@
 | [`adr-006-p2-scope-and-decisions.md`](decisions/adr-006-p2-scope-and-decisions.md) | P2 的范围与决定 | `adr`, `p2`, `benchmark`, `c-abi`, `moe` | llama.cpp 固定 tag 源码构建 + mlx-lm 作对照；带宽 ≥ 75% 按 4B 判（不上 8B dense）；新增多 token 的 sdx_session_generate；删除 q8g128/q4g64；跨语言 dtype 一致性靠端到端加载测试；为 MoE/MTP 留 6 个接缝；P2.0–P2.5 子阶段。 |
 | [`adr-007-memory-ledger-and-awareness.md`](decisions/adr-007-memory-ledger-and-awareness.md) | 不让整机卡死：内存记账、准入、压力看门狗与 GPU 时间片 | `adr`, `memory`, `gpu`, `resource-governor`, `companion` | 卡死机制：GPU 用到的权重 / KV 被 wire、换不出去，以及长命令缓冲独占 GPU；统一记账 + 按系统余量与保底线准入 + 250 ms 看门狗 L1–L3（直到释放 KV）+ 命令缓冲时长上限 + 全机 GPU 重任务排队；附 stress 验收与 M0–M6。 |
 | [`adr-008-p2-gpu-kernels.md`](decisions/adr-008-p2-gpu-kernels.md) | P2.4 GPU 性能设计 | `adr`, `metal`, `gemv`, `gemm`, `attention`, `sampling` | 逐核计时（encoder 时间戳）；matmul 按 M 选 GEMV / 小 M / GEMM；decode 注意力组内沿 KV 加宽；prefill 用 GEMM + 分块注意力；`sdx_session_generate` 两级流水线 + GPU 采样；融合与按模型形状特化的实测结果、无收益尝试清单；含工作拆分与验收。 |
+| [`bench-p2-gpu-m2pro.md`](decisions/bench-p2-gpu-m2pro.md) | P2 GPU 性能对照 llama.cpp | `bench`, `p2`, `decode`, `prefill` | q4_k_m 门槛全过：decode 1.106–1.231×，pp512 0.916–0.929×，4B 147.4 GB/s；短板是 pp2048（0.85–0.90×）和 4B q8_0 decode（持平）；含 6 个接缝核对（② 部分满足）。 |
 | [`bench-roofline-m2pro.md`](decisions/bench-roofline-m2pro.md) | M2 Pro CPU/GPU/ANE roofline（P0） | `bench`, `roofline`, `ane`, `shared-bandwidth` | GPU 读 192 GB/s、矩阵 5.6 TF；ANE 8.7 TF（M≥256）但带宽 59 GB/s、调用 50 µs；AMX 2.65 TF；总线上限约 187 GB/s。Prefill 异构理论约 3 倍，Decode 归 GPU。 |
 
 ---
@@ -60,7 +61,8 @@
 
 | Local File | Topic | Status | Summary |
 | :--- | :--- | :--- | :--- |
-| [`../dev/development-plan.md`](../dev/development-plan.md) | 正式开发计划 | `accepted` | BaseRT 蓝本 + CPU/GPU/ANE 极致异构（roofline/profiling/DP 放置、NPUMoE 式 ANE-MoE）、dedicated/companion 档位、模型解耦、P0–P7 里程碑；P0、P1 已完成（P1：量化 GGUF 闭环 + pi 工具调用对话，§3.3 有 pi 接入步骤）；P2 进行中（子阶段与验收口径见 ADR-006）。 |
+| [`../dev/development-plan.md`](../dev/development-plan.md) | 正式开发计划 | `accepted` | BaseRT 蓝本 + CPU/GPU/ANE 极致异构（roofline/profiling/DP 放置、NPUMoE 式 ANE-MoE）、dedicated/companion 档位、模型解耦、P0–P7 里程碑；P0、P1 已完成（P1：量化 GGUF 闭环 + pi 工具调用对话，§3.3 有 pi 接入步骤）；P2 已完成（验收见 bench-p2-gpu-m2pro）。 |
+| [`../dev/handoffs/2026-12-22-p2-complete.md`](../dev/handoffs/2026-12-22-p2-complete.md) | 交接 2026-12-22：P2 完成 | `accepted` | 性能门槛与五个防卡死场景全部通过；压测发现并修复的 3 个缺陷；分支未推送未合并；下一步 P3，待确认事项。 |
 | [`../dev/handoffs/2026-12-22-p2-memory-safety-and-baseline-complete.md`](../dev/handoffs/2026-12-22-p2-memory-safety-and-baseline-complete.md) | 交接 2026-12-22：ADR-007 M0–M6 与 P1 基线完成，准备 P2.4 | `accepted` | ADR-007 M1–M6 实现与 5/5 实机压测验收（含 3 个实测 bug 修复）、0.6B/1.7B/4B P1 基线汇总（已落盘）、57/57 C++ + 52/52 Rust 验证快照、P2.4 下一步与拆分提交建议。 |
 | [`../dev/handoffs/2026-12-10-p2-memory-safety-in-progress.md`](../dev/handoffs/2026-12-10-p2-memory-safety-in-progress.md) | 交接 2026-12-10：P2.0–P2.2 完成，ADR-007 做到 M1 中途 | `accepted` | B / A′ / bench / 1.7B 的位置索引与验证结果；整机卡死事件的证据与 ADR-007；M0 已完成，M1 代码未编译及其待办；M2–M6 顺序；全部改动未提交。 |
 | [`../dev/handoffs/2026-12-10-p1-complete.md`](../dev/handoffs/2026-12-10-p1-complete.md) | 交接 2026-12-10：P1 完成 | `accepted` | P1 位置索引、实测速度（长上下文解码掉速、prefill 慢的原因）、已知局限、P2 建议顺序（先按 ADR-005 拆前向接缝，再做性能）。 |
