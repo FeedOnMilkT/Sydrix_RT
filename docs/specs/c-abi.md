@@ -247,6 +247,7 @@ typedef struct sdx_memory_plan {
   uint32_t pressure_level;
 } sdx_memory_plan;
 
+/* system_reclaimable_bytes（这里和 sdx_stats 里相同）：空闲 + 文件缓存 + purgeable，见 ADR-007 ② */
 void sdx_memory_plan_init(sdx_memory_plan* plan);
 sdx_status sdx_memory_estimate(const sdx_runtime* runtime, const char* sdx_path,
                                const sdx_session_options* options, sdx_memory_plan* out_plan);

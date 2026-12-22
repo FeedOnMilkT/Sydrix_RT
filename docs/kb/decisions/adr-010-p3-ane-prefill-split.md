@@ -126,7 +126,7 @@ T(n) = 固定部分 + 层数 × [ max( GPU(d_ff − n), ANE(n), 读取字节 / �
 ## 后果
 
 - P3 的新代码集中在 `backends/ane/`、`runtime/ffn_offload` 和 `tools/ane/`；decode 路径不变。
-- 额外内存计入 `MemoryLedger`，准入时一并计算。它是系统级 wired 内存，不出现在进程占用里，必须主动登记；内存不够就退回纯 GPU，不缩短上下文。为此图在会话的 KV 分配完之后才加载，只用剩下的内存；先加载再归还不行：释放后这些页回到活跃的文件缓存，准入看的余量不把它算作可用（[ADR-007](adr-007-memory-ledger-and-awareness.md) ②），压测里因此把上下文压短过。
+- 额外内存计入 `MemoryLedger`，准入时一并计算。它是系统级 wired 内存，不出现在进程占用里，必须主动登记；内存不够就退回纯 GPU，不缩短上下文。为此图在会话的 KV 分配完之后才加载，只用剩下的内存；准入规则见 [ADR-007](adr-007-memory-ledger-and-awareness.md) ②。
 - ANE 前向的数值与 GPU 不再逐位相同，验收按余弦和 top-1，不按逐位一致。
 
 ## 验收（P3.4）

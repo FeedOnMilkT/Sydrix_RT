@@ -65,12 +65,12 @@ summary: "端到端实测：pp512 为纯 GPU 的 1.22 / 1.72 / 1.71 倍（Qwen3 
 
 | 量化 | 上下文 | 单元 | 结果 |
 | :--- | :--- | :--- | :--- |
-| q8_0 | 默认 | gpu | 5 个场景都通过；`moe-7gb` 改过场景后重跑才通过 |
-| q4_k_m | 默认 | `prefill-2048` 为 gpu+ane，`single` 和 `moe-7gb` 为 gpu | 5 个场景都通过 |
-| q4_k_m | 8192 | gpu+ane | `balloon` 通过：到 L2，swap +276 MB，探针 p99 0.57 ms |
-| q4_k_m | 4096 | gpu+ane | `single` 通过；`balloon` 不通过：气球到 6 GiB 上限仍没造出 L2 条件，只到 L1，swap 不增长 |
+| q8_0 | 默认 | gpu | 一轮 5/5 |
+| q4_k_m | 默认 | gpu+ane（`moe-7gb` 为 gpu） | 一轮 5/5；`balloon` 到 L2，swap +531 MB，探针 p99 0.56 ms |
+| q4_k_m | 8192、4096 | gpu+ane | `single` 通过；`balloon` 不通过：气球到 6 GiB 上限仍没造出 L2 条件，只到 L1，swap 不增长 |
 
-- **第一轮 q4_k_m 是 3/5。** `single` 失败是真缺陷：图先于会话加载，上下文被压到 10218 后又分配失败。改为会话分配完再加载。`balloon` 失败是气球上限太小，从 4 GiB 提到 6 GiB。
+- **数据取自准入口径修订之后**（[ADR-007](adr-007-memory-ledger-and-awareness.md) ②），4096 那一行除外，它是修订前跑的。
+- **第一轮 q4_k_m 是 3/5。** `single` 失败是真缺陷：图先于会话加载，上下文被压到 10218 后又分配失败，改为会话分配完再加载。`balloon` 失败是气球上限太小，从 4 GiB 提到 6 GiB。
 - **`moe-7gb` 的假占用改为按当时余量计算。** 固定 3 GiB 时，结果取决于机器当时有多少空闲内存。判据没有变。
 - **命令缓冲。** gpu+ane 最长 66 ms（q8_0 纯 GPU 46 ms），超过 50 ms 的目标，低于 100 ms 的通过线。
 - **释放。** 直接触发释放（4B，上下文 4096），40 ms 内 wired 从 7.0 降到 4.8 GiB（KV 和 ANE 副本），约 2 s 后权重也解除 wire。
