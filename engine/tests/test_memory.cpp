@@ -1,4 +1,6 @@
 // ADR-007: the MemoryLedger records and admits every allocation of a runtime.
+#include <signal.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -609,6 +611,24 @@ TEST_CASE("coordinator: flock registry prunes dead PIDs and serializes the GPU s
     out << R"({"version":1,"processes":[{"pid":999999,"command":"dead","reserved_bytes":100,"uncommitted_bytes":100,"holding_gpu_slot":true,"updated_at":0}]})";
   }
   CHECK(coord_a.live_processes().empty());
+
+  // A slot holder that exited but was not reaped by its parent must not block anyone either.
+  {
+    const pid_t child = fork();
+    if (child == 0) {
+      _exit(0);
+    }
+    siginfo_t info{};
+    CHECK(waitid(P_PID, static_cast<id_t>(child), &info, WEXITED | WNOWAIT) == 0);
+    std::ofstream(coord_a.registry_path(), std::ios::trunc)
+        << R"({"version":1,"processes":[{"pid":)" << child
+        << R"(,"command":"zombie","reserved_bytes":100,"uncommitted_bytes":100,"holding_gpu_slot":true,"updated_at":0}]})";
+    CHECK(kill(child, 0) == 0);
+    CHECK(coord_a.live_processes().empty());
+    auto lease = coord_a.acquire_gpu_slot(0);
+    CHECK(lease.is_ok());
+    CHECK(waitpid(child, nullptr, 0) == child);
+  }
 
   // A acquires the GPU slot; B sees it busy when wait=0.
   auto lease_a = coord_a.acquire_gpu_slot(0);

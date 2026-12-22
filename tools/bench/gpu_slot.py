@@ -1,7 +1,8 @@
 """Machine-wide GPU heavy-task slot and registry helper (ADR-007 ⑥).
 
 Matches `engine/src/runtime/coordinator.cpp`: coordinates via `$SYDRIX_HOME/run/memory.json`
-guarded by `fcntl.flock` on `$SYDRIX_HOME/run/memory.lock`, pruning dead PIDs with `kill(pid, 0)`.
+guarded by `fcntl.flock` on `$SYDRIX_HOME/run/memory.lock`, pruning dead PIDs (exited
+processes that their parent has not reaped yet count as dead).
 
 Can be imported as a context manager (`with gpu_slot("llama-bench", wait_seconds=600): ...`)
 or invoked directly by `scripts/dev gpu-stop` / `gpu-status`.
@@ -11,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
 import errno
 import fcntl
 import json
@@ -28,14 +30,19 @@ def run_dir() -> Path:
     return home / "run"
 
 
+_LIBPROC = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+
+
 def pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
     try:
         os.kill(pid, 0)
-        return True
     except OSError as exc:
         return exc.errno == errno.EPERM
+    # kill() also succeeds for zombies; they no longer have an executable path.
+    path = ctypes.create_string_buffer(4096)
+    return _LIBPROC.proc_pidpath(pid, path, len(path)) > 0 or ctypes.get_errno() != errno.ESRCH
 
 
 def _load_records(registry: Path) -> list[dict[str, Any]]:

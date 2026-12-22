@@ -4,6 +4,7 @@
 #include <libproc.h>
 #include <signal.h>
 #include <sys/file.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -22,8 +23,18 @@ namespace sydrix::runtime {
 
 namespace {
 
+// An exited process whose parent has not reaped it yet. Its memory and GPU work are gone, but
+// kill(pid, 0) still succeeds.
+bool pid_is_zombie(int32_t pid) {
+  int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
+  struct kinfo_proc info{};
+  size_t len = sizeof(info);
+  return sysctl(mib, 4, &info, &len, nullptr, 0) == 0 && len == sizeof(info) &&
+         info.kp_proc.p_stat == SZOMB;
+}
+
 bool pid_is_alive(int32_t pid) {
-  if (pid <= 0) {
+  if (pid <= 0 || pid_is_zombie(pid)) {
     return false;
   }
   if (kill(static_cast<pid_t>(pid), 0) == 0) {
