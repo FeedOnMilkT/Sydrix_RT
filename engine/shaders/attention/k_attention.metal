@@ -1,4 +1,4 @@
-// KV-cache store and causal GQA attention over an f16 cache laid out [n_kv_heads, max_ctx,
+// Causal GQA attention over an f16 cache laid out [n_kv_heads, max_ctx,
 // head_dim]. k_attention: one simdgroup per (query token, head); keys are scanned in blocks of 32
 // (one per lane) with an online softmax, and each lane accumulates head_dim / 32 output values. P1
 // baseline for both prefill and decode; flash-style tiling comes in P2.
@@ -7,22 +7,6 @@
 #include "sdx_shared.h"
 
 using namespace metal;
-
-kernel void k_kv_store(device const float* qkv [[buffer(0)]], device half* k_cache [[buffer(1)]],
-                       device half* v_cache [[buffer(2)]],
-                       constant SdxKvStoreParams& p [[buffer(3)]],
-                       uint3 gid [[thread_position_in_grid]]) {
-  const uint d = gid.x;
-  const uint g = gid.y;
-  const uint t = gid.z;
-  if (d >= p.head_dim || g >= p.n_kv_heads || t >= p.rows) {
-    return;
-  }
-  device const float* src = qkv + (ulong)t * p.stride + (ulong)g * p.head_dim + d;
-  const ulong dst = ((ulong)g * p.max_ctx + p.pos0 + t) * p.head_dim + d;
-  k_cache[dst] = half(src[p.k_offset]);
-  v_cache[dst] = half(src[p.v_offset]);
-}
 
 constant constexpr float kNegLarge = -1.0e30f;  // finite "-inf": fast-math leaves inf undefined
 constant constexpr uint kMaxPerLane = SDX_MAX_HEAD_DIM / 32;

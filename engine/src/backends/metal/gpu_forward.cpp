@@ -101,6 +101,9 @@ Status GpuForward::encode(MetalOps& ops, const GpuState& s, uint32_t rows, uint3
     return st;
   }
 
+  // The residual add after a layer's FFN is merged into the next norm (one dispatch less per
+  // layer); a tap reads x between layers, so it gets the separate add.
+  bool ffn_pending = false;
   for (uint32_t li = 0; li < plan_.layers.size(); ++li) {
     const auto& L = plan_.layers[li];
     const BufView state{s.layer_state[li]};
@@ -113,17 +116,24 @@ Status GpuForward::encode(MetalOps& ops, const GpuState& s, uint32_t rows, uint3
                        .pos0 = pos0,
                        .max_ctx = s.max_ctx};
 
-    ops.rmsnorm(x, xn, L.attn_norm, norm, rows, H);
+    if (ffn_pending) {
+      ops.add_rmsnorm(x, ffn_out, xn, L.attn_norm, norm, rows, H);
+      ffn_pending = false;
+    } else {
+      ops.rmsnorm(x, xn, L.attn_norm, norm, rows, H);
+    }
     L.mixer->encode(ops, io);
-    ops.add(x, mix_out, rows * H);
 
     io.out = ffn_out;
     io.state = state.bytes_at(L.mixer->footprint().state_bytes_per_position * s.max_ctx);
-    ops.rmsnorm(x, xn, L.ffn_norm, norm, rows, H);
+    ops.add_rmsnorm(x, mix_out, xn, L.ffn_norm, norm, rows, H);
     L.ffn->encode(ops, io);
-    ops.add(x, ffn_out, rows * H);
 
-    if (tap != nullptr) {  // the first tap point waits for the layer, the others read
+    if (tap == nullptr) {
+      ffn_pending = true;
+      ops.split_point();
+    } else {
+      ops.add(x, ffn_out, rows * H);  // the first tap point waits for the layer, the others read
       const std::string prefix = "layers." + std::to_string(li) + ".";
       for (const auto& [name, v] :
            {std::pair{"attn_out", mix_out}, std::pair{"ffn_out", ffn_out}, std::pair{"out", x}}) {
@@ -131,16 +141,22 @@ Status GpuForward::encode(MetalOps& ops, const GpuState& s, uint32_t rows, uint3
           return st;
         }
       }
-    } else {
-      ops.split_point();
     }
   }
 
   // Output head: last row only, or every row for teacher-forced evaluation.
   const uint32_t out_rows = all_logits ? rows : 1;
-  BufView head_in = all_logits ? x : x.f32_at(static_cast<uint64_t>(rows - 1) * H);
+  const uint64_t head_row = static_cast<uint64_t>(rows - out_rows) * H;
+  BufView head_in = x.f32_at(head_row);
+  if (ffn_pending && !a.final_norm) {
+    ops.add(head_in, ffn_out.f32_at(head_row), out_rows * H);
+  }
   if (a.final_norm) {
-    ops.rmsnorm(head_in, xn, plan_.output_norm, norm, out_rows, H);
+    if (ffn_pending) {
+      ops.add_rmsnorm(head_in, ffn_out.f32_at(head_row), xn, plan_.output_norm, norm, out_rows, H);
+    } else {
+      ops.rmsnorm(head_in, xn, plan_.output_norm, norm, out_rows, H);
+    }
     head_in = xn;
     if (auto st = tap_point(ops, tap, "output_norm", xn, out_rows, H); !st.is_ok()) {
       return st;

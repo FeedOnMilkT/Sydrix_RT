@@ -23,7 +23,7 @@ struct GemvShape {
 // (docs/kb/decisions/bench-p2-gpu-m2pro.md); deriving the table from roofline.json on other chips
 // is development-plan.md §10.1.
 struct ChipProfile {
-  // Threadgroup width of the elementwise kernels (embed, add, bias, swiglu, rope, kv_store).
+  // Threadgroup width of the elementwise kernels (embed, add, bias, swiglu).
   uint32_t elementwise_threads = 256;
   // k_attention_decode: used up to this many query tokens. One simdgroup per this many keys scans
   // a query head, between the two bounds (wide heads lower the upper one, SDX_ATTN_MERGE_FLOATS).

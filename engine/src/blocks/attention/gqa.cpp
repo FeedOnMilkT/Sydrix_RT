@@ -133,15 +133,9 @@ void GqaBlock::encode(backends::metal::MetalOps& ops, const BlockIo& io) const {
   if (p_.bias) {
     ops.add_bias(qkv, w_.bias, io.rows, h.qkv_width());
   }
-  if (p_.qk_norm) {
-    ops.head_rmsnorm(qkv, w_.q_norm, norm_, io.rows, h.n_heads, h.head_dim, h.qkv_width());
-    ops.head_rmsnorm(qkv.f32_at(h.q_width()), w_.k_norm, norm_, io.rows, h.n_kv_heads, h.head_dim,
-                     h.qkv_width());
-  }
-  if (p_.rotary_dim != 0) {
-    ops.rope(qkv, io.rope_inv_freq, h, p_.rotary_dim, neox_, io.rows, io.pos0);
-  }
-  ops.kv_store(qkv, h, kv, io.rows, io.pos0);
+  // Absent norm weights (no QK norm) and rotary_dim 0 (no RoPE) switch those steps off.
+  const backends::metal::QkSpec spec{w_.q_norm, w_.k_norm, norm_, p_.rotary_dim, neox_};
+  ops.qk_prep(qkv, h, spec, io.rope_inv_freq, kv, io.rows, io.pos0);
   ops.attention(qkv, h, kv, attn, io.rows, io.pos0);
   ops.matmul(attn, w_.o, io.out, io.rows, hidden_, h.q_width());
 }

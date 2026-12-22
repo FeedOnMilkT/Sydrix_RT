@@ -44,6 +44,14 @@ struct HeadShape {
   [[nodiscard]] uint32_t qkv_width() const { return q_width() + 2 * kv_width(); }
 };
 
+// What happens to Q and K heads between the projection and attention.
+struct QkSpec {
+  runtime::WeightRef q_norm, k_norm;  // [head_dim] each; absent = no QK norm
+  NormSpec norm;
+  uint32_t rotary_dim = 0;  // leading dims rotated, 0 = no RoPE
+  bool neox = false;        // pairs (i, i + rotary_dim / 2), otherwise (2i, 2i + 1)
+};
+
 // One layer's f16 KV cache: K and V each [n_kv_heads, max_ctx, head_dim].
 struct KvView {
   BufView k;
@@ -83,9 +91,9 @@ struct Kernels {
   std::vector<MatmulKernels> shaped;
   MatmulKernels generic[format::kDtypeCount];
   MTL::ComputePipelineState* rmsnorm = nullptr;
+  MTL::ComputePipelineState* add_rmsnorm = nullptr;
   MTL::ComputePipelineState* bias = nullptr;
-  MTL::ComputePipelineState* rope = nullptr;
-  MTL::ComputePipelineState* kv_store = nullptr;
+  MTL::ComputePipelineState* qk_prep = nullptr;
   MTL::ComputePipelineState* attention = nullptr;
   MTL::ComputePipelineState* attention_decode = nullptr;
   MTL::ComputePipelineState* attention_prefill = nullptr;
@@ -148,17 +156,16 @@ class MetalOps {
   // RMSNorm of `rows` contiguous rows of `width`; x == y is allowed.
   void rmsnorm(BufView x, BufView y, const runtime::WeightRef& w, NormSpec norm, uint32_t rows,
                uint32_t width);
-  // In-place RMSNorm of each of the n_heads head_dim-wide heads at the start of every row
-  // (row stride row_stride), e.g. QK-norm on fused QKV rows.
-  void head_rmsnorm(BufView heads, const runtime::WeightRef& w, NormSpec norm, uint32_t rows,
-                    uint32_t n_heads, uint32_t head_dim, uint32_t row_stride);
+  // x += delta, then y = RMSNorm(x), in one dispatch.
+  void add_rmsnorm(BufView x, BufView delta, BufView y, const runtime::WeightRef& w, NormSpec norm,
+                   uint32_t rows, uint32_t width);
   // x[rows, width] += b
   void add_bias(BufView x, const runtime::WeightRef& b, uint32_t rows, uint32_t width);
-  // Rotates the first rotary_dim dims of every Q and K head of fused QKV rows at positions pos0...
-  void rope(BufView qkv, BufView inv_freq, const HeadShape& h, uint32_t rotary_dim, bool neox,
-            uint32_t rows, uint32_t pos0);
-  // Copies K and V of fused QKV rows into the cache at positions pos0 ...
-  void kv_store(BufView qkv, const HeadShape& h, const KvView& kv, uint32_t rows, uint32_t pos0);
+  // Fused QKV rows at positions pos0 ... -> what attention needs: QK norm (when `spec` has the
+  // weights) and RoPE of every Q and K head; Q in place, K and V into the cache. The K rows of
+  // `qkv` keep their projected values.
+  void qk_prep(BufView qkv, const HeadShape& h, const QkSpec& spec, BufView inv_freq,
+               const KvView& kv, uint32_t rows, uint32_t pos0);
   // Causal GQA attention of the Q heads of fused QKV rows over the cache; out [rows, q_width].
   void attention(BufView qkv, const HeadShape& h, const KvView& kv, BufView out, uint32_t rows,
                  uint32_t pos0);

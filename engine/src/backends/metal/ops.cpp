@@ -75,9 +75,9 @@ Result<Kernels> Kernels::load(MetalDevice& gpu, const runtime::ChipProfile& prof
   Kernels k;
   std::vector<std::pair<std::string, MTL::ComputePipelineState**>> wanted = {
       {"k_rmsnorm", &k.rmsnorm},
+      {"k_add_rmsnorm", &k.add_rmsnorm},
       {"k_add_bias_f32", &k.bias},
-      {"k_rope", &k.rope},
-      {"k_kv_store", &k.kv_store},
+      {"k_qk_prep", &k.qk_prep},
       {"k_attention", &k.attention},
       {"k_attention_decode", &k.attention_decode},
       {"k_attention_prefill", &k.attention_prefill},
@@ -335,25 +335,21 @@ void MetalOps::rmsnorm(BufView x, BufView y, const runtime::WeightRef& w, NormSp
   set(e, x, 0);
   e->setBuffer(weights_, w.offset, 1);
   set(e, y, 2);
-  // Contiguous rows: a single group holding every row.
-  set_params(e, SdxRmsNormParams{rows, width, 1, width, 0, norm.eps, norm.offset}, 3);
+  set_params(e, SdxRmsNormParams{rows, width, norm.eps, norm.offset}, 3);
   e->setComputePipelineState(k_.rmsnorm);
   e->dispatchThreadgroups(MTL::Size(rows, 1, 1), norm_group(width));
 }
 
-void MetalOps::head_rmsnorm(BufView heads, const runtime::WeightRef& w, NormSpec norm,
-                            uint32_t rows, uint32_t n_heads, uint32_t head_dim,
-                            uint32_t row_stride) {
-  auto* e = begin("head_rmsnorm");
-  set(e, heads, 0);
+void MetalOps::add_rmsnorm(BufView x, BufView delta, BufView y, const runtime::WeightRef& w,
+                           NormSpec norm, uint32_t rows, uint32_t width) {
+  auto* e = begin("add_rmsnorm");
+  set(e, x, 0);
   e->setBuffer(weights_, w.offset, 1);
-  set(e, heads, 2);
-  // Each token row is a group of n_heads normed rows, head_dim apart.
-  const SdxRmsNormParams p{rows * n_heads, head_dim, n_heads,    row_stride,
-                           head_dim,       norm.eps, norm.offset};
-  set_params(e, p, 3);
-  e->setComputePipelineState(k_.rmsnorm);
-  e->dispatchThreadgroups(MTL::Size(rows * n_heads, 1, 1), norm_group(head_dim));
+  set(e, y, 2);
+  set_params(e, SdxRmsNormParams{rows, width, norm.eps, norm.offset}, 3);
+  set(e, delta, 4);
+  e->setComputePipelineState(k_.add_rmsnorm);
+  e->dispatchThreadgroups(MTL::Size(rows, 1, 1), norm_group(width));
 }
 
 void MetalOps::add_bias(BufView x, const runtime::WeightRef& b, uint32_t rows, uint32_t width) {
@@ -365,30 +361,32 @@ void MetalOps::add_bias(BufView x, const runtime::WeightRef& b, uint32_t rows, u
   e->dispatchThreads(MTL::Size(width, rows, 1), line(width));
 }
 
-void MetalOps::rope(BufView qkv, BufView inv_freq, const HeadShape& h, uint32_t rotary_dim,
-                    bool neox, uint32_t rows, uint32_t pos0) {
-  auto* e = begin("rope");
+void MetalOps::qk_prep(BufView qkv, const HeadShape& h, const QkSpec& spec, BufView inv_freq,
+                       const KvView& kv, uint32_t rows, uint32_t pos0) {
+  auto* e = begin("qk_prep");
   set(e, qkv, 0);
-  set(e, inv_freq, 1);
-  const uint32_t heads = h.n_heads + h.n_kv_heads;  // Q and K heads are contiguous
-  set_params(
-      e, SdxRopeParams{rows, pos0, heads, h.head_dim, rotary_dim, h.qkv_width(), neox ? 1U : 0U},
-      2);
-  e->setComputePipelineState(k_.rope);
-  e->dispatchThreads(MTL::Size(rotary_dim / 2, heads, rows), line(rotary_dim / 2));
-}
-
-void MetalOps::kv_store(BufView qkv, const HeadShape& h, const KvView& kv, uint32_t rows,
-                        uint32_t pos0) {
-  auto* e = begin("kv_store");
-  set(e, qkv, 0);
-  set(e, kv.k, 1);
-  set(e, kv.v, 2);
-  const SdxKvStoreParams p{rows,       pos0,          h.n_kv_heads, h.head_dim,
-                           kv.max_ctx, h.qkv_width(), h.q_width(),  h.q_width() + h.kv_width()};
-  set_params(e, p, 3);
-  e->setComputePipelineState(k_.kv_store);
-  e->dispatchThreads(MTL::Size(h.head_dim, h.n_kv_heads, rows), line(h.head_dim));
+  // Without QK norm the offsets are 0: bound, never read.
+  e->setBuffer(weights_, spec.q_norm.offset, 1);
+  e->setBuffer(weights_, spec.k_norm.offset, 2);
+  set(e, inv_freq, 3);
+  set(e, kv.k, 4);
+  set(e, kv.v, 5);
+  const SdxQkPrepParams p{rows,
+                          pos0,
+                          h.n_heads,
+                          h.n_kv_heads,
+                          h.head_dim,
+                          spec.rotary_dim,
+                          spec.neox ? 1U : 0U,
+                          spec.q_norm.present ? 1U : 0U,
+                          kv.max_ctx,
+                          h.qkv_width(),
+                          spec.norm.eps,
+                          spec.norm.offset};
+  set_params(e, p, 6);
+  e->setComputePipelineState(k_.qk_prep);
+  e->dispatchThreadgroups(MTL::Size(h.n_heads + h.n_kv_heads, rows, 1),
+                          MTL::Size(kSimdWidth, 1, 1));
 }
 
 void MetalOps::attention(BufView qkv, const HeadShape& h, const KvView& kv, BufView out,

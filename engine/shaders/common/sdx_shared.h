@@ -53,42 +53,29 @@ struct SdxMatmulParams {
   uint32_t y_stride;
 };
 
-// Row r lives at (r / rows_per_group) * group_stride + (r % rows_per_group) * row_stride, both in
-// the input and the output (in-place is allowed). y = x * rsqrt(mean(x^2) + eps) * (w + offset).
+// y = x * rsqrt(mean(x^2) + eps) * (w + offset) over contiguous rows.
 struct SdxRmsNormParams {
   uint32_t rows;
   uint32_t width;
-  uint32_t rows_per_group;
-  uint32_t group_stride;
-  uint32_t row_stride;
   float eps;
   float offset;
 };
 
-// Rotates the first rotary_dim dims of heads [0, n_heads) of each row in place (Q heads then K
-// heads are contiguous at the start of a fused QKV row). neox: pairs (i, i + rotary_dim / 2);
-// otherwise GPT-J pairs (2i, 2i + 1).
-struct SdxRopeParams {
+// QK norm, RoPE and KV store of `rows` fused QKV rows (stride = their width) at positions pos0...
+// (k_qk_prep). qk_norm / neox: 0 or 1; rotary_dim 0 = no rotation.
+struct SdxQkPrepParams {
   uint32_t rows;
   uint32_t pos0;
   uint32_t n_heads;
-  uint32_t head_dim;
-  uint32_t rotary_dim;
-  uint32_t stride;
-  uint32_t neox;
-};
-
-// Copies K and V of `rows` tokens from fused QKV rows into the f16 cache
-// [n_kv_heads, max_ctx, head_dim] at positions pos0 ...
-struct SdxKvStoreParams {
-  uint32_t rows;
-  uint32_t pos0;
   uint32_t n_kv_heads;
   uint32_t head_dim;
+  uint32_t rotary_dim;
+  uint32_t neox;
+  uint32_t qk_norm;
   uint32_t max_ctx;
   uint32_t stride;
-  uint32_t k_offset;
-  uint32_t v_offset;
+  float eps;
+  float offset;
 };
 
 // Causal attention of `rows` query tokens (absolute positions pos0 ...) over the f16 cache. Keys
@@ -150,9 +137,8 @@ struct SdxSampleParams {
 #ifndef __METAL_VERSION__
 static_assert(sizeof(SdxAddParams) == 4, "SdxAddParams layout changed");
 static_assert(sizeof(SdxMatmulParams) == 20, "SdxMatmulParams layout changed");
-static_assert(sizeof(SdxRmsNormParams) == 28, "SdxRmsNormParams layout changed");
-static_assert(sizeof(SdxRopeParams) == 28, "SdxRopeParams layout changed");
-static_assert(sizeof(SdxKvStoreParams) == 32, "SdxKvStoreParams layout changed");
+static_assert(sizeof(SdxRmsNormParams) == 16, "SdxRmsNormParams layout changed");
+static_assert(sizeof(SdxQkPrepParams) == 48, "SdxQkPrepParams layout changed");
 static_assert(sizeof(SdxAttentionParams) == 40, "SdxAttentionParams layout changed");
 static_assert(sizeof(SdxEmbedParams) == 8, "SdxEmbedParams layout changed");
 static_assert(sizeof(SdxSwigluParams) == 16, "SdxSwigluParams layout changed");
