@@ -403,10 +403,7 @@ TEST_CASE("generate: the first draw reads the last row after a teacher-forced pr
   o.max_logit_rows = 4;
   auto a = Session::create(*fx->model, o);
   auto b = Session::create(*fx->model, o);
-  CHECK(a.is_ok() && b.is_ok());
-  if (!a.is_ok() || !b.is_ok()) {
-    return;
-  }
+  REQUIRE(a.is_ok() && b.is_ok());
   const auto ignore = [](size_t, uint32_t, const float*) {};
   CHECK(a.value()->prefill_all_logits(prompt, ignore).is_ok());
   CHECK(b.value()->prefill_all_logits(prompt, ignore).is_ok());
@@ -467,10 +464,7 @@ TEST_CASE("generate: memory pressure L3 during generate releases the state and r
   // case needs a fresh runtime, because a raised level stays up for the 5 s hysteresis.
   for (const bool cpu_path : {false, true}) {
     auto fresh = load_tiny(c, "gen_l3b.sdx");
-    CHECK(fresh != nullptr);
-    if (!fresh) {
-      return;
-    }
+    REQUIRE(fresh != nullptr);
     auto s = make_session(*fresh->model, 128);
     CHECK(s->prefill(prompt).is_ok());
     auto crit = healthy_memory();

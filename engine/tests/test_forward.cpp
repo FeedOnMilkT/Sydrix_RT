@@ -35,7 +35,7 @@ void check_against_reference(const TinyConfig& c, const std::string& name) {
 
   // 1. One chunk with taps: every intermediate activation.
   auto s = make_session(*fx->model, 128);
-  CHECK(s != nullptr);
+  REQUIRE(s != nullptr);
   CollectTap tap;
   s->set_tap(&tap);
   CHECK(s->prefill(tokens).is_ok());
@@ -67,7 +67,7 @@ void check_against_reference(const TinyConfig& c, const std::string& name) {
 
   // 2. Teacher-forced logits over several chunks (8 rows each, 37 tokens).
   auto tf = make_session(*fx->model, 128, 512, 8);
-  CHECK(tf != nullptr);
+  REQUIRE(tf != nullptr);
   double worst_logits = 1.0;
   size_t agree = 0;
   CHECK(tf->prefill_all_logits(tokens, [&](size_t first, uint32_t rows, const float* logits) {
@@ -184,7 +184,7 @@ TEST_CASE("forward: prefill logits match the last row of all-row evaluation") {
     auto last = make_session(*fx->model, 64);
     auto every =
         make_session(*fx->model, 64, 512, 64);  // one chunk: same kernels up to the last FFN
-    CHECK(last != nullptr && every != nullptr);
+    REQUIRE(last != nullptr && every != nullptr);
     CHECK(last->prefill(all.first(n)).is_ok());
     std::vector<float> want;
     CHECK(every
@@ -224,7 +224,7 @@ TEST_CASE("attention: decode kernel matches the prefill kernel over long context
         SKIP("GPU runtime / metallib unavailable");
       }
       auto s = make_session(*fx->model, 1024);
-      CHECK(s != nullptr);
+      REQUIRE(s != nullptr);
       const auto tokens = token_seq(900, c.vocab, 5);
       const std::span<const int32_t> all(tokens);
       size_t at = 0;
@@ -273,7 +273,7 @@ TEST_CASE("attention: matrix prefill kernel matches the per-token kernel") {
         SKIP("GPU runtime / metallib unavailable");
       }
       auto s = make_session(*fx->model, 1021, 512, 300);
-      CHECK(s != nullptr);
+      REQUIRE(s != nullptr);
       const auto tokens = token_seq(1021, c.vocab, 9);
       const std::span<const int32_t> all(tokens);
       size_t at = 0;
@@ -345,7 +345,7 @@ TEST_CASE("session: truncate, context limit and argument errors") {
   CHECK(s->truncate(6).is_ok());
   CHECK(s->pending_logits().empty());
   const auto t = s->decode(greedy, {});
-  CHECK(t.is_ok());
+  REQUIRE(t.is_ok());
   CHECK(t.value() == argmax(std::span<const float>(ref.logits.data() + 5 * c.vocab, c.vocab)));
   CHECK(s->n_tokens() == 7);
   CHECK(s->truncate(8).code() == Code::kInvalidArgument);
@@ -389,7 +389,7 @@ TEST_CASE("session: one request seed draws a different random number per positio
     std::vector<float> uniform(kVocab, 0.0F);
     p.seed = step_seed(7, pos);
     const auto t = sampler.sample(uniform, p, {}, {});
-    CHECK(t.is_ok());
+    REQUIRE(t.is_ok());
     seen.push_back(t.value());
   }
   std::sort(seen.begin(), seen.end());

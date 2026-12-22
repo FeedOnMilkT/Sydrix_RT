@@ -96,18 +96,24 @@ int main(int argc, char** argv) {
   const char* filter = argc > 1 ? argv[1] : nullptr;
   int ran = 0;
   int failed_cases = 0;
+  int skipped_cases = 0;
   for (const auto& tc : sydrix::test::registry()) {
     if (filter != nullptr && std::strstr(tc.name, filter) == nullptr) {
       continue;
     }
     ++ran;
     const int before = sydrix::test::failures();
+    const int skips_before = sydrix::test::skips();
     std::fprintf(stderr, "[ RUN  ] %s\n", tc.name);
     tc.fn();
     const bool ok = sydrix::test::failures() == before;
+    const bool skipped = ok && sydrix::test::skips() != skips_before;
     failed_cases += ok ? 0 : 1;
-    std::fprintf(stderr, "[ %s ] %s\n", ok ? " OK " : "FAIL", tc.name);
+    skipped_cases += skipped ? 1 : 0;
+    std::fprintf(stderr, "[ %s ] %s\n", !ok ? "FAIL" : skipped ? "SKIP" : " OK ", tc.name);
   }
-  std::fprintf(stderr, "%d test case(s), %d failed\n", ran, failed_cases);
+  // Keep "N test case(s), M failed" as a prefix: scripts and people grep for it.
+  std::fprintf(stderr, "%d test case(s), %d failed, %d skipped\n", ran, failed_cases,
+               skipped_cases);
   return failed_cases == 0 ? 0 : 1;
 }

@@ -26,10 +26,7 @@ TEST_CASE("capi: runtime reports the three compute units") {
   sdx_runtime_config cfg;
   sdx_runtime_config_init(&cfg);
   sdx_runtime* rt = nullptr;
-  CHECK(sdx_runtime_create(&cfg, &rt) == SDX_OK);
-  if (rt == nullptr) {
-    return;
-  }
+  REQUIRE(sdx_runtime_create(&cfg, &rt) == SDX_OK);
   sdx_device_info info;
   CHECK(sdx_runtime_device_info(rt, &info) == SDX_OK);
   CHECK(info.unified_memory_bytes > 0);
@@ -49,7 +46,7 @@ TEST_CASE("capi: companion profile can disable units") {
   cfg.profile = SDX_PROFILE_COMPANION;
   cfg.allowed_units = SDX_UNIT_CPU | SDX_UNIT_ANE;
   sdx_runtime* rt = nullptr;
-  CHECK(sdx_runtime_create(&cfg, &rt) == SDX_OK);
+  REQUIRE(sdx_runtime_create(&cfg, &rt) == SDX_OK);
   sdx_device_info info;
   CHECK(sdx_runtime_device_info(rt, &info) == SDX_OK);
   CHECK((info.available_units & SDX_UNIT_GPU) == 0);
@@ -61,7 +58,7 @@ TEST_CASE("capi: GPU selftest kernel") {
   sdx_runtime_config cfg;
   sdx_runtime_config_init(&cfg);
   sdx_runtime* rt = nullptr;
-  CHECK(sdx_runtime_create(&cfg, &rt) == SDX_OK);
+  REQUIRE(sdx_runtime_create(&cfg, &rt) == SDX_OK);
   const auto st = sdx_runtime_selftest(rt);
   if (st == SDX_ERR_UNSUPPORTED) {
     sdx_runtime_destroy(rt);
@@ -77,12 +74,14 @@ TEST_CASE("capi: session lifecycle, greedy decode and stats") {
   sdx_runtime_config cfg;
   sdx_runtime_config_init(&cfg);
   sdx_runtime* rt = nullptr;
-  CHECK(sdx_runtime_create(&cfg, &rt) == SDX_OK);
+  REQUIRE(sdx_runtime_create(&cfg, &rt) == SDX_OK);
   sdx_model* model = nullptr;
-  if (sdx_model_load(rt, path.c_str(), nullptr, &model) != SDX_OK) {
+  const auto load_st = sdx_model_load(rt, path.c_str(), nullptr, &model);
+  if (load_st == SDX_ERR_UNSUPPORTED) {  // no metallib; any other error is a real failure
     sdx_runtime_destroy(rt);
-    SKIP("model load failed (metallib?)");
+    SKIP("metallib not built");
   }
+  REQUIRE(load_st == SDX_OK);
   sdx_session_options so;
   sdx_session_options_init(&so);
   so.max_context = 64;
@@ -159,12 +158,14 @@ TEST_CASE("generate: C ABI sdx_session_generate") {
   sdx_runtime_config cfg;
   sdx_runtime_config_init(&cfg);
   sdx_runtime* rt = nullptr;
-  CHECK(sdx_runtime_create(&cfg, &rt) == SDX_OK);
+  REQUIRE(sdx_runtime_create(&cfg, &rt) == SDX_OK);
   sdx_model* model = nullptr;
-  if (sdx_model_load(rt, path.c_str(), nullptr, &model) != SDX_OK) {
+  const auto load_st = sdx_model_load(rt, path.c_str(), nullptr, &model);
+  if (load_st == SDX_ERR_UNSUPPORTED) {  // no metallib; any other error is a real failure
     sdx_runtime_destroy(rt);
-    SKIP("model load failed (metallib?)");
+    SKIP("metallib not built");
   }
+  REQUIRE(load_st == SDX_OK);
   sdx_session_options so;
   sdx_session_options_init(&so);
   so.max_context = 40;

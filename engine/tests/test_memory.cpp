@@ -62,10 +62,7 @@ TEST_CASE("memory: the ledger matches what Metal actually allocates") {
   auto& gpu = *rt->gpu();
   {
     auto model = Model::load(*rt, path, {});
-    CHECK(model.is_ok());
-    if (!model.is_ok()) {
-      return;
-    }
+    REQUIRE(model.is_ok());
     CHECK(ledger.usage().of(MemCategory::kWeights) == model.value()->weight_bytes());
 
     const uint64_t device_before = gpu.current_allocated_bytes();
@@ -73,10 +70,7 @@ TEST_CASE("memory: the ledger matches what Metal actually allocates") {
     SessionOptions o;
     o.max_context = 4096;
     auto s = Session::create(*model.value(), o);
-    CHECK(s.is_ok());
-    if (!s.is_ok()) {
-      return;
-    }
+    REQUIRE(s.is_ok());
     const uint64_t device_delta = gpu.current_allocated_bytes() - device_before;
     const uint64_t ledger_delta = ledger.usage().total - ledger_before;
     std::fprintf(stderr, "  session: ledger %llu B, Metal %llu B\n",
@@ -104,10 +98,7 @@ TEST_CASE("memory: sessions are sized and refused by the budget") {
     SKIP("GPU runtime / metallib unavailable");
   }
   auto model = Model::load(*rt, path, {});
-  CHECK(model.is_ok());
-  if (!model.is_ok()) {
-    return;
-  }
+  REQUIRE(model.is_ok());
   const auto& plan = model.value()->plan();
   const uint64_t weights = model.value()->weight_bytes();
 
@@ -256,10 +247,7 @@ TEST_CASE("memory: Session::create clamps context when allow_clamp_context is se
     SKIP("GPU runtime / metallib unavailable");
   }
   auto model = Model::load(*rt, path, {});
-  CHECK(model.is_ok());
-  if (!model.is_ok()) {
-    return;
-  }
+  REQUIRE(model.is_ok());
   const auto& plan = model.value()->plan();
   sydrix::runtime::StatePool::Shape shape;
   shape.max_rows = 512;

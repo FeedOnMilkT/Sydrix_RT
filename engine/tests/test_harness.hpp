@@ -2,6 +2,8 @@
 // Minimal self-contained test harness (no third-party download needed). Replace with a real
 // framework only via an ADR.
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <string>
 #include <vector>
@@ -31,6 +33,33 @@ inline int& failures() {
   return count;
 }
 
+// Number of SKIP / SKIP_ASSET calls so far; test_main.cpp compares it around each case to report
+// "[ SKIP ]" instead of a passing "[  OK  ]" for a case that exercised nothing.
+inline int& skips() {
+  static int count = 0;
+  return count;
+}
+
+// SYDRIX_REQUIRE_GPU=1 (set on a machine that has the GPU and the metallib) turns every
+// hardware SKIP into a failure, so a broken runtime or a missing metallib cannot pass as "skipped".
+inline bool require_gpu() {
+  static const bool on = [] {
+    const char* v = std::getenv("SYDRIX_REQUIRE_GPU");
+    return v != nullptr && *v != '\0' && std::strcmp(v, "0") != 0;
+  }();
+  return on;
+}
+
+inline void report_skip(const char* reason, bool hardware) {
+  if (hardware && require_gpu()) {
+    std::fprintf(stderr, "  FAIL (SYDRIX_REQUIRE_GPU=1): would skip: %s\n", reason);
+    ++failures();
+    return;
+  }
+  std::fprintf(stderr, "  SKIP: %s\n", reason);
+  ++skips();
+}
+
 struct Registrar {
   Registrar(const char* name, std::function<void()> fn) {
     registry().push_back({name, std::move(fn)});
@@ -55,9 +84,30 @@ struct Registrar {
     }                                                                                  \
   } while (0)
 
-// Prints a skip notice; use when a test needs hardware or assets that are absent.
-#define SKIP(reason)                              \
-  do {                                            \
-    std::fprintf(stderr, "  SKIP: %s\n", reason); \
-    return;                                       \
+// Fails the test and returns from it (void functions and lambdas only). Use it instead of CHECK
+// where the next statement would dereference a null pointer or an error Result.
+#define REQUIRE(cond)                                                                    \
+  do {                                                                                   \
+    if (!(cond)) {                                                                       \
+      std::fprintf(stderr, "  REQUIRE failed: %s (%s:%d)\n", #cond, __FILE__, __LINE__); \
+      ++::sydrix::test::failures();                                                      \
+      return;                                                                            \
+    }                                                                                    \
+  } while (0)
+
+// The test needs hardware or a built artifact (GPU, metallib) that this machine lacks. Reported
+// as a skip, or as a failure under SYDRIX_REQUIRE_GPU=1. Only for an *unavailable* dependency:
+// an unexpected error must fail instead of skipping.
+#define SKIP(reason)                                          \
+  do {                                                        \
+    ::sydrix::test::report_skip((reason), /*hardware=*/true); \
+    return;                                                   \
+  } while (0)
+
+// The test needs optional data (a converted model, golden dumps) that is not installed. Always a
+// skip: SYDRIX_REQUIRE_GPU does not apply, since the assets are not part of the repository.
+#define SKIP_ASSET(reason)                                     \
+  do {                                                         \
+    ::sydrix::test::report_skip((reason), /*hardware=*/false); \
+    return;                                                    \
   } while (0)

@@ -91,6 +91,9 @@ Shared* shared(const Variant& v) {
   cfg.metallib_path = SYDRIX_TEST_METALLIB;
   auto rt = Runtime::create(cfg);
   if (!rt.is_ok()) {
+    // Not an absent asset: the files exist, the GPU runtime does not. Fails under
+    // SYDRIX_REQUIRE_GPU=1 (only the first case of the variant sees this; the rest skip).
+    sydrix::test::report_skip("GPU runtime unavailable for the golden variant", true);
     return nullptr;
   }
   fx->runtime = std::move(rt.value());
@@ -110,28 +113,22 @@ Shared* shared(const Variant& v) {
   return s.get();
 }
 
-#define SHARED_OR_SKIP(fx, v)                                   \
-  auto* fx = shared(v);                                         \
-  if ((fx) == nullptr) {                                        \
-    SKIP("model file or golden dumps not present for variant"); \
+#define SHARED_OR_SKIP(fx, v)                                         \
+  auto* fx = shared(v);                                               \
+  if ((fx) == nullptr) {                                              \
+    SKIP_ASSET("model file or golden dumps not present for variant"); \
   }
 
 void check_prefill_case(const Variant& v, const char* name) {
   SHARED_OR_SKIP(fx, v);
   const auto npz = Npz::open(golden_dir(v) / (std::string(name) + ".npz"));
-  CHECK(npz.has_value());
-  if (!npz) {
-    return;
-  }
+  REQUIRE(npz.has_value());
   const auto tokens = npz->at("tokens").i32();
   const auto H = fx->model->plan().arch.hidden;
   const auto V = fx->model->plan().arch.vocab_size;
 
   auto s = make_session(*fx->model, 256, 512, static_cast<uint32_t>(tokens.size()));
-  CHECK(s != nullptr);
-  if (!s) {
-    return;
-  }
+  REQUIRE(s != nullptr);
   CollectTap tap;
   s->set_tap(&tap);
   std::vector<float> logits;
@@ -176,7 +173,7 @@ void check_prefill_case(const Variant& v, const char* name) {
 void check_oracle(const Variant& v) {
   SHARED_OR_SKIP(fx, v);
   const auto npz = Npz::open(golden_dir(v) / "prefill-en.npz");
-  CHECK(npz.has_value());
+  REQUIRE(npz.has_value());
   const auto tokens = npz->at("tokens").i32();
   const auto ref = sydrix::test::ref_forward(fx->model->plan(), fx->file->data(), tokens, true);
   double worst = 1.0;
@@ -194,13 +191,13 @@ void check_oracle(const Variant& v) {
 void check_teacher_forced(const Variant& v) {
   SHARED_OR_SKIP(fx, v);
   const auto npz = Npz::open(golden_dir(v) / "tf-devplan.npz");
-  CHECK(npz.has_value());
+  REQUIRE(npz.has_value());
   const auto tokens = npz->at("tokens").i32();
   const auto want = npz->at("argmax").i32();
   const auto lse_want = npz->at("logsumexp").f32();
   const auto V = fx->model->plan().arch.vocab_size;
   auto s = make_session(*fx->model, 2048, 512, 64);
-  CHECK(s != nullptr);
+  REQUIRE(s != nullptr);
   size_t agree = 0;
   double max_lse = 0.0;
   CHECK(s->prefill_all_logits(tokens, [&](size_t first, uint32_t rows, const float* l) {
@@ -224,7 +221,7 @@ void check_teacher_forced(const Variant& v) {
 void check_greedy(const Variant& v) {
   SHARED_OR_SKIP(fx, v);
   const auto npz = Npz::open(golden_dir(v) / "greedy-chat.npz");
-  CHECK(npz.has_value());
+  REQUIRE(npz.has_value());
   const auto prompt = npz->at("prompt").i32();
   const auto generated = npz->at("generated").i32();
   const auto step_argmax = npz->at("step_argmax").i32();
@@ -252,7 +249,7 @@ void check_greedy(const Variant& v) {
   const double t0 = sydrix::core::monotonic_seconds();
   for (size_t i = 0; i < generated.size(); ++i) {
     const auto t = s->decode(greedy, {});
-    CHECK(t.is_ok());
+    REQUIRE(t.is_ok());
     if (!diverged && t.value() == generated[i]) {
       ++prefix;
     } else {

@@ -80,10 +80,7 @@ TEST_CASE("gpu_pacing: split_point splits CBs bit-identically and adapts prefill
     SKIP("GPU runtime / metallib unavailable");
   }
   auto model = Model::load(*rt, path, {});
-  CHECK(model.is_ok());
-  if (!model.is_ok()) {
-    return;
-  }
+  REQUIRE(model.is_ok());
 
   std::vector<int32_t> tokens(96);
   for (size_t i = 0; i < tokens.size(); ++i) {
@@ -98,10 +95,7 @@ TEST_CASE("gpu_pacing: split_point splits CBs bit-identically and adapts prefill
   SessionOptions o;
   o.max_context = 256;
   auto s1 = Session::create(*model.value(), o);
-  CHECK(s1.is_ok());
-  if (!s1.is_ok()) {
-    return;
-  }
+  REQUIRE(s1.is_ok());
   CHECK(s1.value()->adaptive_prefill_chunk() == 64);
   // The first 64 tokens are one chunk whatever the budget; the rest is chunked adaptively, and a
   // different chunking may pick different kernels (ADR-008 ②), so only the first is bit-exact.
@@ -124,10 +118,7 @@ TEST_CASE("gpu_pacing: split_point splits CBs bit-identically and adapts prefill
   rt->set_pacing(tiny);
   rt->reset_stats();
   auto s2 = Session::create(*model.value(), o);
-  CHECK(s2.is_ok());
-  if (!s2.is_ok()) {
-    return;
-  }
+  REQUIRE(s2.is_ok());
   CHECK(s2.value()->prefill(all.first(64)).is_ok());
   const auto first2 = copy_logits(*s2.value());
   CHECK(first1.size() == c.vocab);

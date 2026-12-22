@@ -103,10 +103,7 @@ TEST_CASE("generate: GPU top-k sampling equals the CPU sampler on the same logit
     SKIP("GPU runtime / metallib unavailable");
   }
   auto kernels = sydrix::backends::metal::Kernels::load(*sb.rt->gpu(), sb.rt->chip_profile());
-  CHECK(kernels.is_ok());
-  if (!kernels.is_ok()) {
-    return;
-  }
+  REQUIRE(kernels.is_ok());
   sb.kernels = kernels.value();
 
   std::mt19937_64 rng(0x5eed);
@@ -170,10 +167,7 @@ TEST_CASE("generate: GPU argmax and top-k break ties towards the lowest index") 
     SKIP("GPU runtime / metallib unavailable");
   }
   auto kernels = sydrix::backends::metal::Kernels::load(*sb.rt->gpu(), sb.rt->chip_profile());
-  CHECK(kernels.is_ok());
-  if (!kernels.is_ok()) {
-    return;
-  }
+  REQUIRE(kernels.is_ok());
   sb.kernels = kernels.value();
 
   std::mt19937_64 rng(7);

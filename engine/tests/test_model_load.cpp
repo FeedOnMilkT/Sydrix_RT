@@ -140,10 +140,7 @@ TEST_CASE("plan: matrices stored as row parts (arch-descriptor.md §5)") {
 
 TEST_CASE("capi: model load, info and checksum verification") {
   sdx_runtime* rt = make_runtime();
-  CHECK(rt != nullptr);
-  if (rt == nullptr) {
-    return;
-  }
+  REQUIRE(rt != nullptr);
   TinyConfig c;
   c.tie_embeddings = true;
   const auto path = sydrix::test::write_tiny_model(c, "load_tiny.sdx");
@@ -171,7 +168,7 @@ TEST_CASE("capi: model load, info and checksum verification") {
   // Flip one weight byte: only the verifying load notices.
   {
     const auto header = sydrix::format::read_sdx_header(path);
-    CHECK(header.is_ok());
+    REQUIRE(header.is_ok());
     std::fstream f(path, std::ios::binary | std::ios::in | std::ios::out);
     f.seekp(static_cast<std::streamoff>(header.value().file.data_offset + 10));
     f.put('\x55');

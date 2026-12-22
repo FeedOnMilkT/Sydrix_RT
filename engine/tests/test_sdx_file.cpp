@@ -45,10 +45,7 @@ TEST_CASE("sdx: valid file round-trips through inspect") {
   const std::string header = R"({"format":"sdx","tensors":[]})";
   write_sdx(path, header, 1, 128);
   const auto info = sydrix::format::inspect_sdx(path);
-  CHECK(info.is_ok());
-  if (!info.is_ok()) {
-    return;
-  }
+  REQUIRE(info.is_ok());
   CHECK(info.value().format_version == 1);
   CHECK(info.value().header_bytes == header.size());
   CHECK(info.value().data_offset == kSdxDataAlignment);
@@ -263,10 +260,10 @@ TEST_CASE("sdx: converted qwen3-0.6b q4_k_m header") {
   const fs::path path = home / "models" / "qwen3-0.6b" / "q4_k_m.sdx";
   if (home.empty() || !fs::exists(path)) {
     std::fprintf(stderr,
-                 "  skip: %s not found (sydrix convert unsloth/Qwen3-0.6B-GGUF --gguf "
-                 "Qwen3-0.6B-Q4_K_M.gguf)\n",
+                 "  %s not found; create it with: sydrix convert unsloth/Qwen3-0.6B-GGUF "
+                 "--gguf Qwen3-0.6B-Q4_K_M.gguf\n",
                  path.c_str());
-    return;
+    SKIP_ASSET("converted qwen3-0.6b q4_k_m model not installed");
   }
   const auto header = sydrix::format::read_sdx_header(path);
   CHECK(header.is_ok());

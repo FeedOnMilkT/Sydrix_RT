@@ -123,17 +123,11 @@ TEST_CASE("watchdog: L3 aborts decode, releases StatePool back to ledger, and fi
   });
 
   auto model = Model::load(*rt, path, {});
-  CHECK(model.is_ok());
-  if (!model.is_ok()) {
-    return;
-  }
+  REQUIRE(model.is_ok());
   SessionOptions o;
   o.max_context = 128;
   auto session = Session::create(*model.value(), o);
-  CHECK(session.is_ok());
-  if (!session.is_ok()) {
-    return;
-  }
+  REQUIRE(session.is_ok());
   const int32_t prompt[2] = {1, 2};
   CHECK(session.value()->prefill(prompt).is_ok());
   CHECK(rt->memory().usage().of(MemCategory::kState) > 0);

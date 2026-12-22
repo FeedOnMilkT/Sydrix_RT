@@ -80,6 +80,6 @@ TEST_CASE("coordinator: flock registry prunes dead PIDs and serializes the GPU s
   });
   auto lease_b_ok = coord_b.acquire_gpu_slot(3);
   releaser.join();
-  CHECK(lease_b_ok.is_ok());
+  REQUIRE(lease_b_ok.is_ok());
   lease_b_ok.value().release();
 }
