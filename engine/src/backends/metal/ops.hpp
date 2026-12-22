@@ -68,6 +68,7 @@ struct Kernels {
   MTL::ComputePipelineState* rope = nullptr;
   MTL::ComputePipelineState* kv_store = nullptr;
   MTL::ComputePipelineState* attention = nullptr;
+  MTL::ComputePipelineState* attention_decode = nullptr;
   MTL::ComputePipelineState* add = nullptr;
   MTL::ComputePipelineState* swiglu = nullptr;
 

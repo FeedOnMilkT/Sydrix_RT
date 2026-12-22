@@ -32,9 +32,10 @@ void set_params(MTL::ComputeCommandEncoder* enc, const P& params, NS::UInteger i
 Result<Kernels> Kernels::load(MetalDevice& gpu, const runtime::ChipProfile& profile) {
   Kernels k;
   std::vector<std::pair<std::string, MTL::ComputePipelineState**>> wanted = {
-      {"k_rmsnorm", &k.rmsnorm},   {"k_add_bias_f32", &k.bias},   {"k_rope", &k.rope},
-      {"k_kv_store", &k.kv_store}, {"k_attention", &k.attention}, {"k_add_inplace_f32", &k.add},
-      {"k_swiglu_f32", &k.swiglu}};
+      {"k_rmsnorm", &k.rmsnorm},     {"k_add_bias_f32", &k.bias},
+      {"k_rope", &k.rope},           {"k_kv_store", &k.kv_store},
+      {"k_attention", &k.attention}, {"k_attention_decode", &k.attention_decode},
+      {"k_add_inplace_f32", &k.add}, {"k_swiglu_f32", &k.swiglu}};
   for (const auto& t : format::kDtypes) {  // matrix kernels per dtype (ADR-005 A)
     if (t.matrix_kernels) {
       wanted.emplace_back("k_embed_" + std::string(t.name), &k.embed[format::index_of(t.id)]);
@@ -290,16 +291,35 @@ void MetalOps::kv_store(BufView qkv, const HeadShape& h, const KvView& kv, uint3
 
 void MetalOps::attention(BufView qkv, const HeadShape& h, const KvView& kv, BufView out,
                          uint32_t rows, uint32_t pos0) {
-  auto* e = begin("attention", 2ULL * h.kv_width() * sizeof(uint16_t) * (pos0 + rows));
+  const bool few = rows <= profile_.attention_decode_max_rows;
+  auto* e = begin(few ? "k_attention_decode" : "k_attention",
+                  2ULL * h.kv_width() * sizeof(uint16_t) * (pos0 + rows));
   set(e, qkv, 0);
   set(e, kv.k, 1);
   set(e, kv.v, 2);
   set(e, out, 3);
-  const SdxAttentionParams p{
-      rows,          pos0,        h.n_heads,
-      h.n_kv_heads,  h.head_dim,  kv.max_ctx,
-      h.qkv_width(), h.q_width(), 1.0F / std::sqrt(static_cast<float>(h.head_dim))};
+  const SdxAttentionParams p{rows,
+                             pos0,
+                             h.n_heads,
+                             h.n_kv_heads,
+                             h.head_dim,
+                             kv.max_ctx,
+                             h.qkv_width(),
+                             h.q_width(),
+                             1.0F / std::sqrt(static_cast<float>(h.head_dim)),
+                             0};
   set_params(e, p, 4);
+  if (few) {
+    e->setComputePipelineState(k_.attention_decode);
+    const auto pso_sgs =
+        static_cast<uint32_t>(k_.attention_decode->maxTotalThreadsPerThreadgroup()) / kSimdWidth;
+    const uint32_t wanted = std::max(profile_.attention_decode_min_sgs,
+                                     ceil_div(pos0 + rows, profile_.attention_decode_keys_per_sg));
+    const uint32_t sgs = std::min({wanted, profile_.attention_decode_max_sgs, pso_sgs,
+                                   uint32_t{SDX_ATTN_MERGE_FLOATS} / h.head_dim});
+    e->dispatchThreadgroups(MTL::Size(h.n_heads, rows, 1), MTL::Size(sgs * kSimdWidth, 1, 1));
+    return;
+  }
   e->setComputePipelineState(k_.attention);
   // One simdgroup per (head, query token).
   e->dispatchThreadgroups(MTL::Size(h.n_heads, rows, 1), MTL::Size(kSimdWidth, 1, 1));

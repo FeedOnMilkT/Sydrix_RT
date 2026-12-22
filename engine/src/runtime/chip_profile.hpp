@@ -25,6 +25,12 @@ struct GemvShape {
 struct ChipProfile {
   // Threadgroup width of the elementwise kernels (embed, add, bias, swiglu, rope, kv_store).
   uint32_t elementwise_threads = 256;
+  // k_attention_decode: used up to this many query tokens. One simdgroup per this many keys scans
+  // a query head, between the two bounds (wide heads lower the upper one, SDX_ATTN_MERGE_FLOATS).
+  uint32_t attention_decode_max_rows = 8;
+  uint32_t attention_decode_keys_per_sg = 16;
+  uint32_t attention_decode_min_sgs = 8;
+  uint32_t attention_decode_max_sgs = 32;
   // Indexed by format::index_of(dtype): f32 (no matrix kernels), f16 (not tuned), q8_0, q4_k, q6_k.
   std::array<GemvShape, format::kDtypeCount> gemv = {{{4, 2}, {4, 2}, {4, 2}, {2, 2}, {2, 2}}};
 };

@@ -34,11 +34,13 @@ struct Fixture {
   std::vector<uint8_t> file;  // raw bytes for the CPU reference
 };
 
-std::unique_ptr<Fixture> load(const TinyConfig& c, const std::string& name) {
+std::unique_ptr<Fixture> load(const TinyConfig& c, const std::string& name,
+                              const sydrix::runtime::ChipProfile& chip = {}) {
   const auto path = sydrix::test::write_tiny_model(c, name);
   auto fx = std::make_unique<Fixture>();
   sydrix::runtime::RuntimeConfig cfg;
   cfg.metallib_path = SYDRIX_TEST_METALLIB;
+  cfg.chip = chip;
   auto rt = Runtime::create(cfg);
   if (!rt.is_ok()) {
     return nullptr;
@@ -242,6 +244,61 @@ TEST_CASE("forward: q6_k / q4_k tied embedding as output head vs CPU reference")
     c.seed = 19;
     const std::string name(sydrix::format::traits(dtype).name);
     check_against_reference(c, "fwd_tied_" + name + ".sdx");
+  }
+}
+
+TEST_CASE("attention: decode kernel matches the prefill kernel over long contexts") {
+  // Head widths on both code paths of k_attention_decode, GQA and MQA; depths around the points
+  // where the simdgroup count changes and past its maximum; every query count it serves.
+  struct Shape {
+    uint32_t head_dim, n_heads, n_kv_heads;
+  };
+  for (const auto& shape : {Shape{32, 4, 2}, Shape{64, 4, 1}, Shape{128, 4, 2}, Shape{256, 2, 2}}) {
+    TinyConfig c;
+    c.head_dim = shape.head_dim;
+    c.n_heads = shape.n_heads;
+    c.n_kv_heads = shape.n_kv_heads;
+    c.context_length = 1024;
+    std::vector<std::vector<float>> logits[2];
+    for (const bool decode_kernel : {false, true}) {
+      sydrix::runtime::ChipProfile chip;
+      chip.attention_decode_max_rows = decode_kernel ? 8 : 0;
+      auto fx = load(c, "attn_decode.sdx", chip);
+      if (!fx) {
+        SKIP("GPU runtime / metallib unavailable");
+      }
+      auto s = session(*fx->model, 1024);
+      CHECK(s != nullptr);
+      const auto tokens = token_seq(900, c.vocab, 5);
+      const std::span<const int32_t> all(tokens);
+      size_t at = 0;
+      for (const size_t depth : {0, 7, 127, 130, 511, 850}) {
+        if (depth > at) {
+          CHECK(s->prefill(all.subspan(at, depth - at)).is_ok());
+          at = depth;
+        }
+        for (const size_t rows : {1, 2, 5, 8}) {
+          if (depth == 0 && rows > 2) {
+            break;
+          }
+          CHECK(s->prefill(all.subspan(at, rows)).is_ok());
+          at += rows;
+          const auto l = s->pending_logits();
+          logits[decode_kernel ? 1 : 0].emplace_back(l.begin(), l.end());
+        }
+      }
+    }
+    float max_diff = 0.0F;
+    for (size_t i = 0; i < logits[0].size(); ++i) {
+      for (size_t j = 0; j < logits[0][i].size(); ++j) {
+        const float d = std::fabs(logits[0][i][j] - logits[1][i][j]);
+        max_diff = std::isfinite(d) ? std::max(max_diff, d) : INFINITY;
+      }
+    }
+    std::fprintf(stderr, "  head_dim %u: %zu steps, max |logit diff| %.2e\n", shape.head_dim,
+                 logits[0].size(), static_cast<double>(max_diff));
+    CHECK(logits[0].size() == logits[1].size());
+    CHECK(max_diff < 1e-3F);
   }
 }
 

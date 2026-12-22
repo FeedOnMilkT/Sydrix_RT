@@ -1,10 +1,11 @@
 // Splits the GPU time of one model by kernel: which op costs what, and at which bandwidth.
 //
 //   sydrix_kernel_profile <model.sdx> [--depth D] [--tokens N] [--prefill P] [--reps R]
-//                         [--gemv <dtype>=<rows_per_sg>x<sgs_per_tg>]...
+//                         [--gemv <dtype>=<rows_per_sg>x<sgs_per_tg>]... [--attn-sgs S]
+//                         [--attn-keys-per-sg K]
 //
 // Every phase runs twice: without the profiler for the true speed, then with it for the split.
-// --gemv overrides ChipProfile entries, to tune launch shapes without rebuilding.
+// --gemv and --attn-* override ChipProfile entries, to tune launch shapes without rebuilding.
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -76,6 +77,11 @@ Args parse(int argc, char** argv) {
         die("--gemv expects <dtype>=<rows_per_sg>x<sgs_per_tg>");
       }
       a.chip.gemv[sydrix::format::index_of(*dtype)] = {rows, sgs};
+    } else if (arg == "--attn-sgs") {
+      a.chip.attention_decode_min_sgs = number;
+      a.chip.attention_decode_max_sgs = number;
+    } else if (arg == "--attn-keys-per-sg") {
+      a.chip.attention_decode_keys_per_sg = std::max(1U, number);
     } else {
       die("unknown option " + arg);
     }

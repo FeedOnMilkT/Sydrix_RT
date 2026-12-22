@@ -37,7 +37,7 @@ kernel void k_attention(device const float* qkv [[buffer(0)]],
   const uint h = tg.x;
   const uint t = tg.y;
   const uint g = h / (p.n_heads / p.n_kv_heads);
-  const uint last = p.pos0 + t;  // attends keys [0, last]
+  const uint last = p.pos0 + t;  // attends keys [kv_begin, last]
 
   device const float* q = qkv + (ulong)t * p.q_stride + (ulong)h * p.head_dim;
   for (uint d = lane; d < p.head_dim; d += 32) {
@@ -58,7 +58,7 @@ kernel void k_attention(device const float* qkv [[buffer(0)]],
     acc[d] = 0.0f;
   }
 
-  for (uint j0 = 0; j0 <= last; j0 += 32) {
+  for (uint j0 = p.kv_begin; j0 <= last; j0 += 32) {
     const uint j = j0 + lane;
     const bool valid = j <= last;
     float s = kNegLarge;

@@ -10,11 +10,12 @@
 #endif
 
 // Launch geometry constants (host dispatch code and kernels must agree).
-#define SDX_MATMUL_ROWS_PER_TG 4  // output rows per threadgroup (one simdgroup each)
-#define SDX_MATMUL_TOKENS 8       // tokens per simdgroup pass: weights are read once per 8 tokens
-#define SDX_GEMV_MAX_ROWS 8       // upper bound of ChipProfile::gemv rows_per_sg
-#define SDX_NORM_THREADS 128      // threads per row in k_rmsnorm
-#define SDX_MAX_HEAD_DIM 256      // k_attention keeps head_dim / 32 values per lane
+#define SDX_MATMUL_ROWS_PER_TG 4    // output rows per threadgroup (one simdgroup each)
+#define SDX_MATMUL_TOKENS 8         // tokens per simdgroup pass: weights are read once per 8 tokens
+#define SDX_GEMV_MAX_ROWS 8         // upper bound of ChipProfile::gemv rows_per_sg
+#define SDX_NORM_THREADS 128        // threads per row in k_rmsnorm
+#define SDX_ATTN_MERGE_FLOATS 4096  // threadgroup floats k_attention_decode merges through
+#define SDX_MAX_HEAD_DIM 256        // k_attention keeps head_dim / 32 values per lane
 
 // Function constant indices (one space for the whole metallib).
 #define SDX_FC_GEMV_ROWS 0  // k_gemv_*: output rows per simdgroup
@@ -70,7 +71,8 @@ struct SdxKvStoreParams {
   uint32_t v_offset;
 };
 
-// Causal attention of `rows` query tokens (absolute positions pos0 ...) over the f16 cache.
+// Causal attention of `rows` query tokens (absolute positions pos0 ...) over the f16 cache. Keys
+// before kv_begin are not attended (sliding-window layers, ADR-006 decision 7 seam 6).
 struct SdxAttentionParams {
   uint32_t rows;
   uint32_t pos0;
@@ -81,6 +83,7 @@ struct SdxAttentionParams {
   uint32_t q_stride;
   uint32_t out_stride;
   float scale;
+  uint32_t kv_begin;
 };
 
 struct SdxEmbedParams {
@@ -109,7 +112,7 @@ static_assert(sizeof(SdxMatmulParams) == 20, "SdxMatmulParams layout changed");
 static_assert(sizeof(SdxRmsNormParams) == 28, "SdxRmsNormParams layout changed");
 static_assert(sizeof(SdxRopeParams) == 28, "SdxRopeParams layout changed");
 static_assert(sizeof(SdxKvStoreParams) == 32, "SdxKvStoreParams layout changed");
-static_assert(sizeof(SdxAttentionParams) == 36, "SdxAttentionParams layout changed");
+static_assert(sizeof(SdxAttentionParams) == 40, "SdxAttentionParams layout changed");
 static_assert(sizeof(SdxEmbedParams) == 8, "SdxEmbedParams layout changed");
 static_assert(sizeof(SdxSwigluParams) == 16, "SdxSwigluParams layout changed");
 static_assert(sizeof(SdxBiasParams) == 12, "SdxBiasParams layout changed");
