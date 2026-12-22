@@ -45,7 +45,6 @@ Result<std::unique_ptr<Runtime>> Runtime::create(const RuntimeConfig& config) {
 
   rt->info_.available_units = present & config.allowed_units;
   rt->reset_stats();
-  rt->pacing_.max_command_buffer_us = config.profile == Profile::kCompanion ? 4000U : 50000U;
   rt->ledger_.set_budget(rt->memory_budget_bytes());
   rt->memory_wait_seconds_ = MachineCoordinator::resolve_wait_seconds(config.memory_wait_seconds);
   rt->coordinator_ = std::make_unique<MachineCoordinator>();

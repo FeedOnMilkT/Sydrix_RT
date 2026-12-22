@@ -1,0 +1,267 @@
+//! Sessions: prefill, decode and generate.
+
+use std::any::Any;
+use std::marker::PhantomData;
+use std::ops::ControlFlow;
+use std::os::raw::{c_int, c_void};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::ptr::NonNull;
+
+use sydrix_sys as sys;
+
+use crate::error::{Result, check};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KvDtype {
+    /// The profile decides (P1: f16 everywhere).
+    #[default]
+    Default,
+    F16,
+    /// Not implemented yet: `ErrorKind::Unsupported`.
+    Q8,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SessionOptions {
+    /// 0 = min(context_length, what the memory budget allows).
+    pub max_context: u32,
+    pub kv_dtype: KvDtype,
+    /// When `max_context > 0`, clamp down to fit with a warning instead of failing (ADR-007 ③).
+    pub allow_clamp_context: bool,
+}
+
+impl SessionOptions {
+    pub(crate) fn to_raw(&self) -> sys::sdx_session_options {
+        let mut opts = sys::sdx_session_options::default();
+        // SAFETY: opts is a valid, writable sdx_session_self.
+        unsafe { sys::sdx_session_options_init(&mut opts) };
+        opts.max_context = self.max_context;
+        opts.kv_dtype = match self.kv_dtype {
+            KvDtype::Default => sys::SDX_KV_DEFAULT,
+            KvDtype::F16 => sys::SDX_KV_F16,
+            KvDtype::Q8 => sys::SDX_KV_Q8,
+        };
+        if self.allow_clamp_context {
+            opts.flags |= sys::SDX_SESSION_CLAMP_CONTEXT;
+        }
+        opts
+    }
+}
+
+/// Sampling parameters (c-abi.md §4.4). `Default` is greedy.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sampling {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: u32,
+    pub min_p: f32,
+    pub repetition_penalty: f32,
+    pub seed: u64,
+}
+
+impl Default for Sampling {
+    fn default() -> Self {
+        Self {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            seed: 0,
+        }
+    }
+}
+
+impl Sampling {
+    fn to_raw(self) -> sys::sdx_sampling {
+        let mut s = sys::sdx_sampling::default();
+        // SAFETY: s is a valid, writable sdx_sampling.
+        unsafe { sys::sdx_sampling_init(&mut s) };
+        s.temperature = self.temperature;
+        s.top_p = self.top_p;
+        s.top_k = self.top_k;
+        s.min_p = self.min_p;
+        s.repetition_penalty = self.repetition_penalty;
+        s.seed = self.seed;
+        s
+    }
+}
+
+/// Why [`Session::generate`] returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinishReason {
+    /// `max_tokens` tokens were accepted.
+    MaxTokens,
+    /// The last accepted token is one of the stop tokens.
+    StopToken,
+    /// The next token would exceed the session's `max_context`.
+    ContextFull,
+    /// The callback asked to stop.
+    Callback,
+    /// The memory watchdog reached L3 (or already had): the session's state was released and its
+    /// token history is gone.
+    MemoryPressure,
+}
+
+impl FinishReason {
+    fn from_raw(v: sys::sdx_finish_reason) -> Self {
+        match v {
+            sys::SDX_FINISH_STOP_TOKEN => Self::StopToken,
+            sys::SDX_FINISH_CONTEXT_FULL => Self::ContextFull,
+            sys::SDX_FINISH_CALLBACK => Self::Callback,
+            sys::SDX_FINISH_MEMORY_PRESSURE => Self::MemoryPressure,
+            _ => Self::MaxTokens,
+        }
+    }
+}
+
+/// Limits and sampling of one [`Session::generate`] call.
+#[derive(Debug, Clone, Copy)]
+pub struct GenerateOptions<'a> {
+    pub sampling: Sampling,
+    /// At most this many tokens are generated; 0 generates nothing.
+    pub max_tokens: u32,
+    /// Generation ends after one of these tokens is accepted (it is accepted: in the history and
+    /// passed to the callback).
+    pub stop_tokens: &'a [i32],
+}
+
+impl Default for GenerateOptions<'_> {
+    fn default() -> Self {
+        Self {
+            sampling: Sampling::default(),
+            max_tokens: u32::MAX,
+            stop_tokens: &[],
+        }
+    }
+}
+
+/// What [`Session::generate`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Generated {
+    /// Tokens accepted: appended to the session's history and passed to the callback.
+    pub tokens: u32,
+    pub finish: FinishReason,
+}
+
+/// The closure of a `generate` call and the panic it may have raised.
+struct Callback<F> {
+    f: F,
+    panic: Option<Box<dyn Any + Send>>,
+}
+
+/// Runs the closure for the C ABI. A panic must not unwind through C: it is caught, kept for
+/// `generate` to resume once the engine has returned, and answered with "stop".
+unsafe extern "C" fn token_trampoline<F: FnMut(i32) -> ControlFlow<()>>(
+    token: i32,
+    user: *mut c_void,
+) -> c_int {
+    // SAFETY: `user` is the `Callback<F>` that `generate` keeps alive on its stack for the whole
+    // engine call; the engine calls us on that thread only, one call at a time.
+    let state = unsafe { &mut *user.cast::<Callback<F>>() };
+    if state.panic.is_some() {
+        return 1;
+    }
+    match catch_unwind(AssertUnwindSafe(|| (state.f)(token))) {
+        Ok(ControlFlow::Continue(())) => 0,
+        Ok(ControlFlow::Break(())) => 1,
+        Err(payload) => {
+            state.panic = Some(payload);
+            1
+        }
+    }
+}
+
+/// One conversation's KV cache and token history.
+pub struct Session<'m> {
+    pub(crate) raw: NonNull<sys::sdx_session>,
+    pub(crate) _model: PhantomData<&'m ()>,
+}
+
+impl Session<'_> {
+    /// Appends tokens and runs them; `ErrorKind::ContextFull` leaves the session unchanged.
+    pub fn prefill(&mut self, tokens: &[i32]) -> Result<()> {
+        // SAFETY: live session, exclusively borrowed; the slice is valid for its length.
+        check(unsafe { sys::sdx_session_prefill(self.raw.as_ptr(), tokens.as_ptr(), tokens.len()) })
+    }
+
+    /// Samples one token from the pending logits, appends it and runs it.
+    /// `allowed_mask`: ceil(vocab_size / 32) words, bit t%32 of word t/32 = token t allowed.
+    pub fn decode(&mut self, sampling: &Sampling, allowed_mask: Option<&[u32]>) -> Result<i32> {
+        let s = sampling.to_raw();
+        let (mask, words) = allowed_mask.map_or((std::ptr::null(), 0), |m| (m.as_ptr(), m.len()));
+        let mut token = -1;
+        // SAFETY: live session, exclusively borrowed; s and the mask outlive the call.
+        check(unsafe { sys::sdx_session_decode(self.raw.as_ptr(), &s, mask, words, &mut token) })?;
+        Ok(token)
+    }
+
+    /// Generates up to `options.max_tokens` tokens in one call: each is drawn from the pending
+    /// logits, appended to the history and handed to `on_token`, which returns
+    /// `ControlFlow::Break(())` to stop. Afterwards the session is exactly as after that many
+    /// `decode` calls. Greedy and temperature sampling with `top_k` in `1..=64` run on the GPU
+    /// with the next step already queued while `on_token` runs; other sampling settings run on
+    /// the CPU one step at a time with the same results as `decode`. Token masks need `decode`.
+    ///
+    /// A full context and memory pressure are reported in [`Generated::finish`], not as errors.
+    /// A panic in `on_token` stops generation, and is resumed here once the engine has returned,
+    /// so the session stays consistent with the tokens `on_token` saw.
+    pub fn generate<F>(&mut self, options: &GenerateOptions<'_>, on_token: F) -> Result<Generated>
+    where
+        F: FnMut(i32) -> ControlFlow<()>,
+    {
+        let s = options.sampling.to_raw();
+        // SAFETY: zeroed is a valid bit pattern for this POD struct; init fills every field.
+        let mut opts: sys::sdx_generate_options = unsafe { std::mem::zeroed() };
+        // SAFETY: opts is a valid, writable sdx_generate_options.
+        unsafe { sys::sdx_generate_options_init(&mut opts) };
+        let mut state = Callback {
+            f: on_token,
+            panic: None,
+        };
+        opts.max_tokens = options.max_tokens;
+        opts.sampling = &s;
+        opts.stop_tokens = options.stop_tokens.as_ptr();
+        opts.n_stop_tokens = options.stop_tokens.len();
+        opts.on_token = Some(token_trampoline::<F>);
+        opts.user = (&raw mut state).cast::<c_void>();
+        let mut n_tokens = 0;
+        let mut reason = sys::SDX_FINISH_MAX_TOKENS;
+        // SAFETY: live session, exclusively borrowed; opts, s, the stop tokens and `state` outlive
+        // the call, and the trampoline never unwinds.
+        let status = unsafe {
+            sys::sdx_session_generate(self.raw.as_ptr(), &opts, &mut n_tokens, &mut reason)
+        };
+        if let Some(payload) = state.panic.take() {
+            resume_unwind(payload);
+        }
+        check(status)?;
+        Ok(Generated {
+            tokens: n_tokens,
+            finish: FinishReason::from_raw(reason),
+        })
+    }
+
+    /// Keeps the first `keep_tokens` tokens (prefix KV reuse).
+    pub fn truncate(&mut self, keep_tokens: usize) -> Result<()> {
+        // SAFETY: live session, exclusively borrowed.
+        check(unsafe { sys::sdx_session_truncate(self.raw.as_ptr(), keep_tokens) })
+    }
+
+    pub fn n_tokens(&self) -> usize {
+        // SAFETY: live session handle.
+        unsafe { sys::sdx_session_n_tokens(self.raw.as_ptr()) }
+    }
+
+    pub fn max_context(&self) -> u32 {
+        // SAFETY: live session handle.
+        unsafe { sys::sdx_session_max_context(self.raw.as_ptr()) as u32 }
+    }
+}
+
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        // SAFETY: raw came from sdx_session_create and is destroyed exactly once.
+        unsafe { sys::sdx_session_destroy(self.raw.as_ptr()) }
+    }
+}

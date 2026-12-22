@@ -39,7 +39,6 @@ class Model {
   // Sessions register themselves so destroying a model under a live session can be reported.
   void attach_session() { ++live_sessions_; }
   void detach_session() { --live_sessions_; }
-  [[nodiscard]] int live_sessions() const { return live_sessions_; }
 
  private:
   explicit Model(Runtime& runtime) : runtime_(runtime) {}

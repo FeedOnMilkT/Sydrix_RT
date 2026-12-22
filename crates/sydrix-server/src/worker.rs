@@ -116,28 +116,27 @@ impl Worker {
         } else {
             model.card.profiles.get(options.profile).max_context
         };
-        let profile = options.profile;
-        let memory_wait_seconds = options.memory_wait_seconds;
         let (jobs_tx, jobs_rx) = unbounded_channel();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let watchdog_level = Arc::new(AtomicU8::new(WatchdogLevel::Normal as u8));
-        let wd_thread = Arc::clone(&watchdog_level);
         let model = Arc::new(model);
-        let thread_model = Arc::clone(&model);
+        let engine = EngineThread {
+            model: Arc::clone(&model),
+            runtime: RuntimeOptions {
+                profile: options.profile,
+                memory_wait_seconds: options.memory_wait_seconds,
+                ..RuntimeOptions::default()
+            },
+            session: SessionOptions {
+                max_context: requested_context,
+                allow_clamp_context: allow_clamp,
+                ..SessionOptions::default()
+            },
+            watchdog_level: Arc::clone(&watchdog_level),
+        };
         std::thread::Builder::new()
             .name("sydrix-engine".into())
-            .spawn(move || {
-                run(
-                    &thread_model,
-                    profile,
-                    requested_context,
-                    allow_clamp,
-                    memory_wait_seconds,
-                    wd_thread,
-                    jobs_rx,
-                    ready_tx,
-                )
-            })
+            .spawn(move || engine.run(jobs_rx, ready_tx))
             .context("spawning the engine thread")?;
         let max_context = ready_rx
             .recv()
@@ -182,32 +181,29 @@ struct State<'m, 'c> {
     debug_tokens: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run(
-    model: &ResolvedModel,
-    profile: Profile,
-    requested_context: u32,
-    allow_clamp_context: bool,
-    memory_wait_seconds: u32,
+/// What the engine thread needs to build the runtime, model and session, and to rebuild them after
+/// a memory release.
+struct EngineThread {
+    model: Arc<ResolvedModel>,
+    runtime: RuntimeOptions,
+    session: SessionOptions,
     watchdog_level: Arc<AtomicU8>,
-    mut jobs: UnboundedReceiver<Job>,
-    ready: std::sync::mpsc::Sender<anyhow::Result<u32>>,
-) {
-    let setup = || -> anyhow::Result<(Runtime, ChatModel)> {
-        let chat = ChatModel::load(&model.dir, model.card.chat_format()?).with_context(|| {
-            format!("loading tokenizer / template from {}", model.dir.display())
-        })?;
-        let mut rt = Runtime::new(&RuntimeOptions {
-            profile,
-            memory_wait_seconds,
-            ..RuntimeOptions::default()
-        })?;
+}
+
+impl EngineThread {
+    /// The runtime with its watchdog reporting to `watchdog_level`, and the chat side of the model.
+    fn setup(&self) -> anyhow::Result<(Runtime, ChatModel)> {
+        let dir = &self.model.dir;
+        let chat = ChatModel::load(dir, self.model.card.chat_format()?)
+            .with_context(|| format!("loading tokenizer / template from {}", dir.display()))?;
+        let mut rt = Runtime::new(&self.runtime)?;
         if let Ok(stats) = rt.stats(false) {
-            watchdog_level.store(stats.watchdog_level as u8, Ordering::Release);
+            self.watchdog_level
+                .store(stats.watchdog_level as u8, Ordering::Release);
         }
-        let wd_cb = Arc::clone(&watchdog_level);
+        let level_out = Arc::clone(&self.watchdog_level);
         rt.set_memory_callback(move |level, pressure, reason| {
-            wd_cb.store(level as u8, Ordering::Release);
+            level_out.store(level as u8, Ordering::Release);
             if level > WatchdogLevel::Normal {
                 eprintln!(
                     "[memory watchdog] {} (pressure: {}): {}",
@@ -220,65 +216,42 @@ fn run(
             }
         });
         Ok((rt, chat))
-    };
-    let (rt, chat) = match setup() {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = ready.send(Err(e));
-            return;
-        }
-    };
-    let debug_tokens = std::env::var_os("SYDRIX_DEBUG_TOKENS").is_some_and(|v| v == "1");
-    let mut ready = Some(ready);
-    let mut pending_job: Option<Job> = None;
+    }
 
-    // Outer reload loop: on L3 release, Session (and in companion mode, Model too) drop at the end
-    // of the inner scope to hand memory back to macOS immediately (ADR-007 ④).
-    loop {
-        let engine_model = match rt
-            .load_model(&model.sdx, &LoadOptions::default())
-            .with_context(|| format!("loading {}", model.sdx.display()))
-        {
-            Ok(m) => m,
+    /// Serves jobs until the channel closes; `ready` gets the context size, or why loading failed.
+    fn run(
+        self,
+        mut jobs: UnboundedReceiver<Job>,
+        ready: std::sync::mpsc::Sender<anyhow::Result<u32>>,
+    ) {
+        let (rt, chat) = match self.setup() {
+            Ok(v) => v,
             Err(e) => {
-                if let Some(tx) = ready.take() {
-                    let _ = tx.send(Err(e));
-                    return;
-                }
-                if let Some(job) = pending_job.take() {
-                    send_job_error(job, format!("{e:#}"));
-                }
-                // Wait for the next job before retrying load.
-                match jobs.blocking_recv() {
-                    Some(job) => {
-                        pending_job = Some(job);
-                        continue;
-                    }
-                    None => return,
-                }
+                let _ = ready.send(Err(e));
+                return;
             }
         };
+        let debug_tokens = std::env::var_os("SYDRIX_DEBUG_TOKENS").is_some_and(|v| v == "1");
+        let mut ready = Some(ready);
+        let mut pending_job: Option<Job> = None;
 
-        // Dedicated keeps Model resident across L3 session releases; companion unloads Model too.
+        // Outer reload loop: on L3 release, Session (and in companion mode, Model too) drop at the end
+        // of the inner scope to hand memory back to macOS immediately (ADR-007 ④).
         loop {
-            let session = match engine_model.session(&SessionOptions {
-                max_context: requested_context,
-                allow_clamp_context,
-                ..SessionOptions::default()
-            }) {
-                Ok(s) => s,
+            let engine_model = match rt
+                .load_model(&self.model.sdx, &LoadOptions::default())
+                .with_context(|| format!("loading {}", self.model.sdx.display()))
+            {
+                Ok(m) => m,
                 Err(e) => {
-                    let err = anyhow::Error::from(e).context("creating the session");
                     if let Some(tx) = ready.take() {
-                        let _ = tx.send(Err(err));
+                        let _ = tx.send(Err(e));
                         return;
                     }
                     if let Some(job) = pending_job.take() {
-                        send_job_error(job, format!("{err:#}"));
+                        send_job_error(job, format!("{e:#}"));
                     }
-                    if profile == Profile::Companion {
-                        break;
-                    }
+                    // Wait for the next job before retrying load.
                     match jobs.blocking_recv() {
                         Some(job) => {
                             pending_job = Some(job);
@@ -288,64 +261,91 @@ fn run(
                     }
                 }
             };
-            let actual_context = session.max_context();
-            if let Some(tx) = ready.take() {
-                let _ = tx.send(Ok(actual_context));
-            }
-            let mut state = State {
-                session,
-                history: Vec::new(),
-                chat: &chat,
-                max_context: actual_context as usize,
-                debug_tokens,
-            };
 
+            // Dedicated keeps Model resident across L3 session releases; companion unloads Model too.
             loop {
-                let job = match pending_job.take() {
-                    Some(j) => j,
-                    None => match jobs.blocking_recv() {
-                        Some(j) => j,
-                        None => return,
-                    },
-                };
-                let (events, result) = match job {
-                    Job::Chat(req) => {
-                        let events = req.events.clone();
-                        (events, state.chat_job(req))
+                let session = match engine_model.session(&self.session) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let err = anyhow::Error::from(e).context("creating the session");
+                        if let Some(tx) = ready.take() {
+                            let _ = tx.send(Err(err));
+                            return;
+                        }
+                        if let Some(job) = pending_job.take() {
+                            send_job_error(job, format!("{err:#}"));
+                        }
+                        if self.runtime.profile == Profile::Companion {
+                            break;
+                        }
+                        match jobs.blocking_recv() {
+                            Some(job) => {
+                                pending_job = Some(job);
+                                continue;
+                            }
+                            None => return,
+                        }
                     }
-                    Job::Raw(req) => {
-                        let events = req.events.clone();
-                        (events, state.raw_job(req))
-                    }
                 };
-                if let Err(e) = result {
-                    let _ = events.send(GenEvent::Error(format!("{e:#}")));
-                    state.history.clear();
-                    let _ = state.session.truncate(0);
+                let actual_context = session.max_context();
+                if let Some(tx) = ready.take() {
+                    let _ = tx.send(Ok(actual_context));
                 }
-                if WatchdogLevel::from_u8(watchdog_level.load(Ordering::Acquire))
-                    == WatchdogLevel::Release
-                {
-                    // Drop Session immediately to release KV cache back to Metal/ledger.
+                let mut state = State {
+                    session,
+                    history: Vec::new(),
+                    chat: &chat,
+                    max_context: actual_context as usize,
+                    debug_tokens,
+                };
+
+                loop {
+                    let job = match pending_job.take() {
+                        Some(j) => j,
+                        None => match jobs.blocking_recv() {
+                            Some(j) => j,
+                            None => return,
+                        },
+                    };
+                    let (events, result) = match job {
+                        Job::Chat(req) => {
+                            let events = req.events.clone();
+                            (events, state.chat_job(req))
+                        }
+                        Job::Raw(req) => {
+                            let events = req.events.clone();
+                            (events, state.raw_job(req))
+                        }
+                    };
+                    if let Err(e) = result {
+                        let _ = events.send(GenEvent::Error(format!("{e:#}")));
+                        state.history.clear();
+                        let _ = state.session.truncate(0);
+                    }
+                    if WatchdogLevel::from_u8(self.watchdog_level.load(Ordering::Acquire))
+                        == WatchdogLevel::Release
+                    {
+                        // Drop Session immediately to release KV cache back to Metal/ledger.
+                        break;
+                    }
+                }
+                drop(state);
+                if self.runtime.profile == Profile::Companion {
+                    // Drop engine_model too to release mapped weights.
                     break;
                 }
+                // Wait for the next request after pressure subsides (or channel closes).
+                match jobs.blocking_recv() {
+                    Some(job) => pending_job = Some(job),
+                    None => return,
+                }
             }
-            drop(state);
-            if profile == Profile::Companion {
-                // Drop engine_model too to release mapped weights.
-                break;
-            }
-            // Wait for the next request after pressure subsides (or channel closes).
+            // Companion unloaded Model on L3: unmap weights before waiting for the next job.
+            drop(engine_model);
             match jobs.blocking_recv() {
                 Some(job) => pending_job = Some(job),
                 None => return,
             }
-        }
-        // Companion unloaded Model on L3: unmap weights before waiting for the next job.
-        drop(engine_model);
-        match jobs.blocking_recv() {
-            Some(job) => pending_job = Some(job),
-            None => return,
         }
     }
 }

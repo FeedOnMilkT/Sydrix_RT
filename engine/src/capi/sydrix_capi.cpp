@@ -499,10 +499,6 @@ sdx_status sdx_runtime_set_pacing(sdx_runtime* runtime, const sdx_pacing* pacing
     pc.max_command_buffer_us = p.max_command_buffer_us;
     pc.gpu_duty_cycle_pct = p.gpu_duty_cycle_pct;
     pc.memory_budget_bytes = p.memory_budget_bytes;
-    if (pc.max_command_buffer_us == 0) {
-      pc.max_command_buffer_us =
-          runtime->impl->profile() == sydrix::runtime::Profile::kCompanion ? 4000U : 50000U;
-    }
     runtime->impl->set_pacing(pc);
     return SDX_OK;
   });

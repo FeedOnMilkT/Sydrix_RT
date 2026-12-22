@@ -34,7 +34,6 @@ class MetalDevice {
 
   [[nodiscard]] std::string name() const;
   [[nodiscard]] uint64_t recommended_working_set_bytes() const;
-  [[nodiscard]] bool has_library() const { return library_.get() != nullptr; }
 
   [[nodiscard]] MTL::Device* device() const { return device_.get(); }
   [[nodiscard]] MTL::CommandQueue* queue() const { return queue_.get(); }

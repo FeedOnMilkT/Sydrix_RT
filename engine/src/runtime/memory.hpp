@@ -125,7 +125,6 @@ class MemoryLedger {
   // Bytes reserve() would grant right now.
   [[nodiscard]] uint64_t available() const;
   [[nodiscard]] AdmissionView admission_view() const;
-  [[nodiscard]] SystemMemorySnapshot probe_system() const;
   [[nodiscard]] MemoryUsage usage() const;
   [[nodiscard]] uint64_t budget() const;
   [[nodiscard]] uint64_t headroom_bytes() const;

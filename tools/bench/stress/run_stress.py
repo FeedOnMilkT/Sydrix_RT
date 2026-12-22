@@ -35,30 +35,30 @@ import datetime as dt
 import json
 import os
 import re
-import signal
 import subprocess
 import sys
-import threading
 import time
 import tomllib
 from pathlib import Path
-from typing import IO, Any
+from typing import Any
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
 STRESS_DIR = Path(__file__).resolve().parent
-BENCH_DIR = STRESS_DIR.parent
-sys.path.insert(0, str(BENCH_DIR))
-sys.path.insert(0, str(STRESS_DIR))
+sys.path.insert(0, str(STRESS_DIR.parent))  # tools/bench
 
-from balloon import probe_swap_used_mb  # noqa: E402
-from gpu_slot import _save_records, locked_registry  # noqa: E402
-
-TOOL_PATH = ":".join(
-    [
-        "/opt/homebrew/opt/rustup/bin",
-        str(Path.home() / ".cargo" / "bin"),
-        os.environ.get("PATH", ""),
-    ]
+from common import REPO_ROOT, SYDRIX_BIN, build_sydrix, git_revision  # noqa: E402
+from gpu_slot import locked_registry, reserved_memory  # noqa: E402
+from observe import (  # noqa: E402
+    SWAP_RATE_LIMIT_MB_S,
+    StampedLines,
+    SwapSampler,
+    first_entry_epoch,
+    parse_watchdog_events,
+    read_probe,
+    running_probe,
+    spawn_stamped,
+    stop_process,
+    swap_rate_epoch,
+    swap_stop_latency,
 )
 
 ALL_SCENARIOS = ["single", "balloon", "prefill-2048", "two-procs", "moe-7gb"]
@@ -89,17 +89,11 @@ READY_TIMEOUT_S = 240
 MODEL_TIMEOUT_S = 300
 WATCHDOG_ENTRY_LIMIT_S = 1.0
 SWAP_STOP_LIMIT_S = 2.0
-SWAP_STEP_MB = 1.0
-# The engine's swapout condition for L2 (WatchdogConfig in engine/src/runtime/watchdog.hpp).
-SWAP_RATE_LIMIT_MB_S = 64.0
-SWAP_RATE_WINDOW_S = 1.0
 PROBE_MAX_LIMIT_MS = 500.0
 MOE_SWAP_LIMIT_MB = 100.0
 
 LEVEL_NAMES = {0: "L0 (normal)", 1: "L1 (tighten)", 2: "L2 (throttle)", 3: "L3 (release)"}
 READY_RE = re.compile(r"^ready\s+context\s+(\d+) tokens")
-WATCHDOG_LEVEL_RE = re.compile(r"\[memory watchdog\] L([0-3]) \(")
-WATCHDOG_NORMAL_RE = re.compile(r"\[memory watchdog\] returned to normal")
 BALLOON_THRESHOLD_RE = re.compile(r"balloon: threshold crossed epoch=([\d.]+)")
 BALLOON_STOP_RE = re.compile(r"balloon: stopping growth \((\w+)\)")
 MEM_FIT_RE = re.compile(r"max fitting ctx\s+(\d+)\s*/\s*(\d+) tokens")
@@ -114,21 +108,13 @@ def find_probe_binary() -> Path:
 
 
 def find_sydrix_binary(skip_build: bool) -> Path:
-    rel = REPO_ROOT / "build" / "cargo" / "release" / "sydrix"
-    dbg = REPO_ROOT / "build" / "cargo" / "debug" / "sydrix"
-    if skip_build:
-        if rel.is_file():
-            return rel
-        if dbg.is_file():
-            return dbg
-        raise SystemExit("no sydrix binary found; omit --skip-build")
-    subprocess.run(
-        ["cargo", "build", "--release", "-p", "sydrix-cli"],
-        cwd=REPO_ROOT,
-        env={**os.environ, "PATH": TOOL_PATH},
-        check=True,
-    )
-    return rel
+    if not skip_build:
+        return build_sydrix()
+    debug = REPO_ROOT / "build" / "cargo" / "debug" / "sydrix"
+    for binary in (SYDRIX_BIN, debug):
+        if binary.is_file():
+            return binary
+    raise SystemExit("no sydrix binary found; omit --skip-build")
 
 
 def ensure_no_other_models() -> None:
@@ -142,152 +128,6 @@ def ensure_no_other_models() -> None:
                 f"stress runner requires exclusive machine access; active processes: {desc}. "
                 "Stop them first (scripts/dev gpu-stop)."
             )
-
-
-@contextlib.contextmanager
-def running_probe(probe_bin: Path, out_json: Path):
-    proc = subprocess.Popen(
-        [str(probe_bin), "--out", str(out_json)],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    # Give probe a brief moment to initialize Metal queue and take initial baseline.
-    time.sleep(0.2)
-    try:
-        yield proc
-    finally:
-        if proc.poll() is None:
-            proc.send_signal(signal.SIGTERM)
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-
-
-def read_probe(out_json: Path) -> dict[str, Any]:
-    if not out_json.is_file():
-        return {"error": "probe output missing"}
-    return json.loads(out_json.read_text())
-
-
-class StampedLines:
-    """Reads one pipe on a thread; every line is stamped with time.time() when it arrives."""
-
-    def __init__(self, stream: IO[str]) -> None:
-        self._lines: list[tuple[float, str]] = []
-        self._lock = threading.Lock()
-        self._thread = threading.Thread(target=self._pump, args=(stream,), daemon=True)
-        self._thread.start()
-
-    def _pump(self, stream: IO[str]) -> None:
-        for raw in stream:
-            stamp = time.time()
-            with self._lock:
-                self._lines.append((stamp, raw.rstrip("\n")))
-
-    def snapshot(self) -> list[tuple[float, str]]:
-        with self._lock:
-            return list(self._lines)
-
-    def text(self) -> str:
-        return "\n".join(line for _, line in self.snapshot())
-
-    def wait_for(self, pattern: re.Pattern[str], timeout: float) -> float | None:
-        """Stamp of the first line matching `pattern`, or None on timeout or pipe close."""
-        deadline = time.monotonic() + timeout
-        while True:
-            for stamp, line in self.snapshot():
-                if pattern.search(line):
-                    return stamp
-            if not self._thread.is_alive() or time.monotonic() >= deadline:
-                return None
-            time.sleep(0.05)
-
-    def join(self, timeout: float = 10.0) -> None:
-        self._thread.join(timeout)
-
-
-def spawn_stamped(
-    cmd: list[str], env: dict[str, str]
-) -> tuple[subprocess.Popen, StampedLines, StampedLines]:
-    proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    return proc, StampedLines(proc.stdout), StampedLines(proc.stderr)
-
-
-class SwapSampler:
-    """Samples vm.swapusage every interval on a thread, stamped with wall-clock time."""
-
-    def __init__(self, interval_s: float = 0.25) -> None:
-        self.samples: list[tuple[float, float]] = []
-        self.error: str | None = None
-        self._interval = interval_s
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._run, daemon=True)
-
-    def start(self) -> None:
-        self._thread.start()
-
-    def _run(self) -> None:
-        while not self._stop.is_set():
-            try:
-                used = probe_swap_used_mb()
-            except (subprocess.CalledProcessError, ValueError, OSError) as exc:
-                # Recorded, not swallowed: an unreadable swap counter fails the scenario.
-                self.error = f"{type(exc).__name__}: {exc}"
-                return
-            self.samples.append((time.time(), used))
-            self._stop.wait(self._interval)
-
-    def stop(self) -> None:
-        self._stop.set()
-        self._thread.join(timeout=5)
-
-
-def stop_process(proc: subprocess.Popen) -> None:
-    if proc.poll() is None:
-        proc.send_signal(signal.SIGTERM)
-        try:
-            proc.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-
-
-def parse_watchdog_events(lines: list[tuple[float, str]]) -> list[tuple[float, int]]:
-    """(stamp, level) for every watchdog level change printed by `sydrix run`, in order."""
-    events: list[tuple[float, int]] = []
-    for stamp, line in lines:
-        m = WATCHDOG_LEVEL_RE.search(line)
-        if m:
-            events.append((stamp, int(m.group(1))))
-        elif WATCHDOG_NORMAL_RE.search(line):
-            events.append((stamp, 0))
-    return events
-
-
-def first_entry_epoch(events: list[tuple[float, int]], level: int) -> float | None:
-    return next((stamp for stamp, lvl in events if lvl >= level), None)
-
-
-def swap_stop_latency(samples: list[tuple[float, float]], reference: float) -> float:
-    """Seconds from `reference` to the last swap increase after it (0.0 if swap never grew)."""
-    last_growth: float | None = None
-    for prev, cur in zip(samples, samples[1:], strict=False):
-        grew = cur[1] - prev[1] > SWAP_STEP_MB
-        if grew and cur[0] >= reference:
-            last_growth = cur[0]
-    return 0.0 if last_growth is None else last_growth - reference
-
-
-def swap_rate_epoch(samples: list[tuple[float, float]]) -> float | None:
-    """First time swap grew faster than the L2 limit, averaged over the last window."""
-    for i, (now, used) in enumerate(samples):
-        past = next((s for s in reversed(samples[:i]) if now - s[0] >= SWAP_RATE_WINDOW_S), None)
-        if past is not None and (used - past[1]) / (now - past[0]) > SWAP_RATE_LIMIT_MB_S:
-            return now
-    return None
 
 
 def evaluate_balloon(
@@ -439,20 +279,6 @@ def choose_quant(sydrix_bin: Path, scenario: str, model: str, requested: str) ->
             f"quant fallback: {requested} -> {FALLBACK_QUANT}: {decision['quant_fallback_reason']}"
         )
     return decision
-
-
-def git_info() -> dict[str, Any]:
-    rev = _git("rev-parse", "--short", "HEAD")
-    status = _git("status", "--porcelain")
-    return {
-        "git_rev": rev.strip() if rev is not None else None,
-        "git_dirty": bool(status.strip()) if status is not None else None,
-    }
-
-
-def _git(*args: str) -> str | None:
-    res = subprocess.run(["git", *args], cwd=REPO_ROOT, capture_output=True, text=True, check=False)
-    return res.stdout if res.returncode == 0 else None
 
 
 def result_key(result: dict[str, Any]) -> tuple[str, str, str]:
@@ -727,23 +553,6 @@ def scenario_moe_7gb(
 ) -> dict[str, Any]:
     """4B + 3 GiB synthetic peer uncommitted reservation (~7 GB scale), then a real run."""
     probe_json = out_dir / "moe7gb-probe.json"
-    my_pid = os.getpid()
-    three_gib = 3 * (1 << 30)
-
-    with locked_registry() as (d, reg, records):
-        records = [r for r in records if r["pid"] != my_pid]
-        records.append(
-            {
-                "pid": my_pid,
-                "command": "stress-synthetic-3gib-reservation",
-                "reserved_bytes": three_gib,
-                "uncommitted_bytes": three_gib,
-                "holding_gpu_slot": False,
-                "updated_at": int(time.time()),
-            }
-        )
-        _save_records(d, reg, records)
-
     mem_cmd = [str(sydrix_bin), "--profile", "dedicated", "mem", model]
     run_cmd = [str(sydrix_bin), "--profile", "dedicated", "run", model]
     if quant:
@@ -753,19 +562,13 @@ def scenario_moe_7gb(
     # No GPU-slot wait: admission must answer immediately, not queue behind the reservation.
     env = {k: v for k, v in os.environ.items() if k != "SYDRIX_MEMORY_WAIT"}
     run_res: subprocess.CompletedProcess[str] | None = None
-    try:
-        with running_probe(probe_bin, probe_json):
-            mem_res = subprocess.run(mem_cmd, capture_output=True, text=True, check=False)
-            try:
-                run_res = subprocess.run(
-                    run_cmd, env=env, capture_output=True, text=True, check=False, timeout=300
-                )
-            except subprocess.TimeoutExpired:
-                run_res = None
-    finally:
-        with locked_registry() as (d, reg, records):
-            records = [r for r in records if r["pid"] != my_pid]
-            _save_records(d, reg, records)
+    peer = reserved_memory("stress-synthetic-3gib-reservation", 3 * (1 << 30))
+    with peer, running_probe(probe_bin, probe_json):
+        mem_res = subprocess.run(mem_cmd, capture_output=True, text=True, check=False)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            run_res = subprocess.run(
+                run_cmd, env=env, capture_output=True, text=True, check=False, timeout=300
+            )
 
     probe = read_probe(probe_json)
     swap_delta = float(probe.get("swap_delta_mb", 0.0))
@@ -831,7 +634,7 @@ def main() -> int:
     report_path = out_dir / "report.json"
     # Read the earlier report before running anything, so a corrupt file stops the run early.
     existing = load_existing_results(report_path, today)
-    git = git_info()
+    git_rev, git_dirty = git_revision()
 
     handlers = {
         "single": scenario_single,
@@ -853,7 +656,8 @@ def main() -> int:
         r["model"] = args.model
         r["quant"] = choice["quant_used"]
         r["timestamp"] = utc_now()
-        r.update(git)
+        r["git_rev"] = git_rev
+        r["git_dirty"] = git_dirty
         results.append(r)
         verdict = "PASS" if r["passed"] else "FAIL"
         print(f"-> {name}: {verdict}", flush=True)

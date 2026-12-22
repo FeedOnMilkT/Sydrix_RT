@@ -24,10 +24,11 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+from common import sydrix_home
+
 
 def run_dir() -> Path:
-    home = Path(os.environ.get("SYDRIX_HOME", Path.home() / ".sydrix"))
-    return home / "run"
+    return sydrix_home() / "run"
 
 
 _LIBPROC = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
@@ -85,6 +86,40 @@ def locked_registry(
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
 
+def _without_self(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [r for r in records if r["pid"] != os.getpid()]
+
+
+def _own_record(
+    command: str, reserved_bytes: int, uncommitted_bytes: int, holding_gpu_slot: bool
+) -> dict[str, Any]:
+    return {
+        "pid": os.getpid(),
+        "command": command,
+        "reserved_bytes": reserved_bytes,
+        "uncommitted_bytes": uncommitted_bytes,
+        "holding_gpu_slot": holding_gpu_slot,
+        "updated_at": int(time.time()),
+    }
+
+
+def _unregister(directory: Path | None) -> None:
+    with locked_registry(directory) as (d, reg, records):
+        _save_records(d, reg, _without_self(records))
+
+
+@contextlib.contextmanager
+def reserved_memory(command: str, n_bytes: int, directory: Path | None = None) -> Iterator[None]:
+    """Announces `n_bytes` this process is about to allocate, without taking the GPU slot."""
+    with locked_registry(directory) as (d, reg, records):
+        own = _own_record(command, n_bytes, n_bytes, holding_gpu_slot=False)
+        _save_records(d, reg, [*_without_self(records), own])
+    try:
+        yield
+    finally:
+        _unregister(directory)
+
+
 @contextlib.contextmanager
 def gpu_slot(
     command: str,
@@ -105,18 +140,8 @@ def gpu_slot(
                     holder = r
                     break
             if holder is None:
-                records = [r for r in records if r["pid"] != my_pid]
-                records.append(
-                    {
-                        "pid": my_pid,
-                        "command": command,
-                        "reserved_bytes": reserved_bytes,
-                        "uncommitted_bytes": 0,
-                        "holding_gpu_slot": True,
-                        "updated_at": int(time.time()),
-                    }
-                )
-                _save_records(d, reg, records)
+                own = _own_record(command, reserved_bytes, 0, holding_gpu_slot=True)
+                _save_records(d, reg, [*_without_self(records), own])
                 break
         if wait_seconds <= 0 or time.monotonic() >= deadline:
             cmd = holder.get("command", "?")
@@ -136,10 +161,7 @@ def gpu_slot(
     try:
         yield
     finally:
-        with locked_registry(directory) as (d, reg, records):
-            new_records = [r for r in records if r["pid"] != my_pid]
-            if len(new_records) != len(records):
-                _save_records(d, reg, new_records)
+        _unregister(directory)
 
 
 def _format_bytes(n: int) -> str:

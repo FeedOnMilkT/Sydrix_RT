@@ -44,11 +44,11 @@ struct Stats {
   double since = 0.0;  // monotonic seconds at the last reset
 };
 
-// Fine-grained resource controls (c-abi.md §4.5). Stored now; enforced from P4.
+// Fine-grained resource controls (c-abi.md §4.5).
 struct Pacing {
-  uint32_t max_command_buffer_us = 0;
-  uint32_t gpu_duty_cycle_pct = 100;
-  uint64_t memory_budget_bytes = 0;
+  uint32_t max_command_buffer_us = 0;  // 0 = the profile's default
+  uint32_t gpu_duty_cycle_pct = 100;   // stored; enforced from P4
+  uint64_t memory_budget_bytes = 0;    // 0 = the profile's default
 };
 
 double monotonic_seconds();
@@ -124,7 +124,6 @@ class Runtime {
     pacing_ = pacing;
     ledger_.set_budget(memory_budget_bytes());
   }
-  [[nodiscard]] const Pacing& pacing() const { return pacing_; }
   // Effective command buffer duration limit in microseconds (ADR-007 ⑤):
   // dedicated default 50 ms, companion default 4 ms; Pacing::max_command_buffer_us overrides.
   [[nodiscard]] uint32_t max_command_buffer_us() const {

@@ -29,27 +29,14 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from common import REPO_ROOT, SYDRIX_BIN, build_sydrix, git_revision, sydrix_home, tool_env
 from gpu_slot import gpu_slot
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
 BENCH_DIR = REPO_ROOT / "tools" / "bench"
 BUILD_LLAMA_SCRIPT = BENCH_DIR / "compare" / "build_llama_cpp.sh"
 BASELINE_DIR = BENCH_DIR / "baselines"
-SYDRIX_BIN = REPO_ROOT / "build" / "cargo" / "release" / "sydrix"
 CHECKED_TESTS = ("tg128@d0", "pp512")
 REGRESSION_LIMIT = 0.05
-# Same toolchain prefix as scripts/dev (rust-toolchain.toml pins the version).
-TOOL_PATH = ":".join(
-    [
-        "/opt/homebrew/opt/rustup/bin",
-        str(Path.home() / ".cargo" / "bin"),
-        os.environ.get("PATH", ""),
-    ]
-)
-
-
-def sydrix_home() -> Path:
-    return Path(os.environ.get("SYDRIX_HOME", Path.home() / ".sydrix"))
 
 
 def pinned_llama() -> tuple[str, str]:
@@ -71,20 +58,13 @@ def chip_id() -> str:
     return str(chip_metadata()["id"])
 
 
-def git(*args: str) -> str:
-    result = subprocess.run(
-        ["git", *args], cwd=REPO_ROOT, capture_output=True, text=True, check=True
-    )
-    return result.stdout.strip()
-
-
 def run_logged(cmd: list[str], log_path: Path, stdout_path: Path | None = None) -> str:
     """Runs a tool, keeps its stderr in a log file and returns its stdout."""
     with log_path.open("w") as log:
         proc = subprocess.run(
             cmd,
             cwd=REPO_ROOT,
-            env={**os.environ, "PATH": TOOL_PATH},
+            env=tool_env(),
             stdout=subprocess.PIPE,
             stderr=log,
             text=True,
@@ -291,7 +271,8 @@ def main() -> int:
     run_dir.mkdir(parents=True, exist_ok=True)
 
     if not args.skip_build:
-        run_logged(["cargo", "build", "--release", "-p", "sydrix-cli"], run_dir / "cargo-build.log")
+        with (run_dir / "cargo-build.log").open("w") as log:
+            build_sydrix(log)
     sydrix_json = run_dir / "sydrix.json"
     sydrix_cmd = [
         str(SYDRIX_BIN),
@@ -333,8 +314,7 @@ def main() -> int:
 
     rows = summarize(sydrix, llama)
     chip = chip_id()
-    commit = git("rev-parse", "--short", "HEAD")
-    dirty = bool(git("status", "--porcelain"))
+    commit, dirty = git_revision()
     summary = {
         "model_id": model,
         "quant": quant,

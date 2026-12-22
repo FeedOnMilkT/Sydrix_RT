@@ -253,15 +253,6 @@ AdmissionView MemoryLedger::admission_view() const {
   return admission_view_locked();
 }
 
-SystemMemorySnapshot MemoryLedger::probe_system() const {
-  ProbeFn fn;
-  {
-    std::lock_guard lock(mu_);
-    fn = probe_;
-  }
-  return fn ? fn() : SystemMemorySnapshot{};
-}
-
 MemoryUsage MemoryLedger::usage() const {
   std::lock_guard lock(mu_);
   return usage_;

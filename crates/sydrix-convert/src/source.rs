@@ -222,7 +222,6 @@ pub struct SourceTensor<'a> {
 }
 
 struct Entry {
-    file: usize,
     range: std::ops::Range<usize>,
     dtype: SrcType,
     shape: Vec<usize>,
@@ -231,7 +230,7 @@ struct Entry {
 /// The weights of one model, memory-mapped from one GGUF file (tensors renamed to the HF names
 /// the family modules plan with).
 pub struct WeightSet {
-    files: Vec<(PathBuf, Mmap)>,
+    map: Mmap,
     index: BTreeMap<String, Entry>,
 }
 
@@ -247,7 +246,6 @@ impl WeightSet {
         for t in &file.tensors {
             let name = t.name.clone();
             let entry = Entry {
-                file: 0,
                 range: t.range.clone(),
                 dtype: SrcType::from_ggml(t.ggml_type),
                 shape: t.shape(),
@@ -256,13 +254,7 @@ impl WeightSet {
                 return Err(SourceError::DuplicateTensor(name));
             }
         }
-        Ok((
-            Self {
-                files: vec![(path.to_path_buf(), map)],
-                index,
-            },
-            file,
-        ))
+        Ok((Self { map, index }, file))
     }
 
     /// Renames every tensor with `f` (GGUF names -> the HF names a family module plans with).
@@ -285,17 +277,12 @@ impl WeightSet {
 
     pub fn get(&self, name: &str) -> Option<SourceTensor<'_>> {
         let e = self.index.get(name)?;
-        let data = self.files.get(e.file)?.1.get(e.range.clone())?;
+        let data = self.map.get(e.range.clone())?;
         Some(SourceTensor {
             dtype: e.dtype,
             shape: &e.shape,
             data,
         })
-    }
-
-    /// Paths of the mapped files (for messages).
-    pub fn file_paths(&self) -> impl Iterator<Item = &Path> {
-        self.files.iter().map(|(p, _)| p.as_path())
     }
 }
 
