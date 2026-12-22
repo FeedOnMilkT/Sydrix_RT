@@ -26,7 +26,9 @@ use sydrix_chat::{OutputEvent, RenderOptions};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
-use crate::worker::{ChatRequest, FinishReason, GenEvent, GenParams, Usage, Worker};
+use crate::worker::{
+    ChatRequest, FinishReason, GenError, GenErrorKind, GenEvent, GenParams, Usage, Worker,
+};
 
 struct AppState {
     worker: Worker,
@@ -66,6 +68,26 @@ fn now() -> u64 {
 fn error(status: StatusCode, message: impl Into<String>) -> Response {
     let body = json!({"error": {"message": message.into(), "type": "invalid_request_error"}});
     (status, Json(body)).into_response()
+}
+
+/// How a failed request is reported, in OpenAI's error shape: an oversized prompt is the
+/// client's mistake (400, `context_length_exceeded`), anything else is ours (500).
+fn gen_error_parts(e: &GenError) -> (StatusCode, Value) {
+    match e.kind {
+        GenErrorKind::ContextOverflow => (
+            StatusCode::BAD_REQUEST,
+            json!({"error": {
+                "message": e.message,
+                "type": "invalid_request_error",
+                "param": "messages",
+                "code": "context_length_exceeded",
+            }}),
+        ),
+        GenErrorKind::Internal => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"error": {"message": e.message, "type": "server_error"}}),
+        ),
+    }
 }
 
 fn memory_pressure_503(level: WatchdogLevel) -> Response {
@@ -416,7 +438,8 @@ fn stream_response(
                 }
                 GenEvent::Error(e) => {
                     eprintln!("{id}: error: {e}");
-                    send(json!({"error": {"message": e, "type": "server_error"}}));
+                    // The 200 status went out with the first chunk, so the error is an SSE event.
+                    send(gen_error_parts(&e).1);
                     break;
                 }
             };
@@ -465,7 +488,8 @@ async fn full_response(mut rx: UnboundedReceiver<GenEvent>, id: String, model: S
             }
             GenEvent::Error(e) => {
                 eprintln!("{id}: error: {e}");
-                return error(StatusCode::INTERNAL_SERVER_ERROR, e);
+                let (status, body) = gen_error_parts(&e);
+                return (status, Json(body)).into_response();
             }
         }
     }
@@ -507,6 +531,44 @@ mod tests {
         assert_eq!(keys, ["z", "a"]);
         assert!(text_of(&json!([{"type": "image_url"}])).is_err());
         Ok(())
+    }
+
+    fn gen_error(kind: GenErrorKind) -> GenError {
+        GenError {
+            kind,
+            message: "prompt is 9000 tokens; the context is 4096".into(),
+        }
+    }
+
+    #[test]
+    fn context_overflow_is_a_400_in_openai_shape() {
+        let (status, body) = gen_error_parts(&gen_error(GenErrorKind::ContextOverflow));
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert_eq!(body["error"]["code"], "context_length_exceeded");
+        let message = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("9000") && message.contains("4096"),
+            "{message}"
+        );
+        // The CLI flag is the CLI's business, not the API client's.
+        assert!(!message.contains("--ctx"), "{message}");
+    }
+
+    #[test]
+    fn other_errors_are_a_500_server_error() {
+        let (status, body) = gen_error_parts(&gen_error(GenErrorKind::Internal));
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body["error"]["type"], "server_error");
+        assert!(body["error"].get("code").is_none());
+    }
+
+    #[tokio::test]
+    async fn non_streaming_overflow_returns_the_400_response() {
+        let (tx, rx) = unbounded_channel();
+        let _ = tx.send(GenEvent::Error(gen_error(GenErrorKind::ContextOverflow)));
+        let resp = full_response(rx, "chatcmpl-1".into(), "m".into()).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
     #[test]

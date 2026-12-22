@@ -81,8 +81,71 @@ pub struct Usage {
 pub enum GenEvent {
     Output(OutputEvent),
     Done { finish: FinishReason, usage: Usage },
-    Error(String),
+    Error(GenError),
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GenErrorKind {
+    /// The prompt does not fit the session's context: the client's request is at fault.
+    ContextOverflow,
+    /// Anything else that went wrong while serving the request.
+    Internal,
+}
+
+/// Why a request failed. The message names no CLI flag: each front end adds its own hint.
+#[derive(Debug, Clone)]
+pub struct GenError {
+    pub kind: GenErrorKind,
+    pub message: String,
+}
+
+impl GenError {
+    fn internal(message: impl Into<String>) -> Self {
+        Self {
+            kind: GenErrorKind::Internal,
+            message: message.into(),
+        }
+    }
+
+    /// Classifies what `State::generate` returned.
+    fn from_anyhow(e: &anyhow::Error) -> Self {
+        let kind = if e.downcast_ref::<ContextOverflow>().is_some() {
+            GenErrorKind::ContextOverflow
+        } else {
+            GenErrorKind::Internal
+        };
+        Self {
+            kind,
+            message: format!("{e:#}"),
+        }
+    }
+}
+
+impl std::fmt::Display for GenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// The prompt has no room left to generate in; carried through `anyhow` so the worker can tell
+/// it from other failures without matching on text.
+#[derive(Debug)]
+struct ContextOverflow {
+    prompt_tokens: usize,
+    context: usize,
+}
+
+impl std::fmt::Display for ContextOverflow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "prompt is {} tokens; the context is {}",
+            self.prompt_tokens, self.context
+        )
+    }
+}
+
+impl std::error::Error for ContextOverflow {}
 
 enum Job {
     Chat(ChatRequest),
@@ -319,9 +382,14 @@ impl EngineThread {
                         }
                     };
                     if let Err(e) = result {
-                        let _ = events.send(GenEvent::Error(format!("{e:#}")));
-                        state.history.clear();
-                        let _ = state.session.truncate(0);
+                        let error = GenError::from_anyhow(&e);
+                        // An oversized prompt is rejected before the session is touched, so
+                        // the cached prefix stays valid for the next request.
+                        if error.kind != GenErrorKind::ContextOverflow {
+                            state.history.clear();
+                            let _ = state.session.truncate(0);
+                        }
+                        let _ = events.send(GenEvent::Error(error));
                     }
                     if WatchdogLevel::from_u8(self.watchdog_level.load(Ordering::Acquire))
                         == WatchdogLevel::Release
@@ -356,7 +424,7 @@ fn send_job_error(job: Job, message: String) {
         Job::Chat(req) => req.events,
         Job::Raw(req) => req.events,
     };
-    let _ = events.send(GenEvent::Error(message));
+    let _ = events.send(GenEvent::Error(GenError::internal(message)));
 }
 
 /// Raw completion: every piece of text is content.
@@ -396,11 +464,11 @@ impl State<'_, '_> {
             anyhow::bail!("empty prompt");
         }
         if prompt.len() >= self.max_context {
-            anyhow::bail!(
-                "prompt is {} tokens; the context is {} (raise --ctx)",
-                prompt.len(),
-                self.max_context
-            );
+            return Err(ContextOverflow {
+                prompt_tokens: prompt.len(),
+                context: self.max_context,
+            }
+            .into());
         }
         let mut usage = Usage {
             prompt_tokens: prompt.len() as u32,
@@ -557,5 +625,20 @@ mod tests {
         assert_eq!(common_prefix(&[1, 2, 3], &[1, 2, 4]), 2);
         assert_eq!(common_prefix(&[1, 2], &[1, 2, 3]), 2);
         assert_eq!(common_prefix(&[1, 2, 3], &[1, 2]), 2);
+    }
+
+    #[test]
+    fn context_overflow_is_told_apart_from_other_errors() {
+        let overflow = anyhow::Error::from(ContextOverflow {
+            prompt_tokens: 9000,
+            context: 4096,
+        })
+        .context("while serving");
+        let e = GenError::from_anyhow(&overflow);
+        assert_eq!(e.kind, GenErrorKind::ContextOverflow);
+        assert!(e.message.contains("9000") && e.message.contains("4096"));
+        assert!(!e.message.contains("--ctx"));
+        let other = GenError::from_anyhow(&anyhow::anyhow!("device lost"));
+        assert_eq!(other.kind, GenErrorKind::Internal);
     }
 }

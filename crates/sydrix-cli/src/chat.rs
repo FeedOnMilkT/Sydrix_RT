@@ -7,7 +7,9 @@ use sydrix::Sampling;
 use sydrix_chat::{OutputEvent, RenderOptions};
 use sydrix_format::store::ModelStore;
 use sydrix_server::card::{self, ModelCard, ResolvedModel};
-use sydrix_server::worker::{ChatRequest, GenEvent, GenParams, Usage, Worker, WorkerOptions};
+use sydrix_server::worker::{
+    ChatRequest, GenErrorKind, GenEvent, GenParams, Usage, Worker, WorkerOptions,
+};
 use tokio::sync::mpsc::unbounded_channel;
 
 pub struct ModelArgs {
@@ -139,7 +141,10 @@ fn turn(
                 print_usage(&usage);
                 break;
             }
-            GenEvent::Error(e) => anyhow::bail!(e),
+            GenEvent::Error(e) if e.kind == GenErrorKind::ContextOverflow => {
+                anyhow::bail!("{e} (raise --ctx)")
+            }
+            GenEvent::Error(e) => anyhow::bail!("{e}"),
         }
         out.flush()?;
     }
