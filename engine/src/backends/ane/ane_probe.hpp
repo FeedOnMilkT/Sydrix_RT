@@ -9,7 +9,8 @@ struct AneInfo {
   uint32_t cores = 0;
 };
 
-// Asks Core ML (the only public route to the Neural Engine) which compute devices exist.
+// Asks Core ML which compute devices exist. It is the only public route to the Neural Engine before
+// macOS 27, which adds Core AI (ADR-010).
 AneInfo probe_neural_engine();
 
 }  // namespace sydrix::backends::ane
