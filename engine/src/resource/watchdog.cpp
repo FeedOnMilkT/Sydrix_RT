@@ -97,6 +97,7 @@ bool WatchdogEvaluator::step(const SystemMemorySnapshot& snap, double now_s) {
                   static_cast<unsigned long long>(cfg_.headroom_bytes >> 20));
   }
 
+  state_.sampled = raw;
   state_.pressure = snap.pressure;
   state_.reclaimable_bytes = snap.reclaimable_bytes;
   state_.swap_used_bytes = snap.swap_used_bytes;
@@ -152,9 +153,8 @@ void MemoryWatchdog::start() {
   if (probe_ && *probe_) {
     const auto snap = (*probe_)();
     const double now_s = core::monotonic_seconds();
-    if (evaluator_.step(snap, now_s)) {
+    if (step_locked(snap, now_s)) {
       const auto& st = evaluator_.state();
-      level_.store(st.level, std::memory_order_release);
       ledger_.set_growth_veto(st.level >= WatchdogLevel::kL1Tighten, st.reason);
     }
   }
@@ -236,16 +236,24 @@ void MemoryWatchdog::evaluate_now(const SystemMemorySnapshot& snap, double now_s
   handle_sample(snap, now_s);
 }
 
+// Advances the evaluator and publishes both levels for lock-free readers.
+bool MemoryWatchdog::step_locked(const SystemMemorySnapshot& snap, double now_s) {
+  const bool changed = evaluator_.step(snap, now_s);
+  const auto& st = evaluator_.state();
+  sampled_level_.store(st.sampled, std::memory_order_release);
+  level_.store(st.level, std::memory_order_release);
+  return changed;
+}
+
 void MemoryWatchdog::handle_sample(const SystemMemorySnapshot& snap, double now_s) {
   bool changed = false;
   WatchdogState st;
   CallbackFn cb;
   {
     std::lock_guard lock(mu_);
-    changed = evaluator_.step(snap, now_s);
+    changed = step_locked(snap, now_s);
     if (changed) {
       st = evaluator_.state();
-      level_.store(st.level, std::memory_order_release);
       cb = callback_;
     }
   }

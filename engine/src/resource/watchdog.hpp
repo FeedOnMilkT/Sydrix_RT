@@ -40,6 +40,7 @@ struct WatchdogConfig {
 // Fixed-size state snapshot so steady-state polling performs zero heap allocations.
 struct WatchdogState {
   WatchdogLevel level = WatchdogLevel::kL0Normal;
+  WatchdogLevel sampled = WatchdogLevel::kL0Normal;  // what the last sample alone calls for
   PressureLevel pressure = PressureLevel::kNormal;
   uint64_t reclaimable_bytes = 0;
   uint64_t swap_used_bytes = 0;
@@ -103,6 +104,11 @@ class MemoryWatchdog {
 
   // Lock-free hot-path read (zero allocations).
   [[nodiscard]] WatchdogLevel level() const { return level_.load(std::memory_order_acquire); }
+  // The level the last sample alone calls for. level() stays up for a while after the pressure has
+  // gone, so whoever waits for it to go asks this one.
+  [[nodiscard]] WatchdogLevel sampled_level() const {
+    return sampled_level_.load(std::memory_order_acquire);
+  }
   [[nodiscard]] WatchdogState state() const;
   [[nodiscard]] const WatchdogConfig& config() const { return evaluator_.config(); }
 
@@ -111,6 +117,7 @@ class MemoryWatchdog {
 
  private:
   void run_loop();
+  bool step_locked(const SystemMemorySnapshot& snap, double now_s);
   void handle_sample(const SystemMemorySnapshot& snap, double now_s);
 
   MemoryLedger& ledger_;
@@ -120,6 +127,7 @@ class MemoryWatchdog {
   WatchdogEvaluator evaluator_;
   CallbackFn callback_;
   std::atomic<WatchdogLevel> level_{WatchdogLevel::kL0Normal};
+  std::atomic<WatchdogLevel> sampled_level_{WatchdogLevel::kL0Normal};
   bool running_ = false;
   bool wake_now_ = false;
   std::thread thread_;

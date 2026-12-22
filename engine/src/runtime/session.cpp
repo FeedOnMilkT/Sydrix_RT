@@ -181,21 +181,24 @@ Status Session::forward(std::span<const int32_t> tokens, bool all_logits) {
   return Status::ok();
 }
 
-// Pauses new prefill chunks at L2 until the pressure eases or escalates (ADR-007 ④).
+// Pauses new prefill chunks while the system is under L2 pressure; fails when that lasts or gets
+// worse (ADR-007 ④). Asks for the pressure itself, not for the level, which outlives it by more
+// than the longest wait.
 Status Session::wait_out_pressure() {
-  auto& rt = model_.runtime();
-  const uint32_t max_wait_ms = rt.watchdog().config().l2_prefill_wait_ms;
-  uint32_t waited_ms = 0;
-  while (rt.watchdog_level() == resource::WatchdogLevel::kL2Throttle && waited_ms < max_wait_ms) {
+  using resource::WatchdogLevel;
+  const auto& watchdog = model_.runtime().watchdog();
+  const uint32_t max_wait_ms = watchdog.config().l2_prefill_wait_ms;
+  const auto released = [&] { return watchdog.level() == WatchdogLevel::kL3Release; };
+  const auto pressing = [&] { return watchdog.sampled_level() == WatchdogLevel::kL2Throttle; };
+  for (uint32_t waited_ms = 0; pressing() && !released() && waited_ms < max_wait_ms;
+       waited_ms += 25) {
     std::this_thread::sleep_for(std::chrono::milliseconds(25));
-    waited_ms += 25;
   }
-  const auto level = rt.watchdog_level();
-  if (level == resource::WatchdogLevel::kL3Release) {
+  if (released()) {
     release_state();
     return pressure_error("prefill aborted under memory pressure L3");
   }
-  if (level == resource::WatchdogLevel::kL2Throttle) {
+  if (pressing()) {
     return pressure_error("prefill paused under memory pressure L2");
   }
   return Status::ok();

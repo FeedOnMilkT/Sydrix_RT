@@ -67,7 +67,8 @@ TEST_CASE("watchdog: L1/L2/L3 escalation triggers and 5s step-down hysteresis") 
 
   // Normal samples step down one level per 5 s of sustained clearance.
   s = base();
-  CHECK(!ev.step(s, 2.0));  // starts cooldown timer at t=2.0
+  CHECK(!ev.step(s, 2.0));                                // starts cooldown timer at t=2.0
+  CHECK(ev.state().sampled == WatchdogLevel::kL0Normal);  // the pressure itself is gone
   CHECK(!ev.step(s, 6.9));
   CHECK(ev.state().level == WatchdogLevel::kL3Release);
   CHECK(ev.step(s, 7.0));
@@ -100,6 +101,29 @@ TEST_CASE("watchdog: L1/L2/L3 escalation triggers and 5s step-down hysteresis") 
     slow.step(s, 30.0 + 0.01 * i);
     CHECK(slow.state().level == WatchdogLevel::kL0Normal);
   }
+}
+
+TEST_CASE("watchdog: prefill goes on when L2 pressure is gone and fails when it lasts") {
+  using sydrix::resource::WatchdogLevel;
+  auto fx = sydrix::test::load_tiny(TinyConfig{}, "watchdog_l2_prefill.sdx");
+  if (!fx) {
+    SKIP("GPU runtime / metallib unavailable");
+  }
+  auto session = sydrix::test::make_session(*fx->model, 128);
+  REQUIRE(session != nullptr);
+  auto& watchdog = fx->runtime->watchdog();
+  const int32_t prompt[2] = {1, 2};
+  auto low = healthy_memory();
+  low.reclaimable_bytes = kGiB / 2;
+
+  watchdog.set_probe([low] { return low; });
+  watchdog.evaluate_now(low, sydrix::core::monotonic_seconds());
+  CHECK(session->prefill(prompt).code() == Code::kMemoryPressure);
+
+  watchdog.set_probe(healthy_memory);
+  watchdog.evaluate_now(healthy_memory(), sydrix::core::monotonic_seconds());
+  CHECK(watchdog.level() == WatchdogLevel::kL2Throttle);  // still cooling down
+  CHECK(session->prefill(prompt).is_ok());
 }
 
 TEST_CASE("watchdog: L3 aborts decode, releases StatePool back to ledger, and fires callback") {
