@@ -3,14 +3,14 @@ title: ".sdx 权重文件格式 v1"
 slug: "sdx-format"
 source: "local"
 status: "accepted"
-updated: "2026-12-10"
+updated: "2026-12-22"
 tags: [spec, sdx, weight-format, mmap]
 summary: "Sydrix 自有权重格式 v1：16 字节前导 + JSON 头 + 64 KiB 对齐的张量数据区，mmap 零拷贝；JSON 头字段、张量条目、dtype（f32/f16/q8_0/q4_k/q6_k）平面排布与读取校验已于 P1.0 定稿，GGUF 来源的 dtype 随实现增补（ADR-002）；无人使用的自定义仿射格式 q8g128/q4g64 已于 P2 删除（ADR-006）。参考 BaseRT .base v1。"
 ---
 
 # `.sdx` 权重文件格式 v1
 
-> 实现：写入 `crates/sydrix-convert/src/sdx.rs`（`write_streaming`，由 `sydrix convert` 调用）；读取 `engine/src/format/sdx_file.cpp`（`inspect_sdx` 只查前导，`read_sdx_header` 按 §2.6 解析并校验 JSON 头）。跨语言往返测试：`crates/sydrix/tests/cross_language.rs`。
+> 实现：写入 `crates/sydrix-format/src/sdx.rs`（`write_streaming`，由 `sydrix convert` 调用）；读取 `engine/src/format/sdx_file.cpp`（`inspect_sdx` 只查前导，`read_sdx_header` 按 §2.6 解析并校验 JSON 头）。跨语言往返测试：`crates/sydrix/tests/cross_language.rs`。
 
 ## 1. 布局（全部小端）
 

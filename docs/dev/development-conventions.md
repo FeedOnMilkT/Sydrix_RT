@@ -3,7 +3,7 @@ title: "Sydrix_RT 开发规范"
 slug: "development-conventions"
 source: "local"
 status: "accepted"
-updated: "2026-12-10"
+updated: "2026-12-22"
 tags: [conventions, repo-layout, file-lifecycle, cpp20, rust, metal, testing, docs]
 summary: "仓库目录分类与归属、持久/临时文件生命周期、命名、C++/Rust/Metal/Python 代码规范、文档规范、测试与基准、版本管理及 AI agent 行为约束。"
 ---
@@ -31,7 +31,7 @@ Sydrix_RT/
 ├── AGENTS.md  CLAUDE.md  GEMINI.md  README.md      # 根目录只放入口文档和构建清单
 ├── CMakeLists.txt  CMakePresets.json                # C++ 后端构建
 ├── Cargo.toml  Cargo.lock  rust-toolchain.toml      # Rust 工作区
-├── .clang-format  .clang-tidy  rustfmt.toml  .editorconfig  .gitignore
+├── .clang-format  rustfmt.toml  .editorconfig  .gitignore
 │
 ├── engine/                     # C++20 后端 libsydrix
 │   ├── include/sydrix/         #   公开 C ABI 头（唯一跨语言边界）
@@ -52,7 +52,7 @@ Sydrix_RT/
 │   └── tests/                  #   C++ 单元测试和 kernel 对拍（CPU 参考实现放 tests/reference/，npz 读取与合成模型等共用夹具放 tests/support/）
 │
 ├── crates/                     # Rust 前端（Cargo workspace members）
-│   ├── sydrix-sys/             #   bindgen FFI + build.rs 调用 CMake
+│   ├── sydrix-sys/             #   手写 FFI + build.rs 调用 CMake
 │   ├── sydrix/                 #   安全封装
 │   ├── sydrix-chat/            #   tokenizer、chat template、formats/<family>.rs 工具调用解析
 │   ├── sydrix-server/          #   模型卡、引擎工作线程、OpenAI 兼容 HTTP/SSE、冒烟用例
@@ -72,7 +72,7 @@ Sydrix_RT/
 ├── tests/                      # 跨语言集成 / 端到端测试
 │   └── golden/                 #   模型级对拍用例定义（不含大数据）
 │
-├── scripts/                    # 仓库维护脚本：dev（统一入口）、sync_kb.py、fmt/lint
+├── scripts/                    # 仓库维护脚本：dev（统一入口）、check_layers.py（引擎模块依赖检查）、sync_kb.py、fmt/lint
 ├── third_party/                # vendored 依赖（metal-cpp 等），记录版本和来源，禁止本地修改
 │
 ├── docs/
@@ -188,8 +188,8 @@ core ← resource, sampling ←────────────────�
 ### 5.3 Rust（crates/）
 
 - 版本由 `rust-toolchain.toml` 锁定，edition 2024；`cargo fmt` 和 `cargo clippy -- -D warnings` 必须通过。
-- `unsafe` 只允许出现在 `sydrix-sys` 和 `sydrix` 两个 crate，每处都要写 `// SAFETY:` 注释。工作区 lint 默认 `unsafe_code = "deny"`，这两个 crate 在 crate 级别显式放开。
-- `sydrix-sys` 的 FFI 声明在 P0 手写，靠 `size_of` 测试守护布局；P1 改为 bindgen 生成。`sydrix-sys/build.rs` 通过 `cmake` crate 构建引擎，所以 `cargo build` 一条命令就能编译 C++ 和 Rust。
+- `unsafe` 只允许出现在 `sydrix-sys` 和 `sydrix` 两个 crate，每处都要写 `// SAFETY:` 注释。工作区 lint 默认 `unsafe_code = "deny"`，这两个 crate 在 crate 级别显式放开。唯一的例外是 `sydrix-convert/src/source.rs` 的只读 mmap（函数级 `#[allow(unsafe_code)]`，同样要写 `// SAFETY:` 注释）。
+- `sydrix-sys` 的 FFI 声明是手写的（不用 bindgen）：Rust 侧靠 `size_of` 测试守护布局，C++ 侧 `sydrix_capi.cpp` 用 `static_assert` 校验同样的结构体大小，`sydrix` crate 运行时调用 `sdx_abi_version()` 检查 ABI 版本。`sydrix-sys/build.rs` 通过 `cmake` crate 构建引擎，所以 `cargo build` 一条命令就能编译 C++ 和 Rust。
 - 库代码禁止 `unwrap()` / `expect()`（测试除外）；库用 `thiserror`，二进制用 `anyhow`。
 - 所有 FFI 句柄由 RAII 类型包装，`Drop` 时释放。
 
@@ -234,19 +234,19 @@ core ← resource, sampling ←────────────────�
 | Rust 单测 | 模板、工具调用解析、token mask、协议序列化 | 各 crate 内 `#[cfg(test)]` / `tests/` | 每次提交 |
 | 模型冒烟 | 固定问题（英文事实、中文事实、代码补全、聊天问答）贪心解码，检查答案 | `crates/sydrix-server/src/smoke.rs`；`sydrix smoke --all`，`cargo test` 也会跑 | **每个**新模型 / 尺寸 / 量化文件，以及每次提交 |
 | 模型 Golden 对拍 | 逐层激活和 logits 与 HF transformers 对齐；只在新架构 / 新 Block / 新量化类型第一次出现时新增用例，用最小模型或截断层数的模型（[ADR-003](../kb/decisions/adr-003-validation-tiers.md)） | `tests/golden/`（数据在 `.scratch/golden/`） | 改 kernel / Block / 转换器时，以及阶段验收时 |
-| 端到端 | 服务端 + pi 风格多轮请求回放（含工具调用、流式、前缀复用） | `tests/e2e/` | 改前端或 C ABI 时，以及阶段验收时 |
+| 端到端 | 服务端 + pi 风格多轮请求回放（含工具调用、流式、前缀复用） | `crates/*/tests/`（如 `crates/sydrix/tests/engine_e2e.rs`） | 改前端或 C ABI 时，以及阶段验收时 |
 | 性能回归 | tg128 / pp512 与 `tools/bench/baselines/` 比较，退化 > 5% 报警 | `tools/bench/` | 性能相关改动、阶段验收时 |
 
 - 默认容差（P1 校准后写入 ADR）：f16 逐层余弦相似度 ≥ 0.999；kernel 对拍 f16 最大相对误差 ≤ 1e-2，f32 ≤ 1e-4。
 - 测试不依赖网络。需要模型权重的测试在 `$SYDRIX_HOME` 没有对应模型时自动跳过，并给出明确提示。
 - C++ 测试使用自带的极简测试框架（`engine/tests/test_harness.hpp`），不依赖外部下载；要换成 GoogleTest 等框架需要写 ADR。
-- 统一入口：`scripts/dev build | test | fmt | lint | py-sync | hf-fetch | golden | ane-probe | roofline | info | clean`（运行 `scripts/dev help` 查看说明）。
+- 统一入口是 `scripts/dev`。常用命令：`build`、`test`、`fmt`、`lint`、`roofline`、`clean`；全部命令和用法运行 `scripts/dev help` 查看。
 
 ---
 
 ## 8. 版本管理
 
-- 仓库目前还不是 git 仓库，P0 执行 `git init`。
+- 仓库已是 git 仓库，默认分支为 `main`。
 - 分支：`main` 始终可构建、测试通过；功能分支命名为 `<type>/<short-topic>`，如 `feat/gemv-q4`、`perf/fused-rmsnorm`。
 - 提交信息用 Conventional Commits：`feat(engine): ...`、`fix(chat): ...`、`perf(shaders): ...`、`docs(kb): ...`、`chore: ...`。scope 取顶层模块名。
 - 一次提交只做一件事；改接口必须连同 `docs/specs/` 一起改；性能提交要在说明里附上前后数据。

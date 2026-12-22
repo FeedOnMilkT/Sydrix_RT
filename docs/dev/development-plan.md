@@ -87,7 +87,7 @@ BaseRT 自己承认的短板，正好是我们要用其他论文补的：**Prefi
 │ sydrix-cli    : sydrix serve | run | bench | convert | calibrate | profile    │
 │ sydrix-convert: HF 上的量化 GGUF → .sdx（融合、重排，量化无损保留）          │
 │ sydrix-format : .sdx 读写、dtype 表、模型库路径（转换器 / 服务 / CLI 共用）   │
-│ sydrix / sydrix-sys : C ABI 的安全封装 / bindgen FFI                         │
+│ sydrix / sydrix-sys : C ABI 的安全封装 / 手写 FFI                            │
 └───────────────────────────────────┬────────────────────────────────────────┘
                                     │ C ABI：engine/include/sydrix/sydrix.h（唯一边界）
 ┌───────────────────────────── C++20 后端 (engine/) ─────────────────────────┐
@@ -335,7 +335,7 @@ const char* sdx_last_error(void);
 | ADR-003 | 正确性验证分档（全局标准）：每个模型只做固定问题冒烟测试；新量化类型、新架构第一次出现时用小模型（或截断层数的模型）与 HF 对拍一次 |
 | ADR-004 | 只接入量化模型：转换器只接受量化 GGUF，不再有 safetensors / f16 模型的转换、对拍和测试 |
 | ADR-005 | 结构收敛：每份知识只放一处（sydrix-format、测试夹具、引擎 dtype 表）；P2 开头把前向拆成算子层 + Block |
-| ADR-006 | P2 的范围与决定：llama.cpp 固定 tag 源码构建 + mlx-lm 作对照；带宽门槛按 4B 判（不上 8B dense）；新增多 token 的 `sdx_session_generate`；删除 `q8g128` / `q4g64`；跨语言 dtype 一致性靠端到端加载测试；为 MoE / MTP 留 6 个接缝 |
+| ADR-006 | P2 的范围与决定：llama.cpp 固定 tag 源码构建作对照（mlx-lm 对照于 2026-12-22 由用户决定取消）；带宽门槛按 4B 判（不上 8B dense）；新增多 token 的 `sdx_session_generate`；删除 `q8g128` / `q4g64`；跨语言 dtype 一致性靠端到端加载测试；为 MoE / MTP 留 6 个接缝 |
 | ADR-007 | 不让整机卡死：统一内存记账、按系统余量与保底线准入、压力看门狗分级降级到释放 KV、命令缓冲时长上限、全机 GPU 重任务排队；P2.4 之前完成 |
 
 ---

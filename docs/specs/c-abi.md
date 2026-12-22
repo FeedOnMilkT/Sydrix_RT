@@ -38,7 +38,7 @@ summary: "C++ 引擎与 Rust 前端之间唯一的跨语言边界：设计规则
 
 | 类型 | 说明 |
 | :--- | :--- |
-| `sdx_status` | `SDX_OK=0`、`INVALID_ARGUMENT=1`、`IO=2`、`FORMAT=3`、`UNSUPPORTED=4`、`DEVICE=5`、`INTERNAL=6`；P1 追加 `OUT_OF_MEMORY=7`、`CONTEXT_FULL=8` |
+| `sdx_status` | `SDX_OK=0`、`INVALID_ARGUMENT=1`、`IO=2`、`FORMAT=3`、`UNSUPPORTED=4`、`DEVICE=5`、`INTERNAL=6`；P1 追加 `OUT_OF_MEMORY=7`、`CONTEXT_FULL=8`；ADR-007 追加 `MEMORY_PRESSURE=9` |
 | `sdx_profile` | `SDX_PROFILE_DEDICATED=0`、`SDX_PROFILE_COMPANION=1`（含义见 development-plan.md §6） |
 | `SDX_UNIT_*` | `CPU=1<<0`、`GPU=1<<1`、`ANE=1<<2`、`ALL` |
 
@@ -135,7 +135,7 @@ typedef enum sdx_kv_dtype { SDX_KV_DEFAULT = 0, SDX_KV_F16 = 1, SDX_KV_Q8 = 2 } 
 typedef struct sdx_session_options {
   uint32_t struct_size;
   uint32_t max_context;    /* 0 = min(model context_length, what fits) */
-  sdx_kv_dtype kv_dtype;   /* DEFAULT = profile decides (dedicated f16, companion q8) */
+  sdx_kv_dtype kv_dtype;   /* DEFAULT = f16 on both profiles; SDX_KV_Q8 is UNSUPPORTED for now */
   uint32_t flags;          /* SDX_SESSION_CLAMP_CONTEXT = 1u << 0 */
 } sdx_session_options;
 
