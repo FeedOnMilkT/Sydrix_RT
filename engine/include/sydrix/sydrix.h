@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define SDX_ABI_VERSION 2u
+#define SDX_ABI_VERSION 3u
 
 typedef enum sdx_status {
   SDX_OK = 0,
@@ -177,6 +177,44 @@ sdx_status sdx_session_prefill(sdx_session* session, const int32_t* tokens, size
  * bit (t % 32) of word (t / 32) set = token t allowed. */
 sdx_status sdx_session_decode(sdx_session* session, const sdx_sampling* sampling,
                               const uint32_t* allowed_mask, size_t mask_words, int32_t* out_token);
+
+/* Why sdx_session_generate returned. */
+typedef enum sdx_finish_reason {
+  SDX_FINISH_MAX_TOKENS = 0,      /* max_tokens tokens were accepted */
+  SDX_FINISH_STOP_TOKEN = 1,      /* the last accepted token is in the stop set */
+  SDX_FINISH_CONTEXT_FULL = 2,    /* the next token would exceed max_context */
+  SDX_FINISH_CALLBACK = 3,        /* on_token asked to stop */
+  SDX_FINISH_MEMORY_PRESSURE = 4, /* watchdog L3: the session's state was released */
+} sdx_finish_reason;
+
+/* Called with every accepted token, the stop token included, after it was appended to the
+ * context. Return 0 to go on, non-zero to stop. Runs on the calling thread; must not call back
+ * into the session, and must not let an exception or panic unwind through it. */
+typedef int (*sdx_token_fn)(int32_t token, void* user);
+
+typedef struct sdx_generate_options {
+  uint32_t struct_size;
+  uint32_t max_tokens;          /* at most this many tokens; 0 generates nothing */
+  const sdx_sampling* sampling; /* NULL = greedy */
+  const int32_t* stop_tokens;   /* generation ends after one of these is accepted */
+  size_t n_stop_tokens;         /* stop_tokens may be NULL only when this is 0 */
+  sdx_token_fn on_token;        /* NULL = no callback */
+  void* user;                   /* passed to on_token */
+} sdx_generate_options;
+
+/* max_tokens = UINT32_MAX (no limit), greedy, no stop tokens, no callback. */
+void sdx_generate_options_init(sdx_generate_options* options);
+
+/* Generates up to max_tokens tokens: each is drawn from the pending logits, appended to the
+ * context and given to on_token. Afterwards the session is exactly as after that many
+ * sdx_session_decode calls. Greedy and temperature sampling with top_k in [1, 64] run on the GPU
+ * with the next step already queued while the callback runs; any other sampling (top_k 0 or > 64
+ * with temperature > 0, repetition penalty) is sampled on the CPU one step at a time, with the
+ * same results as sdx_session_decode. Not for token masks: use sdx_session_decode.
+ * *out_n_tokens (tokens accepted) and *out_reason are set whenever the pointers are non-NULL,
+ * also on an error status. A full context or memory pressure is a finish reason, not an error. */
+sdx_status sdx_session_generate(sdx_session* session, const sdx_generate_options* options,
+                                uint32_t* out_n_tokens, sdx_finish_reason* out_reason);
 
 /* Prefix KV reuse: keep the first keep_tokens tokens, drop the rest (keep_tokens <= n_tokens). */
 sdx_status sdx_session_truncate(sdx_session* session, size_t keep_tokens);

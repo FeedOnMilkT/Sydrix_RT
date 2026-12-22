@@ -2,13 +2,20 @@
 //! llama-bench so the two can be lined up by tools/bench/run_bench.py (development-conventions.md
 //! §6-7). One runtime, one model and one session sized for the largest test; every test starts
 //! from `truncate(0)`, so the timings never include another test's KV cache.
+//!
+//! The tg tests time one `Session::generate` call (greedy, no stop tokens), not `n` calls of
+//! `decode`: that is what a server runs, so the measurement includes GPU sampling and the
+//! two-deep pipeline (ADR-008 ⑤) rather than one synchronous step per token.
 
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail, ensure};
 use serde_json::{Value, json};
-use sydrix::{KvDtype, LoadOptions, Sampling, Session, SessionOptions};
+use sydrix::{
+    FinishReason, GenerateOptions, KvDtype, LoadOptions, Sampling, Session, SessionOptions,
+};
 use sydrix_format::sdx::{self, Header};
 use sydrix_server::card;
 
@@ -239,8 +246,8 @@ fn bench_prefill(
     })
 }
 
-/// tg<n>@d<d>: prefill `prefix` (untimed), then time `n` greedy decode calls. `bytes` turns the
-/// token rate into the bandwidth column at the average context `d + n / 2`.
+/// tg<n>@d<d>: prefill `prefix` (untimed), then time one greedy `generate` of `n` tokens. `bytes`
+/// turns the token rate into the bandwidth column at the average context `d + n / 2`.
 fn bench_decode(
     rt: &sydrix::Runtime,
     session: &mut Session<'_>,
@@ -250,14 +257,22 @@ fn bench_decode(
     bytes: &DecodeBytes,
     args: &BenchArgs,
 ) -> anyhow::Result<TestResult> {
-    let sampling = Sampling::default();
+    let options = GenerateOptions {
+        sampling: Sampling::default(),
+        max_tokens: n,
+        stop_tokens: &[],
+    };
     let run = |session: &mut Session<'_>| -> anyhow::Result<f64> {
         session.truncate(0)?;
         session.prefill(prefix)?;
         timed(|| {
-            for _ in 0..n {
-                session.decode(&sampling, None)?;
-            }
+            let generated = session.generate(&options, |_| ControlFlow::Continue(()))?;
+            ensure!(
+                generated.tokens == n && generated.finish == FinishReason::MaxTokens,
+                "generate stopped after {} of {n} tokens ({:?})",
+                generated.tokens,
+                generated.finish
+            );
             Ok(())
         })
     };

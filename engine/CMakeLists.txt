@@ -75,6 +75,7 @@ if(SYDRIX_BUILD_TESTS)
     tests/test_sampler.cpp
     tests/test_forward.cpp
     tests/test_gemm.cpp
+    tests/test_generate.cpp
     tests/test_memory.cpp
     tests/test_golden_qwen3.cpp
     tests/reference/ref_forward.cpp

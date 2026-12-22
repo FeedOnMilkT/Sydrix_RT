@@ -25,7 +25,13 @@ std::vector<std::pair<uint64_t, MTL::Buffer**>> activation_buffers(const Executi
       {residual, &st.mix_out},
       {residual, &st.ffn_out},
       {rows * plan.scratch_bytes_per_row, &st.scratch},
-      {static_cast<uint64_t>(s.max_logit_rows) * plan.arch.vocab_size * sizeof(float), &st.logits}};
+      {static_cast<uint64_t>(s.max_logit_rows) * plan.arch.vocab_size * sizeof(float), &st.logits},
+      // generate(): a second logits row, the token slots, the GPU sampler's candidate lists
+      {static_cast<uint64_t>(plan.arch.vocab_size) * sizeof(float), &st.logits_alt},
+      {backends::metal::kGenSlots * backends::metal::kGenSlotWords * sizeof(int32_t),
+       &st.gen_tokens},
+      {static_cast<uint64_t>(SDX_SAMPLE_GROUPS) * SDX_SAMPLE_MAX_K * sizeof(SdxCand),
+       &st.sample_scratch}};
 }
 
 // The RoPE table: f32 [rotary_dim / 2].
@@ -48,8 +54,7 @@ uint64_t StatePool::state_bytes(const ExecutionPlan& plan, uint32_t max_ctx) {
   return plan.state_bytes_per_position * max_ctx;
 }
 
-uint32_t StatePool::fit_context(const ExecutionPlan& plan, const Shape& shape,
-                                uint64_t available) {
+uint32_t StatePool::fit_context(const ExecutionPlan& plan, const Shape& shape, uint64_t available) {
   const uint64_t fixed = fixed_bytes(plan, shape);
   if (fixed > available) {
     return 0;
@@ -85,15 +90,15 @@ Result<std::unique_ptr<StatePool>> StatePool::create(backends::metal::MetalDevic
   }
   std::unique_ptr<StatePool> pool(new StatePool());
   // Reserve everything first, so a pool that does not fit fails before any allocation.
-  auto fixed = ledger.reserve(MemCategory::kActivations, fixed_bytes(plan, shape),
-                              "session activations");
+  auto fixed =
+      ledger.reserve(MemCategory::kActivations, fixed_bytes(plan, shape), "session activations");
   if (!fixed.is_ok()) {
     return fixed.status();
   }
   pool->fixed_ = std::move(fixed.value());
-  auto state = ledger.reserve(MemCategory::kState, state_bytes(plan, shape.max_ctx),
-                              "session state (KV cache) for " + std::to_string(shape.max_ctx) +
-                                  " positions");
+  auto state = ledger.reserve(
+      MemCategory::kState, state_bytes(plan, shape.max_ctx),
+      "session state (KV cache) for " + std::to_string(shape.max_ctx) + " positions");
   if (!state.is_ok()) {
     return state.status();
   }

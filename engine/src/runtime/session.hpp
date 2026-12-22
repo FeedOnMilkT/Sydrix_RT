@@ -1,10 +1,13 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <span>
+#include <type_traits>
 #include <vector>
 
 #include "backends/metal/gpu_forward.hpp"
@@ -23,6 +26,52 @@ struct SessionOptions {
   bool allow_clamp_context = false;  // clamp max_context to fit with a warning (ADR-007 ③)
   uint32_t max_chunk = 512;          // tokens per prefill forward (internal)
   uint32_t max_logit_rows = 1;       // >1 only for teacher-forced evaluation (internal)
+};
+
+// Why Session::generate() returned. Values match sdx_finish_reason in the C ABI.
+enum class FinishReason : uint8_t {
+  kMaxTokens = 0,       // max_tokens tokens were accepted
+  kStopToken = 1,       // the last accepted token is in the stop set
+  kContextFull = 2,     // the next token would exceed max_context
+  kCallbackStop = 3,    // the callback asked to stop
+  kMemoryPressure = 4,  // the watchdog reached L3 (or the state was already released)
+};
+
+struct GenerateOptions {
+  sampling::SamplingParams sampling;
+  uint32_t max_tokens = std::numeric_limits<uint32_t>::max();
+  std::span<const int32_t> stop_tokens;  // generation ends after one of these is accepted
+};
+
+struct GenerateResult {
+  uint32_t n_tokens = 0;  // tokens accepted: appended to the history, stop token included
+  FinishReason reason = FinishReason::kMaxTokens;
+  // Diagnostics: steps the GPU ran past the end and the engine threw away (0 or 1 with two steps
+  // in flight; always 0 on the CPU sampler path).
+  uint32_t discarded_steps = 0;
+};
+
+// Non-owning reference to a callable `bool(int32_t token)` (true = go on, false = stop), so that
+// handing one to generate() never allocates. The callable must outlive the call and must not use
+// the session.
+class TokenCallback {
+ public:
+  TokenCallback() = default;
+  TokenCallback(bool (*fn)(void* user, int32_t token), void* user) : fn_(fn), user_(user) {}
+  template <typename F>
+    requires(!std::is_same_v<std::remove_cvref_t<F>, TokenCallback> &&
+             std::is_invocable_r_v<bool, std::remove_reference_t<F>&, int32_t>)
+  TokenCallback(F&& f)  // NOLINT(google-explicit-constructor)
+      : fn_([](void* user, int32_t token) {
+          return (*static_cast<std::remove_reference_t<F>*>(user))(token);
+        }),
+        user_(const_cast<void*>(static_cast<const void*>(std::addressof(f)))) {}
+
+  [[nodiscard]] bool operator()(int32_t token) const { return fn_ == nullptr || fn_(user_, token); }
+
+ private:
+  bool (*fn_)(void*, int32_t) = nullptr;
+  void* user_ = nullptr;
 };
 
 // One conversation's state: token history, KV cache and pending logits (c-abi.md §4.3).
@@ -45,6 +94,19 @@ class Session {
 
   // Samples one token from the pending logits, appends it and runs its forward pass.
   Result<int32_t> decode(const sampling::SamplingParams& params, std::span<const uint32_t> mask);
+
+  // Generates up to options.max_tokens tokens: each is drawn from the pending logits, appended to
+  // the history, and handed to `on_token`. Ends at a stop token, a full context, a stop request
+  // from the callback, memory pressure (L3: the state is released) or max_tokens; `result` says
+  // how many tokens were accepted and why it ended, also when the status is an error.
+  //
+  // Afterwards history, KV cache and pending logits are exactly what n_tokens decode() calls
+  // would have left. Greedy and temperature + top_k <= 64 sampling run on the GPU, two steps in
+  // flight: step t + 1 is encoded and committed before step t has finished, reading the token
+  // step t drew on the GPU. A step that was already running when generation ended is discarded.
+  // Anything else (top_k outside [1, 64] with temperature > 0, a repetition penalty, a tap or
+  // profiler attached) runs one synchronous step at a time through the CPU sampler.
+  Status generate(const GenerateOptions& options, TokenCallback on_token, GenerateResult& result);
 
   Status truncate(size_t keep_tokens);
   // Immediately frees StatePool buffers back to Metal and MemoryLedger (ADR-007 ④ L3).
@@ -72,6 +134,23 @@ class Session {
   // One forward chunk (rows <= max_rows; <= max_logit_rows when all_logits).
   Status forward(std::span<const int32_t> tokens, bool all_logits);
   Status ensure_logits();
+  // The watchdog policy between two steps (ADR-007 ④): sleeps at L1 (companion) and L2; true at
+  // L3, when the caller must release the state.
+  bool watchdog_wants_release();
+  // decode() without the statistics.
+  Result<int32_t> decode_step(const sampling::SamplingParams& params,
+                              std::span<const uint32_t> mask);
+  // The row the next token is drawn from.
+  [[nodiscard]] float* logits_row() const;
+  [[nodiscard]] backends::metal::BufView logits_view() const;
+  // Counts one accepted token (already in the history), calls the callback and decides whether
+  // generation ends; sets result.reason when it does.
+  bool accept_token(int32_t token, const GenerateOptions& options, const TokenCallback& on_token,
+                    GenerateResult& result);
+  Status generate_stepwise(const GenerateOptions& options, const TokenCallback& on_token,
+                           GenerateResult& result);
+  Status generate_pipelined(const GenerateOptions& options, const TokenCallback& on_token,
+                            GenerateResult& result);
 
   Model& model_;
   std::unique_ptr<StatePool> pool_;
@@ -83,6 +162,8 @@ class Session {
   double decode_layer_s_ = 0.0;
   bool logits_valid_ = false;
   uint32_t logits_row_ = 0;
+  bool logits_in_alt_ = false;  // pending logits are in GpuState::logits_alt (after generate())
+  std::array<backends::metal::PendingCbs, backends::metal::kGenSlots> pending_;  // generate()
   backends::metal::ForwardTap* tap_ = nullptr;
   backends::metal::OpProfiler* profiler_ = nullptr;
 };

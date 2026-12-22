@@ -32,6 +32,11 @@ uint64_t step_seed(uint64_t seed, uint64_t position) {
   return splitmix64(state);
 }
 
+double step_uniform(uint64_t seed, uint64_t position) {
+  uint64_t state = step_seed(seed, position);
+  return uniform01(state);
+}
+
 Status validate(const SamplingParams& p) {
   if (!(p.temperature >= 0.0F) || !std::isfinite(p.temperature)) {
     return {Code::kInvalidArgument, "sampling: temperature must be >= 0"};

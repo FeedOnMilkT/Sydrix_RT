@@ -6,7 +6,7 @@
 
 use std::os::raw::{c_char, c_int, c_void};
 
-pub const SDX_ABI_VERSION: u32 = 2;
+pub const SDX_ABI_VERSION: u32 = 3;
 
 pub type sdx_status = i32;
 pub const SDX_OK: sdx_status = 0;
@@ -175,6 +175,28 @@ pub struct sdx_sampling {
     pub seed: u64,
 }
 
+pub type sdx_finish_reason = u32;
+pub const SDX_FINISH_MAX_TOKENS: sdx_finish_reason = 0;
+pub const SDX_FINISH_STOP_TOKEN: sdx_finish_reason = 1;
+pub const SDX_FINISH_CONTEXT_FULL: sdx_finish_reason = 2;
+pub const SDX_FINISH_CALLBACK: sdx_finish_reason = 3;
+pub const SDX_FINISH_MEMORY_PRESSURE: sdx_finish_reason = 4;
+
+/// Called with every accepted token; returns 0 to go on, non-zero to stop.
+pub type sdx_token_fn = Option<unsafe extern "C" fn(token: i32, user: *mut c_void) -> c_int>;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct sdx_generate_options {
+    pub struct_size: u32,
+    pub max_tokens: u32,
+    pub sampling: *const sdx_sampling,
+    pub stop_tokens: *const i32,
+    pub n_stop_tokens: usize,
+    pub on_token: sdx_token_fn,
+    pub user: *mut c_void,
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct sdx_pacing {
@@ -292,6 +314,13 @@ unsafe extern "C" {
         mask_words: usize,
         out_token: *mut i32,
     ) -> sdx_status;
+    pub fn sdx_generate_options_init(options: *mut sdx_generate_options);
+    pub fn sdx_session_generate(
+        session: *mut sdx_session,
+        options: *const sdx_generate_options,
+        out_n_tokens: *mut u32,
+        out_reason: *mut sdx_finish_reason,
+    ) -> sdx_status;
     pub fn sdx_session_truncate(session: *mut sdx_session, keep_tokens: usize) -> sdx_status;
     pub fn sdx_session_n_tokens(session: *const sdx_session) -> usize;
     pub fn sdx_session_max_context(session: *const sdx_session) -> usize;
@@ -343,5 +372,6 @@ mod tests {
         assert_eq!(std::mem::size_of::<sdx_memory_plan>(), 96);
         assert_eq!(std::mem::size_of::<sdx_pacing>(), 24);
         assert_eq!(std::mem::size_of::<sdx_stats>(), 248);
+        assert_eq!(std::mem::size_of::<sdx_generate_options>(), 48);
     }
 }

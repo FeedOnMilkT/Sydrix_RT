@@ -5,14 +5,15 @@
 //! common prefix stays in the KV cache (`truncate`), only the rest is prefilled (c-abi.md §4.3).
 //! pi resends the whole conversation every turn, so this is what makes multi-turn cheap.
 
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Instant;
 
 use anyhow::Context;
 use sydrix::{
-    ErrorKind, LoadOptions, Profile, Runtime, RuntimeOptions, Sampling, SessionOptions,
-    WatchdogLevel,
+    ErrorKind, GenerateOptions, LoadOptions, Profile, Runtime, RuntimeOptions, Sampling,
+    SessionOptions, WatchdogLevel,
 };
 use sydrix_chat::{ChatModel, Detokenizer, OutputEvent, OutputParser, RenderOptions};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -381,7 +382,7 @@ impl State<'_, '_> {
         self.generate(&prompt, &req.params, &req.events, &mut PassThrough)
     }
 
-    /// Prefills `prompt` (reusing the cached prefix) and decodes until a stop condition; the
+    /// Prefills `prompt` (reusing the cached prefix) and generates until a stop condition; the
     /// text goes through `parser` (the chat format) and its events are streamed out.
     fn generate(
         &mut self,
@@ -405,7 +406,7 @@ impl State<'_, '_> {
             ..Usage::default()
         };
 
-        // Prefix reuse. Keeping the whole prompt is fine: decode recomputes the last kept token.
+        // Prefix reuse. Keeping the whole prompt is fine: generate recomputes the last kept token.
         let t0 = Instant::now();
         let keep = common_prefix(&self.history, prompt);
         self.session.truncate(keep)?;
@@ -430,68 +431,94 @@ impl State<'_, '_> {
         usage.prefill_seconds = t0.elapsed().as_secs_f64();
 
         let mut saw_tool_call = false;
-        let mut cancelled = false;
         let mut emit = |evs: Vec<OutputEvent>| {
             for ev in evs {
                 saw_tool_call |= matches!(ev, OutputEvent::ToolCall(_));
-                if events.send(GenEvent::Output(ev)).is_err() {
-                    cancelled = true;
-                }
+                // A closed channel is noticed by `events.is_closed()` after every token.
+                let _ = events.send(GenEvent::Output(ev));
             }
         };
         let mut detok = Detokenizer::new();
         let mut content = String::new(); // seen text, for stop strings
         let t1 = Instant::now();
-        let finish = loop {
-            if events.is_closed() {
-                break FinishReason::Cancelled;
-            }
-            if params
-                .max_tokens
-                .is_some_and(|m| usage.completion_tokens >= m)
-                || self.history.len() >= self.max_context
-            {
-                break FinishReason::Length;
-            }
-            let token = match self.session.decode(&params.sampling, None) {
-                Ok(t) => t,
-                Err(e) if e.kind == ErrorKind::MemoryPressure => {
-                    self.history.clear();
-                    break FinishReason::MemoryPressure;
-                }
-                Err(e) => return Err(e.into()),
-            };
-            if self.debug_tokens {
-                eprintln!(
-                    "[token] {token} {:?}",
-                    self.chat.tokenizer.decode(&[token])?
-                );
-            }
-            self.history.push(token);
-            usage.completion_tokens += 1;
-            if self.chat.stop_tokens.contains(&token) {
-                break FinishReason::Stop;
-            }
-            let text = detok.push(&self.chat.tokenizer, token)?;
-            if text.is_empty() {
-                continue;
-            }
-            if !params.stop.is_empty() {
-                let already = content.len();
-                content.push_str(&text);
-                let hit = params
-                    .stop
-                    .iter()
-                    .filter_map(|s| content.find(s.as_str()))
-                    .min();
-                if let Some(at) = hit {
-                    if at > already {
-                        emit(parser.push(&content[already..at]));
+        // Why the callback stopped generation (stop string, client gone), and what went wrong in
+        // it. The engine reports those as "callback"; stop tokens, the token limit and the full
+        // context it reports itself.
+        let mut stopped: Option<FinishReason> = None;
+        let mut failure: Option<anyhow::Error> = None;
+        let options = GenerateOptions {
+            sampling: params.sampling,
+            max_tokens: params.max_tokens.unwrap_or(u32::MAX),
+            stop_tokens: &self.chat.stop_tokens,
+        };
+        let finish = if events.is_closed() {
+            FinishReason::Cancelled
+        } else {
+            // One engine call for the whole completion; the callback sees each accepted token
+            // (the stop token too) after it is in the engine's history, so `self.history` stays
+            // equal to it whatever ends the loop.
+            let (history, chat, debug_tokens) = (&mut self.history, self.chat, self.debug_tokens);
+            let generated = self.session.generate(&options, |token| {
+                if debug_tokens {
+                    match chat.tokenizer.decode(&[token]) {
+                        Ok(text) => eprintln!("[token] {token} {text:?}"),
+                        Err(e) => {
+                            failure = Some(e.into());
+                            return ControlFlow::Break(());
+                        }
                     }
-                    break FinishReason::Stop;
                 }
+                history.push(token);
+                usage.completion_tokens += 1;
+                if chat.stop_tokens.contains(&token) {
+                    return ControlFlow::Break(());
+                }
+                let text = match detok.push(&chat.tokenizer, token) {
+                    Ok(text) => text,
+                    Err(e) => {
+                        failure = Some(e.into());
+                        return ControlFlow::Break(());
+                    }
+                };
+                if !text.is_empty() {
+                    if !params.stop.is_empty() {
+                        let already = content.len();
+                        content.push_str(&text);
+                        let hit = params
+                            .stop
+                            .iter()
+                            .filter_map(|s| content.find(s.as_str()))
+                            .min();
+                        if let Some(at) = hit {
+                            if at > already {
+                                emit(parser.push(&content[already..at]));
+                            }
+                            stopped = Some(FinishReason::Stop);
+                            return ControlFlow::Break(());
+                        }
+                    }
+                    emit(parser.push(&text));
+                }
+                if events.is_closed() {
+                    stopped = Some(FinishReason::Cancelled);
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(())
+            });
+            if let Some(e) = failure {
+                return Err(e);
             }
-            emit(parser.push(&text));
+            match generated?.finish {
+                sydrix::FinishReason::StopToken => FinishReason::Stop,
+                sydrix::FinishReason::MaxTokens | sydrix::FinishReason::ContextFull => {
+                    FinishReason::Length
+                }
+                sydrix::FinishReason::MemoryPressure => {
+                    self.history.clear();
+                    FinishReason::MemoryPressure
+                }
+                sydrix::FinishReason::Callback => stopped.unwrap_or(FinishReason::Stop),
+            }
         };
         if finish != FinishReason::Cancelled {
             let tail = detok.finish(&self.chat.tokenizer)?;
@@ -500,7 +527,6 @@ impl State<'_, '_> {
             }
             emit(parser.finish());
         }
-        let _ = cancelled;
         usage.decode_seconds = t1.elapsed().as_secs_f64();
         let finish = if finish == FinishReason::Stop && saw_tool_call {
             FinishReason::ToolCalls
