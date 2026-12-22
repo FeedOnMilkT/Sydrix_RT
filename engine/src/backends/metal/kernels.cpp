@@ -64,7 +64,7 @@ Result<MatmulKernels> load_matmul(MetalDevice& gpu, const backends::metal::ChipP
 
 Result<Kernels> Kernels::load(MetalDevice& gpu, const backends::metal::ChipProfile& profile,
                               std::span<const format::MatrixShape> shapes,
-                              std::span<const HeadShape> head_shapes) {
+                              std::span<const format::HeadShape> head_shapes) {
   if (auto s = validate(profile); !s.is_ok()) {
     return s;
   }

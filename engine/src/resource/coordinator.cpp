@@ -1,4 +1,4 @@
-#include "runtime/coordinator.hpp"
+#include "resource/coordinator.hpp"
 
 #include <fcntl.h>
 #include <libproc.h>
@@ -19,7 +19,7 @@
 
 #include "core/log.hpp"
 
-namespace sydrix::runtime {
+namespace sydrix::resource {
 
 namespace {
 
@@ -357,4 +357,4 @@ void MachineCoordinator::release_gpu_slot() {
   }
 }
 
-}  // namespace sydrix::runtime
+}  // namespace sydrix::resource

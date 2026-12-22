@@ -7,6 +7,7 @@
 #include <thread>
 #include <utility>
 
+#include "core/clock.hpp"
 #include "core/log.hpp"
 
 namespace sydrix::runtime {
@@ -20,42 +21,32 @@ Result<std::unique_ptr<Session>> Session::create(Model& model, const SessionOpti
   if (options.max_chunk == 0 || options.max_logit_rows == 0) {
     return Status(Code::kInvalidArgument, "max_chunk and max_logit_rows must be positive");
   }
-  if (options.max_context > plan.arch.context_length) {
-    return Status(Code::kInvalidArgument, "max_context " + std::to_string(options.max_context) +
-                                              " exceeds the model's context_length " +
-                                              std::to_string(plan.arch.context_length));
-  }
 
-  StatePool::Shape shape;
-  shape.max_rows = std::max(options.max_chunk, options.max_logit_rows);
-  shape.max_logit_rows = options.max_logit_rows;
+  const StatePool::Shape wanted = options.pool_shape();
   auto& ledger = rt.memory();
-  const uint32_t fit = StatePool::fit_context(plan, shape, ledger.available());
-  if (options.max_context == 0) {  // as long as fits (ADR-007 ③)
-    if (fit == 0) {
-      return Status(Code::kOutOfMemory, "no memory left for a session (" + ledger.describe() + ")");
-    }
-    shape.max_ctx = fit;
-  } else if (options.max_context > fit) {
-    if (options.allow_clamp_context && fit > 0) {
-      log::warn("clamping max_context from " + std::to_string(options.max_context) + " to " +
-                std::to_string(fit) + " to fit memory (" + ledger.describe() + ")");
-      shape.max_ctx = fit;
-    } else {
-      return Status(Code::kOutOfMemory,
-                    "max_context " + std::to_string(options.max_context) + " needs state " +
-                        format_bytes(StatePool::state_bytes(plan, options.max_context)) + " (" +
-                        format_bytes(plan.state_bytes_per_position) + " per position) + " +
-                        format_bytes(StatePool::fixed_bytes(plan, shape)) +
-                        " activations, but only " + format_bytes(ledger.available()) +
-                        " is available (" + ledger.describe() + "); at most " +
-                        std::to_string(fit) + " positions fit");
-    }
-  } else {
-    shape.max_ctx = options.max_context;
+  const uint64_t available = ledger.available();
+  const auto sized = StatePool::size(plan, wanted, options.allow_clamp_context, available);
+  if (!sized.is_ok()) {
+    return sized.status();
   }
-  shape.max_rows = std::min(shape.max_rows, shape.max_ctx);
-  shape.max_logit_rows = std::min(shape.max_logit_rows, shape.max_rows);
+  const auto& [shape, fit, fits] = sized.value();
+  if (!fits && options.max_context == 0) {
+    return Status(Code::kOutOfMemory, "no memory left for a session (" + ledger.describe() + ")");
+  }
+  if (!fits) {
+    return Status(
+        Code::kOutOfMemory,
+        "max_context " + std::to_string(options.max_context) + " needs state " +
+            resource::format_bytes(StatePool::state_bytes(plan, options.max_context)) + " (" +
+            resource::format_bytes(plan.state_bytes_per_position) + " per position) + " +
+            resource::format_bytes(StatePool::fixed_bytes(plan, wanted)) +
+            " activations, but only " + resource::format_bytes(available) + " is available (" +
+            ledger.describe() + "); at most " + std::to_string(fit) + " positions fit");
+  }
+  if (options.max_context > shape.max_ctx) {
+    log::warn("clamping max_context from " + std::to_string(options.max_context) + " to " +
+              std::to_string(fit) + " to fit memory (" + ledger.describe() + ")");
+  }
 
   const auto inv_freq = rope_inv_freq(plan);
   auto pool = StatePool::create(*rt.gpu(), ledger, plan, shape, inv_freq);
@@ -161,16 +152,16 @@ Status Session::wait_out_pressure() {
   auto& rt = model_.runtime();
   const uint32_t max_wait_ms = rt.watchdog().config().l2_prefill_wait_ms;
   uint32_t waited_ms = 0;
-  while (rt.watchdog_level() == WatchdogLevel::kL2Throttle && waited_ms < max_wait_ms) {
+  while (rt.watchdog_level() == resource::WatchdogLevel::kL2Throttle && waited_ms < max_wait_ms) {
     std::this_thread::sleep_for(std::chrono::milliseconds(25));
     waited_ms += 25;
   }
   const auto level = rt.watchdog_level();
-  if (level == WatchdogLevel::kL3Release) {
+  if (level == resource::WatchdogLevel::kL3Release) {
     release_state();
     return pressure_error("prefill aborted under memory pressure L3");
   }
-  if (level == WatchdogLevel::kL2Throttle) {
+  if (level == resource::WatchdogLevel::kL2Throttle) {
     return pressure_error("prefill paused under memory pressure L2");
   }
   return Status::ok();
@@ -184,7 +175,7 @@ Status Session::prefill(std::span<const int32_t> tokens) {
     return s;
   }
   auto& rt = model_.runtime();
-  const double t0 = monotonic_seconds();
+  const double t0 = core::monotonic_seconds();
   for (size_t i = 0; i < tokens.size();) {
     if (auto s = wait_out_pressure(); !s.is_ok()) {
       return s;
@@ -197,7 +188,7 @@ Status Session::prefill(std::span<const int32_t> tokens) {
   }
   auto& stats = rt.stats();
   stats.prefill_tokens += tokens.size();
-  stats.prefill_seconds += monotonic_seconds() - t0;
+  stats.prefill_seconds += core::monotonic_seconds() - t0;
   return Status::ok();
 }
 
@@ -263,14 +254,15 @@ bool Session::watchdog_wants_release() {
   auto& rt = model_.runtime();
   // Lock-free atomic check (zero heap allocation on the steady-state L0 decode path).
   const auto wd = rt.watchdog_level();
-  if (wd == WatchdogLevel::kL0Normal) {
+  if (wd == resource::WatchdogLevel::kL0Normal) {
     return false;
   }
-  if (wd == WatchdogLevel::kL3Release) {
+  if (wd == resource::WatchdogLevel::kL3Release) {
     return true;
   }
-  const uint32_t pause_ms = wd == WatchdogLevel::kL2Throttle ? rt.policy().l2_step_pause_ms
-                                                             : rt.policy().l1_step_pause_ms;
+  const uint32_t pause_ms = wd == resource::WatchdogLevel::kL2Throttle
+                                ? rt.policy().l2_step_pause_ms
+                                : rt.policy().l1_step_pause_ms;
   if (pause_ms != 0) {
     std::this_thread::sleep_for(std::chrono::milliseconds(pause_ms));
   }
@@ -313,12 +305,12 @@ Result<int32_t> Session::decode_step(const sampling::SamplingParams& params,
 
 Result<int32_t> Session::decode(const sampling::SamplingParams& params,
                                 std::span<const uint32_t> mask) {
-  const double t0 = monotonic_seconds();
+  const double t0 = core::monotonic_seconds();
   auto token = decode_step(params, mask);
   if (token.is_ok()) {
     auto& stats = model_.runtime().stats();
     stats.decode_tokens += 1;
-    stats.decode_seconds += monotonic_seconds() - t0;
+    stats.decode_seconds += core::monotonic_seconds() - t0;
   }
   return token;
 }

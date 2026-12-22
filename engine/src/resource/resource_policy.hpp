@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-namespace sydrix::runtime {
+namespace sydrix::resource {
 
 enum class Profile : uint8_t { kDedicated = 0, kCompanion = 1 };
 
@@ -21,4 +21,4 @@ struct ResourcePolicy {
 // `gpu_working_set_bytes`: Metal's recommended maximum, 0 when there is no GPU.
 ResourcePolicy resource_policy(Profile profile, uint64_t ram_bytes, uint64_t gpu_working_set_bytes);
 
-}  // namespace sydrix::runtime
+}  // namespace sydrix::resource

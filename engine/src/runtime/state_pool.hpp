@@ -7,9 +7,9 @@
 
 #include "backends/metal/metal_device.hpp"
 #include "core/status.hpp"
+#include "resource/memory.hpp"
 #include "runtime/execution_plan.hpp"
 #include "runtime/gpu_forward.hpp"
-#include "runtime/memory.hpp"
 
 namespace sydrix::runtime {
 
@@ -34,9 +34,20 @@ class StatePool {
   // not even the fixed part fits. The one place that sizes a context (ADR-007 ③).
   static uint32_t fit_context(const ExecutionPlan& plan, const Shape& shape, uint64_t available);
 
+  // The shape a session gets when it asks for `wanted` (max_ctx 0 = as long as fits; rows are cut
+  // to the context). `clamp`: shorten a context that does not fit instead of failing.
+  struct Sizing {
+    Shape shape;
+    uint32_t fit_context = 0;  // longest context that fits
+    bool fits = false;
+  };
+  // kInvalidArgument for a context beyond the model's context_length.
+  static Result<Sizing> size(const ExecutionPlan& plan, const Shape& wanted, bool clamp,
+                             uint64_t available);
+
   static Result<std::unique_ptr<StatePool>> create(backends::metal::MetalDevice& gpu,
-                                                   MemoryLedger& ledger, const ExecutionPlan& plan,
-                                                   const Shape& shape,
+                                                   resource::MemoryLedger& ledger,
+                                                   const ExecutionPlan& plan, const Shape& shape,
                                                    std::span<const float> rope_inv_freq);
 
   [[nodiscard]] const runtime::GpuState& gpu_state() const { return state_; }
@@ -46,8 +57,8 @@ class StatePool {
   StatePool() = default;
   Result<MTL::Buffer*> add(backends::metal::MetalDevice& gpu, uint64_t bytes);
 
-  Reservation fixed_;  // activations, scratch, logits, RoPE table
-  Reservation state_reservation_;
+  resource::Reservation fixed_;  // activations, scratch, logits, RoPE table
+  resource::Reservation state_reservation_;
   std::vector<NS::SharedPtr<MTL::Buffer>> buffers_;
   std::vector<MTL::Buffer*> layer_state_;
   runtime::GpuState state_;

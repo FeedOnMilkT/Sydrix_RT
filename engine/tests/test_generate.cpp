@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <vector>
 
+#include "core/clock.hpp"
 #include "sampling/sampler.hpp"
 #include "support/engine_fixture.hpp"
 #include "test_harness.hpp"
@@ -418,8 +419,8 @@ TEST_CASE("generate: the first draw reads the last row after a teacher-forced pr
 }
 
 TEST_CASE("generate: memory pressure L3 during generate releases the state and returns") {
-  using sydrix::runtime::PressureLevel;
-  using sydrix::runtime::WatchdogLevel;
+  using sydrix::resource::PressureLevel;
+  using sydrix::resource::WatchdogLevel;
   TinyConfig c;
   auto fx = load_tiny(c, "gen_l3.sdx");
   if (!fx) {
@@ -430,7 +431,7 @@ TEST_CASE("generate: memory pressure L3 during generate releases the state and r
   const auto critical = [&]() {
     auto crit = healthy_memory();
     crit.pressure = PressureLevel::kCritical;
-    rt.watchdog().evaluate_now(crit, sydrix::runtime::monotonic_seconds() + 1.0);
+    rt.watchdog().evaluate_now(crit, sydrix::core::monotonic_seconds() + 1.0);
   };
 
   // Raised from the callback after the second token: the third step is not submitted, the one
@@ -438,7 +439,7 @@ TEST_CASE("generate: memory pressure L3 during generate releases the state and r
   {
     auto s = make_session(*fx->model, 128);
     CHECK(s->prefill(prompt).is_ok());
-    CHECK(rt.memory().usage().of(sydrix::runtime::MemCategory::kState) > 0);
+    CHECK(rt.memory().usage().of(sydrix::resource::MemCategory::kState) > 0);
     Outcome out;
     auto on_token = [&](int32_t t) {
       out.tokens.push_back(t);
@@ -455,8 +456,8 @@ TEST_CASE("generate: memory pressure L3 during generate releases the state and r
     CHECK(out.result.reason == FinishReason::kMemoryPressure);
     CHECK(out.result.n_tokens == 2);
     CHECK(s->state_released());
-    CHECK(rt.memory().usage().of(sydrix::runtime::MemCategory::kState) == 0);
-    CHECK(rt.memory().usage().of(sydrix::runtime::MemCategory::kActivations) == 0);
+    CHECK(rt.memory().usage().of(sydrix::resource::MemCategory::kState) == 0);
+    CHECK(rt.memory().usage().of(sydrix::resource::MemCategory::kActivations) == 0);
     // The released session reports the same on the next call, with no tokens.
     const auto again = run_generate(*s, options);
     CHECK(again.status.is_ok() && again.result.n_tokens == 0);
@@ -474,7 +475,7 @@ TEST_CASE("generate: memory pressure L3 during generate releases the state and r
     CHECK(s->prefill(prompt).is_ok());
     auto crit = healthy_memory();
     crit.pressure = PressureLevel::kCritical;
-    fresh->runtime->watchdog().evaluate_now(crit, sydrix::runtime::monotonic_seconds() + 1.0);
+    fresh->runtime->watchdog().evaluate_now(crit, sydrix::core::monotonic_seconds() + 1.0);
     GenerateOptions options;
     options.max_tokens = 10;
     if (cpu_path) {
@@ -489,7 +490,7 @@ TEST_CASE("generate: memory pressure L3 during generate releases the state and r
 }
 
 TEST_CASE("generate: at L2 it slows down but still matches decode") {
-  using sydrix::runtime::WatchdogLevel;
+  using sydrix::resource::WatchdogLevel;
   TinyConfig c;
   auto fx = load_tiny(c, "gen_l2.sdx");
   if (!fx) {
@@ -504,7 +505,7 @@ TEST_CASE("generate: at L2 it slows down but still matches decode") {
   // Reclaimable memory below half the headroom floor (2 GiB): L2.
   auto low = healthy_memory();
   low.reclaimable_bytes = kGiB / 2;
-  fx->runtime->watchdog().evaluate_now(low, sydrix::runtime::monotonic_seconds() + 1.0);
+  fx->runtime->watchdog().evaluate_now(low, sydrix::core::monotonic_seconds() + 1.0);
   CHECK(fx->runtime->watchdog_level() == WatchdogLevel::kL2Throttle);
   GenerateOptions options;
   options.max_tokens = 6;
@@ -515,8 +516,7 @@ TEST_CASE("generate: at L2 it slows down but still matches decode") {
   CHECK(got.result.n_tokens == 6);
   CHECK(secs >= 6 * 0.010 * 0.9);  // 10 ms before every step (dedicated profile)
   CHECK(got.tokens == decode_n(*b, greedy, 6));
-  fx->runtime->watchdog().evaluate_now(healthy_memory(),
-                                       sydrix::runtime::monotonic_seconds() + 30.0);
+  fx->runtime->watchdog().evaluate_now(healthy_memory(), sydrix::core::monotonic_seconds() + 30.0);
 }
 
 TEST_CASE("generate: small command buffer budget splits steps and still matches decode") {

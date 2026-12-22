@@ -3,7 +3,7 @@
 #include <cstdio>
 #include <string>
 
-#include "runtime/memory.hpp"
+#include "resource/memory.hpp"
 #include "support/engine_fixture.hpp"
 #include "sydrix/sydrix.h"
 #include "test_harness.hpp"
@@ -11,10 +11,10 @@
 namespace {
 
 using sydrix::Code;
-using sydrix::runtime::MemCategory;
-using sydrix::runtime::MemoryLedger;
+using sydrix::resource::MemCategory;
+using sydrix::resource::MemoryLedger;
+using sydrix::resource::Reservation;
 using sydrix::runtime::Model;
-using sydrix::runtime::Reservation;
 using sydrix::runtime::Session;
 using sydrix::runtime::SessionOptions;
 using sydrix::test::kGiB;
@@ -157,18 +157,18 @@ TEST_CASE("memory: a model over the budget is refused before it is mapped") {
 }
 
 TEST_CASE("memory: SystemMemory::probe reports valid host memory") {
-  const auto snap = sydrix::runtime::SystemMemory::probe();
+  const auto snap = sydrix::resource::SystemMemory::probe();
   CHECK(snap.valid);
   CHECK(snap.total_bytes > 0);
   CHECK(snap.reclaimable_bytes <= snap.total_bytes);
 }
 
 TEST_CASE("memory: admission obeys headroom floor, peers, and pressure veto") {
-  sydrix::runtime::SystemMemorySnapshot fake;
+  sydrix::resource::SystemMemorySnapshot fake;
   fake.valid = true;
   fake.total_bytes = 16 * kGiB;
   fake.reclaimable_bytes = 5 * kGiB;
-  fake.pressure = sydrix::runtime::PressureLevel::kNormal;
+  fake.pressure = sydrix::resource::PressureLevel::kNormal;
   uint64_t peer_bytes = 0;
 
   MemoryLedger ledger(10 * kGiB);
@@ -193,17 +193,17 @@ TEST_CASE("memory: admission obeys headroom floor, peers, and pressure veto") {
   fake.reclaimable_bytes = 12 * kGiB;
   peer_bytes = 0;
   CHECK(ledger.available() == 10 * kGiB);
-  fake.pressure = sydrix::runtime::PressureLevel::kWarn;
+  fake.pressure = sydrix::resource::PressureLevel::kWarn;
   CHECK(ledger.available() == 0);
   auto warned = ledger.reserve(MemCategory::kWeights, 1 * kMiB, "warn test");
   CHECK(warned.status().code() == Code::kOutOfMemory);
   CHECK(warned.status().message().find("pressure is warn") != std::string::npos);
 
-  fake.pressure = sydrix::runtime::PressureLevel::kCritical;
+  fake.pressure = sydrix::resource::PressureLevel::kCritical;
   CHECK(ledger.available() == 0);
 
   // Lazy-mapped weights not yet in phys_footprint cannot be double-spent by a subsequent session.
-  fake.pressure = sydrix::runtime::PressureLevel::kNormal;
+  fake.pressure = sydrix::resource::PressureLevel::kNormal;
   fake.reclaimable_bytes = 5 * kGiB;
   fake.process_footprint_bytes = 0;
   CHECK(ledger.available() == 3 * kGiB);
@@ -218,7 +218,7 @@ TEST_CASE("memory: admission obeys headroom floor, peers, and pressure veto") {
 }
 
 TEST_CASE("memory: reserve_within waits for memory being reclaimed, not for the budget") {
-  sydrix::runtime::SystemMemorySnapshot fake;
+  sydrix::resource::SystemMemorySnapshot fake;
   fake.valid = true;
   fake.total_bytes = 16 * kGiB;
   int probes = 0;

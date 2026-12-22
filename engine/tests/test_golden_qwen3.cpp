@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 
+#include "core/clock.hpp"
 #include "reference/ref_forward.hpp"
 #include "support/engine_fixture.hpp"
 #include "support/npz.hpp"
@@ -247,7 +248,7 @@ void check_greedy(const Variant& v) {
   const sydrix::sampling::SamplingParams greedy;
   size_t prefix = 0;
   bool diverged = false;
-  const double t0 = sydrix::runtime::monotonic_seconds();
+  const double t0 = sydrix::core::monotonic_seconds();
   for (size_t i = 0; i < generated.size(); ++i) {
     const auto t = s->decode(greedy, {});
     CHECK(t.is_ok());
@@ -257,7 +258,7 @@ void check_greedy(const Variant& v) {
       diverged = true;
     }
   }
-  const double dt = sydrix::runtime::monotonic_seconds() - t0;
+  const double dt = sydrix::core::monotonic_seconds() - t0;
   std::fprintf(
       stderr, "  [%s] greedy-chat free-running: identical for %zu/%zu tokens (%.1f tok/s)\n",
       tag(v).c_str(), prefix, generated.size(), static_cast<double>(generated.size()) / dt);

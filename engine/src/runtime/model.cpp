@@ -59,8 +59,9 @@ Result<std::unique_ptr<Model>> Model::load(Runtime& runtime, const std::filesyst
   // system has reclaimed that process's weights, so it also waits for the memory to come back.
   const double settle =
       std::min(static_cast<double>(runtime.memory_wait_seconds()), kReclaimSettleSeconds);
-  auto reserved = runtime.memory().reserve_within(MemCategory::kWeights, model->weight_bytes_,
-                                                  "weights of " + model->model_id_, settle);
+  auto reserved =
+      runtime.memory().reserve_within(resource::MemCategory::kWeights, model->weight_bytes_,
+                                      "weights of " + model->model_id_, settle);
   if (!reserved.is_ok()) {
     return reserved.status();
   }
@@ -109,7 +110,7 @@ Model::~Model() {
   forward_.reset();
   weights_.reset();
   file_.reset();
-  weights_reservation_ = Reservation{};
+  weights_reservation_ = resource::Reservation{};
   gpu_slot_.release();
   runtime_.coordinator().update_usage(runtime_.memory().usage().total, 0);
 }

@@ -1,13 +1,14 @@
 // MemoryWatchdog levels and what they do to a session (ADR-007 ④).
 
-#include "runtime/watchdog.hpp"
+#include "core/clock.hpp"
+#include "resource/watchdog.hpp"
 #include "support/engine_fixture.hpp"
 #include "test_harness.hpp"
 
 namespace {
 
 using sydrix::Code;
-using sydrix::runtime::MemCategory;
+using sydrix::resource::MemCategory;
 using sydrix::runtime::Model;
 using sydrix::runtime::Session;
 using sydrix::runtime::SessionOptions;
@@ -21,11 +22,11 @@ using sydrix::test::write_tiny_model;
 }  // namespace
 
 TEST_CASE("watchdog: L1/L2/L3 escalation triggers and 5s step-down hysteresis") {
-  using sydrix::runtime::PressureLevel;
-  using sydrix::runtime::SystemMemorySnapshot;
-  using sydrix::runtime::WatchdogConfig;
-  using sydrix::runtime::WatchdogEvaluator;
-  using sydrix::runtime::WatchdogLevel;
+  using sydrix::resource::PressureLevel;
+  using sydrix::resource::SystemMemorySnapshot;
+  using sydrix::resource::WatchdogConfig;
+  using sydrix::resource::WatchdogEvaluator;
+  using sydrix::resource::WatchdogLevel;
 
   WatchdogConfig cfg;
   cfg.headroom_bytes = 2 * kGiB;
@@ -102,9 +103,9 @@ TEST_CASE("watchdog: L1/L2/L3 escalation triggers and 5s step-down hysteresis") 
 }
 
 TEST_CASE("watchdog: L3 aborts decode, releases StatePool back to ledger, and fires callback") {
-  using sydrix::runtime::PressureLevel;
-  using sydrix::runtime::SystemMemorySnapshot;
-  using sydrix::runtime::WatchdogLevel;
+  using sydrix::resource::PressureLevel;
+  using sydrix::resource::SystemMemorySnapshot;
+  using sydrix::resource::WatchdogLevel;
 
   TinyConfig c;
   const auto path = write_tiny_model(c, "watchdog_l3_tiny.sdx");
@@ -141,7 +142,7 @@ TEST_CASE("watchdog: L3 aborts decode, releases StatePool back to ledger, and fi
   // Inject critical pressure -> L3 immediately.
   SystemMemorySnapshot crit = healthy;
   crit.pressure = PressureLevel::kCritical;
-  rt->watchdog().evaluate_now(crit, sydrix::runtime::monotonic_seconds() + 1.0);
+  rt->watchdog().evaluate_now(crit, sydrix::core::monotonic_seconds() + 1.0);
   CHECK(rt->watchdog_level() == WatchdogLevel::kL3Release);
   CHECK(cb_calls >= 1);
   CHECK(seen_level == WatchdogLevel::kL3Release);

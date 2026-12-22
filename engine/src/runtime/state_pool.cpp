@@ -66,9 +66,30 @@ uint32_t StatePool::fit_context(const ExecutionPlan& plan, const Shape& shape, u
       std::min(limit, (available - fixed) / plan.state_bytes_per_position));
 }
 
+Result<StatePool::Sizing> StatePool::size(const ExecutionPlan& plan, const Shape& wanted,
+                                          bool clamp, uint64_t available) {
+  if (wanted.max_ctx > plan.arch.context_length) {
+    return Status(Code::kInvalidArgument, "max_context " + std::to_string(wanted.max_ctx) +
+                                              " exceeds the model's context_length " +
+                                              std::to_string(plan.arch.context_length));
+  }
+  Sizing s;
+  s.shape = wanted;
+  s.fit_context = fit_context(plan, wanted, available);
+  if (wanted.max_ctx == 0 || (clamp && wanted.max_ctx > s.fit_context)) {
+    s.shape.max_ctx = s.fit_context;
+  }
+  s.fits = s.shape.max_ctx > 0 && s.shape.max_ctx <= s.fit_context;
+  if (s.shape.max_ctx > 0) {
+    s.shape.max_rows = std::min(s.shape.max_rows, s.shape.max_ctx);
+    s.shape.max_logit_rows = std::min(s.shape.max_logit_rows, s.shape.max_rows);
+  }
+  return s;
+}
+
 Result<MTL::Buffer*> StatePool::add(backends::metal::MetalDevice& gpu, uint64_t bytes) {
   if (bytes > gpu.max_buffer_bytes()) {
-    return Status(Code::kOutOfMemory, "a session buffer of " + format_bytes(bytes) +
+    return Status(Code::kOutOfMemory, "a session buffer of " + resource::format_bytes(bytes) +
                                           " exceeds the largest Metal buffer");
   }
   auto buf = gpu.new_buffer(bytes);
@@ -80,7 +101,7 @@ Result<MTL::Buffer*> StatePool::add(backends::metal::MetalDevice& gpu, uint64_t 
 }
 
 Result<std::unique_ptr<StatePool>> StatePool::create(backends::metal::MetalDevice& gpu,
-                                                     MemoryLedger& ledger,
+                                                     resource::MemoryLedger& ledger,
                                                      const ExecutionPlan& plan, const Shape& shape,
                                                      std::span<const float> rope_inv_freq) {
   if (shape.max_ctx == 0 || shape.max_rows == 0 || shape.max_logit_rows == 0 ||
@@ -89,14 +110,14 @@ Result<std::unique_ptr<StatePool>> StatePool::create(backends::metal::MetalDevic
   }
   std::unique_ptr<StatePool> pool(new StatePool());
   // Reserve everything first, so a pool that does not fit fails before any allocation.
-  auto fixed =
-      ledger.reserve(MemCategory::kActivations, fixed_bytes(plan, shape), "session activations");
+  auto fixed = ledger.reserve(resource::MemCategory::kActivations, fixed_bytes(plan, shape),
+                              "session activations");
   if (!fixed.is_ok()) {
     return fixed.status();
   }
   pool->fixed_ = std::move(fixed.value());
   auto state = ledger.reserve(
-      MemCategory::kState, state_bytes(plan, shape.max_ctx),
+      resource::MemCategory::kState, state_bytes(plan, shape.max_ctx),
       "session state (KV cache) for " + std::to_string(shape.max_ctx) + " positions");
   if (!state.is_ok()) {
     return state.status();

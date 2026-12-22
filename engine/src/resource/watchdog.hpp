@@ -11,9 +11,9 @@
 #include <string_view>
 #include <thread>
 
-#include "runtime/memory.hpp"
+#include "resource/memory.hpp"
 
-namespace sydrix::runtime {
+namespace sydrix::resource {
 
 // Watchdog degradation tiers (ADR-007 ④). Each tier includes all actions of lower tiers.
 enum class WatchdogLevel : uint8_t {
@@ -127,4 +127,4 @@ class MemoryWatchdog {
   dispatch_source_t pressure_source_ = nullptr;
 };
 
-}  // namespace sydrix::runtime
+}  // namespace sydrix::resource

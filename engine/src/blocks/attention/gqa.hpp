@@ -19,7 +19,7 @@ struct GqaParams {
   bool qk_norm = false;
   bool bias = false;
 
-  [[nodiscard]] backends::metal::HeadShape heads() const { return {n_heads, n_kv_heads, head_dim}; }
+  [[nodiscard]] format::HeadShape heads() const { return {n_heads, n_kv_heads, head_dim}; }
 };
 
 struct GqaWeights {
@@ -55,7 +55,7 @@ class GqaBlock final : public Block {
 
   GqaParams p_;
   GqaWeights w_;
-  backends::metal::HeadShape heads_;
+  format::HeadShape heads_;
   uint32_t hidden_;
   backends::metal::NormSpec norm_;  // QK-norm
   bool neox_;

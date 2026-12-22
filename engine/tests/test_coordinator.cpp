@@ -8,7 +8,7 @@
 #include <fstream>
 #include <thread>
 
-#include "runtime/coordinator.hpp"
+#include "resource/coordinator.hpp"
 #include "support/engine_fixture.hpp"
 #include "test_harness.hpp"
 
@@ -20,7 +20,7 @@ using sydrix::test::kMiB;
 }  // namespace
 
 TEST_CASE("coordinator: flock registry prunes dead PIDs and serializes the GPU slot") {
-  using sydrix::runtime::MachineCoordinator;
+  using sydrix::resource::MachineCoordinator;
 
   const auto run_dir = sydrix::test::test_tmp_dir() / "coord_test";
   std::error_code ec;

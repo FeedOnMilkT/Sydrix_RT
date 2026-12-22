@@ -20,6 +20,7 @@
 
 #include "backends/metal/chip_id.hpp"
 #include "backends/metal/op_profiler.hpp"
+#include "core/clock.hpp"
 #include "runtime/model.hpp"
 #include "runtime/runtime.hpp"
 #include "runtime/session.hpp"
@@ -145,9 +146,9 @@ void print_table(const OpProfiler& profiler, uint32_t steps) {
 }
 
 double seconds(const std::function<void()>& fn) {
-  const double t0 = sydrix::runtime::monotonic_seconds();
+  const double t0 = sydrix::core::monotonic_seconds();
   fn();
-  return sydrix::runtime::monotonic_seconds() - t0;
+  return sydrix::core::monotonic_seconds() - t0;
 }
 
 }  // namespace

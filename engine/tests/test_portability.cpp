@@ -5,7 +5,7 @@
 
 #include "backends/metal/chip_id.hpp"
 #include "backends/metal/chip_profile.hpp"
-#include "runtime/resource_policy.hpp"
+#include "resource/resource_policy.hpp"
 #include "support/engine_fixture.hpp"
 #include "test_harness.hpp"
 
@@ -18,8 +18,8 @@ using sydrix::backends::metal::find_chip_profile;
 using sydrix::backends::metal::make_chip_id;
 using sydrix::backends::metal::tuned_chips;
 using sydrix::backends::metal::validate;
-using sydrix::runtime::Profile;
-using sydrix::runtime::resource_policy;
+using sydrix::resource::Profile;
+using sydrix::resource::resource_policy;
 using sydrix::test::argmax;
 using sydrix::test::kGiB;
 using sydrix::test::load_tiny;

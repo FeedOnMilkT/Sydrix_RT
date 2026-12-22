@@ -73,11 +73,11 @@ class MetalOps {
   // Fused QKV rows at positions pos0 ... -> what attention needs: QK norm (when `spec` has the
   // weights) and RoPE of every Q and K head; Q in place, K and V into the cache. The K rows of
   // `qkv` keep their projected values.
-  void qk_prep(BufView qkv, const HeadShape& h, const QkSpec& spec, BufView inv_freq,
+  void qk_prep(BufView qkv, const format::HeadShape& h, const QkSpec& spec, BufView inv_freq,
                const KvView& kv, uint32_t rows, uint32_t pos0);
   // Causal GQA attention of the Q heads of fused QKV rows over the cache; out [rows, q_width].
-  void attention(BufView qkv, const HeadShape& h, const KvView& kv, BufView out, uint32_t rows,
-                 uint32_t pos0);
+  void attention(BufView qkv, const format::HeadShape& h, const KvView& kv, BufView out,
+                 uint32_t rows, uint32_t pos0);
   // out[rows, width] = silu(gate) * up, with gate_up rows [gate | up] of 2 * width
   void swiglu(BufView gate_up, BufView out, uint32_t rows, uint32_t width);
   // x[n] += y[n]

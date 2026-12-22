@@ -26,6 +26,18 @@ struct MatrixShape {
 };
 inline constexpr uint32_t kNoMatrixShape = 0xFFFFFFFFU;
 
+// Attention heads of a fused QKV row: Q heads, then K heads, then V heads.
+struct HeadShape {
+  uint32_t n_heads = 0;
+  uint32_t n_kv_heads = 0;
+  uint32_t head_dim = 0;
+  uint32_t shape = 0;  // index into ExecutionPlan::head_shapes, set when the Block is bound
+
+  [[nodiscard]] uint32_t q_width() const { return n_heads * head_dim; }
+  [[nodiscard]] uint32_t kv_width() const { return n_kv_heads * head_dim; }
+  [[nodiscard]] uint32_t qkv_width() const { return q_width() + 2 * kv_width(); }
+};
+
 // Rows [row0, row0 + rows) of a matrix, stored as one tensor.
 struct MatrixPart {
   WeightRef w;

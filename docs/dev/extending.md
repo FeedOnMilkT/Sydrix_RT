@@ -21,7 +21,7 @@ summary: "每种扩展只改一处表 + 一份实现；换 Apple Silicon Mac 的
 | 要加什么 | 表（加一行） | 实现 | 会提醒你漏了什么 |
 | :--- | :--- | :--- | :--- |
 | 一款芯片 | `kTunedChips`，`engine/src/backends/metal/chip_profile.cpp` | 无 | `chip:` 测试检查取值范围和重复 |
-| 资源档位 | `resource_policy()`，`engine/src/runtime/resource_policy.cpp` | 无 | 编译器（`switch` 未覆盖） |
+| 资源档位 | `resource_policy()`，`engine/src/resource/resource_policy.cpp` | 无 | 编译器（`switch` 未覆盖） |
 | 权重 dtype | `kDtypes`，`engine/src/format/dtype.hpp`；Rust 侧 `sydrix_format::sdx::Dtype` | `k_embed_*`、`k_gemv_*`、`k_gemm_*` | 参考实现 `dtype_codec.cpp` 编译失败 |
 | Block（注意力、FFN、MoE…） | `kMixers` / `kFfns`，`engine/src/blocks/registry.cpp` | `blocks/<类别>/`，实现 `Block` 接口 | 加载时报 `no Block implements …` |
 | 模型家族 | `FAMILIES`，`crates/sydrix-convert/src/arch/mod.rs` | `arch/<family>.rs` | 转换时报 `unsupported model_type` |

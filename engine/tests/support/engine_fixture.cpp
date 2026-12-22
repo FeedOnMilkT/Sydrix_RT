@@ -6,12 +6,13 @@
 #include <iterator>
 #include <utility>
 
+#include "core/clock.hpp"
 #include "test_harness.hpp"
 
 namespace sydrix::test {
 
-runtime::SystemMemorySnapshot healthy_memory() {
-  runtime::SystemMemorySnapshot s;
+resource::SystemMemorySnapshot healthy_memory() {
+  resource::SystemMemorySnapshot s;
   s.valid = true;
   s.total_bytes = 16 * kGiB;
   s.reclaimable_bytes = 10 * kGiB;
@@ -28,7 +29,7 @@ std::unique_ptr<runtime::Runtime> make_runtime(const backends::metal::ChipProfil
   }
   auto rt = std::move(created.value());
   rt->watchdog().set_probe(healthy_memory);
-  rt->watchdog().evaluate_now(healthy_memory(), runtime::monotonic_seconds() + 10.0);
+  rt->watchdog().evaluate_now(healthy_memory(), core::monotonic_seconds() + 10.0);
   rt->memory().set_system_policy(healthy_memory, 2 * kGiB);
   rt->memory().set_growth_veto(false);
   return rt;

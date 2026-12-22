@@ -21,7 +21,7 @@ inline constexpr uint64_t kMiB = 1ULL << 20;
 inline constexpr uint64_t kGiB = 1ULL << 30;
 
 // A 16 GiB machine with 10 GiB reclaimable and no pressure.
-runtime::SystemMemorySnapshot healthy_memory();
+resource::SystemMemorySnapshot healthy_memory();
 
 // Runtime that sees healthy_memory() instead of the host; nullptr without GPU or metallib.
 std::unique_ptr<runtime::Runtime> make_runtime(const backends::metal::ChipProfile& chip = {});

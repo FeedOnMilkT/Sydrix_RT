@@ -38,7 +38,8 @@ Sydrix_RT/
 │   ├── src/
 │   │   ├── core/               #   基础类型、Status/Result、ArchDescriptor、日志
 │   │   ├── format/             #   .sdx 读取与 mmap、dtype 表、权重引用（WeightRef / MatrixRef）
-│   │   ├── runtime/            #   Runtime、Model、Session、ExecutionPlan、GpuForward（层循环）、GpuPacer、StatePool、ResourcePolicy、内存记账与看门狗
+│   │   ├── resource/           #   防卡死：内存记账、压力看门狗、跨进程 GPU 排队、ResourcePolicy（不认识模型和后端）
+│   │   ├── runtime/            #   Runtime、Model、Session、ExecutionPlan、GpuForward（层循环）、GpuPacer、StatePool、内存预估
 │   │   ├── hetero/             #   （P3 新建）RooflineModel、CostTable、Planner、PlacementPlan
 │   │   ├── blocks/             #   attention/ linear_attn/ ssm/ ffn/ moe/ mtp/（每种 Block 一个子目录）
 │   │   ├── sampling/
@@ -98,13 +99,14 @@ Sydrix_RT/
 
 ```
 core ← format ← backends/{cpu,ane,metal} ← blocks ← runtime ← capi
-core ← sampling ←──────────────────────────────────┘
+core ← resource, sampling ←────────────────────────┘
 ```
 
 - `backends/*` 只懂张量和硬件，不认识 `ExecutionPlan`、`Session`；各后端之间互不依赖。
 - `blocks/` 用后端的算子表达一层的计算；把 Block 串成前向的层循环在 `runtime/`。
 - 扩展点（芯片、dtype、Block、模型家族、对话格式、档位）一律是「加一行表 + 一份实现」，清单见 [`extending.md`](extending.md)。
-- 由 `scripts/check_layers.py` 检查，`scripts/dev lint` 会运行它。新增模块（如 P3 的 `hetero/`）要先在脚本里登记它能依赖谁。
+- 同一模块内的文件也不能互相循环引用。
+- 以上两条由 `scripts/check_layers.py` 检查，`scripts/dev lint` 会运行它。新增模块（如 P3 的 `hetero/`）要先在脚本里登记它能依赖谁。
 
 ---
 

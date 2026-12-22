@@ -228,7 +228,7 @@ const char* sdx_last_error(void);
 
 ### 6.2 两个档位
 
-> 两档的预算、保底线、命令缓冲上限和压力下的停顿集中在 `resource_policy()`（`runtime/resource_policy.cpp`），按本机内存缩放。P4 做调控器时再决定要不要配置文件；在那之前不放没人读的 TOML。
+> 两档的预算、保底线、命令缓冲上限和压力下的停顿集中在 `resource_policy()`（`resource/resource_policy.cpp`），按本机内存缩放。P4 做调控器时再决定要不要配置文件；在那之前不放没人读的 TOML。
 
 | 维度 | `dedicated`（整机） | `companion`（日常） |
 | :--- | :--- | :--- |

@@ -5,8 +5,10 @@
 #include <memory>
 #include <string>
 
+#include "core/clock.hpp"
 #include "core/log.hpp"
 #include "format/sdx_file.hpp"
+#include "runtime/memory_estimate.hpp"
 #include "runtime/model.hpp"
 #include "runtime/runtime.hpp"
 #include "runtime/session.hpp"
@@ -98,6 +100,14 @@ sydrix::sampling::SamplingParams to_params(const sdx_sampling& s) {
   return p;
 }
 
+sydrix::runtime::SessionOptions to_session_options(const sdx_session_options& o) {
+  sydrix::runtime::SessionOptions so;
+  so.max_context = o.max_context;
+  so.kv_dtype = static_cast<sydrix::runtime::KvDtype>(o.kv_dtype);
+  so.allow_clamp_context = (o.flags & SDX_SESSION_CLAMP_CONTEXT) != 0;
+  return so;
+}
+
 // Adapts the C callback to the engine's TokenCallback (true = go on).
 struct TokenSink {
   sdx_token_fn fn;
@@ -142,8 +152,8 @@ sdx_status sdx_runtime_create(const sdx_runtime_config* config, sdx_runtime** ou
       return invalid("sdx_runtime_create: struct_size too small (call sdx_runtime_config_init)");
     }
     sydrix::runtime::RuntimeConfig cfg;
-    cfg.profile = in.profile == SDX_PROFILE_COMPANION ? sydrix::runtime::Profile::kCompanion
-                                                      : sydrix::runtime::Profile::kDedicated;
+    cfg.profile = in.profile == SDX_PROFILE_COMPANION ? sydrix::resource::Profile::kCompanion
+                                                      : sydrix::resource::Profile::kDedicated;
     cfg.allowed_units = in.allowed_units;
     cfg.metallib_path = in.metallib_path != nullptr ? in.metallib_path : SYDRIX_DEFAULT_METALLIB;
     cfg.memory_wait_seconds = in.memory_wait_seconds;
@@ -305,11 +315,7 @@ sdx_status sdx_session_create(sdx_model* model, const sdx_session_options* optio
     if (opts.kv_dtype > SDX_KV_Q8) {
       return invalid("sdx_session_create: unknown kv_dtype");
     }
-    sydrix::runtime::SessionOptions so;
-    so.max_context = opts.max_context;
-    so.kv_dtype = static_cast<sydrix::runtime::KvDtype>(opts.kv_dtype);
-    so.allow_clamp_context = (opts.flags & SDX_SESSION_CLAMP_CONTEXT) != 0;
-    auto session = sydrix::runtime::Session::create(*model->impl, so);
+    auto session = sydrix::runtime::Session::create(*model->impl, to_session_options(opts));
     if (!session.is_ok()) {
       return report(session.status());
     }
@@ -447,8 +453,8 @@ sdx_status sdx_memory_estimate(const sdx_runtime* runtime, const char* sdx_path,
     if (options != nullptr && !read_struct(options, opts)) {
       return invalid("sdx_memory_estimate: struct_size too small (call sdx_session_options_init)");
     }
-    auto est = runtime->impl->estimate_memory(sdx_path, opts.max_context,
-                                              (opts.flags & SDX_SESSION_CLAMP_CONTEXT) != 0);
+    const auto est =
+        sydrix::runtime::estimate_memory(*runtime->impl, sdx_path, to_session_options(opts));
     if (!est.is_ok()) {
       return report(est.status());
     }
@@ -520,12 +526,12 @@ sdx_status sdx_runtime_stats(const sdx_runtime* runtime, sdx_stats* out_stats, i
     out_stats->prefill_seconds = st.prefill_seconds;
     out_stats->decode_seconds = st.decode_seconds;
     out_stats->resident_bytes = usage.total;
-    const double wall = sydrix::runtime::monotonic_seconds() - st.since;
+    const double wall = sydrix::core::monotonic_seconds() - st.since;
     out_stats->unit_busy_fraction[1] = wall > 0.0 ? std::min(1.0, st.gpu_seconds / wall) : 0.0;
-    out_stats->weights_bytes = usage.of(sydrix::runtime::MemCategory::kWeights);
-    out_stats->state_bytes = usage.of(sydrix::runtime::MemCategory::kState);
-    out_stats->activations_bytes = usage.of(sydrix::runtime::MemCategory::kActivations);
-    out_stats->staging_bytes = usage.of(sydrix::runtime::MemCategory::kStaging);
+    out_stats->weights_bytes = usage.of(sydrix::resource::MemCategory::kWeights);
+    out_stats->state_bytes = usage.of(sydrix::resource::MemCategory::kState);
+    out_stats->activations_bytes = usage.of(sydrix::resource::MemCategory::kActivations);
+    out_stats->staging_bytes = usage.of(sydrix::resource::MemCategory::kStaging);
     out_stats->peak_resident_bytes = usage.peak;
     out_stats->memory_budget_bytes = av.profile_budget;
     out_stats->available_bytes = av.available;
@@ -555,8 +561,8 @@ void sdx_set_memory_callback(sdx_runtime* runtime, sdx_memory_fn fn, void* user)
     runtime->impl->watchdog().set_callback({});
     return;
   }
-  runtime->impl->watchdog().set_callback([fn, user](sydrix::runtime::WatchdogLevel level,
-                                                    sydrix::runtime::PressureLevel pressure,
+  runtime->impl->watchdog().set_callback([fn, user](sydrix::resource::WatchdogLevel level,
+                                                    sydrix::resource::PressureLevel pressure,
                                                     const char* reason) {
     fn(static_cast<sdx_watchdog_level>(level), static_cast<sdx_memory_pressure>(pressure),
        reason != nullptr ? reason : "", user);

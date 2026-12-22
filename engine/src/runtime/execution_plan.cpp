@@ -134,7 +134,7 @@ class Binder final : public blocks::WeightBinder {
                 format::MatrixRef& out) override {
     return bind_matrix({name, {rows, cols}}, out);
   }
-  void heads(backends::metal::HeadShape& h) override {
+  void heads(format::HeadShape& h) override {
     const auto it = std::find_if(head_shapes_.begin(), head_shapes_.end(), [&](const auto& s) {
       return s.n_heads == h.n_heads && s.n_kv_heads == h.n_kv_heads && s.head_dim == h.head_dim;
     });
@@ -155,7 +155,7 @@ class Binder final : public blocks::WeightBinder {
  private:
   const format::SdxHeader& header_;
   std::vector<format::MatrixShape>& shapes_;
-  std::vector<backends::metal::HeadShape>& head_shapes_;
+  std::vector<format::HeadShape>& head_shapes_;
   std::unordered_map<std::string, const format::SdxTensor*> by_name_;
   std::unordered_set<std::string> used_;
 };

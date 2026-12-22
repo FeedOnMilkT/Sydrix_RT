@@ -11,7 +11,7 @@
 
 #include "core/status.hpp"
 
-namespace sydrix::runtime {
+namespace sydrix::resource {
 
 struct ProcessRecord {
   int32_t pid = 0;
@@ -116,4 +116,4 @@ class MachineCoordinator {
   bool registered_ = false;
 };
 
-}  // namespace sydrix::runtime
+}  // namespace sydrix::resource

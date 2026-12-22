@@ -31,7 +31,7 @@ struct ExecutionPlan {
   // Distinct shapes of every matrix above and in the Blocks; the backend compiles kernels for each.
   std::vector<format::MatrixShape> matrix_shapes;
   // Distinct attention head geometries of the mixers, likewise.
-  std::vector<backends::metal::HeadShape> head_shapes;
+  std::vector<format::HeadShape> head_shapes;
 
   uint64_t state_bytes_per_position = 0;  // every layer
   uint64_t scratch_bytes_per_row = 0;     // largest Block scratch

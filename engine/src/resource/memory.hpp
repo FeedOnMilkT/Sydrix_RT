@@ -9,7 +9,7 @@
 
 #include "core/status.hpp"
 
-namespace sydrix::runtime {
+namespace sydrix::resource {
 
 // What a reserved block of memory holds (ADR-007 ①).
 enum class MemCategory : uint8_t { kWeights, kState, kActivations, kStaging };
@@ -149,4 +149,4 @@ class MemoryLedger {
 // Human-readable size: "512 MiB", "3.98 GiB".
 std::string format_bytes(uint64_t bytes);
 
-}  // namespace sydrix::runtime
+}  // namespace sydrix::resource

@@ -42,18 +42,19 @@ add_library(sydrix STATIC
   src/core/xxh64.cpp
   src/format/mapped_file.cpp
   src/format/sdx_file.cpp
-  src/runtime/coordinator.cpp
+  src/resource/coordinator.cpp
+  src/resource/memory.cpp
+  src/resource/resource_policy.cpp
+  src/resource/watchdog.cpp
   src/runtime/execution_plan.cpp
   src/runtime/gpu_forward.cpp
   src/runtime/gpu_pacer.cpp
-  src/runtime/memory.cpp
+  src/runtime/memory_estimate.cpp
   src/runtime/model.cpp
-  src/runtime/resource_policy.cpp
   src/runtime/runtime.cpp
   src/runtime/session.cpp
   src/runtime/session_generate.cpp
   src/runtime/state_pool.cpp
-  src/runtime/watchdog.cpp
   src/sampling/sampler.cpp)
 add_dependencies(sydrix sydrix_metallib)
 

@@ -3,6 +3,7 @@
 #include <cmath>
 
 #include "common/sdx_shared.h"
+#include "core/clock.hpp"
 #include "runtime/session.hpp"
 
 namespace sydrix::runtime {
@@ -52,7 +53,7 @@ Status Session::generate(const GenerateOptions& options, TokenCallback on_token,
     result.reason = FinishReason::kContextFull;
     return Status::ok();
   }
-  const double t0 = monotonic_seconds();
+  const double t0 = core::monotonic_seconds();
   // A tap or profiler needs every forward to end synchronously, which the pipeline does not do.
   const bool pipelined =
       sampling::gpu_sampling_supported(options.sampling) && tap_ == nullptr && profiler_ == nullptr;
@@ -60,7 +61,7 @@ Status Session::generate(const GenerateOptions& options, TokenCallback on_token,
                                   : generate_stepwise(options, on_token, result);
   auto& stats = model_.runtime().stats();
   stats.decode_tokens += result.n_tokens;
-  stats.decode_seconds += monotonic_seconds() - t0;
+  stats.decode_seconds += core::monotonic_seconds() - t0;
   return status;
 }
 

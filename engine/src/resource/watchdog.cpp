@@ -1,4 +1,4 @@
-#include "runtime/watchdog.hpp"
+#include "resource/watchdog.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -6,10 +6,10 @@
 #include <cstring>
 #include <utility>
 
+#include "core/clock.hpp"
 #include "core/log.hpp"
-#include "runtime/runtime.hpp"
 
-namespace sydrix::runtime {
+namespace sydrix::resource {
 
 namespace {
 
@@ -151,7 +151,7 @@ void MemoryWatchdog::start() {
   // Take one baseline sample synchronously before spawning so initial_swap_used_ is live.
   if (probe_ && *probe_) {
     const auto snap = (*probe_)();
-    const double now_s = monotonic_seconds();
+    const double now_s = core::monotonic_seconds();
     if (evaluator_.step(snap, now_s)) {
       const auto& st = evaluator_.state();
       level_.store(st.level, std::memory_order_release);
@@ -281,9 +281,9 @@ void MemoryWatchdog::run_loop() {
       probe = probe_;
     }
     if (probe && *probe) {
-      handle_sample((*probe)(), monotonic_seconds());
+      handle_sample((*probe)(), core::monotonic_seconds());
     }
   }
 }
 
-}  // namespace sydrix::runtime
+}  // namespace sydrix::resource

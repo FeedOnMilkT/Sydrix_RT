@@ -1,6 +1,6 @@
 """Machine-wide GPU heavy-task slot and registry helper (ADR-007 ⑥).
 
-Matches `engine/src/runtime/coordinator.cpp`: coordinates via `$SYDRIX_HOME/run/memory.json`
+Matches `engine/src/resource/coordinator.cpp`: coordinates via `$SYDRIX_HOME/run/memory.json`
 guarded by `fcntl.flock` on `$SYDRIX_HOME/run/memory.lock`, pruning dead PIDs (exited
 processes that their parent has not reaped yet count as dead).
 

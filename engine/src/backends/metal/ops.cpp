@@ -119,8 +119,8 @@ void MetalOps::add_bias(BufView x, const format::WeightRef& b, uint32_t rows, ui
   e->dispatchThreads(MTL::Size(width, rows, 1), line(width));
 }
 
-void MetalOps::qk_prep(BufView qkv, const HeadShape& h, const QkSpec& spec, BufView inv_freq,
-                       const KvView& kv, uint32_t rows, uint32_t pos0) {
+void MetalOps::qk_prep(BufView qkv, const format::HeadShape& h, const QkSpec& spec,
+                       BufView inv_freq, const KvView& kv, uint32_t rows, uint32_t pos0) {
   auto* e = stream_.begin("qk_prep");
   set(e, qkv, 0);
   // Without QK norm the offsets are 0: bound, never read.
@@ -147,7 +147,7 @@ void MetalOps::qk_prep(BufView qkv, const HeadShape& h, const QkSpec& spec, BufV
                           MTL::Size(kSimdWidth, 1, 1));
 }
 
-void MetalOps::attention(BufView qkv, const HeadShape& h, const KvView& kv, BufView out,
+void MetalOps::attention(BufView qkv, const format::HeadShape& h, const KvView& kv, BufView out,
                          uint32_t rows, uint32_t pos0) {
   const bool few = rows <= profile_.attention_decode_max_rows;
   // The matrix kernel reads keys in groups of 8, which must not run past the cache.

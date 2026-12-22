@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstdint>
-#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
@@ -11,10 +10,10 @@
 #include "backends/metal/chip_profile.hpp"
 #include "backends/metal/metal_device.hpp"
 #include "core/status.hpp"
-#include "runtime/coordinator.hpp"
-#include "runtime/memory.hpp"
-#include "runtime/resource_policy.hpp"
-#include "runtime/watchdog.hpp"
+#include "resource/coordinator.hpp"
+#include "resource/memory.hpp"
+#include "resource/resource_policy.hpp"
+#include "resource/watchdog.hpp"
 
 namespace sydrix::runtime {
 
@@ -22,7 +21,7 @@ namespace sydrix::runtime {
 enum UnitMask : uint32_t { kUnitCpu = 1U << 0, kUnitGpu = 1U << 1, kUnitAne = 1U << 2 };
 
 struct RuntimeConfig {
-  Profile profile = Profile::kDedicated;
+  resource::Profile profile = resource::Profile::kDedicated;
   uint32_t allowed_units = kUnitCpu | kUnitGpu | kUnitAne;
   std::string metallib_path;
   // Seconds to wait for the machine-wide GPU heavy-task slot (0 = use $SYDRIX_MEMORY_WAIT or 0).
@@ -52,8 +51,6 @@ struct Pacing {
   uint64_t memory_budget_bytes = 0;    // 0 = the profile's default
 };
 
-double monotonic_seconds();
-
 struct DeviceInfo {
   std::string gpu_name;
   uint64_t unified_memory_bytes = 0;
@@ -64,20 +61,6 @@ struct DeviceInfo {
   uint32_t available_units = 0;
 };
 
-// Pre-load memory estimate computed from only the .sdx header (ADR-007 ③).
-struct MemoryEstimate {
-  uint32_t max_context = 0;
-  uint32_t fit_context = 0;
-  uint32_t model_context_length = 0;
-  uint64_t weight_bytes = 0;
-  uint64_t state_bytes = 0;
-  uint64_t state_bytes_per_token = 0;
-  uint64_t activations_bytes = 0;
-  uint64_t total_bytes = 0;
-  AdmissionView admission;
-  bool fits = false;
-};
-
 // Top-level engine object. P0: owns the device probes; later also the StatePool, Planner and
 // ResourceGovernor (development-plan.md §3, §5, §6).
 class Runtime {
@@ -85,10 +68,10 @@ class Runtime {
   static Result<std::unique_ptr<Runtime>> create(const RuntimeConfig& config);
 
   [[nodiscard]] const DeviceInfo& device_info() const { return info_; }
-  [[nodiscard]] Profile profile() const { return config_.profile; }
+  [[nodiscard]] resource::Profile profile() const { return config_.profile; }
   [[nodiscard]] const backends::metal::ChipProfile& chip_profile() const { return chip_; }
   // What the resource profile allows on this machine.
-  [[nodiscard]] const ResourcePolicy& policy() const { return policy_; }
+  [[nodiscard]] const resource::ResourcePolicy& policy() const { return policy_; }
   Status selftest();
 
   // nullptr when the GPU unit is disabled for this runtime.
@@ -101,26 +84,20 @@ class Runtime {
   }
 
   // Machine-wide registry & GPU heavy-task slot coordinator (ADR-007 ⑥).
-  [[nodiscard]] MachineCoordinator& coordinator() { return *coordinator_; }
-  [[nodiscard]] const MachineCoordinator& coordinator() const { return *coordinator_; }
+  [[nodiscard]] resource::MachineCoordinator& coordinator() { return *coordinator_; }
+  [[nodiscard]] const resource::MachineCoordinator& coordinator() const { return *coordinator_; }
   [[nodiscard]] uint32_t memory_wait_seconds() const { return memory_wait_seconds_; }
 
   // Every byte held by models and sessions of this runtime is reserved here (ADR-007).
-  [[nodiscard]] MemoryLedger& memory() { return ledger_; }
-  [[nodiscard]] const MemoryLedger& memory() const { return ledger_; }
+  [[nodiscard]] resource::MemoryLedger& memory() { return ledger_; }
+  [[nodiscard]] const resource::MemoryLedger& memory() const { return ledger_; }
 
   // Memory pressure watchdog (ADR-007 ④). Lock-free level read for hot paths.
-  [[nodiscard]] MemoryWatchdog& watchdog() { return *watchdog_; }
-  [[nodiscard]] const MemoryWatchdog& watchdog() const { return *watchdog_; }
-  [[nodiscard]] WatchdogLevel watchdog_level() const {
-    return watchdog_ ? watchdog_->level() : WatchdogLevel::kL0Normal;
+  [[nodiscard]] resource::MemoryWatchdog& watchdog() { return *watchdog_; }
+  [[nodiscard]] const resource::MemoryWatchdog& watchdog() const { return *watchdog_; }
+  [[nodiscard]] resource::WatchdogLevel watchdog_level() const {
+    return watchdog_ ? watchdog_->level() : resource::WatchdogLevel::kL0Normal;
   }
-
-  // Header-only memory estimate against the current profile budget and live system memory
-  // (ADR-007 ③). Does not mmap weights or allocate GPU buffers.
-  [[nodiscard]] Result<MemoryEstimate> estimate_memory(const std::filesystem::path& sdx_path,
-                                                       uint32_t requested_max_context,
-                                                       bool allow_clamp_context = false) const;
 
   [[nodiscard]] Stats& stats() { return stats_; }
   void reset_stats();
@@ -139,14 +116,14 @@ class Runtime {
   Runtime() = default;
 
   RuntimeConfig config_;
-  ResourcePolicy policy_;
+  resource::ResourcePolicy policy_;
   backends::metal::ChipProfile chip_;
   uint32_t memory_wait_seconds_ = 0;
   DeviceInfo info_;
   std::unique_ptr<backends::metal::MetalDevice> gpu_;
-  std::unique_ptr<MachineCoordinator> coordinator_;
-  MemoryLedger ledger_{0};
-  std::unique_ptr<MemoryWatchdog> watchdog_;  // destroyed before ledger_
+  std::unique_ptr<resource::MachineCoordinator> coordinator_;
+  resource::MemoryLedger ledger_{0};
+  std::unique_ptr<resource::MemoryWatchdog> watchdog_;  // destroyed before ledger_
   Stats stats_;
   Pacing pacing_;
 };

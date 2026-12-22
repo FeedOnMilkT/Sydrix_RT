@@ -1,8 +1,8 @@
-#include "runtime/resource_policy.hpp"
+#include "resource/resource_policy.hpp"
 
 #include <algorithm>
 
-namespace sydrix::runtime {
+namespace sydrix::resource {
 
 ResourcePolicy resource_policy(Profile profile, uint64_t ram_bytes,
                                uint64_t gpu_working_set_bytes) {
@@ -29,4 +29,4 @@ ResourcePolicy resource_policy(Profile profile, uint64_t ram_bytes,
   return p;
 }
 
-}  // namespace sydrix::runtime
+}  // namespace sydrix::resource

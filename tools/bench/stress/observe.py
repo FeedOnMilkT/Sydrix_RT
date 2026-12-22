@@ -16,7 +16,7 @@ from typing import IO, Any
 from balloon import probe_swap_used_mb
 
 SWAP_STEP_MB = 1.0
-# The engine's swapout condition for L2 (WatchdogConfig in engine/src/runtime/watchdog.hpp).
+# The engine's swapout condition for L2 (WatchdogConfig in engine/src/resource/watchdog.hpp).
 SWAP_RATE_LIMIT_MB_S = 64.0
 SWAP_RATE_WINDOW_S = 1.0
 WATCHDOG_LEVEL_RE = re.compile(r"\[memory watchdog\] L([0-3]) \(")

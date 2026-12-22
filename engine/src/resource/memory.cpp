@@ -1,4 +1,4 @@
-#include "runtime/memory.hpp"
+#include "resource/memory.hpp"
 
 #include <mach/mach.h>
 #include <mach/mach_host.h>
@@ -10,7 +10,7 @@
 #include <thread>
 #include <utility>
 
-namespace sydrix::runtime {
+namespace sydrix::resource {
 
 std::string_view category_name(MemCategory c) {
   switch (c) {
@@ -297,4 +297,4 @@ std::string MemoryLedger::describe() const {
   return describe_locked(admission_view_locked());
 }
 
-}  // namespace sydrix::runtime
+}  // namespace sydrix::resource

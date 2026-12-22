@@ -7,9 +7,9 @@
 
 #include "core/status.hpp"
 #include "format/mapped_file.hpp"
+#include "resource/memory.hpp"
 #include "runtime/execution_plan.hpp"
 #include "runtime/gpu_forward.hpp"
-#include "runtime/memory.hpp"
 #include "runtime/runtime.hpp"
 
 namespace sydrix::runtime {
@@ -44,8 +44,8 @@ class Model {
   explicit Model(Runtime& runtime) : runtime_(runtime) {}
 
   Runtime& runtime_;
-  GpuSlotLease gpu_slot_;            // declared first: released last, after mapping is gone
-  Reservation weights_reservation_;  // released after file_ is unmapped
+  resource::GpuSlotLease gpu_slot_;  // declared first: released last, after mapping is gone
+  resource::Reservation weights_reservation_;  // released after file_ is unmapped
   std::unique_ptr<format::MappedFile> file_;
   ExecutionPlan plan_;
   std::string model_id_;

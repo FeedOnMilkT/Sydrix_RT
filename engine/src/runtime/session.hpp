@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -27,6 +28,11 @@ struct SessionOptions {
   bool allow_clamp_context = false;  // clamp max_context to fit with a warning (ADR-007 ③)
   uint32_t max_chunk = 512;          // tokens per prefill forward (internal)
   uint32_t max_logit_rows = 1;       // >1 only for teacher-forced evaluation (internal)
+
+  // The StatePool these options ask for, before it is fitted to memory.
+  [[nodiscard]] StatePool::Shape pool_shape() const {
+    return {max_context, std::max(max_chunk, max_logit_rows), max_logit_rows};
+  }
 };
 
 // Why Session::generate() returned. Values match sdx_finish_reason in the C ABI.
