@@ -11,7 +11,8 @@
 
 namespace sydrix::format {
 
-inline constexpr uint32_t kAneManifestVersion = 1;
+// 2: graphs keep their intermediate values in range (version 1 could overflow).
+inline constexpr uint32_t kAneManifestVersion = 2;
 
 // One layer's FFN share, compiled for the Neural Engine.
 struct AneLayer {

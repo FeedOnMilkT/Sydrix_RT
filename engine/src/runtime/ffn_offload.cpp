@@ -1,5 +1,7 @@
 #include "runtime/ffn_offload.hpp"
 
+#include <algorithm>
+#include <cstring>
 #include <string>
 #include <utility>
 
@@ -16,6 +18,21 @@ namespace {
 
 // Longest wait for the GPU to reach a layer; it only gets there if a command buffer has failed.
 constexpr uint64_t kEventTimeoutMs = 10'000;
+
+// False if any f16 value of the surface is an infinity or a NaN.
+bool all_finite(const backends::ane::Surface& s, uint32_t channels, uint32_t tokens) {
+  constexpr uint16_t kMagnitude = 0x7fff;
+  constexpr uint16_t kInfinity = 0x7c00;
+  const auto* bits = static_cast<const uint16_t*>(s.data);
+  uint16_t largest = 0;
+  for (uint32_t c = 0; c < channels; ++c) {
+    const uint16_t* row = bits + static_cast<size_t>(c) * s.stride;
+    for (uint32_t t = 0; t < tokens; ++t) {
+      largest = std::max(largest, static_cast<uint16_t>(row[t] & kMagnitude));
+    }
+  }
+  return largest < kInfinity;
+}
 
 }  // namespace
 
@@ -84,7 +101,9 @@ Result<std::unique_ptr<FfnOffload>> FfnOffload::create(backends::metal::MetalDev
   if (!o->event_) {
     return Status(Code::kDevice, "cannot create a Metal shared event");
   }
-  // The first call of a graph is slow and brings its weights into memory.
+  // The first call of a graph is slow and brings its weights into memory. A new surface may hold
+  // anything, also values that overflow.
+  std::memset(o->graphs_->input().data, 0, o->graphs_->input().bytes);
   for (uint32_t i = 0; i < spec.graphs.size(); ++i) {
     if (auto st = o->run_graph(i); !st.is_ok()) {
       return st;
@@ -96,6 +115,9 @@ Result<std::unique_ptr<FfnOffload>> FfnOffload::create(backends::metal::MetalDev
 
 Status FfnOffload::run_graph(uint32_t index) {
   Status st = graphs_->run(index);
+  if (st.is_ok() && !all_finite(graphs_->output(), hidden_, tokens_)) {
+    st = {Code::kDevice, "a value left the range of the Neural Engine's arithmetic"};
+  }
   if (!st.is_ok()) {
     failed_ = true;
   }

@@ -38,8 +38,9 @@ constexpr uint32_t kTokens = 64;  // the first prefill chunk of a session
 constexpr uint32_t kUnits = 256;
 constexpr size_t kPage = 16384;
 
-int g_runs = 0;      // calls of FakeGraphSet::run
-int g_fail_at = -1;  // the call that fails; -1 = none
+int g_runs = 0;          // calls of FakeGraphSet::run
+int g_fail_at = -1;      // the call that fails; -1 = none
+int g_overflow_at = -1;  // the call whose result has one value that is not finite; -1 = none
 bool g_available = true;
 
 // A "graph" is a file of f32: gate [units, hidden], up [units, hidden], down [hidden, units].
@@ -100,6 +101,9 @@ class FakeGraphSet final : public GraphSet {
         }
         y[static_cast<size_t>(c) * stride_ + t] = static_cast<__fp16>(s);
       }
+    }
+    if (g_runs - 1 == g_overflow_at) {
+      y[static_cast<size_t>(H - 1) * stride_ + spec_.tokens - 1] = -INFINITY;
     }
     return Status::ok();
   }
@@ -184,7 +188,7 @@ void write_graphs(const std::filesystem::path& sdx, const TinyConfig& c,
     layers.push_back({{"layer", li}, {"file", name}, {"sources", sources}});
   }
   const json manifest = {{"format", "sydrix-ane-ffn"},
-                         {"version", 1},
+                         {"version", sydrix::format::kAneManifestVersion},
                          {"framework", "fake"},
                          {"weight_bits", 8},
                          {"tokens", kTokens},
@@ -214,6 +218,7 @@ std::unique_ptr<SplitFixture> load_split(const TinyConfig& c, const std::string&
                                          uint64_t weight_bytes = 1 << 20) {
   g_runs = 0;
   g_fail_at = -1;
+  g_overflow_at = -1;
   g_available = true;
   auto fx = std::make_unique<SplitFixture>();
   fx->runtime = sydrix::test::make_runtime();
@@ -320,6 +325,36 @@ TEST_CASE("ffn offload: a failing graph falls back to the GPU with identical res
   }
 }
 
+TEST_CASE("ffn offload: a result that is not finite is replaced by the GPU's") {
+  auto fx = load_split(split_config(SdxDtype::kQ8_0, SdxDtype::kQ8_0), "split_overflow");
+  if (!fx) {
+    SKIP("GPU runtime / metallib / Neural Engine unavailable");
+  }
+  const auto tokens = token_seq(kTokens, fx->plain->plan().arch.vocab_size, 9);
+  const auto want = prefill_logits(*fx->plain, tokens);
+  g_runs = 0;
+  g_overflow_at = 1;
+  CHECK(prefill_logits(*fx->split, tokens) == want);
+  CHECK(fx->split->offload() == nullptr);
+}
+
+TEST_CASE("ffn offload: a deep model split after every layer does not block itself") {
+  // Two command buffers per layer, all of them open until the encoding thread serves the graphs.
+  TinyConfig c = split_config(SdxDtype::kQ8_0, SdxDtype::kQ8_0);
+  c.n_layers = 48;
+  auto fx = load_split(c, "split_deep");
+  if (!fx) {
+    SKIP("GPU runtime / metallib / Neural Engine unavailable");
+  }
+  auto s = make_session(*fx->split, 512, 512, kTokens);
+  REQUIRE(s != nullptr);
+  fx->runtime->reset_stats();
+  const auto tokens = token_seq(kTokens, c.vocab, 9);
+  CHECK(s->prefill_all_logits(tokens, [](size_t, uint32_t, const float*) {}).is_ok());
+  CHECK(fx->split->offload() != nullptr);
+  CHECK(fx->runtime->stats().command_buffer_count > 64);  // Metal's default limit per queue
+}
+
 TEST_CASE("ffn offload: gives its memory back when a session needs it") {
   using sydrix::resource::MemCategory;
   TinyConfig c = split_config(SdxDtype::kQ8_0, SdxDtype::kQ8_0);
@@ -414,8 +449,8 @@ TEST_CASE("ffn offload: unusable graphs are ignored, the model still loads") {
   g_fail_at = -1;
   g_available = true;
   const bool ane = (runtime->device_info().available_units & sydrix::runtime::kUnitAne) != 0;
-  CHECK(with("/version", 1) == ane);
-  CHECK(!with("/version", 2));
+  CHECK(with("/version", sydrix::format::kAneManifestVersion) == ane);
+  CHECK(!with("/version", sydrix::format::kAneManifestVersion - 1));
   CHECK(!with("/hidden", 128));
   CHECK(!with("/units", 100));  // cuts a super-block
   CHECK(!with("/units", 768));  // nothing left for the GPU

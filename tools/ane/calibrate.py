@@ -30,6 +30,8 @@ from common import REPO_ROOT, SYDRIX_BIN, sydrix_home  # noqa: E402
 
 BITS = {"int8": 8, "int4": 4}
 CHUNKS = 2  # chunks of one timed prompt
+# Core ML keeps a compiled copy of every graph `sydrix` ever loaded, also of deleted candidates.
+CORE_ML_CACHE = Path.home() / "Library/Caches" / SYDRIX_BIN.name / "com.apple.e5rt.e5bundlecache"
 
 
 def chip_id() -> str:
@@ -90,7 +92,7 @@ def main() -> None:
 
     sdx = build_ffn.Sdx(sdx_path)
     hidden, inter = build_ffn.ffn_shape(sdx)
-    layers = build_ffn.split_layers(sdx)
+    layers = len(build_ffn.split_layers(sdx))
     ffn_tensors = [t for n, t in sdx.tensors.items() if n.startswith("layers.0.ffn.")]
     ffn = Ffn(
         hidden=hidden,
@@ -126,7 +128,7 @@ def main() -> None:
             measure(0)
             units, model = args.units, None
         else:
-            # The width of the weights changes memory, not speed, and int8 graphs build faster.
+            # The width of the weights changes memory, not speed: one search serves both.
             choice = choose(machine, ffn, build_ffn.candidate_units(inter), measure)
             units, model = choice.units, choice.model
         built = scratch / f"{args.weights}-{units}"
@@ -138,6 +140,8 @@ def main() -> None:
         final.parent.mkdir(parents=True, exist_ok=True)
         if units != 0:
             build_ffn.artifact_dir(built, sdx_path, bits).rename(final)
+    # It is rebuilt when the installed graphs are loaded next.
+    shutil.rmtree(CORE_ML_CACHE, ignore_errors=True)
     record = {
         "units": units,
         "inter": inter,
