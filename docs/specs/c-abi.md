@@ -3,15 +3,15 @@ title: "Sydrix C ABI"
 slug: "c-abi"
 source: "local"
 status: "accepted"
-updated: "2026-12-10"
+updated: "2026-12-22"
 tags: [spec, c-abi, ffi]
-summary: "C++ 引擎与 Rust 前端之间唯一的跨语言边界：设计规则、版本规则、P0 已实现函数与 P1 签名（模型加载、会话、prefill/decode、采样、调控、统计，P1.3–1.5 已实现）及当前实现限制。"
+summary: "C++ 引擎与 Rust 前端之间唯一的跨语言边界：设计规则、版本规则、P0 已实现函数与 P1 签名（模型加载、会话、prefill/decode、采样、调控、统计，P1.3–1.5 已实现）、v3 的多 token sdx_session_generate（GPU 采样、两级流水线）及当前实现限制。"
 ---
 
 # Sydrix C ABI
 
 > 头文件：`engine/include/sydrix/sydrix.h`（实现以头文件为准，本文件是它的设计说明）。Rust 侧：`crates/sydrix-sys`（原始声明）+ `crates/sydrix`（安全封装）。
-> 状态：**accepted**（P0 定稿）。§3 是 P0 实现的函数；§4 的签名已在 P1.3–1.5 全部实现（实现现状与限制见 §4.7）。P1 实现时如需改动，在同一次提交里先改本文件。
+> 状态：**accepted**（P0 定稿）。§3 是 P0 实现的函数；§4 的签名已在 P1.3–1.5 全部实现（实现现状与限制见 §4.7）；§4.3.1 是 ABI v3 新增的 `sdx_session_generate`。P1 实现时如需改动，在同一次提交里先改本文件。
 
 ## 1. 规则
 
@@ -159,9 +159,44 @@ size_t sdx_session_n_tokens(const sdx_session* session);
 size_t sdx_session_max_context(const sdx_session* session);
 ```
 
-- 每次 `decode` 只出一个 token：约束解码的 mask 每一步都变，前端也需要逐 token 流式输出。MTP / 投机解码在 P5 追加 `sdx_session_decode_n`，不改本函数。
-- 停止条件（EOS、停止串、最大长度）完全由前端判断；取消就是不再调用。
+- 每次 `decode` 只出一个 token：约束解码的 mask 每一步都变（mask 也只能走 `decode`）。要一次生成多个 token 用 §4.3.1 的 `sdx_session_generate`。
+- `decode` 路径上的停止条件（EOS、停止串、最大长度）完全由前端判断；取消就是不再调用。`generate` 路径见 §4.3.1。
 - 前缀复用：前端比较新请求与 session 里已有的 token 序列，求最长公共前缀后 `truncate`，再 `prefill` 剩余部分。
+
+### 4.3.1 多 token 生成（ABI v3，ADR-008 ⑤）
+
+```c
+typedef enum sdx_finish_reason {
+  SDX_FINISH_MAX_TOKENS = 0, SDX_FINISH_STOP_TOKEN = 1, SDX_FINISH_CONTEXT_FULL = 2,
+  SDX_FINISH_CALLBACK = 3, SDX_FINISH_MEMORY_PRESSURE = 4
+} sdx_finish_reason;
+
+/* Return 0 to go on, non-zero to stop. */
+typedef int (*sdx_token_fn)(int32_t token, void* user);
+
+typedef struct sdx_generate_options {   /* 48 bytes */
+  uint32_t struct_size;
+  uint32_t max_tokens;          /* 0 generates nothing */
+  const sdx_sampling* sampling; /* NULL = greedy */
+  const int32_t* stop_tokens;   /* NULL only when n_stop_tokens == 0 */
+  size_t n_stop_tokens;
+  sdx_token_fn on_token;        /* NULL = none */
+  void* user;
+} sdx_generate_options;
+
+void sdx_generate_options_init(sdx_generate_options* options);  /* max_tokens = UINT32_MAX */
+sdx_status sdx_session_generate(sdx_session* session, const sdx_generate_options* options,
+                                uint32_t* out_n_tokens, sdx_finish_reason* out_reason);
+```
+
+- **语义**：反复“从待用 logits 采样一个 token、追加到上下文、跑它的前向”，直到下面某个原因出现。每个被接受的 token（**包括停止 token**）都先进入上下文，再触发一次 `on_token`。结束原因按优先级：停止 token 在集合里 > 回调返回非 0 > 已接受 `max_tokens` 个 > 上下文已满（下一个 token 会超过 `max_context`）。`SDX_FINISH_MEMORY_PRESSURE` 是看门狗 L3（或状态此前已被释放）：session 的状态已释放、历史清空，已接受的 token 数照常返回。
+- **等价性**：返回后的历史、KV 和待用 logits 与连续调用同样次数的 `sdx_session_decode` 完全一致，之后继续 `decode`、`prefill`、`truncate` 都和 `decode` 建出来的 session 没有区别。
+- **返回值**：上下文满、内存压力是结束原因，状态码为 `SDX_OK`；参数错误（`sampling` 非法、`stop_tokens` 为 NULL 而数量非 0、`struct_size` 过小）为 `SDX_ERR_INVALID_ARGUMENT`，没有预填内容时同 `decode`。`out_n_tokens` / `out_reason` 可为 NULL，非 NULL 时无论成败都会写入（失败时是出错前已接受的 token 数）。
+- **回调**：在调用线程上执行，不得再调用本 session，也不得让异常 / panic 穿过它（Rust 封装会捕获 panic、停止、返回后重新抛出）。
+- **采样**：贪心，以及 temperature + `top_k` ∈ [1, 64] + top-p + min-p，在 GPU 上执行；两步在飞：第 t + 1 步在第 t 步完成前就已编码提交，读取第 t 步在 GPU 上采出的 token，回调与编码下一步重叠。结束时已经在跑的那一步被丢弃（不进历史）。其余组合（`temperature > 0` 且 `top_k` 为 0 或 > 64、`repetition_penalty != 1`）在内部回到 CPU 采样器，逐步同步，结果与 `decode` 相同。GPU 路径的抽样与 CPU 一致（同样的顺序与规则，最小 id 赢并列，随机数来自 `step_seed(seed, 位置)`）；GPU 用 f32 而 CPU 用 f64 算概率，只有累计概率落在 top-p / min-p / 抽样边界几个 ulp 之内时才可能选出不同的 token。
+- **约束**：不接受 token mask，需要 mask 时用 `sdx_session_decode`。给 session 挂了 tap 或 profiler（仅内部测试）时也走逐步同步路径。
+- **看门狗与统计**：每步之间按 `decode` 的规则查看门狗（L1 companion 让步、L2 降速、L3 释放并以 `MEMORY_PRESSURE` 返回），命令缓冲时长上限照常生效。`decode_tokens` 按被接受的 token 计，`decode_seconds` 是整个循环的墙钟时间（含回调），`gpu_seconds`、命令缓冲数与最大时长含被丢弃的那一步。
+- **内部**：每一步的结果是一个很小的 token 区间（现在恒为 1 个），回调按 token 逐个触发，为 P5 的投机解码（一步接受多个 token）预留；那时只改引擎内部，不改本接口。
 
 ### 4.4 采样
 
@@ -181,7 +216,7 @@ void sdx_sampling_init(sdx_sampling* sampling);  /* greedy */
 
 mask 先于温度和截断应用。处理顺序：mask → 重复惩罚（HF 式，history 中每个不同 token 只罚一次）→ `temperature == 0` 时取 argmax（并列取最小 id），否则温度 → top-k → top-p → min-p → 用 `seed` 初始化的 splitmix64 抽样。
 
-D5 原定在 GPU 上采样。P1 先在 CPU 上对共享内存中的 logits 采样（零拷贝，不分配内存）；移到 GPU 与 P2 的性能工作一起做，接口不变。
+`sdx_session_decode` 在 CPU 上对共享内存中的 logits 采样（零拷贝，不分配内存），它是参考实现；`sdx_session_generate`（§4.3.1）在 GPU 上采样，规则相同。
 
 ### 4.5 资源调控、内存感知与统计（ABI v2，ADR-007）
 
@@ -261,7 +296,8 @@ void sdx_set_memory_callback(sdx_runtime* runtime, sdx_memory_fn fn, void* user)
 | `truncate` | 截断后待用 logits 失效；下一次 `decode` 会先重算最后一个保留 token（KV 写入相同值） |
 | `sdx_pacing` | 校验后保存；节流与命令缓冲时长上限从 P4 起生效 |
 | `sdx_stats` | `unit_busy_fraction` 只统计 GPU（命令缓冲的 GPU 时间 / 墙钟时间）；CPU、ANE 为 0 |
-| 零分配 | 解码路径上引擎自身不做堆分配（测试按调用方镜像区分统计）；Metal 驱动内部每个命令缓冲仍有少量分配，不在我们控制内 |
+| `generate` | 每步一个 GPU 采样前向，两步在飞；GPU 采样内核 `engine/shaders/sampling/k_sample.metal`；`logits` 为 `generate` 多留一份交替用的缓冲，另有 token 槽和候选暂存，都由 StatePool 分配并计入 `fixed_bytes()`；在 GPU 上采样但没有挂 tap / profiler 时不逐步同步 |
+| 零分配 | 解码路径（`decode`、`generate` 的两条路径）上引擎自身不做堆分配（测试按调用方镜像区分统计）；Metal 驱动内部每个命令缓冲仍有少量分配，不在我们控制内 |
 | 结构体布局 | `sydrix_capi.cpp` 的 `static_assert` 与 `crates/sydrix-sys` 的测试检查同一组大小 |
 
 ## 5. 不在 ABI 里的东西

@@ -23,17 +23,26 @@ class ForwardTap {
                          uint32_t width) = 0;
 };
 
+// Token slots of a pipelined generate(): step i samples into slot i % kGenSlots and its forward
+// embeds from there, so the two steps in flight never share a slot. A slot is kGenSlotWords int32
+// wide: word 0 is the token (room for the several tokens a speculative step may accept).
+inline constexpr uint32_t kGenSlots = 2;
+inline constexpr uint32_t kGenSlotWords = 4;
+
 // Per-session GPU buffers, all allocated once by runtime::StatePool. Activation buffers hold up
 // to max_rows tokens; logits hold max_logit_rows rows of vocab_size.
 struct GpuState {
-  MTL::Buffer* tokens = nullptr;         // int32 [max_rows]
-  MTL::Buffer* x = nullptr;              // residual [max_rows, hidden]
-  MTL::Buffer* xn = nullptr;             // normed [max_rows, hidden]
-  MTL::Buffer* mix_out = nullptr;        // mixer output [max_rows, hidden]
-  MTL::Buffer* ffn_out = nullptr;        // ffn output [max_rows, hidden]
-  MTL::Buffer* scratch = nullptr;        // Block scratch, max_rows * plan.scratch_bytes_per_row
-  MTL::Buffer* logits = nullptr;         // [max_logit_rows, vocab]
-  MTL::Buffer* rope_inv_freq = nullptr;  // f32 [plan.rotary_dim / 2]
+  MTL::Buffer* tokens = nullptr;          // int32 [max_rows]
+  MTL::Buffer* x = nullptr;               // residual [max_rows, hidden]
+  MTL::Buffer* xn = nullptr;              // normed [max_rows, hidden]
+  MTL::Buffer* mix_out = nullptr;         // mixer output [max_rows, hidden]
+  MTL::Buffer* ffn_out = nullptr;         // ffn output [max_rows, hidden]
+  MTL::Buffer* scratch = nullptr;         // Block scratch, max_rows * plan.scratch_bytes_per_row
+  MTL::Buffer* logits = nullptr;          // [max_logit_rows, vocab]
+  MTL::Buffer* logits_alt = nullptr;      // [vocab]: generate() alternates with logits row 0
+  MTL::Buffer* gen_tokens = nullptr;      // int32 [kGenSlots * kGenSlotWords]: sampled tokens
+  MTL::Buffer* sample_scratch = nullptr;  // SdxCand [SDX_SAMPLE_GROUPS * SDX_SAMPLE_MAX_K]
+  MTL::Buffer* rope_inv_freq = nullptr;   // f32 [plan.rotary_dim / 2]
   std::span<MTL::Buffer* const> layer_state;  // per layer; null when its Blocks keep no state
   uint32_t max_ctx = 0;
   uint32_t max_rows = 0;
@@ -57,6 +66,14 @@ struct RunOptions {
   OpProfiler* profiler = nullptr;
 };
 
+// One step of generate(): draw a token from `logits_in` on the GPU, then run that token.
+struct SampledStep {
+  BufView logits_in;   // the row the token is drawn from
+  BufView token_slot;  // the draw is written here (word 0) and embedded from here
+  BufView logits_out;  // receives the logits of the drawn token (row 0)
+  SdxSampleParams sample;
+};
+
 // Runs the ExecutionPlan on the GPU: embedding, then per layer
 // { norm; mixer; add; norm; ffn; add }, then the output head. Model structure lives in the Blocks,
 // kernels and launch geometry in MetalOps. Immutable after creation, so sessions share it.
@@ -74,13 +91,24 @@ class GpuForward {
   Status run(const GpuState& state, uint32_t rows, uint32_t pos0, const RunOptions& options,
              ForwardMetrics* metrics) const;
 
+  // One single-token step with GPU sampling in front, committed without waiting: `out` takes the
+  // command buffers. The step reads its token from the GPU, so it may be submitted while the step
+  // that produced `step.logits_in` is still running (command buffers of a queue run in order).
+  // layers_per_cb as in RunOptions. Pair with wait().
+  Status submit_sampled(const GpuState& state, const SampledStep& step, uint32_t pos0,
+                        uint32_t layers_per_cb, PendingCbs& out) const;
+  // Waits for a submit_sampled() step and adds its timing to *metrics (may be null).
+  static Status wait(PendingCbs& pending, ForwardMetrics* metrics);
+
  private:
   GpuForward(MetalDevice& gpu, const runtime::ExecutionPlan& plan, MTL::Buffer* weights,
              const Kernels& kernels, const runtime::ChipProfile& profile)
       : gpu_(gpu), plan_(plan), weights_(weights), kernels_(kernels), profile_(profile) {}
 
+  // Encodes the whole pass reading its tokens from `tokens` and writing logits to `logits`; ends
+  // with ops.sync() when `wait`.
   Status encode(MetalOps& ops, const GpuState& s, uint32_t rows, uint32_t pos0, bool all_logits,
-                ForwardTap* tap) const;
+                ForwardTap* tap, BufView tokens, BufView logits, bool wait) const;
 
   MetalDevice& gpu_;
   const runtime::ExecutionPlan& plan_;

@@ -1,10 +1,12 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include <string>
 
 #include "backends/metal/metal_device.hpp"
 #include "backends/metal/op_profiler.hpp"
+#include "common/sdx_shared.h"
 #include "core/status.hpp"
 #include "format/dtype.hpp"
 #include "runtime/chip_profile.hpp"
@@ -70,8 +72,30 @@ struct Kernels {
   MTL::ComputePipelineState* attention = nullptr;
   MTL::ComputePipelineState* add = nullptr;
   MTL::ComputePipelineState* swiglu = nullptr;
+  MTL::ComputePipelineState* sample_topk = nullptr;
+  MTL::ComputePipelineState* sample_merge = nullptr;
 
   static Result<Kernels> load(MetalDevice& gpu, const runtime::ChipProfile& profile);
+};
+
+// Timing and watchdog observations of finished command buffers.
+struct CbTotals {
+  double gpu_seconds = 0.0;
+  double max_cb_gpu_seconds = 0.0;
+  double cb_gap_seconds = 0.0;
+  uint32_t cb_count = 0;
+  bool impacting_interactivity = false;
+};
+
+// Command buffers of one forward pass that were committed without waiting (MetalOps::submit()).
+// Fixed size, so a pipeline of them never allocates; reset by MetalOps::wait().
+struct PendingCbs {
+  static constexpr uint32_t kCapacity = 128;
+
+  NS::SharedPtr<MTL::CommandBuffer> owned[kCapacity];
+  MTL::CommandBuffer* raw[kCapacity] = {};  // owned[i].get()
+  uint32_t count = 0;
+  CbTotals drained;  // command buffers that had to be waited for while encoding
 };
 
 // The operator layer (ADR-005 B): encodes one op per call into the current command buffer. It
@@ -122,6 +146,9 @@ class MetalOps {
   void swiglu(BufView gate_up, BufView out, uint32_t rows, uint32_t width);
   // x[n] += y[n]
   void add(BufView x, BufView y, uint32_t n);
+  // Draws one token from the logits row at `logits` on the GPU (ADR-008 ⑤) and writes its id to
+  // out_token[0]. `scratch` holds SDX_SAMPLE_GROUPS * SDX_SAMPLE_MAX_K SdxCand.
+  void sample(BufView logits, BufView scratch, BufView out_token, const SdxSampleParams& params);
 
   // Layer-boundary split hook (ADR-007 ⑤): commits the current command buffer without waiting
   // once `layers_per_cb_` layers have been encoded, so the GPU can interleave WindowServer work.
@@ -131,6 +158,12 @@ class MetalOps {
   // nothing is encoded). Needed before the CPU reads results: at the end of a forward and at
   // every ForwardTap point.
   Status sync();
+  // Like sync() without the wait: commits what is encoded and hands every command buffer of this
+  // pass to `out` (replacing its contents). Pair with wait() once the results are needed.
+  void submit(PendingCbs& out);
+  // Waits for the command buffers of one submit() and adds their timing to `totals`; empties
+  // `pending`. Needs an AutoreleaseScope for the error path.
+  static Status wait(PendingCbs& pending, CbTotals& totals);
   // Timing and watchdog stats across every command buffer synced so far.
   [[nodiscard]] double gpu_seconds() const { return gpu_seconds_; }
   [[nodiscard]] double max_cb_gpu_seconds() const { return max_cb_gpu_seconds_; }

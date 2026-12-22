@@ -379,6 +379,39 @@ TEST_CASE("session: decode loop performs no heap allocation") {
                own, all - own);
   CHECK(own == 0);
 
+  // generate(): the pipelined GPU path (greedy, temperature + top_k) and the CPU sampler fallback
+  // (repetition penalty) allocate nothing in their loops either, the callback included.
+  sydrix::sampling::SamplingParams gpu_topk;
+  gpu_topk.temperature = 0.8F;
+  gpu_topk.top_k = 20;
+  gpu_topk.top_p = 0.9F;
+  gpu_topk.min_p = 0.01F;
+  for (const auto& [name, params] :
+       {std::pair{"greedy (GPU)", sydrix::sampling::SamplingParams{}},
+        std::pair{"top_k 20 (GPU)", gpu_topk}, std::pair{"penalty (CPU)", sampled}}) {
+    sydrix::runtime::GenerateOptions options;
+    options.sampling = params;
+    options.max_tokens = 4;
+    uint32_t seen = 0;
+    auto on_token = [&seen](int32_t) {
+      ++seen;
+      return true;
+    };
+    sydrix::runtime::GenerateResult result;
+    CHECK(s->generate(options, on_token, result).is_ok());  // warm-up
+    options.max_tokens = 16;
+    sydrix::test::classify_allocations(true);
+    const auto gen_before = sydrix::test::own_heap_allocations();
+    const auto status = s->generate(options, on_token, result);
+    const auto gen_own = sydrix::test::own_heap_allocations() - gen_before;
+    sydrix::test::classify_allocations(false);
+    CHECK(status.is_ok());
+    CHECK(result.n_tokens == 16);
+    std::fprintf(stderr, "  generate, 16 tokens, %s: %llu engine heap allocations\n", name,
+                 gen_own);
+    CHECK(gen_own == 0);
+  }
+
   // The classifier itself must see allocations made from our code.
   sydrix::test::classify_allocations(true);
   const auto probe_before = sydrix::test::own_heap_allocations();

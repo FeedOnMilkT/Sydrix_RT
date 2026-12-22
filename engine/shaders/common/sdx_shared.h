@@ -15,6 +15,9 @@
 #define SDX_GEMV_MAX_ROWS 8       // upper bound of ChipProfile::gemv rows_per_sg
 #define SDX_NORM_THREADS 128      // threads per row in k_rmsnorm
 #define SDX_MAX_HEAD_DIM 256      // k_attention keeps head_dim / 32 values per lane
+#define SDX_SAMPLE_GROUPS 64      // threadgroups of k_sample_topk: each scans a slice of the vocab
+#define SDX_SAMPLE_THREADS 256    // threads per threadgroup of both sampling kernels
+#define SDX_SAMPLE_MAX_K 64       // largest top-k the GPU sampler handles
 
 // Function constant indices (one space for the whole metallib).
 #define SDX_FC_GEMV_ROWS 0  // k_gemv_*: output rows per simdgroup
@@ -103,6 +106,27 @@ struct SdxBiasParams {
   uint32_t stride;
 };
 
+// One token of a sampling candidate list: its logit and id. Ordered by logit descending, then id
+// ascending (the CPU sampler's order, so ties resolve to the lowest id).
+struct SdxCand {
+  float val;
+  uint32_t idx;
+};
+
+// One draw from a row of `vocab` logits (k_sample_topk, then k_sample_merge). sampled == 0: argmax
+// (k must be 1). Otherwise temperature sampling over the top `k` (1 .. SDX_SAMPLE_MAX_K) logits:
+// top-p, min-p, then the token whose cumulative probability first exceeds uniform * total.
+// `uniform` is drawn on the CPU from the position's seed, so CPU and GPU share one stream.
+struct SdxSampleParams {
+  uint32_t vocab;
+  uint32_t k;
+  uint32_t sampled;
+  float inv_temperature;
+  float top_p;
+  float min_p;
+  float uniform;
+};
+
 #ifndef __METAL_VERSION__
 static_assert(sizeof(SdxAddParams) == 4, "SdxAddParams layout changed");
 static_assert(sizeof(SdxMatmulParams) == 20, "SdxMatmulParams layout changed");
@@ -113,6 +137,8 @@ static_assert(sizeof(SdxAttentionParams) == 36, "SdxAttentionParams layout chang
 static_assert(sizeof(SdxEmbedParams) == 8, "SdxEmbedParams layout changed");
 static_assert(sizeof(SdxSwigluParams) == 16, "SdxSwigluParams layout changed");
 static_assert(sizeof(SdxBiasParams) == 12, "SdxBiasParams layout changed");
+static_assert(sizeof(SdxCand) == 8, "SdxCand layout changed");
+static_assert(sizeof(SdxSampleParams) == 28, "SdxSampleParams layout changed");
 #endif
 
 #endif  // SYDRIX_SDX_SHARED_H

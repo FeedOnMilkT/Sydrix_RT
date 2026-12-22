@@ -32,9 +32,15 @@ void set_params(MTL::ComputeCommandEncoder* enc, const P& params, NS::UInteger i
 Result<Kernels> Kernels::load(MetalDevice& gpu, const runtime::ChipProfile& profile) {
   Kernels k;
   std::vector<std::pair<std::string, MTL::ComputePipelineState**>> wanted = {
-      {"k_rmsnorm", &k.rmsnorm},   {"k_add_bias_f32", &k.bias},   {"k_rope", &k.rope},
-      {"k_kv_store", &k.kv_store}, {"k_attention", &k.attention}, {"k_add_inplace_f32", &k.add},
-      {"k_swiglu_f32", &k.swiglu}};
+      {"k_rmsnorm", &k.rmsnorm},
+      {"k_add_bias_f32", &k.bias},
+      {"k_rope", &k.rope},
+      {"k_kv_store", &k.kv_store},
+      {"k_attention", &k.attention},
+      {"k_add_inplace_f32", &k.add},
+      {"k_swiglu_f32", &k.swiglu},
+      {"k_sample_topk", &k.sample_topk},
+      {"k_sample_merge", &k.sample_merge}};
   for (const auto& t : format::kDtypes) {  // matrix kernels per dtype (ADR-005 A)
     if (t.matrix_kernels) {
       wanted.emplace_back("k_embed_" + std::string(t.name), &k.embed[format::index_of(t.id)]);
@@ -127,33 +133,26 @@ void MetalOps::split_point() {
   }
 }
 
-Status MetalOps::sync() {
-  if (enc_ != nullptr) {
-    commit_current();
-  }
-  if (committed_count_ == 0) {
-    return Status::ok();
-  }
-  // Command buffers in a single MTLCommandQueue execute in FIFO order: waiting on the last one
-  // guarantees all prior split CBs have finished.
-  committed_[committed_count_ - 1]->waitUntilCompleted();
+namespace {
 
+// Checks the command buffers (all waited for, in commit order) and adds their GPU timing.
+Status reap(std::span<MTL::CommandBuffer* const> cbs, CbTotals& totals) {
   Status err_status = Status::ok();
   double prev_end = 0.0;
-  for (uint32_t i = 0; i < committed_count_; ++i) {
-    auto* cb = committed_[i];
-    ++cb_count_;
+  for (size_t i = 0; i < cbs.size(); ++i) {
+    auto* cb = cbs[i];
+    ++totals.cb_count;
     if (cb->status() != MTL::CommandBufferStatusCompleted) {
       std::string detail = "forward command buffer failed";
       if (auto* err = cb->error(); err != nullptr) {
         if (err->code() == MTL::CommandBufferErrorTimeout) {
-          impacting_interactivity_ = true;
+          totals.impacting_interactivity = true;
         }
         if (auto* desc = err->localizedDescription(); desc != nullptr && desc->utf8String()) {
           const char* text = desc->utf8String();
           if (std::strstr(text, "Impacting Interactivity") != nullptr ||
               std::strstr(text, "ImpactingInteractivity") != nullptr) {
-            impacting_interactivity_ = true;
+            totals.impacting_interactivity = true;
           }
           detail += ": ";
           detail += text;
@@ -167,19 +166,78 @@ Status MetalOps::sync() {
     const double start = cb->GPUStartTime();
     const double end = cb->GPUEndTime();
     const double dur = end >= start ? (end - start) : 0.0;
-    gpu_seconds_ += dur;
-    max_cb_gpu_seconds_ = std::max(max_cb_gpu_seconds_, dur);
+    totals.gpu_seconds += dur;
+    totals.max_cb_gpu_seconds = std::max(totals.max_cb_gpu_seconds, dur);
     if (i > 0 && prev_end > 0.0 && start > prev_end) {
-      cb_gap_seconds_ += (start - prev_end);
+      totals.cb_gap_seconds += (start - prev_end);
     }
     prev_end = end;
   }
+  return err_status;
+}
+
+}  // namespace
+
+Status MetalOps::sync() {
+  if (enc_ != nullptr) {
+    commit_current();
+  }
+  if (committed_count_ == 0) {
+    return Status::ok();
+  }
+  // Command buffers in a single MTLCommandQueue execute in FIFO order: waiting on the last one
+  // guarantees all prior split CBs have finished.
+  committed_[committed_count_ - 1]->waitUntilCompleted();
+
+  CbTotals totals;
+  const Status err_status = reap({committed_, committed_count_}, totals);
+  gpu_seconds_ += totals.gpu_seconds;
+  max_cb_gpu_seconds_ = std::max(max_cb_gpu_seconds_, totals.max_cb_gpu_seconds);
+  cb_gap_seconds_ += totals.cb_gap_seconds;
+  cb_count_ += totals.cb_count;
+  impacting_interactivity_ = impacting_interactivity_ || totals.impacting_interactivity;
   committed_count_ = 0;
   layers_in_cb_ = 0;
   if (profiler_ != nullptr) {
     profiler_->resolve();
   }
   return err_status;
+}
+
+void MetalOps::submit(PendingCbs& out) {
+  if (enc_ != nullptr) {
+    commit_current();
+  }
+  for (uint32_t i = 0; i < committed_count_; ++i) {
+    out.owned[i] = NS::RetainPtr(committed_[i]);  // the caller's autorelease pool will drain
+    out.raw[i] = committed_[i];
+  }
+  out.count = committed_count_;
+  out.drained = {gpu_seconds_, max_cb_gpu_seconds_, cb_gap_seconds_, cb_count_,
+                 impacting_interactivity_};
+  committed_count_ = 0;
+  layers_in_cb_ = 0;
+}
+
+Status MetalOps::wait(PendingCbs& pending, CbTotals& totals) {
+  if (pending.count == 0) {
+    return Status::ok();
+  }
+  pending.raw[pending.count - 1]->waitUntilCompleted();  // FIFO queue: the last one is enough
+  CbTotals mine = pending.drained;
+  const Status err = reap({pending.raw, pending.count}, mine);
+  totals.gpu_seconds += mine.gpu_seconds;
+  totals.max_cb_gpu_seconds = std::max(totals.max_cb_gpu_seconds, mine.max_cb_gpu_seconds);
+  totals.cb_gap_seconds += mine.cb_gap_seconds;
+  totals.cb_count += mine.cb_count;
+  totals.impacting_interactivity = totals.impacting_interactivity || mine.impacting_interactivity;
+  for (uint32_t i = 0; i < pending.count; ++i) {
+    pending.owned[i].reset();
+    pending.raw[i] = nullptr;
+  }
+  pending.count = 0;
+  pending.drained = {};
+  return err;
 }
 
 MTL::Size MetalOps::line(uint32_t width) const {
@@ -312,6 +370,22 @@ void MetalOps::swiglu(BufView gate_up, BufView out, uint32_t rows, uint32_t widt
   set_params(e, SdxSwigluParams{rows, width, 2 * width, width}, 2);
   e->setComputePipelineState(k_.swiglu);
   e->dispatchThreads(MTL::Size(width, rows, 1), line(width));
+}
+
+void MetalOps::sample(BufView logits, BufView scratch, BufView out_token,
+                      const SdxSampleParams& params) {
+  auto* e = begin("sample_topk");
+  set(e, logits, 0);
+  set(e, scratch, 1);
+  set_params(e, params, 2);
+  e->setComputePipelineState(k_.sample_topk);
+  e->dispatchThreadgroups(MTL::Size(SDX_SAMPLE_GROUPS, 1, 1), MTL::Size(SDX_SAMPLE_THREADS, 1, 1));
+  e = begin("sample_merge");
+  set(e, scratch, 0);
+  set(e, out_token, 1);
+  set_params(e, params, 2);
+  e->setComputePipelineState(k_.sample_merge);
+  e->dispatchThreadgroups(MTL::Size(1, 1, 1), MTL::Size(SDX_SAMPLE_THREADS, 1, 1));
 }
 
 void MetalOps::add(BufView x, BufView y, uint32_t n) {

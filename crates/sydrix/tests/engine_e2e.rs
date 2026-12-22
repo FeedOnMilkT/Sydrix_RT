@@ -8,7 +8,13 @@
 //! The smoke test on real models (ADR-003) lives in crates/sydrix-server/tests/smoke_models.rs.
 use std::path::{Path, PathBuf};
 
-use sydrix::{ErrorKind, LoadOptions, Runtime, RuntimeOptions, Sampling, SessionOptions};
+use std::ops::ControlFlow;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use sydrix::{
+    ErrorKind, FinishReason, GenerateOptions, LoadOptions, Runtime, RuntimeOptions, Sampling,
+    SessionOptions,
+};
 use sydrix_convert::testing::{Hub, TinyQwen3};
 use sydrix_format::sdx::{Dtype, read_header};
 
@@ -112,6 +118,14 @@ const Q6_K_MODEL: Variant = Variant {
     file_type: 18,
     matrices: Matrices::All(GGML_Q6_K),
     dtypes: &[Dtype::Q6K],
+};
+/// Same shape as `Q8_0_MODEL`, with a cache of its own so the generate test can run in parallel.
+const GENERATE_MODEL: Variant = Variant {
+    name: "generate",
+    cfg: TINY,
+    file_type: 7,
+    matrices: Matrices::All(GGML_Q8_0),
+    dtypes: &[Dtype::Q8_0],
 };
 const Q4_K_M_MODEL: Variant = Variant {
     name: "q4_k_m",
@@ -308,4 +322,162 @@ fn q6_k_model_runs_through_the_engine() -> TestResult {
 #[test]
 fn q4_k_m_mixed_model_runs_through_the_engine() -> TestResult {
     run_variant(&Q4_K_M_MODEL)
+}
+
+/// `Session::generate` through the C ABI against repeated `decode`: tokens, finish reasons, stop
+/// tokens, the callback (stop and panic), the context limit and the state left behind.
+#[test]
+fn generate_matches_decode_through_the_engine() -> TestResult {
+    let sdx = convert_variant(&GENERATE_MODEL)?;
+    let rt = Runtime::new(&RuntimeOptions::default())?;
+    let model = rt.load_model(&sdx, &LoadOptions::default())?;
+    let options = SessionOptions {
+        max_context: 40,
+        ..SessionOptions::default()
+    };
+    let prompt: Vec<i32> = (0..10).map(|i| (i * 13 + 5) % VOCAB as i32).collect();
+    let greedy = Sampling::default();
+    let fresh = || -> Result<_, BoxError> {
+        let mut s = model.session(&options)?;
+        s.prefill(&prompt)?;
+        Ok(s)
+    };
+    let decode_n = |s: &mut sydrix::Session<'_>, sampling: &Sampling, n: usize| {
+        (0..n)
+            .map(|_| s.decode(sampling, None))
+            .collect::<Result<Vec<i32>, _>>()
+    };
+    let collect = |s: &mut sydrix::Session<'_>, opts: &GenerateOptions<'_>| {
+        let mut tokens = Vec::new();
+        let generated = s.generate(opts, |t| {
+            tokens.push(t);
+            ControlFlow::Continue(())
+        })?;
+        Ok::<_, sydrix::Error>((tokens, generated))
+    };
+
+    // Greedy: eight tokens, as eight decode calls.
+    let mut a = fresh()?;
+    let mut b = fresh()?;
+    let (tokens, generated) = collect(
+        &mut a,
+        &GenerateOptions {
+            max_tokens: 8,
+            ..GenerateOptions::default()
+        },
+    )?;
+    let want = decode_n(&mut b, &greedy, 8)?;
+    assert_eq!(tokens, want);
+    assert_eq!(generated.tokens, 8);
+    assert_eq!(generated.finish, FinishReason::MaxTokens);
+    assert_eq!(a.n_tokens(), prompt.len() + 8);
+    // The state afterwards continues like the decode-built one.
+    assert_eq!(decode_n(&mut a, &greedy, 3)?, decode_n(&mut b, &greedy, 3)?);
+
+    // Stop token: accepted, in the history, passed to the callback, and it ends generation.
+    let p = (1..want.len())
+        .find(|&i| !want[..i].contains(&want[i]))
+        .ok_or("greedy continuation repeats one token")?;
+    let mut a = fresh()?;
+    let stop = [want[p]];
+    let (tokens, generated) = collect(
+        &mut a,
+        &GenerateOptions {
+            max_tokens: 8,
+            stop_tokens: &stop,
+            ..GenerateOptions::default()
+        },
+    )?;
+    assert_eq!(tokens, want[..=p]);
+    assert_eq!(generated.tokens as usize, p + 1);
+    assert_eq!(generated.finish, FinishReason::StopToken);
+    assert_eq!(a.n_tokens(), prompt.len() + p + 1);
+
+    // The callback stops generation.
+    let mut a = fresh()?;
+    let mut seen = Vec::new();
+    let generated = a.generate(&GenerateOptions::default(), |t| {
+        seen.push(t);
+        if seen.len() == 2 {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })?;
+    assert_eq!(seen, want[..2]);
+    assert_eq!(generated.tokens, 2);
+    assert_eq!(generated.finish, FinishReason::Callback);
+
+    // A panic in the callback must not unwind through C: generation stops after that token, the
+    // panic resumes in the caller, and the session is intact.
+    let mut a = fresh()?;
+    let caught = catch_unwind(AssertUnwindSafe(|| {
+        a.generate(&GenerateOptions::default(), |_| panic!("callback panic"))
+    }));
+    assert!(caught.is_err());
+    assert_eq!(a.n_tokens(), prompt.len() + 1);
+    assert_eq!(decode_n(&mut a, &greedy, 2)?, want[1..3]);
+
+    // max_tokens 0 does nothing; a full context is a finish reason, not an error.
+    let mut a = fresh()?;
+    let (tokens, generated) = collect(
+        &mut a,
+        &GenerateOptions {
+            max_tokens: 0,
+            ..GenerateOptions::default()
+        },
+    )?;
+    assert!(tokens.is_empty());
+    assert_eq!(generated.finish, FinishReason::MaxTokens);
+    let (tokens, generated) = collect(&mut a, &GenerateOptions::default())?;
+    assert_eq!(tokens.len(), 30);
+    assert_eq!(generated.finish, FinishReason::ContextFull);
+    assert_eq!(a.n_tokens(), 40);
+    let (tokens, generated) = collect(&mut a, &GenerateOptions::default())?;
+    assert!(tokens.is_empty());
+    assert_eq!(generated.finish, FinishReason::ContextFull);
+
+    // Sampling: seeded temperature + top_k runs on the GPU, no top_k on the CPU; both are
+    // reproducible and equal to decode with the same seed.
+    for (top_k, penalty) in [(30, 1.0), (0, 1.0), (30, 1.3)] {
+        let hot = Sampling {
+            temperature: 1.2,
+            top_p: 0.95,
+            top_k,
+            repetition_penalty: penalty,
+            seed: 42,
+            ..Sampling::default()
+        };
+        let mut a = fresh()?;
+        let mut b = fresh()?;
+        let (tokens, _) = collect(
+            &mut a,
+            &GenerateOptions {
+                sampling: hot,
+                max_tokens: 12,
+                ..GenerateOptions::default()
+            },
+        )?;
+        assert_eq!(tokens, decode_n(&mut b, &hot, 12)?, "top_k {top_k}");
+    }
+
+    // Invalid sampling parameters are an error and leave the session alone.
+    let mut a = fresh()?;
+    let bad = GenerateOptions {
+        sampling: Sampling {
+            top_p: 0.0,
+            ..Sampling::default()
+        },
+        ..GenerateOptions::default()
+    };
+    let err = a
+        .generate(&bad, |_| ControlFlow::Continue(()))
+        .err()
+        .ok_or("expected InvalidArgument")?;
+    assert_eq!(err.kind, ErrorKind::InvalidArgument);
+    assert_eq!(a.n_tokens(), prompt.len());
+
+    let stats = rt.stats(false)?;
+    assert!(stats.decode_tokens >= 8 + 2 + 30);
+    Ok(())
 }

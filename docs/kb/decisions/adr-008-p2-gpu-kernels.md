@@ -60,7 +60,11 @@ P1 内核在 4B q4_k_m 上 decode 14.5 tok/s。只加单 token GEMV 之后（202
 - 流水线：采样写进 token buffer，下一步前向直接读它，所以第 t + 1 步可以在第 t 步完成前提交，最多两步在飞。停止时丢弃多算的一步：KV 按位置覆盖，只需回退 `history`。
 - 停止时的状态与逐个 `decode` 完全一致：已接受的 token（含停止 token）都在上下文里。
 - 随机数：每个位置的种子是 `step_seed(seed, position)`，CPU 和 GPU 路径共用。
-- C ABI 版本升到 3；`sdx_session_decode` 保留，约束解码继续用它。
+- C ABI 版本升到 3；`sdx_session_decode` 保留，约束解码继续用它。接口见 [c-abi.md](../../specs/c-abi.md) §4.3.1。
+- 实现要点（与上面“只需回退 history”相比多做了两处）：
+  - 待用 logits 在两个缓冲之间按步交替（`GpuState::logits` 与 `logits_alt`），所以结束时已在跑的那一步只会写另一个缓冲，最后一个被接受的 token 的 logits 原样保留，之后的 `decode` 不必重算最后一步。
+  - 采样内核分两个 dispatch：`k_sample_topk`（64 个线程组各取自己词表切片的 top-k，按“上一轮的赢家之后的最佳”做 k 轮选择，每轮一次 barrier）与 `k_sample_merge`（一个线程组合并候选，再由一个线程按 CPU 采样器的顺序做窗口 / top-p / min-p / 抽样）。贪心是 k = 1 的同一条路径。均匀随机数由 CPU 在编码时用 `step_uniform(seed, 位置)` 算好，作为参数传入。
+  - token 槽、候选暂存和第二份 logits 都在 StatePool 里（`fixed_bytes()` 计入）；同一队列里的命令缓冲按顺序执行，所以第 t + 1 步无需等待第 t 步的 token 回到 CPU。
 
 ### ⑥ 融合与编码
 

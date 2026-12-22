@@ -42,6 +42,7 @@ static_assert(sizeof(sdx_sampling) == 32);
 static_assert(sizeof(sdx_memory_plan) == 96);
 static_assert(sizeof(sdx_pacing) == 24);
 static_assert(sizeof(sdx_stats) == 248);
+static_assert(sizeof(sdx_generate_options) == 48);
 
 namespace {
 
@@ -95,6 +96,17 @@ sydrix::sampling::SamplingParams to_params(const sdx_sampling& s) {
   p.repetition_penalty = s.repetition_penalty;
   p.seed = s.seed;
   return p;
+}
+
+// Adapts the C callback to the engine's TokenCallback (true = go on).
+struct TokenSink {
+  sdx_token_fn fn;
+  void* user;
+};
+
+bool call_token_sink(void* sink, int32_t token) {
+  const auto* s = static_cast<const TokenSink*>(sink);
+  return s->fn(token, s->user) == 0;
 }
 
 }  // namespace
@@ -338,6 +350,64 @@ sdx_status sdx_session_decode(sdx_session* session, const sdx_sampling* sampling
     }
     *out_token = token.value();
     return SDX_OK;
+  });
+}
+
+void sdx_generate_options_init(sdx_generate_options* options) {
+  if (options == nullptr) {
+    return;
+  }
+  *options = sdx_generate_options{};
+  options->struct_size = sizeof(sdx_generate_options);
+  options->max_tokens = UINT32_MAX;
+}
+
+sdx_status sdx_session_generate(sdx_session* session, const sdx_generate_options* options,
+                                uint32_t* out_n_tokens, sdx_finish_reason* out_reason) {
+  if (out_n_tokens != nullptr) {
+    *out_n_tokens = 0;
+  }
+  if (out_reason != nullptr) {
+    *out_reason = SDX_FINISH_MAX_TOKENS;
+  }
+  return guarded("sdx_session_generate", [&]() -> sdx_status {
+    if (session == nullptr || options == nullptr) {
+      return invalid("sdx_session_generate: null argument");
+    }
+    sdx_generate_options opts;
+    sdx_generate_options_init(&opts);
+    if (!read_struct(options, opts)) {
+      return invalid(
+          "sdx_session_generate: struct_size too small (call sdx_generate_options_init)");
+    }
+    if (opts.stop_tokens == nullptr && opts.n_stop_tokens != 0) {
+      return invalid("sdx_session_generate: stop_tokens is NULL but n_stop_tokens is not 0");
+    }
+    sdx_sampling sampling;
+    sdx_sampling_init(&sampling);
+    if (opts.sampling != nullptr && !read_struct(opts.sampling, sampling)) {
+      return invalid(
+          "sdx_session_generate: sampling struct_size too small (call sdx_sampling_init)");
+    }
+    sydrix::runtime::GenerateOptions go;
+    go.sampling = to_params(sampling);
+    go.max_tokens = opts.max_tokens;
+    if (opts.n_stop_tokens != 0) {
+      go.stop_tokens = std::span<const int32_t>(opts.stop_tokens, opts.n_stop_tokens);
+    }
+    TokenSink sink{opts.on_token, opts.user};
+    const sydrix::runtime::TokenCallback callback =
+        opts.on_token != nullptr ? sydrix::runtime::TokenCallback(call_token_sink, &sink)
+                                 : sydrix::runtime::TokenCallback();
+    sydrix::runtime::GenerateResult result;
+    const auto status = session->impl->generate(go, callback, result);
+    if (out_n_tokens != nullptr) {
+      *out_n_tokens = result.n_tokens;
+    }
+    if (out_reason != nullptr) {
+      *out_reason = static_cast<sdx_finish_reason>(result.reason);
+    }
+    return report(status);
   });
 }
 

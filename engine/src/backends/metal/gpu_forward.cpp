@@ -43,7 +43,8 @@ Status GpuForward::run(const GpuState& s, uint32_t rows, uint32_t pos0, const Ru
   AutoreleaseScope pool;  // outlives `ops`, whose command buffers are autoreleased
   MetalOps ops(gpu_.queue(), kernels_, weights_, profile_,
                options.tap == nullptr ? options.layers_per_cb : 0, options.profiler);
-  const Status st = encode(ops, s, rows, pos0, options.all_logits, options.tap);
+  const Status st =
+      encode(ops, s, rows, pos0, options.all_logits, options.tap, {s.tokens}, {s.logits}, true);
   if (metrics != nullptr) {
     metrics->gpu_seconds += ops.gpu_seconds();
     metrics->max_cb_gpu_seconds = std::max(metrics->max_cb_gpu_seconds, ops.max_cb_gpu_seconds());
@@ -55,8 +56,38 @@ Status GpuForward::run(const GpuState& s, uint32_t rows, uint32_t pos0, const Ru
   return st;
 }
 
+Status GpuForward::submit_sampled(const GpuState& s, const SampledStep& step, uint32_t pos0,
+                                  uint32_t layers_per_cb, PendingCbs& out) const {
+  if (pos0 + 1 > s.max_ctx) {
+    return {Code::kInternal, "GpuForward::submit_sampled: position exceeds the StatePool"};
+  }
+  AutoreleaseScope pool;  // the command buffers are autoreleased; `out` retains them
+  MetalOps ops(gpu_.queue(), kernels_, weights_, profile_, layers_per_cb);
+  ops.sample(step.logits_in, {s.sample_scratch}, step.token_slot, step.sample);
+  const Status st =
+      encode(ops, s, 1, pos0, false, nullptr, step.token_slot, step.logits_out, false);
+  ops.submit(out);
+  return st;
+}
+
+Status GpuForward::wait(PendingCbs& pending, ForwardMetrics* metrics) {
+  AutoreleaseScope pool;
+  CbTotals totals;
+  const Status st = MetalOps::wait(pending, totals);
+  if (metrics != nullptr) {
+    metrics->gpu_seconds += totals.gpu_seconds;
+    metrics->max_cb_gpu_seconds = std::max(metrics->max_cb_gpu_seconds, totals.max_cb_gpu_seconds);
+    metrics->cb_gap_seconds += totals.cb_gap_seconds;
+    metrics->cb_count += totals.cb_count;
+    metrics->impacting_interactivity =
+        metrics->impacting_interactivity || totals.impacting_interactivity;
+  }
+  return st;
+}
+
 Status GpuForward::encode(MetalOps& ops, const GpuState& s, uint32_t rows, uint32_t pos0,
-                          bool all_logits, ForwardTap* tap) const {
+                          bool all_logits, ForwardTap* tap, BufView tokens, BufView logits,
+                          bool wait) const {
   const auto& a = plan_.arch;
   const uint32_t H = a.hidden;
   const NormSpec norm{a.norm.eps, a.norm.offset};
@@ -65,7 +96,7 @@ Status GpuForward::encode(MetalOps& ops, const GpuState& s, uint32_t rows, uint3
   const BufView mix_out{s.mix_out};
   const BufView ffn_out{s.ffn_out};
 
-  ops.embed({s.tokens}, plan_.tok_embd, a.vocab_size, x, rows, H);
+  ops.embed(tokens, plan_.tok_embd, a.vocab_size, x, rows, H);
   if (auto st = tap_point(ops, tap, "embd", x, rows, H); !st.is_ok()) {
     return st;
   }
@@ -115,8 +146,8 @@ Status GpuForward::encode(MetalOps& ops, const GpuState& s, uint32_t rows, uint3
       return st;
     }
   }
-  ops.matmul(head_in, plan_.lm_head, {s.logits}, out_rows, a.vocab_size, H);
-  return ops.sync();
+  ops.matmul(head_in, plan_.lm_head, logits, out_rows, a.vocab_size, H);
+  return wait ? ops.sync() : Status::ok();
 }
 
 }  // namespace sydrix::backends::metal
