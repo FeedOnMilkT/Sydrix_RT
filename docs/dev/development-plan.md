@@ -198,7 +198,7 @@ const char* sdx_last_error(void);
 
 1. **本机 roofline 实测**（P0）：分别测 CPU（NEON、Accelerate/AMX）、GPU、ANE 在 M2 Pro 上的峰值算力和可达带宽，以及**多个单元同时运行时的共享带宽上限**（按 Gables 模型：各单元带宽之和 ≤ 总线带宽）。结果写成 `bench-roofline-m2pro.md`，作为 `RooflineModel` 的参数。
 2. **代价表**（每个模型离线校准一次）：对每个「算子 × 形状桶 × 单元」实测耗时（HELIX 的 profiling 思路），roofline 只用来估算没测到的组合并给搜索剪枝。
-3. **Planner 搜索**（P3 只从实测候选里选一个 FFN 切分比例，下面的 DP 搜索推迟到 P5 / P6，见 [ADR-010](../kb/decisions/adr-010-p3-ane-prefill-split.md) 草案）：
+3. **Planner 搜索**（P3 只选一个 FFN 切分比例：离线用 roofline 模型预测、引擎实测修正；下面的 DP 搜索推迟到 P5 / P6，见 [ADR-010](../kb/decisions/adr-010-p3-ane-prefill-split.md)）：
    - 粒度：算子级放置（HELIX）+ GEMM 沿 M/N 维按比例切分（HeteroMosaic）。
    - 算法：在层内算子 DAG 上做 DP，代价包括计算时间、跨单元同步开销、共享带宽约束，内存占用用 Pareto 剪枝。之后可选做 **trace 引导的局部搜索**：只接受在本机实测更快的改动。
    - 目标函数随档位不同（§6）：dedicated 追求**最小延迟**；companion 在满足延迟上限的前提下**最小化 GPU 占用和功耗**。
@@ -287,7 +287,7 @@ const char* sdx_last_error(void);
 
 ### P3 异构执行 v1：ANE + Planner（稠密模型）
 
-> 分步与范围见 [ADR-010](../kb/decisions/adr-010-p3-ane-prefill-split.md)（草案）：P3.0 实测决定做不做（已完成，继续，[报告](../kb/decisions/bench-p3-ane-feasibility-m2pro.md)） → P3.1 prefill 的 FFN 切给 GPU + ANE → P3.2 `sydrix calibrate` → P3.3 选切分比例 → P3.4 验收。下面列表里的 DP Planner、CPU 算子和因果流水按 ADR-010 推迟。
+> 分步与范围见 [ADR-010](../kb/decisions/adr-010-p3-ane-prefill-split.md)：P3.0 可行性（已完成，[报告](../kb/decisions/bench-p3-ane-feasibility-m2pro.md)） → P3.1 prefill 的 FFN 切给 GPU + ANE（已完成，Core ML） → P3.2 / P3.3 用 roofline 模型校准切分比例（已完成，`scripts/dev ane-calibrate`，[实测 1.22 / 1.72 / 1.71 倍](../kb/decisions/bench-p3-split-calibration-m2pro.md)） → P3.4 验收（未做完：数值口径待确认、`stress` 未跑）。下面列表里的 DP Planner、CPU 算子和因果流水按 ADR-010 推迟。
 
 - `backends/ane/`：Core ML 子图执行；`tools/ane/`：静态形状桶子图生成和编译。
 - `backends/cpu/`：Accelerate/NEON 算子。
@@ -331,8 +331,8 @@ const char* sdx_last_error(void);
 | D4 | **极致异构**：CPU / GPU / ANE 都是一等后端；GPU 先打基线（P1–P2），异构 v1 紧随其后（P3） |
 | D5 | 约束解码：前端算 token mask，后端在 GPU 采样时应用 |
 | D6 | 内核参考 llama.cpp / MLX Steel / llm.c / Apple MPP 指南 |
-| D7 | 放置方法：本机 roofline + 离线 profiling 代价表 + DP Planner（+ 可选的 trace 引导搜索），加载期固定，运行期不搜索。P3 先只选一个切分比例，DP 推迟到 P5 / P6（ADR-010 草案） |
-| D8 | ANE 只通过 Core ML 公开接口使用；Objective-C++ 只允许出现在 `engine/src/backends/ane/` |
+| D7 | 放置方法：本机 roofline + 离线 profiling 代价表 + DP Planner（+ 可选的 trace 引导搜索），加载期固定，运行期不搜索。P3 先只选一个切分比例，DP 推迟到 P5 / P6（ADR-010） |
+| D8 | ANE 只通过公开框架使用：Core ML 已实现，Core AI 在同一接口后预留（ADR-010）；Objective-C++ 只允许出现在 `engine/src/backends/ane/` |
 | ADR-002 | 量化模型以 HF 上的 GGUF 为主输入；`.sdx` 无损保留源量化（只重排不改数值），首批 `q8_0` / `q4_k` / `q6_k` |
 | ADR-003 | 正确性验证分档（全局标准）：每个模型只做固定问题冒烟测试；新量化类型、新架构第一次出现时用小模型（或截断层数的模型）与 HF 对拍一次 |
 | ADR-004 | 只接入量化模型：转换器只接受量化 GGUF，不再有 safetensors / f16 模型的转换、对拍和测试 |

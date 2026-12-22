@@ -54,7 +54,7 @@ summary: "2026-12-09 决定：项目主要使用 Hugging Face 上别人量化好
 - **转换器**：新增 GGUF 读取器（元数据键值 + 张量表 + 对齐数据区）和每种 dtype 的块重排；家族模块各加一条 GGUF 路径；分词器和聊天模板从 GGUF 元数据或原 HF 仓库取得（实现时定，写进 `sdx-format.md` §2.2）。
 - **规格**：`sdx-format.md` 的 `source` 增加可选字段 `file`（GGUF 文件名）；新 dtype 的排布随实现补进 §2.4。都是新增，不升版本。
 - **工具链**：`tools/` 增加 `gguf` 依赖和"GGUF 解量化 → HF 模型"的 golden 路径。
-- **ANE（P3）**：Core ML 要 FP16 激活 + INT8 权重。GGUF 的 4/6 位权重给 ANE 用时需要转换，那一份副本可能有损；只影响 ANE 路径，届时在 P3 的 ADR 里定。
+- **ANE（P3）**：Core ML 要 FP16 激活 + INT8 权重。GGUF 的 4/6 位权重给 ANE 用时需要转换，那一份副本可能有损；只影响 ANE 路径，已在 [ADR-010](adr-010-p3-ane-prefill-split.md) ④ 定为默认 int8、可选 int4。
 - **文档同步**：`development-plan.md` §7 P1 的转换器与退出标准、§8 决策表，以及 `development-conventions.md` §4 的量化标识命名，按本 ADR 修改。
 
 ## 关联

@@ -45,7 +45,7 @@ Sydrix_RT/
 │   │   ├── sampling/
 │   │   ├── backends/
 │   │   │   ├── metal/          #     Metal 设备、内核加载、命令缓冲、算子编码、芯片识别与 ChipProfile 表（metal-cpp）
-│   │   │   ├── ane/            #     Core ML 子图执行（唯一允许 Objective-C++ .mm 的目录）
+│   │   │   ├── ane/            #     ANE 框架（Core ML；Core AI 预留）与统一接口 graph_set.hpp（唯一允许 Objective-C++ .mm 的目录）
 │   │   │   └── cpu/            #     Accelerate / NEON / sysctl
 │   │   └── capi/               #   C ABI 实现
 │   ├── shaders/                #   .metal，按类别分子目录：common/ gemv/ gemm/ attention/ norm/ rope/ moe/ ssm/ linear_attn/ sampling/
@@ -66,7 +66,7 @@ Sydrix_RT/
 │
 ├── tools/                      # 离线工具（不参与运行期），一个 uv 项目：pyproject.toml + uv.lock
 │   ├── golden/                 #   HF transformers 参考输出导出
-│   ├── ane/                    #   coremltools 生成和编译 ANE 子图、ANE 探针
+│   ├── ane/                    #   ANE 子图生成（build_ffn）、切分模型（split_model）与校准（calibrate）、ANE 探针
 │   └── bench/                  #   基准脚本；roofline/ 微基准；kernels/ 逐核计时与 tune_gpu；stress/ 防卡死压测；baselines/ 小型回归基线 JSON（持久）
 │
 ├── tests/                      # 跨语言集成 / 端到端测试
@@ -195,8 +195,8 @@ core ← resource, sampling ←────────────────�
 
 ### 5.4 Python（仅限 tools/）
 
-- 只用于 Golden 参考导出和基准测试，**不进入运行期依赖**。
-- 由 `uv` 管理，`tools/pyproject.toml` 锁定版本；用 `ruff` 格式化和检查。输出一律写到 `.scratch/`。
+- 只用于 Golden 参考导出、基准测试和离线校准（ANE 子图），**不进入运行期依赖**。
+- 由 `uv` 管理，`tools/pyproject.toml` 锁定版本；用 `ruff` 格式化和检查；纯算法用 `unittest` 测（`test_*.py`，与被测文件同目录），`scripts/dev test` 会跑。输出一律写到 `.scratch/`。
 
 ### 5.5 通用
 

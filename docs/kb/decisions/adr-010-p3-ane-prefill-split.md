@@ -2,15 +2,15 @@
 title: "ADR-010: P3 先只切 prefill 的 FFN，放置只选一个比例"
 slug: "adr-010-p3-ane-prefill-split"
 source: "local"
-status: "proposed"
+status: "accepted"
 updated: "2026-12-22"
-tags: [adr, p3, ane, core-ml, core-ai, heterogeneous, prefill, planner, calibration]
-summary: "草案。P3 分四步：先用一天量级的实验判断能不能做（go/no-go）；再把每层 FFN 沿中间维切给 GPU 和 ANE 并行算；再做 sydrix calibrate；最后从实测候选里选一个切分比例。DP Planner 推迟到 P5/P6，CPU AMX 推迟。运行时没有动态调度；ANE 框架（Core ML 或 Core AI）在 P3.0 之后定。含 1.3 倍目标的估算、内存代价、待定问题和验收表。"
+tags: [adr, p3, ane, core-ml, core-ai, heterogeneous, prefill, roofline, calibration]
+summary: "prefill 时把每层 FFN 沿中间维切给 GPU 和 ANE 并行算；切分比例在校准阶段由扩展 roofline 模型预测、引擎实测修正后选定，运行时没有动态调度。ANE 副本默认 int8、可选 int4；Core ML 与 Core AI 在同一接口后，Core AI 待 macOS 27 SDK。DP Planner 与 CPU AMX 推迟。实测 pp512 1.22 / 1.72 / 1.71 倍。待定：数值验收的口径。"
 ---
 
 # ADR-010：P3 先只切 prefill 的 FFN，放置只选一个比例
 
-> **草案，引擎代码未开始。P3.0 已完成，结论是继续**：按实测推算三个模型约 1.4 倍，见 [`bench-p3-ane-feasibility-m2pro.md`](bench-p3-ane-feasibility-m2pro.md)。下面标「估算」的数字是测量之前写的，以报告为准。
+> **已实现（Core ML），数值验收口径待确认。** 实测 pp512 为纯 GPU 的 1.22 / 1.72 / 1.71 倍（0.6B / 1.7B / 4B），见 [`bench-p3-split-calibration-m2pro.md`](bench-p3-split-calibration-m2pro.md)；动手前的可行性测量见 [`bench-p3-ane-feasibility-m2pro.md`](bench-p3-ane-feasibility-m2pro.md)。下面标「估算」的数字是测量之前写的，以报告为准。
 
 ## 背景
 
@@ -70,17 +70,31 @@ FFN 输入 ─┤                         ├─ 两份部分结果相加 → �
 - **每块只判断一次。** 大小正好是 256，就整块走 GPU + ANE；否则（包括尾块）整块走纯 GPU。
 - **不做运行时调优。** 不按负载改比例，不做任务窃取；一边慢了，另一边就等。只有 ANE 出错或内存紧张时，才整体退回纯 GPU。
 
-### ③ P3.2：`sydrix calibrate`
+### ③ P3.2 / P3.3：校准阶段用 roofline 模型找切分比例
 
-- 先写格式规格（`docs/specs/`），再写代码。位置 `$SYDRIX_HOME/calib/<chip-id>/<model>/`，芯片 ID 只取自 `sdx_chip_id()`。
-- 内容：每个候选切分的实测耗时、Core ML 子图、模型文件标识。标识不符就视为没有校准。
-- 没有校准文件时行为与现在完全相同，即纯 GPU。
+原来分成「实测候选」和「选一个」两步，现在合成一个离线模块，入口是 `scripts/dev ane-calibrate <model>`。做法取自 HeteroMosaic（[笔记](../thesis/notes/heterogeneous-papers.md) §2）：扩展 roofline 给出预测，实测决定取舍。它的 GEMM 沿 M / K / N 切分，这里 `gate` / `up` 是 N 切、`down` 是 K 切，只用在 FFN 上。
 
-### ④ P3.3：从实测候选里选一个比例
+一块的耗时模型，`n` 是给 ANE 的单元数：
 
-- 候选是有限的几个 k。每个都实测整层耗时，选最快的；没有一个比纯 GPU 快就用纯 GPU。
-- 全模型用同一个 k，加载期定下，运行期不变。
-- `hetero/` 只依赖 `core` 和 `format`：输入是测量数据，输出是切分方案，不碰硬件，所以不用 GPU 就能测。有代码时才在 `check_layers.py` 里登记。
+```
+T(n) = 固定部分 + 层数 × [ max( GPU(d_ff − n), ANE(n), 读取字节 / 共享带宽 ) + 交接 ]
+单元耗时 = 调用开销 + max( 浮点数 / (效率 × 峰值), 字节 / 带宽 )
+```
+
+- **硬件参数全部来自 `roofline.json`**：两边的峰值和带宽、共享带宽、ANE 调用开销、GPU 提交往返。代码里没有芯片名，也没有按模型写死的比例。
+- **三个量由实测拟合**：GPU 效率、ANE 效率（起始值 0.7 / 0.4，取自论文）和固定部分。引擎通过 `unit_busy_fraction` 报告 ANE 每次调用的耗时。
+- **循环**：预测最优 → 建图 → 在引擎里实测 pp512 → 重新拟合，直到模型给不出更快的点；再试最快点两侧的邻居，两侧都不更快才停。最多建 6 次图。
+- **只信实测**：取距最快 2% 以内、`n` 最小的那个（省内存）；不比纯 GPU 快 3% 以上就不切。
+- 候选图建在临时校准目录里，胜出的才换到正式位置。中途失败不影响原有的图。
+- 位数只影响内存，不影响速度，所以 int4 用 int8 的图搜索，再按结果建 int4。
+
+代码在 `tools/ane/`：`split_model.py`（纯算法，有单元测试）、`build_ffn.py`（建图）、`calibrate.py`（循环和安装）。引擎只读结果，加载后不再变，所以不需要 C++ 的 `hetero/` 模块；P5 / P6 有真正的组合搜索时再加。磁盘格式见 [`ane-artifacts.md`](../../specs/ane-artifacts.md)。没有图、或图与权重不匹配时，行为与纯 GPU 完全相同。
+
+### ④ 权重位数与框架
+
+- **ANE 副本默认 int8，可选 int4**（用户决定）。这是 ADR-002 无损要求的例外，只限 ANE 的这份副本；GPU 用的权重不变。前端选项是 `--ane int8|int4|off`，C ABI 是 `sdx_load_options.ane_weights`。
+- **Core ML 和 Core AI 都接在同一个接口后面**（用户决定）：`backends/ane/graph_set.hpp` 的 `GraphSet` 只有输入面、输出面和 `run(i)`；`frameworks.cpp` 里每个框架一行，按顺序取第一个可用的。框架名只出现在 `backends/ane/`、磁盘目录名和建图工具里，运行时、C ABI、Rust 都看不到。
+- **Core AI 目前只有占位的一行，没有实现**：它要 macOS 27 的 SDK，本机没有，写了也无法编译和测试。
 
 ### ⑤ 推迟的部分
 
@@ -92,21 +106,9 @@ FFN 输入 ─┤                         ├─ 两份部分结果相加 → �
 
 ## 待定
 
-**ANE 用哪个框架。P3.0 之后建议用 Core ML**：往返开销已经够小，没有必要为此升级系统。 苹果在 macOS 27 推出了 Core AI，也支持 ANE。本机是 macOS 26.5.1，目前只能用 Core ML。
+**数值验收看哪个量（暂定，等用户确认）。** ANE 的 FFN 输出在第一个 token 上余弦会低于 0.999（该行范数约 0.1，绝对误差约 0.001），加回残差后没有影响，所以启用 ANE 时看层输出 `layers.N.out`。实测又发现，个别 token 会把小误差逐层放大：0.6B int8 的 256 个 token 里有 1 个最差到 0.972，其余都 ≥ 0.999。测试暂按「≥ 99% 的 token 每层余弦 ≥ 0.999，且 top-1 ≥ 99%」判。这比 ADR-003 宽，只用于 ANE 路径；纯 GPU 的标准不变。
 
-| | Core ML | Core AI |
-| :--- | :--- | :--- |
-| 系统要求 | 现在就能用 | macOS 27 起 |
-| 与 GPU 衔接 | 每层由一个 CPU 线程中转 | [`ComputeStream`](https://developer.apple.com/documentation/coreai/computestream) 可绑定 `MTLCommandQueue`，也许能省掉中转（未验证） |
-| 接口语言 | Objective-C，能直接接 C++ | Swift，要多一层桥接，并修改 D8 |
-
-- P3.0 用 Core ML 测。算力和读权重速度主要取决于硬件，换框架后大体仍可参考；同步开销要重测。
-- 如果瓶颈是每层的同步，且用户愿意升级系统，就优先试 Core AI。
-- 不论选哪个，框架类型都不出 `backends/ane/`。
-
-**int8 权重与 ADR-002 冲突。** ADR-002 要求无损保留源量化。fp16 副本不需要再量化一次，但 4B 要多占约 1.7 GiB；int8 减半，却是对 `q4_k` / `q6_k` 解码值的二次量化。P3.0 实测：两者大体同速，int8 内存减半（4B 切 42% 时约 1.05 对 2.1 GiB），加回残差后的最差余弦为 0.99994 对 0.99996。更低位数也能在 ANE 上跑，但只省内存、不提速：6 bit 再省四分之一，误差约为 int8 的两倍；4 bit 再省一半，误差约为 int8 的 8 倍以上，要先过 logits 对拍才能考虑。由用户决定。
-
-**数值验收看哪个量。** ANE 的 FFN 输出在第一个 token 上余弦会低于 0.999（该行范数约 0.1，绝对误差约 0.001），加回残差后没有影响。建议启用 ANE 时逐层余弦改看层输出 `layers.N.out`，logits 和 top-1 的标准不变。这会放宽 ADR-003 的用法，由用户决定。
+**Core AI 何时实现。** 要先有 macOS 27 和对应的 Xcode。它的 [`ComputeStream`](https://developer.apple.com/documentation/coreai/computestream) 可绑定 `MTLCommandQueue`，也许能省掉每层的 CPU 中转（未验证）；接口是 Swift，要加一层桥接并修改 D8。
 
 ## 备选方案
 
@@ -118,7 +120,7 @@ FFN 输入 ─┤                         ├─ 两份部分结果相加 → �
 
 ## 后果
 
-- P3 的新代码集中在 `backends/ane/`、`hetero/` 和 FFN Block 的一条分支；decode 路径不变。
+- P3 的新代码集中在 `backends/ane/`、`runtime/ffn_offload` 和 `tools/ane/`；decode 路径不变。
 - 额外内存计入 `MemoryLedger`，准入时一并计算。它是系统级 wired 内存，不出现在进程占用里，必须主动登记；内存不够就退回纯 GPU，不缩短上下文。
 - ANE 前向的数值与 GPU 不再逐位相同，验收按余弦和 top-1，不按逐位一致。
 
@@ -126,8 +128,8 @@ FFN 输入 ─┤                         ├─ 两份部分结果相加 → �
 
 | 项 | 标准 |
 | :--- | :--- |
-| 速度 | pp512 ≥ 1.3 倍 P2 基线（P3.0 之后按实测修正） |
-| 数值 | 逐层余弦 ≥ 0.999，top-1 ≥ 99%，与 ADR-003 相同 |
+| 速度 | pp512 ≥ 1.3 倍 P2 基线。0.6B 只到 1.22 倍，按 ① 单独记录，不为它加复杂度 |
+| 数值 | int8：见「待定」；int4 只报告，不设门槛 |
 | Decode | tg128 退化 < 1% |
 | 内存 | 不超预算；看门狗到 L3 时 1 秒内释放，含 ANE 侧 |
 | 退回 | 无校准文件、标识不符、Core ML 加载失败时自动用纯 GPU，结果与现在一致 |
@@ -136,5 +138,5 @@ FFN 输入 ─┤                         ├─ 两份部分结果相加 → �
 ## 关联
 
 - 修改 development-plan.md §5.2 第 3 条、§7 P3 和 D7 的实施顺序；目标不变。
-- 依据：[`bench-p3-ane-feasibility-m2pro.md`](bench-p3-ane-feasibility-m2pro.md)、[`bench-roofline-m2pro.md`](bench-roofline-m2pro.md)、[`bench-p2-gpu-m2pro.md`](bench-p2-gpu-m2pro.md)。
+- 依据：[`bench-p3-split-calibration-m2pro.md`](bench-p3-split-calibration-m2pro.md)、[`bench-p3-ane-feasibility-m2pro.md`](bench-p3-ane-feasibility-m2pro.md)、[`bench-roofline-m2pro.md`](bench-roofline-m2pro.md)、[`bench-p2-gpu-m2pro.md`](bench-p2-gpu-m2pro.md)。
 - 约束：[ADR-002](adr-002-gguf-input-lossless-quant.md)（无损）、[ADR-003](adr-003-validation-tiers.md)（验证分档）、[ADR-007](adr-007-memory-ledger-and-awareness.md)（内存准入）。

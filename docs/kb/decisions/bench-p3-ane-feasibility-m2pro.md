@@ -10,7 +10,7 @@ summary: "P3.0 结论：可以做。按实测推算，把 42–58% 的 FFN 切�
 
 # 基准报告：P3.0 ANE 分担 prefill FFN 的可行性（M2 Pro）
 
-> 回答 [ADR-010](adr-010-p3-ane-prefill-split.md) ① 的五个问题。**加速比是由分项实测推算的，还没有端到端实现。**
+> 回答 [ADR-010](adr-010-p3-ane-prefill-split.md) ① 的五个问题。**加速比是由分项实测推算的。** 端到端实测见 [`bench-p3-split-calibration-m2pro.md`](bench-p3-split-calibration-m2pro.md)。
 
 ## 方法
 
