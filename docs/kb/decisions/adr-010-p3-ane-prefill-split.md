@@ -5,12 +5,12 @@ source: "local"
 status: "accepted"
 updated: "2026-12-22"
 tags: [adr, p3, ane, core-ml, core-ai, heterogeneous, prefill, roofline, calibration]
-summary: "prefill 时把每层 FFN 沿中间维切给 GPU 和 ANE 并行算；切分比例在校准阶段由扩展 roofline 模型预测、引擎实测修正后选定，运行时没有动态调度。ANE 副本默认 int8、可选 int4；Core ML 与 Core AI 在同一接口后，Core AI 待 macOS 27 SDK。DP Planner 与 CPU AMX 推迟。实测 pp512 1.22 / 1.72 / 1.71 倍。ANE 路径按 99% 的 token 逐层余弦 ≥ 0.999 且 top-1 ≥ 99% 验收。"
+summary: "prefill 时把每层 FFN 沿中间维切给 GPU 和 ANE 并行算；切分比例在校准阶段由扩展 roofline 模型预测、引擎实测修正后选定，运行时没有动态调度。ANE 副本默认 int8、可选 int4；Core ML 与 Core AI 在同一接口后，Core AI 待 macOS 27 SDK。DP Planner 与 CPU AMX 推迟。实测 pp512 1.17 / 1.49 / 1.59 倍。ANE 路径按 99% 的 token 逐层余弦 ≥ 0.999 且 top-1 ≥ 99% 验收。"
 ---
 
 # ADR-010：P3 先只切 prefill 的 FFN，放置只选一个比例
 
-> **已实现（Core ML）。** 实测 pp512 为纯 GPU 的 1.22 / 1.72 / 1.71 倍（0.6B / 1.7B / 4B），见 [`bench-p3-split-calibration-m2pro.md`](bench-p3-split-calibration-m2pro.md)；动手前的可行性测量见 [`bench-p3-ane-feasibility-m2pro.md`](bench-p3-ane-feasibility-m2pro.md)。下面标「估算」的数字是测量之前写的，以报告为准。
+> **已实现（Core ML）。** 实测 pp512 为纯 GPU 的 1.17 / 1.49 / 1.59 倍（0.6B / 1.7B / 4B），见 [`bench-p3-split-calibration-m2pro.md`](bench-p3-split-calibration-m2pro.md)；动手前的可行性测量见 [`bench-p3-ane-feasibility-m2pro.md`](bench-p3-ane-feasibility-m2pro.md)。下面标「估算」的数字是测量之前写的，以报告为准。
 
 ## 背景
 
@@ -63,6 +63,7 @@ FFN 输入 ─┤                         ├─ 两份部分结果相加 → �
 - 切分点取 256 的倍数，与 `q4_k` / `q6_k` 的超块对齐。`gate` / `up` 按行切，`down` 按列切，GPU 侧的 GEMM 需要支持只读一段列。
 - ANE 的输入输出是 `[1, C, 1, M]` 的 fp16，引擎的激活是 f32 按行存，需要一个转置加转换的 GPU 内核。
 - 最后一层的 FFN 只算输出行（通常 1 行），始终走 GPU。
+- 前 `n_layers // 9` 层也始终走 GPU（2026-12-22 补充）：它们在 ANE 上误差最大，又会被后面逐层放大。
 
 **运行时没有动态调度**，只有固定的同步：
 
@@ -93,6 +94,8 @@ T(n) = 固定部分 + 层数 × [ max( GPU(d_ff − n), ANE(n), 读取字节 / �
 ### ④ 权重位数与框架
 
 - **ANE 副本默认 int8，可选 int4**（用户决定）。这是 ADR-002 无损要求的例外，只限 ANE 的这份副本；GPU 用的权重不变。前端选项是 `--ane int8|int4|off`，C ABI 是 `sdx_load_options.ane_weights`。
+- **两种位数都是查找表**（2026-12-22 改，int8 原为线性对称）：每 16 行一张表，同样的内存和速度，误差更小。
+- **图不会溢出，溢出也到不了用户**：乘积的上界由权重推出并据此缩放；引擎检查每次输出，有非有限值就丢弃并改用 GPU。
 - **Core ML 和 Core AI 都接在同一个接口后面**（用户决定）：`backends/ane/graph_set.hpp` 的 `GraphSet` 只有输入面、输出面和 `run(i)`；`frameworks.cpp` 里每个框架一行，按顺序取第一个可用的。框架名只出现在 `backends/ane/`、磁盘目录名和建图工具里，运行时、C ABI、Rust 都看不到。
 - **Core AI 目前只有占位的一行，没有实现**：它要 macOS 27 的 SDK，本机没有，写了也无法编译和测试。
 
@@ -133,10 +136,10 @@ T(n) = 固定部分 + 层数 × [ max( GPU(d_ff − n), ANE(n), 读取字节 / �
 
 | 项 | 标准 |
 | :--- | :--- |
-| 速度 | pp512 ≥ 1.3 倍 P2 基线。0.6B 只到 1.22 倍，按 ① 单独记录，不为它加复杂度 |
-| 数值 | 见 ⑤ |
+| 速度 | pp512 ≥ 1.3 倍 P2 基线。0.6B 只到 1.17 倍，按 ① 单独记录，不为它加复杂度 |
+| 数值 | 见 ⑤（0.6B、1.7B 合计达到；4B 98.96%，**差一点**） |
 | Decode | tg128 退化 < 1% |
-| 内存 | 不超预算；看门狗到 L3 时 1 秒内释放，含 ANE 侧 |
+| 内存 | 不超预算；看门狗到 L3 时 1 秒内释放，含 ANE 侧（实测 KV 0.19 s、ANE 1.23 s，**未达到**，延迟在系统侧） |
 | 退回 | 无校准文件、标识不符、Core ML 加载失败时自动用纯 GPU，结果与现在一致 |
 | 稳定 | `scripts/dev stress` 通过 |
 

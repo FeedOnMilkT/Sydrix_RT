@@ -287,7 +287,7 @@ const char* sdx_last_error(void);
 
 ### P3 异构执行 v1：ANE + Planner（稠密模型）
 
-> 分步与范围见 [ADR-010](../kb/decisions/adr-010-p3-ane-prefill-split.md)：P3.0 可行性（已完成，[报告](../kb/decisions/bench-p3-ane-feasibility-m2pro.md)） → P3.1 prefill 的 FFN 切给 GPU + ANE（已完成，Core ML） → P3.2 / P3.3 用 roofline 模型校准切分比例（已完成，`scripts/dev ane-calibrate`，[实测 1.22 / 1.72 / 1.71 倍](../kb/decisions/bench-p3-split-calibration-m2pro.md)） → P3.4 验收（数值标准已定；[`stress`](../kb/decisions/bench-p3-split-calibration-m2pro.md) q8_0 与 q4_k_m 各场景已通过，L3 未在真实压力下走到）。下面列表里的 DP Planner、CPU 算子和因果流水按 ADR-010 推迟。
+> 分步与范围见 [ADR-010](../kb/decisions/adr-010-p3-ane-prefill-split.md)：P3.0 可行性（已完成，[报告](../kb/decisions/bench-p3-ane-feasibility-m2pro.md)） → P3.1 prefill 的 FFN 切给 GPU + ANE（已完成，Core ML） → P3.2 / P3.3 用 roofline 模型校准切分比例（已完成，`scripts/dev ane-calibrate`，[实测 1.17 / 1.49 / 1.59 倍](../kb/decisions/bench-p3-split-calibration-m2pro.md)） → P3.4 验收（数值标准已定；[`stress`](../kb/decisions/bench-p3-split-calibration-m2pro.md) q8_0 与 q4_k_m 各场景已通过，L3 已在真实压力下走到。未关闭两项：4B 数值 98.96%（标准 99%），L3 释放 1.23 s（标准 1 s））。下面列表里的 DP Planner、CPU 算子和因果流水按 ADR-010 推迟。
 
 - `backends/ane/`：Core ML 子图执行；`tools/ane/`：静态形状桶子图生成和编译。
 - `backends/cpu/`：Accelerate/NEON 算子。
