@@ -11,10 +11,8 @@ using namespace metal;
 // Bandwidth: grid-stride float4 streams (coalesced across a SIMD-group).
 // ---------------------------------------------------------------------------------------------
 
-kernel void k_bw_read(device const float4* src [[buffer(0)]],
-                      device float* sink [[buffer(1)]],
-                      constant uint& n4 [[buffer(2)]],
-                      uint gid [[thread_position_in_grid]],
+kernel void k_bw_read(device const float4* src [[buffer(0)]], device float* sink [[buffer(1)]],
+                      constant uint& n4 [[buffer(2)]], uint gid [[thread_position_in_grid]],
                       uint grid [[threads_per_grid]]) {
   float4 acc0 = 0.0f;
   float4 acc1 = 0.0f;
@@ -33,20 +31,16 @@ kernel void k_bw_read(device const float4* src [[buffer(0)]],
   }
 }
 
-kernel void k_bw_write(device float4* dst [[buffer(0)]],
-                       constant uint& n4 [[buffer(2)]],
-                       uint gid [[thread_position_in_grid]],
-                       uint grid [[threads_per_grid]]) {
+kernel void k_bw_write(device float4* dst [[buffer(0)]], constant uint& n4 [[buffer(2)]],
+                       uint gid [[thread_position_in_grid]], uint grid [[threads_per_grid]]) {
   const float4 v = float4(float(gid));
   for (uint i = gid; i < n4; i += grid) {
     dst[i] = v;
   }
 }
 
-kernel void k_bw_copy(device const float4* src [[buffer(0)]],
-                      device float4* dst [[buffer(1)]],
-                      constant uint& n4 [[buffer(2)]],
-                      uint gid [[thread_position_in_grid]],
+kernel void k_bw_copy(device const float4* src [[buffer(0)]], device float4* dst [[buffer(1)]],
+                      constant uint& n4 [[buffer(2)]], uint gid [[thread_position_in_grid]],
                       uint grid [[threads_per_grid]]) {
   for (uint i = gid; i < n4; i += grid) {
     dst[i] = src[i];
@@ -78,17 +72,13 @@ inline void fma_chains(device T* sink, device const T* coef, uint iters, uint gi
   sink[gid] = s.x + s.y + s.z + s.w;
 }
 
-kernel void k_fma_f32(device float* sink [[buffer(0)]],
-                      device const float* coef [[buffer(1)]],
-                      constant uint& iters [[buffer(2)]],
-                      uint gid [[thread_position_in_grid]]) {
+kernel void k_fma_f32(device float* sink [[buffer(0)]], device const float* coef [[buffer(1)]],
+                      constant uint& iters [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
   fma_chains<float4, float>(sink, coef, iters, gid);
 }
 
-kernel void k_fma_f16(device half* sink [[buffer(0)]],
-                      device const half* coef [[buffer(1)]],
-                      constant uint& iters [[buffer(2)]],
-                      uint gid [[thread_position_in_grid]]) {
+kernel void k_fma_f16(device half* sink [[buffer(0)]], device const half* coef [[buffer(1)]],
+                      constant uint& iters [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
   fma_chains<half4, half>(sink, coef, iters, gid);
 }
 
@@ -124,19 +114,15 @@ inline void mma_chains(device T* sink, device const T* a_src, uint iters, uint s
   simdgroup_store(c0, sink + sg_linear * 64, 8);
 }
 
-kernel void k_mma_f32(device float* sink [[buffer(0)]],
-                      device const float* a_src [[buffer(1)]],
-                      constant uint& iters [[buffer(2)]],
-                      uint tg [[threadgroup_position_in_grid]],
+kernel void k_mma_f32(device float* sink [[buffer(0)]], device const float* a_src [[buffer(1)]],
+                      constant uint& iters [[buffer(2)]], uint tg [[threadgroup_position_in_grid]],
                       uint sg [[simdgroup_index_in_threadgroup]],
                       uint sgs [[simdgroups_per_threadgroup]]) {
   mma_chains<float>(sink, a_src, iters, tg * sgs + sg);
 }
 
-kernel void k_mma_f16(device half* sink [[buffer(0)]],
-                      device const half* a_src [[buffer(1)]],
-                      constant uint& iters [[buffer(2)]],
-                      uint tg [[threadgroup_position_in_grid]],
+kernel void k_mma_f16(device half* sink [[buffer(0)]], device const half* a_src [[buffer(1)]],
+                      constant uint& iters [[buffer(2)]], uint tg [[threadgroup_position_in_grid]],
                       uint sg [[simdgroup_index_in_threadgroup]],
                       uint sgs [[simdgroups_per_threadgroup]]) {
   mma_chains<half>(sink, a_src, iters, tg * sgs + sg);

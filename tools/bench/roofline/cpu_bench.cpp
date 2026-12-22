@@ -31,8 +31,7 @@ int sysctl_int(const char* name) {
 // QoS is the only public lever for P/E placement on macOS: USER_INTERACTIVE threads prefer
 // P-cores, BACKGROUND threads are confined to E-cores.
 void set_qos(bool performance) {
-  pthread_set_qos_class_self_np(performance ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_BACKGROUND,
-                                0);
+  pthread_set_qos_class_self_np(performance ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_BACKGROUND, 0);
 }
 
 struct AlignedFree {
@@ -66,9 +65,8 @@ float read_stream(const float* p, size_t n) {
     a6 = vaddq_f32(a6, y.val[2]);
     a7 = vaddq_f32(a7, y.val[3]);
   }
-  const float32x4_t s =
-      vaddq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)),
-                vaddq_f32(vaddq_f32(a4, a5), vaddq_f32(a6, a7)));
+  const float32x4_t s = vaddq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)),
+                                  vaddq_f32(vaddq_f32(a4, a5), vaddq_f32(a6, a7)));
   return vaddvq_f32(s);
 }
 
@@ -184,9 +182,8 @@ void cpu_compute(JsonWriter& out, const CpuTopology& topo) {
 
   auto fma_run = [&](int threads, bool performance, auto kernel) {
     return time_runs(kWarmup, kReps, [&] {
-      return run_threads(threads, performance, [&](int) {
-        g_sink.fetch_add(kernel(kIters), std::memory_order_relaxed);
-      });
+      return run_threads(threads, performance,
+                         [&](int) { g_sink.fetch_add(kernel(kIters), std::memory_order_relaxed); });
     });
   };
 

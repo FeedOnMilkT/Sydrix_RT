@@ -62,7 +62,7 @@ case "$cmd" in
       clang_format="$(xcrun --find clang-format)"
     fi
     if [[ -n "$clang_format" ]]; then
-      find engine \( -name '*.cpp' -o -name '*.hpp' -o -name '*.h' -o -name '*.mm' -o -name '*.metal' \) \
+      find engine tools -path tools/.venv -prune -o \( -name '*.cpp' -o -name '*.hpp' -o -name '*.h' -o -name '*.mm' -o -name '*.metal' \) \
         -print0 | xargs -0 "$clang_format" -i
     else
       echo "clang-format not installed; skipped C++ formatting" >&2

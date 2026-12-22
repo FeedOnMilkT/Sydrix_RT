@@ -2,7 +2,6 @@
 
 #include <Foundation/Foundation.hpp>
 #include <Metal/Metal.hpp>
-
 #include <chrono>
 #include <cstring>
 #include <deque>
@@ -49,8 +48,8 @@ struct GpuBench::Impl {
       return it->second.get();
     }
     ScopedPool pool;
-    auto fn = NS::TransferPtr(
-        library->newFunction(NS::String::string(name, NS::UTF8StringEncoding)));
+    auto fn =
+        NS::TransferPtr(library->newFunction(NS::String::string(name, NS::UTF8StringEncoding)));
     if (!fn) {
       std::fprintf(stderr, "kernel %s missing from roofline.metallib\n", name);
       std::abort();
