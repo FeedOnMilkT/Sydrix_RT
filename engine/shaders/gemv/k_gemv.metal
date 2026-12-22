@@ -8,6 +8,7 @@
 // interleaved blocks to planes.
 #include <metal_stdlib>
 
+#include "sdx_dequant.h"
 #include "sdx_shared.h"
 #include "sdx_specialize.h"
 
@@ -123,7 +124,10 @@ kernel void k_gemv_q4_k(device const float* x [[buffer(0)]], device const ushort
     const float4 e0 = xv[40], e1 = xv[41];
     const float4 sumx =
         float4(dot(a0 + a1, 1.0f), dot(b0 + b1, 1.0f), dot(c0 + c1, 1.0f), dot(e0 + e1, 1.0f));
-    // Even positions sit in the low byte of a ushort, odd ones in the high byte.
+    // Even positions sit in the low byte of a ushort, odd ones in the high byte. Byte loads would
+    // avoid the shuffle but run 20% slower on M2 Pro. The low-byte nibbles and the scales skip the
+    // convert instruction (sdx_u10_to_half); the high-byte ones do not fit a half's mantissa, and
+    // the f32 form of the trick or a shift costs more than the convert.
     const float4 ae = float4(a0.xz, a1.xz), ao = float4(a0.yw, a1.yw);
     const float4 be = float4(b0.xz, b1.xz), bo = float4(b0.yw, b1.yw);
     const float4 ce = float4(c0.xz, c1.xz), co = float4(c0.yw, c1.yw);
@@ -135,20 +139,25 @@ kernel void k_gemv_q4_k(device const float* x [[buffer(0)]], device const ushort
     for (uint r = 0; r < kRows; ++r) {
       const ushort4 lo = *(device const ushort4*)q;
       const ushort4 hi = *(device const ushort4*)(q + 32);
-      const float4 acc =
-          float4(dot(ae, float4(lo & 0x000F)) + dot(ao, float4(lo & 0x0F00)) * (1.0f / 256.0f),
-                 (dot(be, float4(lo & 0x00F0)) + dot(bo, float4(lo & 0xF000)) * (1.0f / 256.0f)) *
-                     (1.0f / 16.0f),
-                 dot(ce, float4(hi & 0x000F)) + dot(co, float4(hi & 0x0F00)) * (1.0f / 256.0f),
-                 (dot(ee, float4(hi & 0x00F0)) + dot(eo, float4(hi & 0xF000)) * (1.0f / 256.0f)) *
-                     (1.0f / 16.0f));
+      const float4 acc = float4(dot(ae, float4(sdx_u10_to_half(lo & 0x000F))) +
+                                    dot(ao, float4(lo & 0x0F00)) * (1.0f / 256.0f),
+                                (dot(be, float4(sdx_u10_to_half(lo & 0x00F0))) +
+                                 dot(bo, float4(lo & 0xF000)) * (1.0f / 256.0f)) *
+                                    (1.0f / 16.0f),
+                                dot(ce, float4(sdx_u10_to_half(hi & 0x000F))) +
+                                    dot(co, float4(hi & 0x0F00)) * (1.0f / 256.0f),
+                                (dot(ee, float4(sdx_u10_to_half(hi & 0x00F0))) +
+                                 dot(eo, float4(hi & 0xF000)) * (1.0f / 256.0f)) *
+                                    (1.0f / 16.0f));
       // 6-bit scales and mins (get_scale_min_k4 of llama.cpp), two per ushort.
       const ushort s_lo = s[0] & 0x3F3F;
       const ushort m_lo = s[2] & 0x3F3F;
       const ushort s_hi = (s[4] & 0x0F0F) | ((s[0] & 0xC0C0) >> 2);
       const ushort m_hi = ((s[4] >> 4) & 0x0F0F) | ((s[2] & 0xC0C0) >> 2);
-      const float4 sc = float4(ushort4(s_lo & 0xFF, s_lo >> 8, s_hi & 0xFF, s_hi >> 8));
-      const float4 mn = float4(ushort4(m_lo & 0xFF, m_lo >> 8, m_hi & 0xFF, m_hi >> 8));
+      const float4 sc =
+          float4(sdx_u10_to_half(ushort4(s_lo & 0xFF, s_lo >> 8, s_hi & 0xFF, s_hi >> 8)));
+      const float4 mn =
+          float4(sdx_u10_to_half(ushort4(m_lo & 0xFF, m_lo >> 8, m_hi & 0xFF, m_hi >> 8)));
       sum[r] += float(d[0]) * dot(acc, sc) - float(d[1]) * dot(sumx, mn);
       q += row_step(first, r, p.n, nb * 64);
       s += row_step(first, r, p.n, nb * 6);
@@ -193,10 +202,10 @@ kernel void k_gemv_q6_k(device const float* x [[buffer(0)]], device const uchar*
       const uchar4 a = *(device const uchar4*)lp;
       const uchar4 c = *(device const uchar4*)(lp + 32);
       const uchar4 hb = *(device const uchar4*)hp;
-      const float4 w0 = float4(char4((a & 0xF) | ((hb & 0x03) << 4)) - 32);
-      const float4 w1 = float4(char4((c & 0xF) | ((hb & 0x0C) << 2)) - 32);
-      const float4 w2 = float4(char4((a >> 4) | (hb & 0x30)) - 32);
-      const float4 w3 = float4(char4((c >> 4) | ((hb & 0xC0) >> 2)) - 32);
+      const float4 w0 = float4(sdx_u6_minus32_to_half(ushort4((a & 0xF) | ((hb & 0x03) << 4))));
+      const float4 w1 = float4(sdx_u6_minus32_to_half(ushort4((c & 0xF) | ((hb & 0x0C) << 2))));
+      const float4 w2 = float4(sdx_u6_minus32_to_half(ushort4((a >> 4) | (hb & 0x30))));
+      const float4 w3 = float4(sdx_u6_minus32_to_half(ushort4((c >> 4) | ((hb & 0xC0) >> 2))));
       sum[r] += float(*dp) * (dot(x0, w0) * float(sp[0]) + dot(x1, w1) * float(sp[2]) +
                               dot(x2, w2) * float(sp[4]) + dot(x3, w3) * float(sp[6]));
       lp += row_step(first, r, p.n, nb * 128);
