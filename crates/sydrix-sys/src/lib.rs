@@ -267,6 +267,7 @@ impl Default for sdx_stats {
 unsafe extern "C" {
     pub fn sdx_abi_version() -> u32;
     pub fn sdx_version_string() -> *const c_char;
+    pub fn sdx_chip_id() -> *const c_char;
     pub fn sdx_runtime_config_init(config: *mut sdx_runtime_config);
     pub fn sdx_runtime_create(
         config: *const sdx_runtime_config,

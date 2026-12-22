@@ -74,6 +74,9 @@ typedef struct sdx_file_info {
 
 uint32_t sdx_abi_version(void);
 const char* sdx_version_string(void);
+/* Id of this machine's chip, e.g. "apple-m2-pro-16gc". Names calib/<chip-id>/ under $SYDRIX_HOME
+ * and the benchmark baselines. Valid for the life of the process; never NULL. */
+const char* sdx_chip_id(void);
 
 /* Fills defaults (dedicated profile, all units, default metallib). */
 void sdx_runtime_config_init(sdx_runtime_config* config);

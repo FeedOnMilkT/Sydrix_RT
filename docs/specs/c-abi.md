@@ -19,7 +19,7 @@ summary: "C++ 引擎与 Rust 前端之间唯一的跨语言边界：设计规则
 2. 所有传入传出的结构体都以 `uint32_t struct_size` 开头。调用方必须先用 `*_init()` 填默认值（它会写好 `struct_size`）。引擎按调用方给的 `struct_size` 读写，**旧调用方 + 新引擎**可以共存：新增字段只追加在末尾。
 3. 返回 `sdx_status`；失败时 `sdx_last_error()` 返回本线程最近一次失败的信息。绝不跨边界抛异常，C++ 侧所有入口都要兜住异常并转成 `SDX_ERR_INTERNAL`。
 4. 计算单元用位掩码 `SDX_UNIT_CPU | SDX_UNIT_GPU | SDX_UNIT_ANE`；资源档位 `sdx_profile` 在创建 runtime 时确定，之后只能通过 `sdx_runtime_set_pacing` 做细调。
-5. 引擎返回的字符串（`sdx_version_string`、`sdx_last_error`）归引擎所有：前者永久有效，后者在同一线程下一次调用 Sydrix 函数之前有效。
+5. 引擎返回的字符串（`sdx_version_string`、`sdx_chip_id`、`sdx_last_error`）归引擎所有：前两个永久有效，最后一个在同一线程下一次调用 Sydrix 函数之前有效。
 6. 输出缓冲区由调用方分配，引擎不在 ABI 上返回需要调用方 `free` 的内存。
 
 ### 1.1 线程模型
@@ -47,6 +47,7 @@ summary: "C++ 引擎与 Rust 前端之间唯一的跨语言边界：设计规则
 | 函数 | 作用 |
 | :--- | :--- |
 | `uint32_t sdx_abi_version(void)` / `const char* sdx_version_string(void)` | 版本 |
+| `const char* sdx_chip_id(void)` | 本机芯片 ID，如 `apple-m2-pro-16gc`；校准目录和基准基线用它命名。永不为 NULL |
 | `void sdx_runtime_config_init(sdx_runtime_config*)` | 默认值：dedicated、全部单元、内置 metallib 路径 |
 | `sdx_status sdx_runtime_create(const sdx_runtime_config*, sdx_runtime**)` / `void sdx_runtime_destroy(sdx_runtime*)` | 创建和销毁 runtime；探测 CPU/GPU/ANE |
 | `sdx_status sdx_runtime_device_info(const sdx_runtime*, sdx_device_info*)` | GPU 名称、统一内存、GPU 推荐工作集、P/E 核数、ANE 核数、可用单元 |

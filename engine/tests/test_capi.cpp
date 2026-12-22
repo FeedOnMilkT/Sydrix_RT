@@ -275,3 +275,10 @@ TEST_CASE("generate: C ABI sdx_session_generate") {
   sdx_model_destroy(model);
   sdx_runtime_destroy(rt);
 }
+
+TEST_CASE("capi: the chip id is stable and names a directory") {
+  const std::string id = sdx_chip_id();
+  CHECK(!id.empty());
+  CHECK(id.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") == std::string::npos);
+  CHECK(sdx_chip_id() == id);
+}

@@ -127,6 +127,17 @@ uint32_t sdx_abi_version(void) { return SDX_ABI_VERSION; }
 
 const char* sdx_version_string(void) { return SYDRIX_VERSION_STRING; }
 
+const char* sdx_chip_id(void) {
+  static const std::string id = []() noexcept -> std::string {
+    try {
+      return sydrix::runtime::chip_id();
+    } catch (...) {
+      return {};
+    }
+  }();
+  return id.c_str();
+}
+
 const char* sdx_last_error(void) { return g_last_error.c_str(); }
 
 void sdx_runtime_config_init(sdx_runtime_config* config) {

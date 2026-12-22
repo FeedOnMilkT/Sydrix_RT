@@ -234,6 +234,7 @@ fn main() -> anyhow::Result<()> {
             let info = rt.device_info()?;
             let units = info.available_units;
             println!("sydrix engine {}", sydrix::engine_version());
+            println!("chip           {}", sydrix::chip_id());
             println!("GPU            {}", info.gpu_name);
             println!("unified memory {:.1} GiB", gib(info.unified_memory_bytes));
             println!(

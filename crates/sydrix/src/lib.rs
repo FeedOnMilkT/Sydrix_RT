@@ -49,3 +49,10 @@ pub fn engine_version() -> String {
     // SAFETY: returns a pointer to a static NUL-terminated string.
     unsafe { owned_string(sys::sdx_version_string()) }
 }
+
+/// Id of this machine's chip, e.g. `apple-m2-pro-16gc`: names calibration directories and
+/// benchmark baselines.
+pub fn chip_id() -> String {
+    // SAFETY: returns a pointer to a static NUL-terminated string.
+    unsafe { owned_string(sys::sdx_chip_id()) }
+}

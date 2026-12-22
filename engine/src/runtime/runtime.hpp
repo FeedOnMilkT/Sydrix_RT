@@ -51,6 +51,9 @@ struct Pacing {
   uint64_t memory_budget_bytes = 0;    // 0 = the profile's default
 };
 
+// Id of this machine's chip ("apple-m2-pro-16gc"); names calibration directories and baselines.
+std::string chip_id();
+
 struct DeviceInfo {
   std::string gpu_name;
   uint64_t unified_memory_bytes = 0;
