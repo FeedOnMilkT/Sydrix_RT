@@ -11,7 +11,7 @@ use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, ensure};
 use serde_json::{Value, json};
 use sydrix::{
     FinishReason, GenerateOptions, KvDtype, LoadOptions, Sampling, Session, SessionOptions,
@@ -65,14 +65,13 @@ pub struct BenchArgs {
 }
 
 /// Bytes one decode step reads, split into the part that does not depend on the context and the
-/// part that grows with it. Built from the `.sdx` header alone (sdx-format.md §2.3,
-/// arch-descriptor.md §3, §5).
+/// part that grows with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecodeBytes {
-    /// Every tensor a decode step reads. The token embedding counts one row when it is not
-    /// also the output head (`tie_embeddings: false`): a decode step only gathers one row of it.
+    /// Every tensor a decode step reads (see [`weight_bytes`]).
     pub weight_bytes: u64,
-    /// K and V of one cached position, summed over all layers, at f16 (2 bytes per element).
+    /// K and V of one cached position, summed over all layers, as the engine's memory plan
+    /// reports it (`state_bytes_per_token`; f16 K and V rows of every KV head).
     pub kv_bytes_per_position: u64,
 }
 
@@ -83,79 +82,32 @@ impl DecodeBytes {
     }
 }
 
-/// Computes [`DecodeBytes`] from a `.sdx` header.
+/// Bytes of weights one decode step reads, from a `.sdx` header (sdx-format.md §2.3).
 ///
-/// This is the single place the bandwidth model lives. It is exact for dense models whose
-/// layers are `gqa` mixers with dense FFNs (Qwen3 in P1). It is NOT correct for MoE models
-/// (P5): a decode step reads only the routed experts (top_k + shared) of each MoE layer, so
-/// the expert tensors must be counted per active expert, not as a whole. Recurrent mixers
-/// (`mamba2`, `kda`, `gated_mla`, P6) read a fixed state rather than per-position KV; they add
-/// no KV bytes here, and their state reads are not counted either.
-pub fn decode_bytes(header: &Header) -> anyhow::Result<DecodeBytes> {
-    let arch = &header.json["arch"];
-    let tie = arch["tie_embeddings"]
+/// Together with the engine's per-position state size this is the bandwidth model. It is exact
+/// for dense models. It is NOT correct for MoE models (P5): a decode step reads only the routed
+/// experts (top_k + shared) of each MoE layer, so the expert tensors must be counted per active
+/// expert, not as a whole. Recurrent mixers (`mamba2`, `kda`, `gated_mla`, P6) read a fixed
+/// state rather than per-position KV; the engine reports that as per-position state too, so
+/// their state reads need their own accounting when they arrive.
+pub fn weight_bytes(header: &Header) -> anyhow::Result<u64> {
+    let tie = header.json["arch"]["tie_embeddings"]
         .as_bool()
         .context("arch.tie_embeddings is missing")?;
 
-    let mut weight_bytes = 0_u64;
+    let mut total = 0_u64;
     for t in header.tensors() {
         if t.name == "tok_embd" && !tie {
+            // The token embedding is not also the output head: a decode step gathers one row.
             let rows = t.shape.first().copied().unwrap_or(0);
             ensure!(rows > 0, "tok_embd has no rows");
             // Padding of the planes is spread over the rows; this is at most a few bytes per row.
-            weight_bytes += t.bytes.div_ceil(rows);
+            total += t.bytes.div_ceil(rows);
         } else {
-            weight_bytes += t.bytes;
+            total += t.bytes;
         }
     }
-
-    let mut kv_elements_per_position = 0_u64;
-    let layers = expand_layers(arch)?;
-    for layer in &layers {
-        let mixer = &layer["mixer"];
-        if matches!(mixer["kind"].as_str(), Some("gqa" | "swa")) {
-            let n_kv = mixer["n_kv_heads"]
-                .as_u64()
-                .context("gqa mixer without n_kv_heads")?;
-            let head_dim = mixer["head_dim"]
-                .as_u64()
-                .context("gqa mixer without head_dim")?;
-            kv_elements_per_position += n_kv * head_dim;
-        }
-    }
-    // K and V (factor 2), f16 elements (2 bytes).
-    let kv_bytes_per_position = 2 * 2 * kv_elements_per_position;
-
-    Ok(DecodeBytes {
-        weight_bytes,
-        kv_bytes_per_position,
-    })
-}
-
-/// The layer list of the ArchDescriptor, expanded (arch-descriptor.md §3.1).
-fn expand_layers(arch: &Value) -> anyhow::Result<Vec<&Value>> {
-    let n_layers = arch["n_layers"]
-        .as_u64()
-        .context("arch.n_layers is missing")? as usize;
-    let layers: Vec<&Value> = match &arch["layers"] {
-        Value::Array(list) => list.iter().collect(),
-        Value::Object(pattern) => {
-            let period = pattern["pattern"]
-                .as_array()
-                .context("layers.pattern is missing")?;
-            let repeat = pattern["repeat"]
-                .as_u64()
-                .context("layers.repeat is missing")?;
-            (0..repeat).flat_map(|_| period.iter()).collect()
-        }
-        _ => bail!("arch.layers must be an array or a pattern object"),
-    };
-    ensure!(
-        layers.len() == n_layers,
-        "layers expand to {} entries, arch.n_layers is {n_layers}",
-        layers.len()
-    );
-    Ok(layers)
+    Ok(total)
 }
 
 /// One timed test: per-repetition throughput and the GPU busy fraction of its window.
@@ -374,7 +326,7 @@ pub fn run(args: &BenchArgs, options: &sydrix::RuntimeOptions) -> anyhow::Result
     let sdx_path = resolved.sdx.clone();
     let header =
         sdx::read_header(&sdx_path).with_context(|| format!("reading {}", sdx_path.display()))?;
-    let bytes = decode_bytes(&header)?;
+    let weights = weight_bytes(&header)?;
     let file_bytes = std::fs::metadata(&sdx_path)?.len();
     let model_id = header.model_id().unwrap_or_default().to_string();
     let quant = sdx_path
@@ -383,6 +335,14 @@ pub fn run(args: &BenchArgs, options: &sydrix::RuntimeOptions) -> anyhow::Result
         .unwrap_or_default();
 
     let rt = sydrix::Runtime::new(options).context("creating runtime")?;
+    // Header-only: nothing is mapped or allocated.
+    let plan = rt
+        .estimate_memory(&sdx_path, &SessionOptions::default())
+        .with_context(|| format!("estimating memory for {}", sdx_path.display()))?;
+    let bytes = DecodeBytes {
+        weight_bytes: weights,
+        kv_bytes_per_position: plan.state_bytes_per_token,
+    };
     let device = rt.device_info()?;
     let model = rt
         .load_model(&sdx_path, &LoadOptions::default())
@@ -520,18 +480,12 @@ fn print_table(model_id: &str, quant: &str, results: &[TestResult]) {
 mod tests {
     use super::*;
 
-    /// Two layers of a tiny GQA model, tied or untied embeddings.
+    /// A tiny model's tensor table, tied or untied embeddings.
     fn header(tie: bool) -> Header {
         let json = json!({
             "model_id": "tiny",
             "arch": {
-                "n_layers": 2,
-                "tie_embeddings": tie,
-                "layers": {
-                    "pattern": [{"mixer": {"kind": "gqa", "n_heads": 4, "n_kv_heads": 2, "head_dim": 8},
-                                 "ffn": {"kind": "dense_swiglu", "intermediate": 16}}],
-                    "repeat": 2
-                }
+                "tie_embeddings": tie
             },
             "tensors": [
                 {"name": "tok_embd", "dtype": "q8_0", "shape": [100, 32], "layout": "row_major",
@@ -550,18 +504,14 @@ mod tests {
 
     #[test]
     fn tied_embedding_is_read_in_full() -> anyhow::Result<()> {
-        let bytes = decode_bytes(&header(true))?;
-        assert_eq!(bytes.weight_bytes, 3400 + 64);
-        // 2 layers x (2 kv heads x 8) elements x K and V x f16.
-        assert_eq!(bytes.kv_bytes_per_position, 2 * 2 * 16 * 2);
+        assert_eq!(weight_bytes(&header(true))?, 3400 + 64);
         Ok(())
     }
 
     #[test]
     fn untied_embedding_contributes_one_row() -> anyhow::Result<()> {
-        let bytes = decode_bytes(&header(false))?;
         // 3400 bytes over 100 rows: 34 bytes per row, rounded up.
-        assert_eq!(bytes.weight_bytes, 34 + 64);
+        assert_eq!(weight_bytes(&header(false))?, 34 + 64);
         Ok(())
     }
 
@@ -576,10 +526,10 @@ mod tests {
     }
 
     #[test]
-    fn layer_count_must_match() {
+    fn tie_flag_is_required() {
         let mut h = header(true);
-        h.json["arch"]["n_layers"] = json!(3);
-        assert!(decode_bytes(&h).is_err());
+        h.json["arch"]["tie_embeddings"] = Value::Null;
+        assert!(weight_bytes(&h).is_err());
     }
 
     #[test]
