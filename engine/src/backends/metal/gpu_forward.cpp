@@ -27,7 +27,7 @@ Result<std::unique_ptr<GpuForward>> GpuForward::create(MetalDevice& gpu,
                                                        const runtime::ExecutionPlan& plan,
                                                        MTL::Buffer* weights,
                                                        const runtime::ChipProfile& profile) {
-  auto kernels = Kernels::load(gpu, profile);
+  auto kernels = Kernels::load(gpu, profile, plan.matrix_shapes);
   if (!kernels.is_ok()) {
     return kernels.status();
   }

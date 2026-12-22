@@ -4,14 +4,17 @@
 #include <metal_stdlib>
 
 #include "sdx_shared.h"
+#include "sdx_specialize.h"
 
 using namespace metal;
 
 kernel void k_matmul_f16(device const float* x [[buffer(0)]], device const half* w [[buffer(1)]],
-                         device float* y [[buffer(2)]], constant SdxMatmulParams& p [[buffer(3)]],
+                         device float* y [[buffer(2)]],
+                         constant SdxMatmulParams& args [[buffer(3)]],
                          uint2 tg [[threadgroup_position_in_grid]],
                          uint sg [[simdgroup_index_in_threadgroup]],
                          uint lane [[thread_index_in_simdgroup]]) {
+  const SdxMatmulParams p = sdx_specialized(args);
   const uint n = tg.x * SDX_MATMUL_ROWS_PER_TG + sg;
   if (n >= p.n) {
     return;  // uniform across the simdgroup

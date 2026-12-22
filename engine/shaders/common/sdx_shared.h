@@ -36,6 +36,9 @@
 
 // Function constant indices (one space for the whole metallib).
 #define SDX_FC_GEMV_ROWS 0  // k_gemv_*: output rows per simdgroup
+#define SDX_FC_MATMUL_N 1   // matmul kernels: geometry of one matrix shape, all or none
+#define SDX_FC_MATMUL_K 2   // (sdx_specialize.h)
+#define SDX_FC_MATMUL_Y_STRIDE 3
 
 struct SdxAddParams {
   uint32_t n;

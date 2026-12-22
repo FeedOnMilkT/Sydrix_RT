@@ -84,7 +84,6 @@ struct KernelCase {
 
 struct KernelRig {
   std::unique_ptr<Runtime> rt;
-  Kernels kernels;
 };
 
 std::unique_ptr<KernelRig> make_rig() {
@@ -92,12 +91,7 @@ std::unique_ptr<KernelRig> make_rig() {
   if (!rt || rt->gpu() == nullptr) {
     return nullptr;
   }
-  auto kernels = Kernels::load(*rt->gpu(), rt->chip_profile());
-  if (!kernels.is_ok()) {
-    std::fprintf(stderr, "  kernels: %s\n", kernels.status().message().c_str());
-    return nullptr;
-  }
-  return std::make_unique<KernelRig>(KernelRig{std::move(rt), std::move(kernels.value())});
+  return std::make_unique<KernelRig>(KernelRig{std::move(rt)});
 }
 
 struct KernelResult {
@@ -108,8 +102,10 @@ struct KernelResult {
 constexpr uint32_t kYPad = 5;  // columns after the part inside every Y row
 constexpr uint32_t kGuardRows = 2;
 
+// `specialized` runs the pipelines compiled for exactly this shape (what a loaded model uses),
+// otherwise the generic ones that read the geometry from the parameter buffer.
 KernelResult run_matmul(KernelRig& rig, const KernelCase& c, const std::vector<uint8_t>& stored,
-                        const std::vector<float>& x, uint32_t gemm_min_rows) {
+                        const std::vector<float>& x, uint32_t gemm_min_rows, bool specialized) {
   AutoreleaseScope pool;
   auto* gpu = rig.rt->gpu();
   constexpr uint64_t kWeightOffset = 256;  // weights do not start at buffer offset 0
@@ -125,7 +121,19 @@ KernelResult run_matmul(KernelRig& rig, const KernelCase& c, const std::vector<u
 
   sydrix::runtime::MatrixRef w;
   w.parts.push_back({{kWeightOffset, stored.size(), c.dtype, true}, c.row0, c.n});
-  MetalOps ops(gpu->queue(), rig.kernels, wbuf.get(), gemm_chip(gemm_min_rows));
+  // The row threshold is resolved into the kernel set, so each path needs its own set.
+  const auto chip = gemm_chip(gemm_min_rows);
+  const sydrix::runtime::MatrixShape shape{c.dtype, c.n, c.k, y_stride};
+  auto loaded = specialized ? Kernels::load(*gpu, chip, {&shape, 1}) : Kernels::load(*gpu, chip);
+  CHECK(loaded.is_ok());
+  if (!loaded.is_ok()) {
+    std::fprintf(stderr, "  kernels: %s\n", loaded.status().message().c_str());
+    return {};
+  }
+  if (specialized) {
+    w.parts[0].shape = 0;
+  }
+  MetalOps ops(gpu->queue(), loaded.value(), wbuf.get(), chip);
   ops.matmul({xbuf.get(), 0}, w, {ybuf.get(), 0}, c.rows, y_stride, c.k);
   CHECK(ops.sync().is_ok());
 
@@ -185,44 +193,46 @@ void check_kernel_case(KernelRig& rig, const KernelCase& c, std::mt19937_64& rng
     }
   }
 
-  const auto gemm = run_matmul(rig, c, stored, x, 2);
-  const auto base = run_matmul(rig, c, stored, x, kNever);
-  CHECK(gemm.guard_ok);  // nothing written outside the n columns / past the last row
-  CHECK(base.guard_ok);
-  const uint32_t y_stride = c.row0 + c.n + kYPad;
-  std::vector<float> got(ref.size());
-  std::vector<float> mm(ref.size());
-  for (uint32_t t = 0; t < c.rows; ++t) {
-    for (uint32_t n = 0; n < c.n; ++n) {
-      got[static_cast<size_t>(t) * c.n + n] =
-          gemm.y[static_cast<size_t>(t) * y_stride + c.row0 + n];
-      mm[static_cast<size_t>(t) * c.n + n] = base.y[static_cast<size_t>(t) * y_stride + c.row0 + n];
+  // k_gemm rounds weights to half in its tile; k_matmul and k_gemv (one row) are exact.
+  for (const bool use_gemm : {true, false}) {
+    for (const bool specialized : {false, true}) {
+      const auto run = run_matmul(rig, c, stored, x, use_gemm ? 2 : kNever, specialized);
+      CHECK(run.guard_ok);  // nothing written outside the n columns / past the last row
+      const uint32_t y_stride = c.row0 + c.n + kYPad;
+      if (run.y.size() < static_cast<size_t>(c.rows) * y_stride) {
+        CHECK(false);
+        return;
+      }
+      std::vector<float> got(ref.size());
+      float max_err = 0.0F;
+      for (uint32_t t = 0; t < c.rows; ++t) {
+        for (uint32_t n = 0; n < c.n; ++n) {
+          const size_t i = static_cast<size_t>(t) * c.n + n;
+          got[i] = run.y[static_cast<size_t>(t) * y_stride + c.row0 + n];
+          max_err = std::max(max_err, std::fabs(got[i] - ref[i]));
+        }
+      }
+      const bool rounded = use_gemm && c.rows > 1;
+      const double cos = sydrix::test::cosine(got, ref);
+      const double rel = max_err / std::max(ref_max, 1e-30F);
+      if (rounded) {
+        worst.cos = std::min(worst.cos, cos);
+        worst.rel = std::max(worst.rel, rel);
+      }
+      const bool ok = rounded ? cos >= 0.99999 && rel < 2e-3 : cos >= 0.999999 && rel < 1e-4;
+      if (!ok) {
+        std::fprintf(stderr, "  %s %s%s n=%u k=%u rows=%u row0=%u scale=%g: cos %.7f rel %.3g\n",
+                     c.rows == 1 ? "gemv" : (use_gemm ? "gemm" : "matmul"),
+                     std::string(sydrix::format::traits(c.dtype).name).c_str(),
+                     specialized ? " (specialized)" : "", c.n, c.k, c.rows, c.row0, c.x_scale, cos,
+                     rel);
+      }
+      CHECK(ok);
     }
   }
-  const double cos = sydrix::test::cosine(got, ref);
-  const double cos_mm = sydrix::test::cosine(mm, ref);
-  float max_err = 0.0F;
-  float max_err_mm = 0.0F;
-  for (size_t i = 0; i < ref.size(); ++i) {
-    max_err = std::max(max_err, std::fabs(got[i] - ref[i]));
-    max_err_mm = std::max(max_err_mm, std::fabs(mm[i] - ref[i]));
-  }
-  const double rel = max_err / std::max(ref_max, 1e-30F);
-  const double rel_mm = max_err_mm / std::max(ref_max, 1e-30F);
-  worst.cos = std::min(worst.cos, cos);
-  worst.rel = std::max(worst.rel, rel);
-  const bool ok = cos >= 0.99999 && rel < 2e-3 && cos_mm >= 0.999999 && rel_mm < 1e-4;
-  if (!ok) {
-    std::fprintf(stderr,
-                 "  gemm %s n=%u k=%u rows=%u row0=%u scale=%g: cos %.7f rel %.3g | matmul cos "
-                 "%.7f rel %.3g\n",
-                 std::string(sydrix::format::traits(c.dtype).name).c_str(), c.n, c.k, c.rows,
-                 c.row0, c.x_scale, cos, rel, cos_mm, rel_mm);
-  }
-  CHECK(ok);
 }
 
-TEST_CASE("gemm: kernels vs CPU dequantizer and k_matmul, edge tiles, K tails, strided output") {
+TEST_CASE("gemm: generic and specialized kernels vs CPU, edge tiles, K tails, strided output") {
   auto rig = make_rig();
   if (!rig) {
     SKIP("GPU runtime / metallib unavailable");
@@ -241,7 +251,7 @@ TEST_CASE("gemm: kernels vs CPU dequantizer and k_matmul, edge tiles, K tails, s
     uint32_t cases = 0;
     for (const uint32_t k : d.ks) {
       for (const uint32_t n : {1U, 63U, 64U, 65U, 130U}) {
-        for (const uint32_t rows : {16U, 17U, 31U, 32U, 33U, 65U}) {
+        for (const uint32_t rows : {1U, 16U, 17U, 31U, 32U, 33U, 65U}) {
           // Odd n: the matrix part starts 3 columns into Y (unaligned output, like fused rows).
           check_kernel_case(*rig, {d.id, n, k, rows, (n % 2 == 1) ? 3U : 0U}, rng, worst);
           ++cases;

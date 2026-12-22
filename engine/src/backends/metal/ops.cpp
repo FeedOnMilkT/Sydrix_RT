@@ -33,9 +33,45 @@ MTL::Size norm_group(uint32_t width) {
   return {std::min<uint32_t>(threads, SDX_NORM_THREADS), 1, 1};
 }
 
+// The matmul kernels of one dtype, compiled for `shape` when given.
+Result<MatmulKernels> load_matmul(MetalDevice& gpu, const runtime::ChipProfile& profile,
+                                  format::SdxDtype dtype, const runtime::MatrixShape* shape) {
+  const auto i = format::index_of(dtype);
+  const std::string name(format::kDtypes[i].name);
+  const auto& g = profile.gemv[i];
+  if (g.rows_per_sg == 0 || g.rows_per_sg > SDX_GEMV_MAX_ROWS || g.sgs_per_tg == 0) {
+    return Status(Code::kInternal, "ChipProfile: invalid gemv shape for " + name);
+  }
+  MatmulKernels k;
+  k.gemm_min_rows = profile.gemm_min_rows[i];
+  k.gemv = {nullptr, "k_gemv_" + name, g.rows_per_sg * g.sgs_per_tg, 1, g.sgs_per_tg * kSimdWidth};
+  k.matmul = {nullptr, "k_matmul_" + name, SDX_MATMUL_ROWS_PER_TG, SDX_MATMUL_TOKENS,
+              SDX_MATMUL_ROWS_PER_TG * kSimdWidth};
+  k.gemm = {nullptr,          "k_gemm_" + name,     SDX_GEMM_ROWS, SDX_GEMM_TOKENS,
+            SDX_GEMM_THREADS, SDX_GEMM_SHMEM_BYTES, true};
+  std::vector<MetalDevice::Constant> constants;
+  if (shape != nullptr) {
+    constants = {{SDX_FC_MATMUL_N, shape->rows},
+                 {SDX_FC_MATMUL_K, shape->cols},
+                 {SDX_FC_MATMUL_Y_STRIDE, shape->out_width}};
+  }
+  for (auto* kernel : {&k.matmul, &k.gemm, &k.gemv}) {
+    if (kernel == &k.gemv) {
+      constants.push_back({SDX_FC_GEMV_ROWS, g.rows_per_sg});
+    }
+    auto pso = gpu.pipeline(kernel->name, constants);
+    if (!pso.is_ok()) {
+      return pso.status();
+    }
+    kernel->pso = pso.value();
+  }
+  return k;
+}
+
 }  // namespace
 
-Result<Kernels> Kernels::load(MetalDevice& gpu, const runtime::ChipProfile& profile) {
+Result<Kernels> Kernels::load(MetalDevice& gpu, const runtime::ChipProfile& profile,
+                              std::span<const runtime::MatrixShape> shapes) {
   Kernels k;
   std::vector<std::pair<std::string, MTL::ComputePipelineState**>> wanted = {
       {"k_rmsnorm", &k.rmsnorm},
@@ -62,35 +98,20 @@ Result<Kernels> Kernels::load(MetalDevice& gpu, const runtime::ChipProfile& prof
     *slot = pso.value();
   }
   for (const auto& t : format::kDtypes) {
-    if (!t.matrix_kernels) {
-      continue;
+    if (t.matrix_kernels) {
+      auto set = load_matmul(gpu, profile, t.id, nullptr);
+      if (!set.is_ok()) {
+        return set.status();
+      }
+      k.generic[format::index_of(t.id)] = std::move(set.value());
     }
-    const auto i = format::index_of(t.id);
-    const auto& shape = profile.gemv[i];
-    if (shape.rows_per_sg == 0 || shape.rows_per_sg > SDX_GEMV_MAX_ROWS || shape.sgs_per_tg == 0) {
-      return Status(Code::kInternal, "ChipProfile: invalid gemv shape for " + std::string(t.name));
+  }
+  for (const auto& shape : shapes) {
+    auto set = load_matmul(gpu, profile, shape.dtype, &shape);
+    if (!set.is_ok()) {
+      return set.status();
     }
-    k.gemv[i] = {nullptr, "k_gemv_" + std::string(t.name), shape.rows_per_sg * shape.sgs_per_tg, 1,
-                 shape.sgs_per_tg * kSimdWidth};
-    k.matmul[i] = {nullptr, "k_matmul_" + std::string(t.name), SDX_MATMUL_ROWS_PER_TG,
-                   SDX_MATMUL_TOKENS, SDX_MATMUL_ROWS_PER_TG * kSimdWidth};
-    k.gemm[i] = {nullptr,
-                 "k_gemm_" + std::string(t.name),
-                 SDX_GEMM_ROWS,
-                 SDX_GEMM_TOKENS,
-                 SDX_GEMM_THREADS,
-                 SDX_GEMM_SHMEM_BYTES,
-                 true};
-    const MetalDevice::Constant rows{SDX_FC_GEMV_ROWS, shape.rows_per_sg};
-    auto gemv = gpu.pipeline(k.gemv[i].name, {&rows, 1});
-    auto matmul = gpu.pipeline(k.matmul[i].name);
-    auto gemm = gpu.pipeline(k.gemm[i].name);
-    if (!gemv.is_ok() || !matmul.is_ok() || !gemm.is_ok()) {
-      return !gemv.is_ok() ? gemv.status() : (!matmul.is_ok() ? matmul.status() : gemm.status());
-    }
-    k.gemv[i].pso = gemv.value();
-    k.matmul[i].pso = matmul.value();
-    k.gemm[i].pso = gemm.value();
+    k.shaped.push_back(std::move(set.value()));
   }
   return k;
 }
@@ -287,11 +308,10 @@ void MetalOps::embed(BufView tokens, const runtime::WeightRef& table, uint32_t v
 void MetalOps::matmul(BufView x, const runtime::MatrixRef& w, BufView y, uint32_t rows, uint32_t n,
                       uint32_t k) {
   for (const auto& part : w.parts) {
-    const auto dtype = format::index_of(part.w.dtype);
-    // 1 row: GEMV; many rows: simdgroup_matrix GEMM; in between the P1 kernel (ADR-008 ②).
-    const auto& kernel = rows == 1                               ? k_.gemv[dtype]
-                         : rows >= profile_.gemm_min_rows[dtype] ? k_.gemm[dtype]
-                                                                 : k_.matmul[dtype];
+    const auto& kernels = part.shape < k_.shaped.size()
+                              ? k_.shaped[part.shape]
+                              : k_.generic[format::index_of(part.w.dtype)];
+    const auto& kernel = kernels.select(rows);
     auto* e = begin(kernel.name.c_str(), part.w.bytes);
     set(e, x, 0);
     bind_weight(part.w, static_cast<uint64_t>(part.rows) * k);

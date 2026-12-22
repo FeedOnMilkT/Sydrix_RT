@@ -44,7 +44,8 @@ struct TensorRequirement {
 
 class Binder final : public blocks::WeightBinder {
  public:
-  explicit Binder(const format::SdxHeader& header) : header_(header) {
+  Binder(const format::SdxHeader& header, std::vector<MatrixShape>& shapes)
+      : header_(header), shapes_(shapes) {
     for (const auto& t : header.tensors) {
       by_name_.emplace(t.name, &t);
     }
@@ -69,6 +70,17 @@ class Binder final : public blocks::WeightBinder {
     return Status::ok();
   }
 
+  // Files the part under its shape, so that the backend selects its kernels once, at load.
+  void assign_shape(MatrixPart& part, uint64_t cols, uint64_t out_width) {
+    const MatrixShape shape{part.w.dtype, part.rows, static_cast<uint32_t>(cols),
+                            static_cast<uint32_t>(out_width)};
+    const auto it = std::find(shapes_.begin(), shapes_.end(), shape);
+    part.shape = static_cast<uint32_t>(it - shapes_.begin());
+    if (it == shapes_.end()) {
+      shapes_.push_back(shape);
+    }
+  }
+
   // A matrix stored whole as `name`, or as row parts `name.part0`, `name.part1`, ... whose
   // rows add up to the required shape (arch-descriptor.md §5).
   Status bind_matrix(const TensorRequirement& req, MatrixRef& out) {
@@ -81,6 +93,7 @@ class Binder final : public blocks::WeightBinder {
       if (auto st = bind(req, part.w); !st.is_ok()) {
         return st;
       }
+      assign_shape(part, req.shape[1], req.shape[0]);
       out.parts.push_back(part);
       return Status::ok();
     }
@@ -100,6 +113,7 @@ class Binder final : public blocks::WeightBinder {
       if (auto st = bind({name, shape}, part.w); !st.is_ok()) {
         return st;
       }
+      assign_shape(part, req.shape[1], req.shape[0]);
       out.parts.push_back(part);
       rows += shape[0];
     }
@@ -130,6 +144,7 @@ class Binder final : public blocks::WeightBinder {
 
  private:
   const format::SdxHeader& header_;
+  std::vector<MatrixShape>& shapes_;
   std::unordered_map<std::string, const format::SdxTensor*> by_name_;
   std::unordered_set<std::string> used_;
 };
@@ -193,7 +208,7 @@ Result<ExecutionPlan> build_execution_plan(const format::SdxHeader& header) {
     return Status(Code::kUnsupported, "hidden must be a multiple of 4 for the matmul kernels");
   }
 
-  Binder binder(header);
+  Binder binder(header, plan.matrix_shapes);
   const uint64_t hidden = a.hidden;
   if (auto st = binder.bind({"tok_embd", {a.vocab_size, hidden}}, plan.tok_embd); !st.is_ok()) {
     return st;
@@ -205,6 +220,7 @@ Result<ExecutionPlan> build_execution_plan(const format::SdxHeader& header) {
   }
   if (a.tie_embeddings) {
     plan.lm_head.parts = {{plan.tok_embd, 0, a.vocab_size}};
+    binder.assign_shape(plan.lm_head.parts[0], hidden, a.vocab_size);
   } else if (auto st = binder.bind_matrix({"lm_head", {a.vocab_size, hidden}}, plan.lm_head);
              !st.is_ok()) {
     return st;

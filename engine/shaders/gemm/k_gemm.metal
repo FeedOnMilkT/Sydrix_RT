@@ -20,6 +20,7 @@
 
 #include "sdx_dequant.h"
 #include "sdx_shared.h"
+#include "sdx_specialize.h"
 
 using namespace metal;
 
@@ -78,7 +79,7 @@ struct GemmQ6K {
 // skipped, the loader zero-fills the weights).
 template <typename Loader, bool k_tail>
 static inline void sdx_gemm(Loader w, device const float* x, device float* y,
-                            constant SdxMatmulParams& p, threadgroup char* shmem, uint2 tg,
+                            thread const SdxMatmulParams& p, threadgroup char* shmem, uint2 tg,
                             ushort tid, ushort sg) {
   constexpr ushort NR0 = SDX_GEMM_ROWS;
   constexpr ushort NR1 = SDX_GEMM_TOKENS;
@@ -177,24 +178,27 @@ static inline void sdx_gemm(Loader w, device const float* x, device float* y,
 }
 
 #define SDX_GEMM_ARGS                                                                        \
-  constant SdxMatmulParams &p [[buffer(3)]], threadgroup char *shmem [[threadgroup(0)]],     \
+  constant SdxMatmulParams &args [[buffer(3)]], threadgroup char *shmem [[threadgroup(0)]],  \
       uint2 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]], \
       ushort sg [[simdgroup_index_in_threadgroup]]
 
 kernel void k_gemm_f16(device const float* x [[buffer(0)]], device const half* w [[buffer(1)]],
                        device float* y [[buffer(2)]], SDX_GEMM_ARGS) {
+  const SdxMatmulParams p = sdx_specialized(args);
   sdx_gemm<GemmF16, true>(GemmF16{w, p.k}, x, y, p, shmem, tg, tid, sg);
 }
 
 kernel void k_gemm_q8_0(device const float* x [[buffer(0)]], device const char* qs [[buffer(1)]],
                         device float* y [[buffer(2)]], device const half* scales [[buffer(4)]],
                         SDX_GEMM_ARGS) {
+  const SdxMatmulParams p = sdx_specialized(args);
   sdx_gemm<GemmQ8, false>(GemmQ8{qs, scales, p.k}, x, y, p, shmem, tg, tid, sg);
 }
 
 kernel void k_gemm_q4_k(device const float* x [[buffer(0)]], device const uchar* qs [[buffer(1)]],
                         device float* y [[buffer(2)]], device const uchar* scales [[buffer(4)]],
                         device const half* dm [[buffer(5)]], SDX_GEMM_ARGS) {
+  const SdxMatmulParams p = sdx_specialized(args);
   sdx_gemm<GemmQ4K, false>(GemmQ4K{qs, scales, dm, p.k}, x, y, p, shmem, tg, tid, sg);
 }
 
@@ -202,5 +206,6 @@ kernel void k_gemm_q6_k(device const float* x [[buffer(0)]], device const uchar*
                         device float* y [[buffer(2)]], device const uchar* qh [[buffer(4)]],
                         device const char* scales [[buffer(5)]], device const half* d [[buffer(6)]],
                         SDX_GEMM_ARGS) {
+  const SdxMatmulParams p = sdx_specialized(args);
   sdx_gemm<GemmQ6K, false>(GemmQ6K{ql, qh, scales, d, p.k}, x, y, p, shmem, tg, tid, sg);
 }

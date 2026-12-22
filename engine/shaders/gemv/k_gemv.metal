@@ -9,6 +9,7 @@
 #include <metal_stdlib>
 
 #include "sdx_shared.h"
+#include "sdx_specialize.h"
 
 using namespace metal;
 
@@ -32,11 +33,12 @@ static inline void write_rows(device float* y, thread const float* sum, uint fir
 }
 
 kernel void k_gemv_f16(device const float* x [[buffer(0)]], device const half* w [[buffer(1)]],
-                       device float* y [[buffer(2)]], constant SdxMatmulParams& p [[buffer(3)]],
+                       device float* y [[buffer(2)]], constant SdxMatmulParams& args [[buffer(3)]],
                        uint tg [[threadgroup_position_in_grid]],
                        uint sgs [[simdgroups_per_threadgroup]],
                        uint sg [[simdgroup_index_in_threadgroup]],
                        uint lane [[thread_index_in_simdgroup]]) {
+  const SdxMatmulParams p = sdx_specialized(args);
   const uint first = (tg * sgs + sg) * kRows;
   if (first >= p.n) {
     return;
@@ -58,12 +60,13 @@ kernel void k_gemv_f16(device const float* x [[buffer(0)]], device const half* w
 
 // 4 lanes per 32-weight group (8 weights each), 8 groups per simdgroup step.
 kernel void k_gemv_q8_0(device const float* x [[buffer(0)]], device const char* qs [[buffer(1)]],
-                        device float* y [[buffer(2)]], constant SdxMatmulParams& p [[buffer(3)]],
+                        device float* y [[buffer(2)]], constant SdxMatmulParams& args [[buffer(3)]],
                         device const half* scales [[buffer(4)]],
                         uint tg [[threadgroup_position_in_grid]],
                         uint sgs [[simdgroups_per_threadgroup]],
                         uint sg [[simdgroup_index_in_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]]) {
+  const SdxMatmulParams p = sdx_specialized(args);
   const uint first = (tg * sgs + sg) * kRows;
   if (first >= p.n) {
     return;
@@ -90,13 +93,14 @@ kernel void k_gemv_q8_0(device const float* x [[buffer(0)]], device const char* 
 
 // 8 lanes per 256-weight super-block (32 weights each), 4 super-blocks per simdgroup step.
 kernel void k_gemv_q4_k(device const float* x [[buffer(0)]], device const ushort* qs [[buffer(1)]],
-                        device float* y [[buffer(2)]], constant SdxMatmulParams& p [[buffer(3)]],
+                        device float* y [[buffer(2)]], constant SdxMatmulParams& args [[buffer(3)]],
                         device const ushort* scales [[buffer(4)]],
                         device const half* dm [[buffer(5)]],
                         uint tg [[threadgroup_position_in_grid]],
                         uint sgs [[simdgroups_per_threadgroup]],
                         uint sg [[simdgroup_index_in_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]]) {
+  const SdxMatmulParams p = sdx_specialized(args);
   const uint first = (tg * sgs + sg) * kRows;
   if (first >= p.n) {
     return;
@@ -156,13 +160,14 @@ kernel void k_gemv_q4_k(device const float* x [[buffer(0)]], device const ushort
 
 // 16 lanes per 256-weight super-block (16 weights each), 2 super-blocks per simdgroup step.
 kernel void k_gemv_q6_k(device const float* x [[buffer(0)]], device const uchar* ql [[buffer(1)]],
-                        device float* y [[buffer(2)]], constant SdxMatmulParams& p [[buffer(3)]],
+                        device float* y [[buffer(2)]], constant SdxMatmulParams& args [[buffer(3)]],
                         device const uchar* qh [[buffer(4)]],
                         device const char* scales [[buffer(5)]], device const half* d [[buffer(6)]],
                         uint tg [[threadgroup_position_in_grid]],
                         uint sgs [[simdgroups_per_threadgroup]],
                         uint sg [[simdgroup_index_in_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]]) {
+  const SdxMatmulParams p = sdx_specialized(args);
   const uint first = (tg * sgs + sg) * kRows;
   if (first >= p.n) {
     return;

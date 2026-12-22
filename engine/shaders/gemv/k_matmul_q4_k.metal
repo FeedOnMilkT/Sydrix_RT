@@ -7,6 +7,7 @@
 #include <metal_stdlib>
 
 #include "sdx_shared.h"
+#include "sdx_specialize.h"
 
 using namespace metal;
 
@@ -19,12 +20,14 @@ static inline uint2 q4k_scale_min(uint j, device const uchar* q) {
 }
 
 kernel void k_matmul_q4_k(device const float* x [[buffer(0)]], device const uchar* qs [[buffer(1)]],
-                          device float* y [[buffer(2)]], constant SdxMatmulParams& p [[buffer(3)]],
+                          device float* y [[buffer(2)]],
+                          constant SdxMatmulParams& args [[buffer(3)]],
                           device const uchar* scales [[buffer(4)]],
                           device const half* dm [[buffer(5)]],
                           uint2 tg [[threadgroup_position_in_grid]],
                           uint sg [[simdgroup_index_in_threadgroup]],
                           uint lane [[thread_index_in_simdgroup]]) {
+  const SdxMatmulParams p = sdx_specialized(args);
   const uint n = tg.x * SDX_MATMUL_ROWS_PER_TG + sg;
   if (n >= p.n) {
     return;  // uniform across the simdgroup

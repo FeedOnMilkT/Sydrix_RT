@@ -70,16 +70,12 @@ Result<MTL::ComputePipelineState*> MetalDevice::pipeline(const std::string& name
   AutoreleaseScope pool;
   NS::Error* error = nullptr;
   auto* ns_name = NS::String::string(name.c_str(), NS::UTF8StringEncoding);
-  NS::SharedPtr<MTL::Function> fn;
-  if (constants.empty()) {
-    fn = NS::TransferPtr(library_->newFunction(ns_name));
-  } else {
-    auto values = NS::TransferPtr(MTL::FunctionConstantValues::alloc()->init());
-    for (const auto& c : constants) {
-      values->setConstantValue(&c.value, MTL::DataTypeUInt, c.index);
-    }
-    fn = NS::TransferPtr(library_->newFunction(ns_name, values.get(), &error));
+  // Also with no constants: a function with optional constants cannot be made the plain way.
+  auto values = NS::TransferPtr(MTL::FunctionConstantValues::alloc()->init());
+  for (const auto& c : constants) {
+    values->setConstantValue(&c.value, MTL::DataTypeUInt, c.index);
   }
+  auto fn = NS::TransferPtr(library_->newFunction(ns_name, values.get(), &error));
   if (!fn) {
     return Status(Code::kInternal, "kernel " + name + " missing from metallib");
   }
