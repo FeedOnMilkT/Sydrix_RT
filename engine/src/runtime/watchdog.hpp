@@ -18,7 +18,7 @@ namespace sydrix::runtime {
 // Watchdog degradation tiers (ADR-007 ④). Each tier includes all actions of lower tiers.
 enum class WatchdogLevel : uint8_t {
   kL0Normal = 0,
-  kL1Tighten = 1,   // refuse growth; companion yields between decode tokens
+  kL1Tighten = 1,   // refuse growth; a policy may pause between decode tokens
   kL2Throttle = 2,  // pause prefill chunks; slow decode; server returns 503 Retry-After
   kL3Release = 3,   // abort generation (memory_pressure), release StatePools, companion unloads
 };
@@ -27,7 +27,6 @@ std::string_view watchdog_level_name(WatchdogLevel level);
 
 struct WatchdogConfig {
   uint64_t headroom_bytes = 0;
-  bool is_companion = false;
   uint32_t poll_interval_ms = 250;
   double hysteresis_seconds = 5.0;
   // Swapout rate averaged over the last window. macOS swaps out in bursts, so single 250 ms

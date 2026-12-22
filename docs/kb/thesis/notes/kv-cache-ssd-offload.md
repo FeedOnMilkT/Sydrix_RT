@@ -12,7 +12,7 @@ summary: "KVSwap（解码中按需读盘）、Agent Memory（Apple Silicon 上�
 
 # KV cache 换出到 SSD
 
-> 状态：调研与建议，尚未定为决策。真正实施时另写 ADR。
+> 状态：调研。设计决策见 [ADR-009](../../decisions/adr-009-kv-session-store.md)，两者不一致时以 ADR 为准。
 > 前三篇经 WebFetch 由小模型转述，部分章节只有摘要；引用数字前应对照原文复核。Gandalf 是从 PDF 提取的原文，只读了摘要、引言和第 2 节。
 
 ## 1. 来源

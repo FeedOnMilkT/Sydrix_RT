@@ -23,7 +23,7 @@ fn main() {
     let lib_dir = dst.join("build/engine");
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
     println!("cargo:rustc-link-lib=static=sydrix");
-    for framework in ["Foundation", "Metal", "CoreML"] {
+    for framework in ["Foundation", "Metal", "CoreML", "IOKit", "CoreFoundation"] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }
     println!("cargo:rustc-link-lib=dylib=objc");

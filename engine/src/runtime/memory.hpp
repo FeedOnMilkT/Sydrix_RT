@@ -39,9 +39,6 @@ struct SystemMemorySnapshot {
 class SystemMemory {
  public:
   static SystemMemorySnapshot probe();
-  // Headroom floor kept for macOS and foreground apps (ADR-007 ②):
-  // dedicated = max(2 GiB, 12% RAM), companion = max(4 GiB, 25% RAM).
-  static uint64_t default_headroom_bytes(bool companion, uint64_t total_ram_bytes);
 };
 
 // Bytes held per category, as recorded by the ledger.

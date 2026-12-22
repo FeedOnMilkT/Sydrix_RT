@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "backends/ane/ane_probe.hpp"
@@ -12,11 +13,10 @@
 #include "core/status.hpp"
 #include "runtime/coordinator.hpp"
 #include "runtime/memory.hpp"
+#include "runtime/resource_policy.hpp"
 #include "runtime/watchdog.hpp"
 
 namespace sydrix::runtime {
-
-enum class Profile : uint8_t { kDedicated = 0, kCompanion = 1 };
 
 // Compute-unit bit flags; identical values to SDX_UNIT_* in the C ABI.
 enum UnitMask : uint32_t { kUnitCpu = 1U << 0, kUnitGpu = 1U << 1, kUnitAne = 1U << 2 };
@@ -27,8 +27,9 @@ struct RuntimeConfig {
   std::string metallib_path;
   // Seconds to wait for the machine-wide GPU heavy-task slot (0 = use $SYDRIX_MEMORY_WAIT or 0).
   uint32_t memory_wait_seconds = 0;
-  backends::metal::ChipProfile
-      chip;  // kernel launch parameters; only the kernel benchmark overrides them
+  // Kernel launch parameters; unset = the tuned values for this chip (find_chip_profile). Set by
+  // the kernel benchmark and by tests.
+  std::optional<backends::metal::ChipProfile> chip;
 };
 
 // Runtime-wide counters behind sdx_runtime_stats (c-abi.md §4.5).
@@ -85,15 +86,19 @@ class Runtime {
 
   [[nodiscard]] const DeviceInfo& device_info() const { return info_; }
   [[nodiscard]] Profile profile() const { return config_.profile; }
-  [[nodiscard]] const backends::metal::ChipProfile& chip_profile() const { return config_.chip; }
+  [[nodiscard]] const backends::metal::ChipProfile& chip_profile() const { return chip_; }
+  // What the resource profile allows on this machine.
+  [[nodiscard]] const ResourcePolicy& policy() const { return policy_; }
   Status selftest();
 
   // nullptr when the GPU unit is disabled for this runtime.
   [[nodiscard]] backends::metal::MetalDevice* gpu() const { return gpu_.get(); }
 
-  // Memory budget of the profile (development-plan.md §6.2): dedicated ~90% of the GPU
-  // recommended working set, companion 7 GiB; Pacing::memory_budget_bytes overrides.
-  [[nodiscard]] uint64_t memory_budget_bytes() const;
+  // The policy's memory budget unless Pacing overrides it.
+  [[nodiscard]] uint64_t memory_budget_bytes() const {
+    return pacing_.memory_budget_bytes != 0 ? pacing_.memory_budget_bytes
+                                            : policy_.memory_budget_bytes;
+  }
 
   // Machine-wide registry & GPU heavy-task slot coordinator (ADR-007 ⑥).
   [[nodiscard]] MachineCoordinator& coordinator() { return *coordinator_; }
@@ -124,19 +129,18 @@ class Runtime {
     pacing_ = pacing;
     ledger_.set_budget(memory_budget_bytes());
   }
-  // Effective command buffer duration limit in microseconds (ADR-007 ⑤):
-  // dedicated default 50 ms, companion default 4 ms; Pacing::max_command_buffer_us overrides.
+  // The policy's command buffer duration limit unless Pacing overrides it (ADR-007 ⑤).
   [[nodiscard]] uint32_t max_command_buffer_us() const {
-    if (pacing_.max_command_buffer_us != 0) {
-      return pacing_.max_command_buffer_us;
-    }
-    return config_.profile == Profile::kCompanion ? 4000U : 50000U;
+    return pacing_.max_command_buffer_us != 0 ? pacing_.max_command_buffer_us
+                                              : policy_.max_command_buffer_us;
   }
 
  private:
   Runtime() = default;
 
   RuntimeConfig config_;
+  ResourcePolicy policy_;
+  backends::metal::ChipProfile chip_;
   uint32_t memory_wait_seconds_ = 0;
   DeviceInfo info_;
   std::unique_ptr<backends::metal::MetalDevice> gpu_;

@@ -5,7 +5,7 @@ source: "local"
 status: "accepted"
 updated: "2026-12-22"
 tags: [adr, p2, performance, metal, gemv, gemm, attention, sampling, c-abi]
-summary: "P2.4 的落地设计：先用 encoder 级时间戳逐核计时；matmul 按行数 M 选 GEMV / 小 M / GEMM 三类内核，线程组形状进 ChipProfile；decode 注意力在线程组内沿 KV 加宽；prefill 用 simdgroup_matrix GEMM 与分块注意力；sdx_session_generate 用 GPU 采样做两级流水线；融合最后做。含工作拆分、文件归属和验收。"
+summary: "P2.4 的落地设计：先用 encoder 级时间戳逐核计时；matmul 按行数 M 选 GEMV 或 GEMM，线程组形状进 ChipProfile；decode 注意力在线程组内沿 KV 加宽；prefill 用 simdgroup_matrix GEMM 与分块注意力；sdx_session_generate 用 GPU 采样做两级流水线；融合最后做。含工作拆分、文件归属和验收。"
 ---
 
 # ADR-008：P2.4 GPU 性能设计

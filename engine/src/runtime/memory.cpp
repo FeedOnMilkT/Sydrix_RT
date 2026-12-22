@@ -111,14 +111,6 @@ SystemMemorySnapshot SystemMemory::probe() {
   return snap;
 }
 
-uint64_t SystemMemory::default_headroom_bytes(bool companion, uint64_t total_ram_bytes) {
-  constexpr uint64_t kGiB = 1ULL << 30;
-  if (companion) {
-    return std::max<uint64_t>(4 * kGiB, total_ram_bytes / 4);
-  }
-  return std::max<uint64_t>(2 * kGiB, total_ram_bytes * 12 / 100);
-}
-
 Reservation::Reservation(Reservation&& other) noexcept
     : ledger_(std::exchange(other.ledger_, nullptr)),
       category_(other.category_),

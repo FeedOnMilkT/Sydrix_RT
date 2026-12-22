@@ -32,7 +32,7 @@
 | [`llama-cpp-metal-kernels.md`](thesis/notes/llama-cpp-metal-kernels.md) | llama.cpp ggml-metal @ e571a692 | `llama-cpp`, `metal`, `gemv`, `gemm`, `fusion` | decode GEMV 行并行、小 M MMA 选核、mul_mm 瓦片、FA vec/split-K、融合与编码策略（source: local，非 Drive）。 |
 | [`mlx-metal-kernels.md`](thesis/notes/mlx-metal-kernels.md) | MLX @ b38ebf45 | `mlx`, `simdgroup-matrix`, `quantized`, `sdpa` | steel GEMM tile、量化 qmv/qmv_mma/qmm 按 M 分派、decode SDPA 1-pass/2-pass 规则（source: local，非 Drive）。 |
 | [`apple-silicon-inference-optimizations.md`](thesis/notes/apple-silicon-inference-optimizations.md) | arXiv:2610.31479 | `apple-silicon`, `speculative-decoding`, `kv-cache`, `m2-pro` | M2 Pro 实测：投机解码 E2E 为负、split-KV 非免费、字节流量主导、前缀复用有效（source: local，非 Drive）。 |
-| [`kv-cache-ssd-offload.md`](thesis/notes/kv-cache-ssd-offload.md) | KVSwap (arXiv:2511.11907) + Agent Memory (arXiv:2603.04428) + CachedAttention (arXiv:2403.19708) + Gandalf (arXiv:2610.30791) | `kv-cache`, `ssd`, `session-persistence`, `p4` | KV 换出到 SSD：闲置会话整段存取比重算快约 50 倍，解码中流式读盘不划算；建议放 P4，「早写、晚丢」，附本机 SSD 实测（source: local，非 Drive）。 |
+| [`kv-cache-ssd-offload.md`](thesis/notes/kv-cache-ssd-offload.md) | KVSwap (arXiv:2511.11907) + Agent Memory (arXiv:2603.04428) + CachedAttention (arXiv:2403.19708) + Gandalf (arXiv:2610.30791) | `kv-cache`, `ssd`, `session-persistence`, `p4` | KV 换出到 SSD：闲置会话整段存取比重算快约 50 倍，解码中流式读盘不划算；建议放 P4，「早写、晚丢」（设计见 adr-009），附本机 SSD 实测（source: local，非 Drive）。 |
 
 ---
 
@@ -49,7 +49,8 @@
 | [`adr-005-structure-consolidation.md`](decisions/adr-005-structure-consolidation.md) | P1 之后的结构收敛 | `adr`, `architecture`, `refactor`, `dtype`, `blocks` | 每份知识只放一处：sydrix-format（.sdx 读写、dtype 表、模型库）、测试夹具收进 sydrix_convert::testing、引擎 dtype 表 kDtypes；P2.1/P2.2 已完成 A′（测试侧 codec 表、Rust 单表、跨语言端到端）与 B（MetalOps + 单一 Block 基类，数值逐位不变）。 |
 | [`adr-006-p2-scope-and-decisions.md`](decisions/adr-006-p2-scope-and-decisions.md) | P2 的范围与决定 | `adr`, `p2`, `benchmark`, `c-abi`, `moe` | llama.cpp 固定 tag 源码构建 + mlx-lm 作对照；带宽 ≥ 75% 按 4B 判（不上 8B dense）；新增多 token 的 sdx_session_generate；删除 q8g128/q4g64；跨语言 dtype 一致性靠端到端加载测试；为 MoE/MTP 留 6 个接缝；P2.0–P2.5 子阶段。 |
 | [`adr-007-memory-ledger-and-awareness.md`](decisions/adr-007-memory-ledger-and-awareness.md) | 不让整机卡死：内存记账、准入、压力看门狗与 GPU 时间片 | `adr`, `memory`, `gpu`, `resource-governor`, `companion` | 卡死机制：GPU 用到的权重 / KV 被 wire、换不出去，以及长命令缓冲独占 GPU；统一记账 + 按系统余量与保底线准入 + 250 ms 看门狗 L1–L3（直到释放 KV）+ 命令缓冲时长上限 + 全机 GPU 重任务排队；附 stress 验收与 M0–M6。 |
-| [`adr-008-p2-gpu-kernels.md`](decisions/adr-008-p2-gpu-kernels.md) | P2.4 GPU 性能设计 | `adr`, `metal`, `gemv`, `gemm`, `attention`, `sampling` | 逐核计时（encoder 时间戳）；matmul 按 M 选 GEMV / 小 M / GEMM；decode 注意力组内沿 KV 加宽；prefill 用 GEMM + 分块注意力；`sdx_session_generate` 两级流水线 + GPU 采样；融合与按模型形状特化的实测结果、无收益尝试清单；含工作拆分与验收。 |
+| [`adr-008-p2-gpu-kernels.md`](decisions/adr-008-p2-gpu-kernels.md) | P2.4 GPU 性能设计 | `adr`, `metal`, `gemv`, `gemm`, `attention`, `sampling` | 逐核计时（encoder 时间戳）；matmul 按 M 选 GEMV / GEMM；decode 注意力组内沿 KV 加宽；prefill 用 GEMM + 分块注意力；`sdx_session_generate` 两级流水线 + GPU 采样；融合与按模型形状特化的实测结果、无收益尝试清单；含工作拆分与验收。 |
+| [`adr-009-kv-session-store.md`](decisions/adr-009-kv-session-store.md) | 闲置会话的 KV 存到 SSD | `adr`, `p4`, `kv-cache`, `ssd`, `privacy` | 设计已定、P4 实现：只在请求之间存取，生成循环零改动；引擎只给导出 / 导入原语，策略在独立 Rust 模块和 I/O 线程；早写晚丢；只追加文件 + 分段校验；默认关闭；含验收表。 |
 | [`bench-p2-gpu-m2pro.md`](decisions/bench-p2-gpu-m2pro.md) | P2 GPU 性能对照 llama.cpp | `bench`, `p2`, `decode`, `prefill` | q4_k_m 门槛全过：decode 1.106–1.231×，pp512 0.916–0.929×，4B 147.4 GB/s；短板是 pp2048（0.85–0.90×）和 4B q8_0 decode（持平）；含 6 个接缝核对（② 部分满足）。 |
 | [`bench-roofline-m2pro.md`](decisions/bench-roofline-m2pro.md) | M2 Pro CPU/GPU/ANE roofline（P0） | `bench`, `roofline`, `ane`, `shared-bandwidth` | GPU 读 192 GB/s、矩阵 5.6 TF；ANE 8.7 TF（M≥256）但带宽 59 GB/s、调用 50 µs；AMX 2.65 TF；总线上限约 187 GB/s。Prefill 异构理论约 3 倍，Decode 归 GPU。 |
 
@@ -62,6 +63,7 @@
 | Local File | Topic | Status | Summary |
 | :--- | :--- | :--- | :--- |
 | [`../dev/development-plan.md`](../dev/development-plan.md) | 正式开发计划 | `accepted` | BaseRT 蓝本 + CPU/GPU/ANE 极致异构（roofline/profiling/DP 放置、NPUMoE 式 ANE-MoE）、dedicated/companion 档位、模型解耦、P0–P7 里程碑；P0、P1 已完成（P1：量化 GGUF 闭环 + pi 工具调用对话，§3.3 有 pi 接入步骤）；P2 已完成（验收见 bench-p2-gpu-m2pro）。 |
+| [`../dev/extending.md`](../dev/extending.md) | 扩展与移植指南 | `accepted` | 每种扩展（芯片、档位、dtype、Block、模型家族、对话格式）改哪一处表；换一台 Mac 的步骤（测试 → `scripts/dev tune-gpu` → 加一行参数）；内核契约与可调参数；目前限制（只在 M2 Pro 实测，不支持 iOS）。 |
 | [`../dev/handoffs/2026-12-22-p2-complete.md`](../dev/handoffs/2026-12-22-p2-complete.md) | 交接 2026-12-22：P2 完成 | `accepted` | 性能门槛与五个防卡死场景全部通过；压测发现并修复的 3 个缺陷；分支未推送未合并；下一步 P3，待确认事项。 |
 | [`../dev/handoffs/2026-12-22-p2-memory-safety-and-baseline-complete.md`](../dev/handoffs/2026-12-22-p2-memory-safety-and-baseline-complete.md) | 交接 2026-12-22：ADR-007 M0–M6 与 P1 基线完成，准备 P2.4 | `accepted` | ADR-007 M1–M6 实现与 5/5 实机压测验收（含 3 个实测 bug 修复）、0.6B/1.7B/4B P1 基线汇总（已落盘）、57/57 C++ + 52/52 Rust 验证快照、P2.4 下一步与拆分提交建议。 |
 | [`../dev/handoffs/2026-12-10-p2-memory-safety-in-progress.md`](../dev/handoffs/2026-12-10-p2-memory-safety-in-progress.md) | 交接 2026-12-10：P2.0–P2.2 完成，ADR-007 做到 M1 中途 | `accepted` | B / A′ / bench / 1.7B 的位置索引与验证结果；整机卡死事件的证据与 ADR-007；M0 已完成，M1 代码未编译及其待办；M2–M6 顺序；全部改动未提交。 |

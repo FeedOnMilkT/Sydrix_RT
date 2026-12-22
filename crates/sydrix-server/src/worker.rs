@@ -373,7 +373,7 @@ impl OutputParser for PassThrough {
 impl State<'_, '_> {
     fn chat_job(&mut self, req: ChatRequest) -> anyhow::Result<()> {
         let (_, prompt) = self.chat.prompt_tokens(&req.messages, &req.render)?;
-        let mut parser = self.chat.format.parser();
+        let mut parser = (self.chat.format.parser)();
         self.generate(&prompt, &req.params, &req.events, parser.as_mut())
     }
 

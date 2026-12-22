@@ -92,7 +92,7 @@ impl ModelCard {
         Ok(card)
     }
 
-    pub fn chat_format(&self) -> anyhow::Result<ChatFormat> {
+    pub fn chat_format(&self) -> anyhow::Result<&'static ChatFormat> {
         ChatFormat::from_name(&self.model.chat_format)
             .with_context(|| format!("unknown chat_format '{}'", self.model.chat_format))
     }
@@ -175,7 +175,7 @@ mod tests {
     fn embedded_cards_parse() -> anyhow::Result<()> {
         for id in ModelCard::ids() {
             let card = ModelCard::get(id)?;
-            assert_eq!(card.chat_format()?, ChatFormat::Qwen3);
+            assert_eq!(card.chat_format()?.name, card.model.chat_format);
             assert!(card.sampling.no_think.is_some());
             assert!(card.profiles.companion.max_context <= card.profiles.dedicated.max_context);
         }

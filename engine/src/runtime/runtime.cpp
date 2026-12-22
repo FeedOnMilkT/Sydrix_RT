@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <chrono>
 
+#include "backends/metal/chip_id.hpp"
+#include "core/log.hpp"
 #include "format/sdx_file.hpp"
 #include "runtime/execution_plan.hpp"
 #include "runtime/state_pool.hpp"
@@ -13,6 +15,20 @@ double monotonic_seconds() {
   using Clock = std::chrono::steady_clock;
   return std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
 }
+
+namespace {
+
+backends::metal::ChipProfile tuned_profile() {
+  const std::string id = backends::metal::current_chip_id();
+  const auto match = backends::metal::find_chip_profile(id);
+  if (!match.exact) {
+    log::info("GPU kernels are not tuned for " + id + "; using the parameters of " +
+              std::string(match.tuned_on) + " (scripts/dev tune-gpu measures better ones)");
+  }
+  return match.profile;
+}
+
+}  // namespace
 
 Result<std::unique_ptr<Runtime>> Runtime::create(const RuntimeConfig& config) {
   std::unique_ptr<Runtime> rt(new Runtime());
@@ -32,6 +48,7 @@ Result<std::unique_ptr<Runtime>> Runtime::create(const RuntimeConfig& config) {
     rt->gpu_.reset(gpu.value());
     rt->info_.gpu_name = rt->gpu_->name();
     rt->info_.gpu_recommended_working_set_bytes = rt->gpu_->recommended_working_set_bytes();
+    rt->chip_ = config.chip ? *config.chip : tuned_profile();
     present |= kUnitGpu;
   }
 
@@ -44,19 +61,17 @@ Result<std::unique_ptr<Runtime>> Runtime::create(const RuntimeConfig& config) {
   }
 
   rt->info_.available_units = present & config.allowed_units;
+  rt->policy_ = resource_policy(config.profile, rt->info_.unified_memory_bytes,
+                                rt->info_.gpu_recommended_working_set_bytes);
   rt->reset_stats();
   rt->ledger_.set_budget(rt->memory_budget_bytes());
   rt->memory_wait_seconds_ = MachineCoordinator::resolve_wait_seconds(config.memory_wait_seconds);
   rt->coordinator_ = std::make_unique<MachineCoordinator>();
-  const bool companion = config.profile == Profile::kCompanion;
-  const uint64_t headroom =
-      SystemMemory::default_headroom_bytes(companion, rt->info_.unified_memory_bytes);
-  rt->ledger_.set_system_policy(SystemMemory::probe, headroom);
+  rt->ledger_.set_system_policy(SystemMemory::probe, rt->policy_.headroom_bytes);
   rt->ledger_.set_peer_reserved_probe(
       [coord = rt->coordinator_.get()]() { return coord->peer_uncommitted_bytes(); });
   WatchdogConfig wd_cfg;
-  wd_cfg.headroom_bytes = headroom;
-  wd_cfg.is_companion = companion;
+  wd_cfg.headroom_bytes = rt->policy_.headroom_bytes;
   rt->watchdog_ = std::make_unique<MemoryWatchdog>(rt->ledger_, SystemMemory::probe, wd_cfg);
   rt->watchdog_->start();
   return rt;
@@ -124,20 +139,6 @@ Status Runtime::selftest() {
 }  // namespace sydrix::runtime
 
 namespace sydrix::runtime {
-
-uint64_t Runtime::memory_budget_bytes() const {
-  if (pacing_.memory_budget_bytes != 0) {
-    return pacing_.memory_budget_bytes;
-  }
-  constexpr uint64_t kGiB = 1ULL << 30;
-  if (config_.profile == Profile::kCompanion) {
-    return 7 * kGiB;
-  }
-  const uint64_t base = info_.gpu_recommended_working_set_bytes != 0
-                            ? info_.gpu_recommended_working_set_bytes
-                            : info_.unified_memory_bytes / 4 * 3;
-  return base / 10 * 9;
-}
 
 void Runtime::reset_stats() {
   stats_ = Stats{};

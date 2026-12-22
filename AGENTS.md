@@ -13,6 +13,7 @@
 - **Development Plan**: [`docs/dev/development-plan.md`](docs/dev/development-plan.md) — BaseRT-blueprint architecture (C++20 engine + C ABI + Rust frontend), resource profiles (`dedicated` / `companion`), model decoupling, phased milestones.
 - **Handoffs**: [`docs/dev/handoffs/`](docs/dev/handoffs/) — dated session snapshots (`YYYY-MM-DD-<topic>.md`). **When resuming work, read the newest one first.**
 - **Development Conventions**: [`docs/dev/development-conventions.md`](docs/dev/development-conventions.md) — **mandatory** repo layout, persistent vs. temporary file rules (`.scratch/`, `build/`, `$SYDRIX_HOME`), naming, code/doc/test standards, agent behavior rules.
+- **Extending & Porting**: [`docs/dev/extending.md`](docs/dev/extending.md) — the one table to edit per extension point (chip, resource profile, dtype, Block, model family, chat format) and how to bring up another Apple Silicon Mac.
 
 ---
 

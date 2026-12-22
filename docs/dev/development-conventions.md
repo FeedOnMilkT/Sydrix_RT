@@ -38,17 +38,17 @@ Sydrix_RT/
 │   ├── src/
 │   │   ├── core/               #   基础类型、Status/Result、ArchDescriptor、日志
 │   │   ├── format/             #   .sdx 读取与 mmap、dtype 表、权重引用（WeightRef / MatrixRef）
-│   │   ├── runtime/            #   Runtime、Model、Session、ExecutionPlan、GpuForward（层循环）、GpuPacer、StatePool、内存记账与看门狗
-│   │   ├── hetero/             #   RooflineModel、CostTable、Planner、PlacementPlan
+│   │   ├── runtime/            #   Runtime、Model、Session、ExecutionPlan、GpuForward（层循环）、GpuPacer、StatePool、ResourcePolicy、内存记账与看门狗
+│   │   ├── hetero/             #   （P3 新建）RooflineModel、CostTable、Planner、PlacementPlan
 │   │   ├── blocks/             #   attention/ linear_attn/ ssm/ ffn/ moe/ mtp/（每种 Block 一个子目录）
 │   │   ├── sampling/
 │   │   ├── backends/
-│   │   │   ├── metal/          #     Metal 设备、内核加载、命令缓冲、算子编码、ChipProfile（metal-cpp）
+│   │   │   ├── metal/          #     Metal 设备、内核加载、命令缓冲、算子编码、芯片识别与 ChipProfile 表（metal-cpp）
 │   │   │   ├── ane/            #     Core ML 子图执行（唯一允许 Objective-C++ .mm 的目录）
 │   │   │   └── cpu/            #     Accelerate / NEON / sysctl
 │   │   └── capi/               #   C ABI 实现
 │   ├── shaders/                #   .metal，按类别分子目录：common/ gemv/ gemm/ attention/ norm/ rope/ moe/ ssm/ linear_attn/ sampling/
-│   └── tests/                  #   C++ 单元测试和 kernel 对拍（CPU 参考实现放 tests/reference/，npz 读取与合成模型等测试辅助放 tests/support/）
+│   └── tests/                  #   C++ 单元测试和 kernel 对拍（CPU 参考实现放 tests/reference/，npz 读取与合成模型等共用夹具放 tests/support/）
 │
 ├── crates/                     # Rust 前端（Cargo workspace members）
 │   ├── sydrix-sys/             #   bindgen FFI + build.rs 调用 CMake
@@ -66,12 +66,10 @@ Sydrix_RT/
 ├── tools/                      # 离线工具（不参与运行期），一个 uv 项目：pyproject.toml + uv.lock
 │   ├── golden/                 #   HF transformers 参考输出导出
 │   ├── ane/                    #   coremltools 生成和编译 ANE 子图、ANE 探针
-│   └── bench/                  #   基准脚本；roofline/ 微基准；kernels/ 逐核计时；stress/ 防卡死压测；baselines/ 小型回归基线 JSON（持久）
+│   └── bench/                  #   基准脚本；roofline/ 微基准；kernels/ 逐核计时与 tune_gpu；stress/ 防卡死压测；baselines/ 小型回归基线 JSON（持久）
 │
 ├── tests/                      # 跨语言集成 / 端到端测试
-│   ├── e2e/                    #   server + pi 风格请求回放
-│   ├── golden/                 #   模型级对拍用例定义（不含大数据）
-│   └── fixtures/               #   小型固定数据，单文件 ≤ 1 MB
+│   └── golden/                 #   模型级对拍用例定义（不含大数据）
 │
 ├── scripts/                    # 仓库维护脚本：dev（统一入口）、sync_kb.py、fmt/lint
 ├── third_party/                # vendored 依赖（metal-cpp 等），记录版本和来源，禁止本地修改
@@ -105,6 +103,7 @@ core ← sampling ←───────────────────�
 
 - `backends/*` 只懂张量和硬件，不认识 `ExecutionPlan`、`Session`；各后端之间互不依赖。
 - `blocks/` 用后端的算子表达一层的计算；把 Block 串成前向的层循环在 `runtime/`。
+- 扩展点（芯片、dtype、Block、模型家族、对话格式、档位）一律是「加一行表 + 一份实现」，清单见 [`extending.md`](extending.md)。
 - 由 `scripts/check_layers.py` 检查，`scripts/dev lint` 会运行它。新增模块（如 P3 的 `hetero/`）要先在脚本里登记它能依赖谁。
 
 ---

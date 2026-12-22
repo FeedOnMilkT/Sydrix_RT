@@ -269,11 +269,10 @@ bool Session::watchdog_wants_release() {
   if (wd == WatchdogLevel::kL3Release) {
     return true;
   }
-  if (wd == WatchdogLevel::kL2Throttle) {
-    std::this_thread::sleep_for(
-        std::chrono::milliseconds(rt.profile() == Profile::kCompanion ? 25 : 10));
-  } else if (wd == WatchdogLevel::kL1Tighten && rt.profile() == Profile::kCompanion) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  const uint32_t pause_ms = wd == WatchdogLevel::kL2Throttle ? rt.policy().l2_step_pause_ms
+                                                             : rt.policy().l1_step_pause_ms;
+  if (pause_ms != 0) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(pause_ms));
   }
   return false;
 }

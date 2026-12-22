@@ -2,7 +2,11 @@
 
 #include <array>
 #include <cstdint>
+#include <span>
+#include <string>
+#include <string_view>
 
+#include "core/status.hpp"
 #include "format/dtype.hpp"
 
 namespace sydrix::backends::metal {
@@ -19,9 +23,9 @@ struct GemvShape {
 // geometry the shaders are written for (threads per norm row, GEMM tiles, ...) is a contract, not
 // a tunable, and lives in engine/shaders/common/sdx_shared.h.
 //
-// The defaults are the values measured on the only tuned chip, the M2 Pro with a 16-core GPU
-// (docs/kb/decisions/bench-p2-gpu-m2pro.md); deriving the table from roofline.json on other chips
-// is development-plan.md §10.1.
+// The defaults are the values measured on the M2 Pro with a 16-core GPU, the first tuned chip
+// (docs/kb/decisions/bench-p2-gpu-m2pro.md). Any valid profile gives the same results on every
+// chip; only the speed differs.
 struct ChipProfile {
   // Threadgroup width of the elementwise kernels (embed, add, bias, swiglu).
   uint32_t elementwise_threads = 256;
@@ -42,5 +46,22 @@ struct ChipProfile {
   // `gemv`.
   std::array<uint32_t, format::kDtypeCount> gemm_min_rows = {3, 3, 4, 7, 7};
 };
+
+// Ranges the kernels are written for.
+Status validate(const ChipProfile& profile);
+
+struct TunedChip {
+  std::string_view id;  // current_chip_id()
+  ChipProfile profile;
+};
+std::span<const TunedChip> tuned_chips();
+
+struct ChipProfileMatch {
+  ChipProfile profile;
+  std::string_view tuned_on;  // the table row it came from
+  bool exact = false;         // tuned on this very chip
+};
+// The chip's own row, else one of the same chip with another GPU core count, else the first.
+ChipProfileMatch find_chip_profile(std::string_view chip_id);
 
 }  // namespace sydrix::backends::metal

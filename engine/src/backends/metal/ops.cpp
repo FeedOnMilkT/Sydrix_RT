@@ -186,7 +186,7 @@ void MetalOps::attention(BufView qkv, const HeadShape& h, const KvView& kv, BufV
   if (many) {
     e->setComputePipelineState(k_.attention_prefill);
     e->dispatchThreadgroups(MTL::Size(h.n_heads, ceil_div(rows, SDX_ATTN_MMA_ROWS), 1),
-                            MTL::Size(4 * kSimdWidth, 1, 1));
+                            MTL::Size(SDX_ATTN_MMA_THREADS, 1, 1));
     return;
   }
   e->setComputePipelineState(k_.attention);

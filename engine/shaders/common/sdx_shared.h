@@ -15,6 +15,7 @@
 #define SDX_ATTN_MERGE_FLOATS 4096  // threadgroup floats k_attention_decode merges through
 #define SDX_ATTN_MMA_HEAD_DIM 128   // the only head width of k_attention_prefill
 #define SDX_ATTN_MMA_ROWS 32        // query tokens per threadgroup of k_attention_prefill
+#define SDX_ATTN_MMA_THREADS 128    // and its threads (4 simdgroups)
 #define SDX_MAX_HEAD_DIM 256        // k_attention keeps head_dim / 32 values per lane
 // k_gemm_*: one threadgroup (4 simdgroups) computes a 64 (n) x 32 (token) output tile, K in
 // steps of 32; threadgroup memory holds the dequantized weight tile and the f32 x tile (4 KiB),

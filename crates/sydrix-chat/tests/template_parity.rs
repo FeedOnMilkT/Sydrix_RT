@@ -28,7 +28,8 @@ fn qwen3_template_and_tokenizer_match_transformers() -> TestResult {
         eprintln!("skip: no tokenizer in {}", model_dir.display());
         return Ok(());
     }
-    let chat = ChatModel::load(&model_dir, ChatFormat::Qwen3)?;
+    let format = ChatFormat::from_name("qwen3").ok_or("no qwen3 format")?;
+    let chat = ChatModel::load(&model_dir, format)?;
     // Order-preserving parse: tool schemas render in the file's key order, like Python.
     let spec = json_to_value(&std::fs::read_to_string(
         repo().join("tests/golden/chat-qwen3.json"),

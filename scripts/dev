@@ -27,6 +27,7 @@ usage: scripts/dev <command> [args]
                .scratch/bench/<date>-<topic>/; --baseline writes tools/bench/baselines/,
                --check fails on a >5% tg128/pp512 regression (tools/bench/run_bench.py)
   profile-ops ..  GPU time and bandwidth per kernel of one .sdx (tools/bench/kernels)
+  tune-gpu ..  measure the ChipProfile row of this Mac's GPU (tools/bench/kernels/tune_gpu.py)
   bench-deps   clone and build the pinned llama.cpp llama-bench under $SYDRIX_HOME/tools
   stress ..    run ADR-007 anti-freeze acceptance suite (tools/bench/stress/run_stress.py)
   gpu-status   list live Sydrix processes registered in $SYDRIX_HOME/run/memory.json
@@ -89,6 +90,11 @@ case "$cmd" in
     cmake --preset release >/dev/null
     cmake --build --preset release --target sydrix_kernel_profile >/dev/null
     build/release/tools/bench/kernels/sydrix_kernel_profile "$@"
+    ;;
+  tune-gpu)
+    cmake --preset release >/dev/null
+    cmake --build --preset release --target sydrix_kernel_profile >/dev/null
+    uv run --project tools python tools/bench/kernels/tune_gpu.py "$@"
     ;;
   bench-deps) bash tools/bench/compare/build_llama_cpp.sh "$@" ;;
   stress)

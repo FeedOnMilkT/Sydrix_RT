@@ -5,7 +5,15 @@
 //! the start of a tag is held back until it is decided. Whitespace between blocks (the `\n\n`
 //! after `</think>`, newlines around tool calls) is not content.
 
-use super::{OutputEvent, OutputParser, ToolCall};
+use super::{ChatFormat, OutputEvent, OutputParser, ToolCall};
+
+/// Qwen3 (also Qwen2.5-style tool calls). The prompt leaves the model to open `<think>` itself
+/// (`enable_thinking` true, the template default).
+pub const FORMAT: ChatFormat = ChatFormat {
+    name: "qwen3",
+    stop_strings: &["<|im_end|>", "<|endoftext|>"],
+    parser: || Box::new(Qwen3Parser::new()),
+};
 
 const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";

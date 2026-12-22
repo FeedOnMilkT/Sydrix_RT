@@ -28,38 +28,21 @@ pub trait OutputParser: Send {
     fn finish(&mut self) -> Vec<OutputEvent>;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChatFormat {
-    /// Qwen3 (also Qwen2.5-style tool calls): `<think>…</think>`, `<tool_call>{json}</tool_call>`.
-    Qwen3,
+/// One family's output format. Adding a format = one module + one row in [`ChatFormat::ALL`].
+#[derive(Debug)]
+pub struct ChatFormat {
+    /// `chat_format` in the model card.
+    pub name: &'static str,
+    /// Tokens that end the assistant turn.
+    pub stop_strings: &'static [&'static str],
+    /// A parser for one reply.
+    pub parser: fn() -> Box<dyn OutputParser>,
 }
 
 impl ChatFormat {
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "qwen3" => Some(Self::Qwen3),
-            _ => None,
-        }
-    }
+    pub const ALL: &'static [ChatFormat] = &[qwen3::FORMAT];
 
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Qwen3 => "qwen3",
-        }
-    }
-
-    /// Tokens that end the assistant turn.
-    pub fn stop_strings(self) -> &'static [&'static str] {
-        match self {
-            Self::Qwen3 => &["<|im_end|>", "<|endoftext|>"],
-        }
-    }
-
-    /// `thinking`: the prompt leaves the model to open `<think>` itself (Qwen3 with
-    /// `enable_thinking` true, the template default).
-    pub fn parser(self) -> Box<dyn OutputParser> {
-        match self {
-            Self::Qwen3 => Box::new(qwen3::Qwen3Parser::new()),
-        }
+    pub fn from_name(name: &str) -> Option<&'static ChatFormat> {
+        Self::ALL.iter().find(|f| f.name == name)
     }
 }

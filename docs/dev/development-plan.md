@@ -228,7 +228,7 @@ const char* sdx_last_error(void);
 
 ### 6.2 两个档位
 
-> 目前两档的预算、命令缓冲上限等写在引擎里（`runtime/runtime.hpp`）。P4 做调控器时再决定要不要配置文件；在那之前不放没人读的 TOML。
+> 两档的预算、保底线、命令缓冲上限和压力下的停顿集中在 `resource_policy()`（`runtime/resource_policy.cpp`），按本机内存缩放。P4 做调控器时再决定要不要配置文件；在那之前不放没人读的 TOML。
 
 | 维度 | `dedicated`（整机） | `companion`（日常） |
 | :--- | :--- | :--- |
@@ -294,7 +294,7 @@ const char* sdx_last_error(void);
 
 ### P4 资源档位与调控器
 
-- **（提议，待确认）闲置会话的 KV 存到 SSD**：恢复时读回，不再重新 prefill；看门狗 L3 只丢弃已写好的部分。依据与分步见 [`kv-cache-ssd-offload.md`](../kb/thesis/notes/kv-cache-ssd-offload.md)。
+- **闲置会话的 KV 存到 SSD**（设计见 [ADR-009](../kb/decisions/adr-009-kv-session-store.md)）：只在请求之间存取，生成循环不加任何判断；引擎给导出 / 导入两个原语，策略在独立的 Rust 模块；早写晚丢，默认关闭。在 P5 之前完成。
 - dedicated / companion 两档：每个档位的 Planner 目标函数、内存预算、KV 精度、节流、QoS、内存压力响应、空闲释放。
 - **退出标准**：companion 档位下前台基准负载退化 ≤ 10–15%，GPU 占用明显低于 dedicated（具体阈值在本阶段定基线后写入 ADR）；内存不超预算；内存压力事件 1 秒内响应。
 
@@ -363,6 +363,8 @@ P0 已经为此留好接口，不需要返工：
 
 - roofline 基准**不写死任何 M2 Pro 常数**，结果按芯片 ID 存成 `$SYDRIX_HOME/calib/<chip-id>/roofline.json`（schema `sydrix.roofline/1`）。M2 Pro 的结果另存一份到 `tools/bench/baselines/` 作回归基线。
 - 芯片 ID = `machdep.cpu.brand_string` 规范化 + GPU 核数（IORegistry `gpu-core-count`），如 `apple-m2-pro-16gc`，这样同型号不同 GPU 核数（M2 Pro 有 16/19 核）的机器不会混用校准结果。
+
+2026-12-22 已提前完成的部分（用法见[扩展与移植指南](extending.md)）：内核参数按芯片 ID 查表并有回退、`scripts/dev tune-gpu` 实测出一行参数、加载时检查内核契约、资源档位按内存缩放。只在 M2 Pro 上实机验证过。
 
 MVP 之后要做的：
 

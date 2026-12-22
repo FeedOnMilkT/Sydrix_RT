@@ -6,8 +6,8 @@
 //                         [--attn-prefill-min-rows R]
 //
 // Every phase runs twice: without the profiler for the true speed, then with it for the split.
-// --gemv, --gemm-min-rows and --attn-* override ChipProfile entries, to tune launch shapes and
-// kernel thresholds without rebuilding.
+// --gemv, --gemm-min-rows and --attn-* override entries of this chip's ChipProfile, to tune launch
+// shapes and kernel thresholds without rebuilding (tune_gpu.py drives them).
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "backends/metal/chip_id.hpp"
 #include "backends/metal/op_profiler.hpp"
 #include "runtime/model.hpp"
 #include "runtime/runtime.hpp"
@@ -34,7 +35,10 @@ struct Args {
   uint32_t tokens = 32;
   uint32_t prefill = 0;
   uint32_t reps = 3;
-  sydrix::backends::metal::ChipProfile chip;
+  std::string chip_id = sydrix::backends::metal::current_chip_id();
+  sydrix::backends::metal::ChipProfileMatch tuned =
+      sydrix::backends::metal::find_chip_profile(chip_id);
+  sydrix::backends::metal::ChipProfile chip = tuned.profile;
 };
 
 [[noreturn]] void die(const std::string& message) {
@@ -168,6 +172,8 @@ int main(int argc, char** argv) {
   check(profiler.is_ok() ? Status::ok() : profiler.status());
   auto& prof = *profiler.value();
   const uint32_t vocab = model.value()->plan().arch.vocab_size;
+  std::printf("chip %s, parameters of %.*s\n", a.chip_id.c_str(),
+              static_cast<int>(a.tuned.tuned_on.size()), a.tuned.tuned_on.data());
 
   if (a.prefill != 0) {
     const auto tokens = prompt(a.prefill, vocab);

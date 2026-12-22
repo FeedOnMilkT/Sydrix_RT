@@ -39,25 +39,24 @@ pub type Result<T> = std::result::Result<T, ChatError>;
 pub struct ChatModel {
     pub tokenizer: Tokenizer,
     pub template: ChatTemplate,
-    pub format: ChatFormat,
+    pub format: &'static ChatFormat,
     /// Token ids that end a turn (the format's stop tokens present in the vocabulary).
     pub stop_tokens: Vec<i32>,
 }
 
 impl ChatModel {
-    pub fn load(dir: &std::path::Path, format: ChatFormat) -> Result<Self> {
+    pub fn load(dir: &std::path::Path, format: &'static ChatFormat) -> Result<Self> {
         let tokenizer = Tokenizer::from_dir(dir)?;
         let template = ChatTemplate::from_dir(dir)?;
         let stop_tokens = format
-            .stop_strings()
+            .stop_strings
             .iter()
             .filter_map(|s| tokenizer.token_id(s))
             .collect::<Vec<_>>();
         if stop_tokens.is_empty() {
             return Err(ChatError::Invalid(format!(
                 "none of the {} stop tokens {:?} is in the vocabulary",
-                format.name(),
-                format.stop_strings()
+                format.name, format.stop_strings
             )));
         }
         Ok(Self {

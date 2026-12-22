@@ -141,8 +141,8 @@ class Session {
   // One forward chunk (rows <= max_rows; <= max_logit_rows when all_logits).
   Status forward(std::span<const int32_t> tokens, bool all_logits);
   Status ensure_logits();
-  // The watchdog policy between two steps (ADR-007 ④): sleeps at L1 (companion) and L2; true at
-  // L3, when the caller must release the state.
+  // Applied between two steps (ADR-007 ④): pauses at L1 and L2 as long as the resource policy
+  // says; true at L3, when the caller must release the state.
   bool watchdog_wants_release();
   // decode() without the statistics.
   Result<int32_t> decode_step(const sampling::SamplingParams& params,

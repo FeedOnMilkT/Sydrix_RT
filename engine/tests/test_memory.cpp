@@ -156,19 +156,11 @@ TEST_CASE("memory: a model over the budget is refused before it is mapped") {
   CHECK(rt->memory().usage().total == 0);
 }
 
-TEST_CASE("memory: SystemMemory::probe reports valid host memory and default headroom") {
+TEST_CASE("memory: SystemMemory::probe reports valid host memory") {
   const auto snap = sydrix::runtime::SystemMemory::probe();
   CHECK(snap.valid);
   CHECK(snap.total_bytes > 0);
   CHECK(snap.reclaimable_bytes <= snap.total_bytes);
-
-  // 16 GiB: dedicated = max(2 GiB, 1.92 GiB) = 2 GiB; companion = max(4 GiB, 4 GiB) = 4 GiB.
-  CHECK(sydrix::runtime::SystemMemory::default_headroom_bytes(false, 16 * kGiB) == 2 * kGiB);
-  CHECK(sydrix::runtime::SystemMemory::default_headroom_bytes(true, 16 * kGiB) == 4 * kGiB);
-  // 64 GiB: dedicated = 12% = 7.68 GiB; companion = 25% = 16 GiB.
-  CHECK(sydrix::runtime::SystemMemory::default_headroom_bytes(false, 64 * kGiB) ==
-        (64 * kGiB) * 12 / 100);
-  CHECK(sydrix::runtime::SystemMemory::default_headroom_bytes(true, 64 * kGiB) == 16 * kGiB);
 }
 
 TEST_CASE("memory: admission obeys headroom floor, peers, and pressure veto") {

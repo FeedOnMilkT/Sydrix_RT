@@ -27,6 +27,8 @@ add_library(sydrix STATIC
   src/backends/cpu/cpu_info.cpp
   src/backends/metal/command_stream.cpp
   src/backends/metal/kernels.cpp
+  src/backends/metal/chip_id.cpp
+  src/backends/metal/chip_profile.cpp
   src/backends/metal/metal_device.cpp
   src/backends/metal/metal_impl.cpp
   src/backends/metal/op_profiler.cpp
@@ -46,6 +48,7 @@ add_library(sydrix STATIC
   src/runtime/gpu_pacer.cpp
   src/runtime/memory.cpp
   src/runtime/model.cpp
+  src/runtime/resource_policy.cpp
   src/runtime/runtime.cpp
   src/runtime/session.cpp
   src/runtime/session_generate.cpp
@@ -64,7 +67,8 @@ target_compile_definitions(sydrix PRIVATE
 target_compile_options(sydrix PRIVATE -Wall -Wextra -Wpedantic $<$<BOOL:${SYDRIX_WERROR}>:-Werror>)
 set_source_files_properties(src/backends/ane/ane_probe.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 target_link_libraries(sydrix PUBLIC
-  "-framework Foundation" "-framework Metal" "-framework CoreML" objc)
+  "-framework Foundation" "-framework Metal" "-framework CoreML" "-framework IOKit"
+  "-framework CoreFoundation" objc)
 target_link_libraries(sydrix PRIVATE sydrix_nlohmann_json)
 
 # ---------------------------------------------------------------------------
@@ -82,6 +86,7 @@ if(SYDRIX_BUILD_TESTS)
     tests/test_gpu_pacer.cpp
     tests/test_memory.cpp
     tests/test_model_load.cpp
+    tests/test_portability.cpp
     tests/test_sampler.cpp
     tests/test_sampler_gpu.cpp
     tests/test_sdx_file.cpp
