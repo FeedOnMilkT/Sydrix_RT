@@ -247,6 +247,41 @@ TEST_CASE("forward: q6_k / q4_k tied embedding as output head vs CPU reference")
   }
 }
 
+TEST_CASE("forward: prefill logits match the last row of all-row evaluation") {
+  // prefill() runs the last FFN on the last row only.
+  TinyConfig c;
+  auto fx = load(c, "last_row.sdx");
+  if (!fx) {
+    SKIP("GPU runtime / metallib unavailable");
+  }
+  const auto tokens = token_seq(60, c.vocab, 23);
+  const std::span<const int32_t> all(tokens);
+  for (const size_t n : {2, 9, 40, 60}) {
+    auto last = session(*fx->model, 64);
+    auto every = session(*fx->model, 64, 512, 64);  // one chunk: same kernels up to the last FFN
+    CHECK(last != nullptr && every != nullptr);
+    CHECK(last->prefill(all.first(n)).is_ok());
+    std::vector<float> want;
+    CHECK(every
+              ->prefill_all_logits(all.first(n),
+                                   [&](size_t, uint32_t rows, const float* l) {
+                                     want.assign(l + static_cast<size_t>(rows - 1) * c.vocab,
+                                                 l + static_cast<size_t>(rows) * c.vocab);
+                                   })
+              .is_ok());
+    const auto got = last->pending_logits();
+    CHECK(got.size() == want.size());
+    float max_diff = 0.0F;
+    for (size_t i = 0; i < got.size(); ++i) {
+      const float d = std::fabs(got[i] - want[i]);
+      max_diff = std::isfinite(d) ? std::max(max_diff, d) : INFINITY;
+    }
+    // The last FFN and the head see one row here and n there, so GEMV (f32 weights) is compared
+    // with GEMM (half weights), about 1e-3 apart; logits of a wrong row differ by about 1.
+    CHECK(max_diff < 5e-3F);
+  }
+}
+
 TEST_CASE("attention: decode kernel matches the prefill kernel over long contexts") {
   // Head widths on both code paths of k_attention_decode, GQA and MQA; depths around the points
   // where the simdgroup count changes and past its maximum; every query count it serves.

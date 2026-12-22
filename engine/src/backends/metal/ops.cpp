@@ -71,20 +71,15 @@ Result<MatmulKernels> load_matmul(MetalDevice& gpu, const runtime::ChipProfile& 
 }  // namespace
 
 Result<Kernels> Kernels::load(MetalDevice& gpu, const runtime::ChipProfile& profile,
-                              std::span<const runtime::MatrixShape> shapes) {
+                              std::span<const runtime::MatrixShape> shapes,
+                              std::span<const HeadShape> head_shapes) {
   Kernels k;
   std::vector<std::pair<std::string, MTL::ComputePipelineState**>> wanted = {
-      {"k_rmsnorm", &k.rmsnorm},
-      {"k_add_rmsnorm", &k.add_rmsnorm},
-      {"k_add_bias_f32", &k.bias},
-      {"k_qk_prep", &k.qk_prep},
-      {"k_attention", &k.attention},
-      {"k_attention_decode", &k.attention_decode},
-      {"k_attention_prefill", &k.attention_prefill},
-      {"k_add_inplace_f32", &k.add},
-      {"k_swiglu_f32", &k.swiglu},
-      {"k_sample_topk", &k.sample_topk},
-      {"k_sample_merge", &k.sample_merge}};
+      {"k_rmsnorm", &k.rmsnorm},         {"k_add_rmsnorm", &k.add_rmsnorm},
+      {"k_add_bias_f32", &k.bias},       {"k_qk_prep", &k.qk_prep},
+      {"k_attention", &k.attention},     {"k_attention_prefill", &k.attention_prefill},
+      {"k_add_inplace_f32", &k.add},     {"k_swiglu_f32", &k.swiglu},
+      {"k_sample_topk", &k.sample_topk}, {"k_sample_merge", &k.sample_merge}};
   for (const auto& t : format::kDtypes) {  // matrix kernels per dtype (ADR-005 A)
     if (t.matrix_kernels) {
       wanted.emplace_back("k_embed_" + std::string(t.name), &k.embed[format::index_of(t.id)]);
@@ -112,6 +107,16 @@ Result<Kernels> Kernels::load(MetalDevice& gpu, const runtime::ChipProfile& prof
       return set.status();
     }
     k.shaped.push_back(std::move(set.value()));
+  }
+  for (const auto& h : head_shapes) {
+    const MetalDevice::Constant constants[] = {{SDX_FC_ATTN_HEADS, h.n_heads},
+                                               {SDX_FC_ATTN_KV_HEADS, h.n_kv_heads},
+                                               {SDX_FC_ATTN_HEAD_DIM, h.head_dim}};
+    auto pso = gpu.pipeline("k_attention_decode", constants);
+    if (!pso.is_ok()) {
+      return pso.status();
+    }
+    k.attention_decode.push_back(pso.value());
   }
   return k;
 }
@@ -414,9 +419,9 @@ void MetalOps::attention(BufView qkv, const HeadShape& h, const KvView& kv, BufV
                              0};
   set_params(e, p, 4);
   if (few) {
-    e->setComputePipelineState(k_.attention_decode);
-    const auto pso_sgs =
-        static_cast<uint32_t>(k_.attention_decode->maxTotalThreadsPerThreadgroup()) / kSimdWidth;
+    auto* pso = k_.attention_decode[h.shape];
+    e->setComputePipelineState(pso);
+    const auto pso_sgs = static_cast<uint32_t>(pso->maxTotalThreadsPerThreadgroup()) / kSimdWidth;
     const uint32_t wanted = std::max(profile_.attention_decode_min_sgs,
                                      ceil_div(pos0 + rows, profile_.attention_decode_keys_per_sg));
     const uint32_t sgs = std::min({wanted, profile_.attention_decode_max_sgs, pso_sgs,

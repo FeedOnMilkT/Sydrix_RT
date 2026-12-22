@@ -38,6 +38,7 @@ struct HeadShape {
   uint32_t n_heads = 0;
   uint32_t n_kv_heads = 0;
   uint32_t head_dim = 0;
+  uint32_t shape = 0;  // index into ExecutionPlan::head_shapes, set when the Block is bound
 
   [[nodiscard]] uint32_t q_width() const { return n_heads * head_dim; }
   [[nodiscard]] uint32_t kv_width() const { return n_kv_heads * head_dim; }
@@ -95,7 +96,8 @@ struct Kernels {
   MTL::ComputePipelineState* bias = nullptr;
   MTL::ComputePipelineState* qk_prep = nullptr;
   MTL::ComputePipelineState* attention = nullptr;
-  MTL::ComputePipelineState* attention_decode = nullptr;
+  // k_attention_decode compiled for each ExecutionPlan::head_shapes entry (HeadShape::shape).
+  std::vector<MTL::ComputePipelineState*> attention_decode;
   MTL::ComputePipelineState* attention_prefill = nullptr;
   MTL::ComputePipelineState* add = nullptr;
   MTL::ComputePipelineState* swiglu = nullptr;
@@ -103,7 +105,8 @@ struct Kernels {
   MTL::ComputePipelineState* sample_merge = nullptr;
 
   static Result<Kernels> load(MetalDevice& gpu, const runtime::ChipProfile& profile,
-                              std::span<const runtime::MatrixShape> shapes = {});
+                              std::span<const runtime::MatrixShape> shapes = {},
+                              std::span<const HeadShape> head_shapes = {});
 };
 
 // Timing and watchdog observations of finished command buffers.

@@ -33,6 +33,8 @@ class WeightBinder {
   virtual Status vector(const std::string& name, uint64_t length, runtime::WeightRef& out) = 0;
   virtual Status matrix(const std::string& name, uint64_t rows, uint64_t cols,
                         runtime::MatrixRef& out) = 0;
+  // Files an attention head geometry under its index, so that kernels are compiled for it.
+  virtual void heads(backends::metal::HeadShape& h) = 0;
 
  protected:
   ~WeightBinder() = default;

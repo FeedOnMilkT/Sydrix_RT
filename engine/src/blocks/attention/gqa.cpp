@@ -82,6 +82,7 @@ Result<std::unique_ptr<Block>> GqaBlock::create(const core::SubBlockDesc& desc,
 
 GqaBlock::GqaBlock(const GqaParams& p, const core::ArchDescriptor& arch)
     : p_(p),
+      heads_(p.heads()),
       hidden_(arch.hidden),
       norm_{arch.norm.eps, arch.norm.offset},
       neox_(arch.rope.kind == core::RopeKind::kNeox) {}
@@ -99,7 +100,8 @@ BlockFootprint GqaBlock::footprint() const {
 
 Status GqaBlock::bind(WeightBinder& binder, uint32_t layer) {
   const std::string prefix = "layers." + std::to_string(layer) + ".attn.";
-  const auto h = p_.heads();
+  binder.heads(heads_);
+  const auto& h = heads_;
   if (auto st = binder.matrix(prefix + "qkv", h.qkv_width(), hidden_, w_.qkv); !st.is_ok()) {
     return st;
   }
@@ -120,7 +122,7 @@ Status GqaBlock::bind(WeightBinder& binder, uint32_t layer) {
 }
 
 void GqaBlock::encode(backends::metal::MetalOps& ops, const BlockIo& io) const {
-  const auto h = p_.heads();
+  const auto& h = heads_;
   const auto qkv = io.scratch;
   const auto attn = io.scratch.f32_at(static_cast<uint64_t>(io.rows) * h.qkv_width());
   // State layout: the K cache, then the V cache.

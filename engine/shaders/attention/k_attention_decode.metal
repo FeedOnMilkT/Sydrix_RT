@@ -4,6 +4,9 @@
 // online softmax and the S partial results are merged in threadgroup memory. A lane holds
 // head_dim / 32 consecutive dims, so a simdgroup reads each K and V row as one contiguous run.
 // Same scheme as MLX sdpa_vector (sdpa_vector.h @ b38ebf45).
+//
+// The head geometry is compiled in (one pipeline per ExecutionPlan::head_shapes entry): the strides
+// fold into the addressing and only one of the two attend() variants is left.
 #include <metal_stdlib>
 
 #include "sdx_shared.h"
@@ -13,6 +16,13 @@ using namespace metal;
 constant constexpr float kNegLarge = -1.0e30f;  // finite "-inf": fast-math leaves inf undefined
 constant constexpr uint kMaxPerLane = SDX_MAX_HEAD_DIM / 32;
 constant constexpr uint kMaxSgs = 32;
+
+constant uint kHeads [[function_constant(SDX_FC_ATTN_HEADS)]];
+constant uint kKvHeads [[function_constant(SDX_FC_ATTN_KV_HEADS)]];
+constant uint kHeadDim [[function_constant(SDX_FC_ATTN_HEAD_DIM)]];
+constant uint kQueriesPerKv = kHeads / kKvHeads;
+constant uint kOutStride = kHeads * kHeadDim;                   // row of attention outputs
+constant uint kQkvStride = (kHeads + 2 * kKvHeads) * kHeadDim;  // fused QKV row
 
 inline float dot_lane(float a, float b) { return a * b; }
 inline float dot_lane(float4 a, float4 b) { return dot(a, b); }
@@ -27,24 +37,24 @@ void attend(device const float* qkv, device const half* k_cache, device const ha
   constexpr uint kWidth = sizeof(H) / sizeof(half);
   const uint h = tg.x;
   const uint t = tg.y;
-  const uint g = h / (p.n_heads / p.n_kv_heads);
+  const uint g = h / kQueriesPerKv;
   const uint last = p.pos0 + t;  // attends keys [kv_begin, last]
-  const uint n = MaxN == 1 ? 1 : p.head_dim / (32 * kWidth);
+  const uint n = MaxN == 1 ? 1 : kHeadDim / (32 * kWidth);
   const uint first_dim = lane * n * kWidth;
 
   F q[MaxN];
   F acc[MaxN];
   device const F* qr =
-      (device const F*)(qkv + (ulong)t * p.q_stride + (ulong)h * p.head_dim + first_dim);
+      (device const F*)(qkv + (ulong)t * kQkvStride + (ulong)h * kHeadDim + first_dim);
   for (uint d = 0; d < n; ++d) {
     q[d] = qr[d] * p.scale;
     acc[d] = F(0.0f);
   }
 
-  const ulong at = ((ulong)g * p.max_ctx + p.kv_begin + sg) * p.head_dim + first_dim;
+  const ulong at = ((ulong)g * p.max_ctx + p.kv_begin + sg) * kHeadDim + first_dim;
   device const H* kr = (device const H*)(k_cache + at);
   device const H* vr = (device const H*)(v_cache + at);
-  const uint step = sgs * p.head_dim / kWidth;
+  const uint step = sgs * kHeadDim / kWidth;
   float m = kNegLarge;
   float l = 0.0f;
   for (uint j = p.kv_begin + sg; j <= last; j += sgs) {
@@ -69,7 +79,7 @@ void attend(device const float* qkv, device const half* k_cache, device const ha
     part_max[sg] = m;
     part_sum[sg] = l;
   }
-  threadgroup F* mine = (threadgroup F*)(part_out + sg * p.head_dim + first_dim);
+  threadgroup F* mine = (threadgroup F*)(part_out + sg * kHeadDim + first_dim);
   for (uint d = 0; d < n; ++d) {
     mine[d] = acc[d];
   }
@@ -88,12 +98,12 @@ void attend(device const float* qkv, device const half* k_cache, device const ha
   for (uint s = 0; s < sgs; ++s) {
     const float w = exp(part_max[s] - m_all);  // 0 for simdgroups without keys
     l_all += w * part_sum[s];
-    threadgroup const F* part = (threadgroup const F*)(part_out + s * p.head_dim + first_dim);
+    threadgroup const F* part = (threadgroup const F*)(part_out + s * kHeadDim + first_dim);
     for (uint d = 0; d < n; ++d) {
       acc[d] += w * part[d];
     }
   }
-  device F* o = (device F*)(out + (ulong)t * p.out_stride + (ulong)h * p.head_dim + first_dim);
+  device F* o = (device F*)(out + (ulong)t * kOutStride + (ulong)h * kHeadDim + first_dim);
   for (uint d = 0; d < n; ++d) {
     o[d] = acc[d] / l_all;
   }
@@ -110,7 +120,7 @@ kernel void k_attention_decode(
   threadgroup float part_max[kMaxSgs];
   threadgroup float part_sum[kMaxSgs];
   threadgroup float* po = (threadgroup float*)part_out;
-  if (p.head_dim == 128) {
+  if (kHeadDim == 128) {
     attend<float4, half4, 1>(qkv, k_cache, v_cache, out, p, po, part_max, part_sum, tg, sgs, sg,
                              lane);
   } else {

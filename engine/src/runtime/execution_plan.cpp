@@ -44,8 +44,8 @@ struct TensorRequirement {
 
 class Binder final : public blocks::WeightBinder {
  public:
-  Binder(const format::SdxHeader& header, std::vector<MatrixShape>& shapes)
-      : header_(header), shapes_(shapes) {
+  Binder(const format::SdxHeader& header, ExecutionPlan& plan)
+      : header_(header), shapes_(plan.matrix_shapes), head_shapes_(plan.head_shapes) {
     for (const auto& t : header.tensors) {
       by_name_.emplace(t.name, &t);
     }
@@ -133,6 +133,15 @@ class Binder final : public blocks::WeightBinder {
   Status matrix(const std::string& name, uint64_t rows, uint64_t cols, MatrixRef& out) override {
     return bind_matrix({name, {rows, cols}}, out);
   }
+  void heads(backends::metal::HeadShape& h) override {
+    const auto it = std::find_if(head_shapes_.begin(), head_shapes_.end(), [&](const auto& s) {
+      return s.n_heads == h.n_heads && s.n_kv_heads == h.n_kv_heads && s.head_dim == h.head_dim;
+    });
+    h.shape = static_cast<uint32_t>(it - head_shapes_.begin());
+    if (it == head_shapes_.end()) {
+      head_shapes_.push_back(h);
+    }
+  }
 
   void warn_unused() const {
     for (const auto& t : header_.tensors) {
@@ -145,6 +154,7 @@ class Binder final : public blocks::WeightBinder {
  private:
   const format::SdxHeader& header_;
   std::vector<MatrixShape>& shapes_;
+  std::vector<backends::metal::HeadShape>& head_shapes_;
   std::unordered_map<std::string, const format::SdxTensor*> by_name_;
   std::unordered_set<std::string> used_;
 };
@@ -208,7 +218,7 @@ Result<ExecutionPlan> build_execution_plan(const format::SdxHeader& header) {
     return Status(Code::kUnsupported, "hidden must be a multiple of 4 for the matmul kernels");
   }
 
-  Binder binder(header, plan.matrix_shapes);
+  Binder binder(header, plan);
   const uint64_t hidden = a.hidden;
   if (auto st = binder.bind({"tok_embd", {a.vocab_size, hidden}}, plan.tok_embd); !st.is_ok()) {
     return st;

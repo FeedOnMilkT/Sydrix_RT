@@ -39,6 +39,9 @@
 #define SDX_FC_MATMUL_N 1   // matmul kernels: geometry of one matrix shape, all or none
 #define SDX_FC_MATMUL_K 2   // (sdx_specialize.h)
 #define SDX_FC_MATMUL_Y_STRIDE 3
+#define SDX_FC_ATTN_HEADS 4  // k_attention_decode: head geometry, always set
+#define SDX_FC_ATTN_KV_HEADS 5
+#define SDX_FC_ATTN_HEAD_DIM 6
 
 struct SdxAddParams {
   uint32_t n;

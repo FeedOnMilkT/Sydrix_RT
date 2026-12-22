@@ -27,7 +27,7 @@ Result<std::unique_ptr<GpuForward>> GpuForward::create(MetalDevice& gpu,
                                                        const runtime::ExecutionPlan& plan,
                                                        MTL::Buffer* weights,
                                                        const runtime::ChipProfile& profile) {
-  auto kernels = Kernels::load(gpu, profile, plan.matrix_shapes);
+  auto kernels = Kernels::load(gpu, profile, plan.matrix_shapes, plan.head_shapes);
   if (!kernels.is_ok()) {
     return kernels.status();
   }
@@ -101,6 +101,19 @@ Status GpuForward::encode(MetalOps& ops, const GpuState& s, uint32_t rows, uint3
     return st;
   }
 
+  // Output head: last row only, or every row for teacher-forced evaluation. The last mixer has to
+  // see every row (it fills the KV cache), but nothing reads the other rows after it, so the last
+  // FFN runs on the output rows alone; its result then starts at row 0 of ffn_out. A tap reads
+  // whole layers.
+  const uint32_t out_rows = all_logits ? rows : 1;
+  const uint64_t head_row = static_cast<uint64_t>(rows - out_rows) * H;
+  const BufView head_x = x.f32_at(head_row);
+  const auto trims_rows = [&](const runtime::LayerPlan& l) {
+    return tap == nullptr && &l == &plan_.layers.back() &&
+           l.ffn->footprint().state_bytes_per_position == 0;
+  };
+  BufView head_ffn = ffn_out.f32_at(head_row);
+
   // The residual add after a layer's FFN is merged into the next norm (one dispatch less per
   // layer); a tap reads x between layers, so it gets the separate add.
   bool ffn_pending = false;
@@ -126,7 +139,14 @@ Status GpuForward::encode(MetalOps& ops, const GpuState& s, uint32_t rows, uint3
 
     io.out = ffn_out;
     io.state = state.bytes_at(L.mixer->footprint().state_bytes_per_position * s.max_ctx);
-    ops.add_rmsnorm(x, mix_out, xn, L.ffn_norm, norm, rows, H);
+    if (trims_rows(L)) {
+      io.rows = out_rows;
+      io.pos0 = pos0 + rows - out_rows;
+      ops.add_rmsnorm(head_x, mix_out.f32_at(head_row), xn, L.ffn_norm, norm, out_rows, H);
+      head_ffn = ffn_out;
+    } else {
+      ops.add_rmsnorm(x, mix_out, xn, L.ffn_norm, norm, rows, H);
+    }
     L.ffn->encode(ops, io);
 
     if (tap == nullptr) {
@@ -144,16 +164,13 @@ Status GpuForward::encode(MetalOps& ops, const GpuState& s, uint32_t rows, uint3
     }
   }
 
-  // Output head: last row only, or every row for teacher-forced evaluation.
-  const uint32_t out_rows = all_logits ? rows : 1;
-  const uint64_t head_row = static_cast<uint64_t>(rows - out_rows) * H;
-  BufView head_in = x.f32_at(head_row);
+  BufView head_in = head_x;
   if (ffn_pending && !a.final_norm) {
-    ops.add(head_in, ffn_out.f32_at(head_row), out_rows * H);
+    ops.add(head_in, head_ffn, out_rows * H);
   }
   if (a.final_norm) {
     if (ffn_pending) {
-      ops.add_rmsnorm(head_in, ffn_out.f32_at(head_row), xn, plan_.output_norm, norm, out_rows, H);
+      ops.add_rmsnorm(head_in, head_ffn, xn, plan_.output_norm, norm, out_rows, H);
     } else {
       ops.rmsnorm(head_in, xn, plan_.output_norm, norm, out_rows, H);
     }

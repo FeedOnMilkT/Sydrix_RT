@@ -55,6 +55,7 @@ class GqaBlock final : public Block {
 
   GqaParams p_;
   GqaWeights w_;
+  backends::metal::HeadShape heads_;
   uint32_t hidden_;
   backends::metal::NormSpec norm_;  // QK-norm
   bool neox_;
