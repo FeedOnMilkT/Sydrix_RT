@@ -37,8 +37,9 @@ pub fn start_worker(args: &ModelArgs) -> anyhow::Result<Worker> {
         },
     )?;
     eprintln!(
-        "ready    context {} tokens, {:.1} s",
+        "ready    context {} tokens on {}, {:.1} s",
         worker.max_context,
+        worker.units,
         started.elapsed().as_secs_f64()
     );
     Ok(worker)

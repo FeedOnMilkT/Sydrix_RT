@@ -36,6 +36,19 @@ impl Units {
     }
 }
 
+/// "gpu+ane"
+impl std::fmt::Display for Units {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names = [(Self::CPU, "cpu"), (Self::GPU, "gpu"), (Self::ANE, "ane")];
+        let used: Vec<_> = names
+            .iter()
+            .filter(|(unit, _)| self.contains(*unit))
+            .map(|(_, name)| *name)
+            .collect();
+        f.write_str(&used.join("+"))
+    }
+}
+
 impl std::ops::BitOr for Units {
     type Output = Units;
     fn bitor(self, rhs: Units) -> Units {

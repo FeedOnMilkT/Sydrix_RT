@@ -158,6 +158,8 @@ pub struct Worker {
     jobs: UnboundedSender<Job>,
     pub model: Arc<ResolvedModel>,
     pub max_context: u32,
+    /// Compute units in use when the worker became ready.
+    pub units: sydrix::Units,
     watchdog_level: Arc<AtomicU8>,
 }
 
@@ -208,13 +210,14 @@ impl Worker {
             .name("sydrix-engine".into())
             .spawn(move || engine.run(jobs_rx, ready_tx))
             .context("spawning the engine thread")?;
-        let max_context = ready_rx
+        let (max_context, units) = ready_rx
             .recv()
             .context("engine thread exited during load")??;
         Ok(Self {
             jobs: jobs_tx,
             model,
             max_context,
+            units,
             watchdog_level,
         })
     }
@@ -293,7 +296,7 @@ impl EngineThread {
     fn run(
         self,
         mut jobs: UnboundedReceiver<Job>,
-        ready: std::sync::mpsc::Sender<anyhow::Result<u32>>,
+        ready: std::sync::mpsc::Sender<anyhow::Result<(u32, sydrix::Units)>>,
     ) {
         let (rt, chat) = match self.setup() {
             Ok(v) => v,
@@ -360,7 +363,8 @@ impl EngineThread {
                 };
                 let actual_context = session.max_context();
                 if let Some(tx) = ready.take() {
-                    let _ = tx.send(Ok(actual_context));
+                    let info = engine_model.info().map_err(anyhow::Error::from);
+                    let _ = tx.send(info.map(|i| (actual_context, i.placed_units)));
                 }
                 let mut state = State {
                     session,

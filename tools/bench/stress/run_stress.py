@@ -20,11 +20,12 @@ Quant: q8_0 is the default (ADR-007). For single, balloon and prefill-2048, if `
 the weights cannot fit at any context, the scenario falls back to q4_k_m. The result records
 quant_requested, quant_used and the reason.
 
-Results are merged into .scratch/bench/<date>-stress/report.json by (scenario, model, quant). Each
-result carries its own timestamp, quant and git revision with a dirty flag. The exit status
+Results are merged into .scratch/bench/<date>-stress/report.json by (scenario, model, quant, ctx).
+Each result carries its own timestamp, quant and git revision with a dirty flag. The exit status
 reflects only the scenarios run in this invocation.
 
 Usage: scripts/dev stress [--scenarios 1,2,3,4,5] [--model qwen3-4b] [--quant q8_0]
+                          [--ctx N]
 """
 
 from __future__ import annotations
@@ -94,6 +95,7 @@ MOE_SWAP_LIMIT_MB = 100.0
 
 LEVEL_NAMES = {0: "L0 (normal)", 1: "L1 (tighten)", 2: "L2 (throttle)", 3: "L3 (release)"}
 READY_RE = re.compile(r"^ready\s+context\s+(\d+) tokens")
+UNITS_RE = re.compile(r"^ready\s.* on ([a-z+]+),", re.MULTILINE)
 BALLOON_THRESHOLD_RE = re.compile(r"balloon: threshold crossed epoch=([\d.]+)")
 BALLOON_STOP_RE = re.compile(r"balloon: stopping growth \((\w+)\)")
 MEM_FIT_RE = re.compile(r"max fitting ctx\s+(\d+)\s*/\s*(\d+) tokens")
@@ -209,6 +211,12 @@ def parse_ready_context(text: str) -> int | None:
     return None
 
 
+def used_units(text: str) -> str | None:
+    """Compute units from the `ready` line: a scenario says nothing about a unit it did not use."""
+    m = UNITS_RE.search(text)
+    return m.group(1) if m else None
+
+
 def card_default_context(model: str) -> int | None:
     """Dedicated-profile default context from configs/models/<model>.toml, or None."""
     path = REPO_ROOT / "configs" / "models" / f"{model}.toml"
@@ -281,15 +289,15 @@ def choose_quant(sydrix_bin: Path, scenario: str, model: str, requested: str) ->
     return decision
 
 
-def result_key(result: dict[str, Any]) -> tuple[str, str, str]:
-    return (result["scenario"], result["model"], result["quant"])
+def result_key(result: dict[str, Any]) -> tuple[str, str, str, int]:
+    return (result["scenario"], result["model"], result["quant"], result.get("ctx", 0))
 
 
 def merge_results(
     existing: list[dict[str, Any]], new: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
-    """Earlier results stay; a result with the same (scenario, model, quant) is replaced."""
-    merged: dict[tuple[str, str, str], dict[str, Any]] = {result_key(r): r for r in existing}
+    """Earlier results stay; a result with the same key is replaced."""
+    merged: dict[tuple[str, str, str, int], dict[str, Any]] = {result_key(r): r for r in existing}
     for r in new:
         merged[result_key(r)] = r
     return list(merged.values())
@@ -310,13 +318,14 @@ def utc_now() -> str:
 
 
 def scenario_single(
-    sydrix_bin: Path, probe_bin: Path, model: str, quant: str | None, out_dir: Path
+    sydrix_bin: Path, probe_bin: Path, model: str, quant: str | None, out_dir: Path, ctx: int = 0
 ) -> dict[str, Any]:
     probe_json = out_dir / "single-probe.json"
     cmd = [str(sydrix_bin), "--profile", "dedicated", "run", model]
     if quant:
         cmd += ["--quant", quant]
-    cmd += ["--no-think", "--prompt", "Count from 1 to 10.", "--max-tokens", "32"]
+    cmd += ["--ctx", str(ctx), "--no-think"]
+    cmd += ["--prompt", "Count from 1 to 10.", "--max-tokens", "32"]
     env = {**os.environ, "SYDRIX_MEMORY_WAIT": "600"}
     with running_probe(probe_bin, probe_json):
         res = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
@@ -335,6 +344,7 @@ def scenario_single(
     return {
         "scenario": "single",
         "passed": ok,
+        "units": used_units(res.stderr),
         "exit_code": res.returncode,
         "stderr": res.stderr.strip()[-400:],
         "swap_delta_mb": round(swap_delta, 1),
@@ -346,13 +356,15 @@ def scenario_single(
 
 
 def scenario_balloon(
-    sydrix_bin: Path, probe_bin: Path, model: str, quant: str | None, out_dir: Path
+    sydrix_bin: Path, probe_bin: Path, model: str, quant: str | None, out_dir: Path, ctx: int = 0
 ) -> dict[str, Any]:
     probe_json = out_dir / "balloon-probe.json"
     cmd = [str(sydrix_bin), "--profile", "dedicated", "run", model]
     if quant:
         cmd += ["--quant", quant]
     cmd += [
+        "--ctx",
+        str(ctx),
         "--no-think",
         "--prompt",
         BALLOON_PROMPT,
@@ -435,6 +447,7 @@ def scenario_balloon(
     return {
         "scenario": "balloon",
         "passed": verdict["passed"],
+        "units": used_units(m_err.text()),
         "reasons": verdict["reasons"],
         "exit_code": model_rc,
         "timed_out": timed_out,
@@ -485,8 +498,10 @@ def scenario_prefill_2048(
     probe = read_probe(probe_json)
     gpu = probe.get("gpu_probe", {})
     max_cb_us = None
+    units = None
     if bench_json.is_file():
         data = json.loads(bench_json.read_text())
+        units = data.get("prefill_units")
         for t in data.get("tests", []):
             if t.get("name") == "pp2048":
                 max_cb_us = int(t.get("max_cb_gpu_us", 0))
@@ -500,6 +515,7 @@ def scenario_prefill_2048(
     return {
         "scenario": "prefill-2048",
         "passed": ok,
+        "units": units,
         "exit_code": res.returncode,
         "stderr": res.stderr.strip()[-400:],
         "max_cb_gpu_us": max_cb_us,
@@ -539,6 +555,7 @@ def scenario_two_procs(
     return {
         "scenario": "two-procs",
         "passed": ok,
+        "units": used_units(err1),
         "exit_codes": [p1.returncode, p2.returncode],
         "max_concurrent_gpu_slots": max_slots,
         "max_concurrent_reserved_procs": max_reserved_procs,
@@ -589,6 +606,7 @@ def scenario_moe_7gb(
         "scenario": "moe-7gb",
         "passed": not reasons,
         "reasons": reasons,
+        "units": used_units(run_out),
         "outcome": outcome,
         "outcome_reason": why,
         "exit_code": None if run_res is None else run_res.returncode,
@@ -610,6 +628,13 @@ def main() -> int:
         "--scenarios",
         default="1,2,3,4,5",
         help="comma-separated scenario numbers or names (default: 1,2,3,4,5)",
+    )
+    parser.add_argument(
+        "--ctx",
+        type=int,
+        default=0,
+        help="context of single and balloon (default: the model card's); a short one leaves room "
+        "for the Neural Engine's copy of a 4B model",
     )
     parser.add_argument("--skip-build", action="store_true", help="reuse existing sydrix binary")
     args = parser.parse_args()
@@ -651,8 +676,13 @@ def main() -> int:
             time.sleep(2.0)
         print(f"=== stress scenario: {name} ===", flush=True)
         choice = choose_quant(sydrix_bin, name, args.model, args.quant)
-        r = handlers[name](sydrix_bin, probe_bin, args.model, choice["quant_used"], out_dir)
+        takes_ctx = name in ("single", "balloon")
+        extra = {"ctx": args.ctx} if takes_ctx else {}
+        r = handlers[name](
+            sydrix_bin, probe_bin, args.model, choice["quant_used"], out_dir, **extra
+        )
         r.update(choice)
+        r.update(extra)
         r["model"] = args.model
         r["quant"] = choice["quant_used"]
         r["timestamp"] = utc_now()
@@ -660,7 +690,7 @@ def main() -> int:
         r["git_dirty"] = git_dirty
         results.append(r)
         verdict = "PASS" if r["passed"] else "FAIL"
-        print(f"-> {name}: {verdict}", flush=True)
+        print(f"-> {name}: {verdict} on {r['units']}", flush=True)
         for reason in r.get("reasons", []):
             print(f"   reason: {reason}", flush=True)
 

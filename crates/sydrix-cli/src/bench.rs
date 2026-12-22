@@ -410,11 +410,7 @@ pub fn run(args: &BenchArgs, options: &sydrix::RuntimeOptions) -> anyhow::Result
 
     print_table(&model_id, &quant, &results);
     // Read after the tests: the engine drops the Neural Engine when it fails or memory runs short.
-    let prefill_units = if model.info()?.placed_units.contains(sydrix::Units::ANE) {
-        "gpu+ane"
-    } else {
-        "gpu"
-    };
+    let prefill_units = model.info()?.placed_units.to_string();
     println!("prefill units: {prefill_units}");
 
     if let Some(out) = &args.out {
