@@ -3,7 +3,7 @@ title: "ADR-007：不让整机卡死——内存记账、准入、压力看门�
 slug: "adr-007-memory-ledger-and-awareness"
 source: "local"
 status: "accepted"
-updated: "2026-12-10"
+updated: "2026-12-22"
 tags: [adr, memory, gpu, resource-governor, companion, c-abi, p2]
 summary: "硬目标：引擎在任何档位下都不能把整机拖到卡死。两条卡死机制都要管住：内存超量（GPU 用到的权重和 KV 是 wired、换不出去，压力全落到前台应用和 WindowServer 上）和 GPU 被长命令缓冲独占（P1 的 prefill 一个命令缓冲跑数秒）。手段：统一记账 + 按系统实际余量和保底线准入 + 每 250 ms 采样的压力 / 换页看门狗、分级降级到释放内存 + 命令缓冲时长上限 + 全机 GPU 重任务排队。附带修复 companion 预算从未生效的缺陷。"
 ---
@@ -61,6 +61,13 @@ summary: "硬目标：引擎在任何档位下都不能把整机拖到卡死。�
 - **档位上限：** dedicated 取 `recommendedMaxWorkingSetSize` 的 90%；companion 取 7 GiB；`sdx_pacing.memory_budget_bytes` 可以覆盖。
 - **压力级别否决增长：** 级别为 warn 或 critical 时，一切会让占用增长的请求直接拒绝。
 - **权重保守地按全量计。** 因为它会被 wire（见背景），页缓存里已有的部分也不扣除。
+
+**已知问题（2026-12-22 实测，M2 Pro 16 GB，未改）：**
+
+- **余量漏算活跃的文件缓存，又多算了非活跃的匿名页。** 同一台空闲机器，读数随缓存状态在约 7.3 到 11.7 GiB 之间变动。4B q4_k_m 用同一条命令，一次因「余量不足」只用 GPU，一次用上 GPU + ANE（prefill 相差约 1.7 倍）。
+- **加压时读数偏迟钝。** 气球撑大的前半段，系统收走约 1.8 GB 文件缓存，没有压缩也没有换出，读数只降 0.6 GB。文件缓存也不能全算可用：还剩约 3.4 GB 时系统就开始压缩匿名页。
+- **prefill 一遇到 L2 就会失败。** 它最多等 2 s，而 L2 至少保持 5 s（④ 的滞回），压力立刻消失也等不到。
+- **看门狗本身几乎不花时间。** 一次采样约 6 µs，每 250 ms 一次；dedicated 下 4B decode 在 L0 / L1 / L2 为 56.5 / 56.5 / 56.0 tok/s。也就是说 L2 的 10 ms 停顿被流水线盖住，没有真正降速。
 
 ### ③ 上下文长度由唯一函数求出
 
