@@ -10,8 +10,6 @@
 #endif
 
 // Launch geometry constants (host dispatch code and kernels must agree).
-#define SDX_MATMUL_ROWS_PER_TG 4    // output rows per threadgroup (one simdgroup each)
-#define SDX_MATMUL_TOKENS 8         // tokens per simdgroup pass: weights are read once per 8 tokens
 #define SDX_GEMV_MAX_ROWS 8         // upper bound of ChipProfile::gemv rows_per_sg
 #define SDX_NORM_THREADS 256        // upper bound of threads per row in k_rmsnorm
 #define SDX_ATTN_MERGE_FLOATS 4096  // threadgroup floats k_attention_decode merges through

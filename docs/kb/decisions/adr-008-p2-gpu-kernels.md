@@ -36,12 +36,20 @@ P1 内核在 4B q4_k_m 上 decode 14.5 tok/s。只加单 token GEMV 之后（202
 
 | M（本次前向的行数） | 内核 | 状态 |
 | :--- | :--- | :--- |
-| 1 | `k_gemv_<dtype>`：每个 SIMD 组算 `rows_per_sg` 行，x 只读一次 | 完成 |
-| 2 … `gemm_min_rows` − 1 | `k_matmul_<dtype>`（P1 内核，一趟 8 个 token）；给 MTP 验证、MoE 小 M 留的路径 | 保留 |
+| 1 … `gemm_min_rows` − 1 | `k_gemv_<dtype>`：每个 SIMD 组算 `rows_per_sg` 行，x 只读一次；M > 1 时每行各 dispatch 一次 | 完成 |
 | ≥ `gemm_min_rows` | `k_gemm_<dtype>`：simdgroup_matrix，64 行 × 32 token × K 步长 32 的瓦片，权重在 threadgroup 内反量化成 half（舍入误差 ≤ 3e-4，golden 不变；4B pp512 比 f32 瓦片快 11%） | 完成 |
 
 - 形状与阈值在 `ChipProfile`，经 function constant 或 dispatch 传入。M2 Pro 实测：q4_k、q6_k 用 2 行 × 2 个 SIMD 组，q8_0 用 4 × 2；一次 8 行会慢约 20%。
-- 反量化函数按 dtype 写在共享头文件 `common/sdx_dequant.h`，GEMM 只是外壳，P5 的 MoE GEMM 复用（接缝 ②）。
+- 反量化函数按 dtype 写在共享头文件 `common/sdx_dequant.h`，GEMM 与 embedding 只是外壳，P5 的 MoE GEMM 复用（接缝 ②）。GEMV 为了让多行共享 x，把反量化和点积写在一起，不走这套函数。
+- **2026-12-22：删除 P1 的小 M 内核 `k_matmul_*`。** 它只用到 20–55 GB/s，4B 上比「逐行跑 GEMV」和 GEMM 都慢。4B q4_k_m 整次前向：
+
+  | M | 2 | 3 | 4 | 5 | 6 | 8 |
+  | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+  | `k_matmul`（旧） | 62.7 ms | 65.6 ms | 71.2 ms | — | 86.7 ms | 106.2 ms |
+  | 现在 | 29.5 ms | 41.9 ms | 54.5 ms | 67.1 ms | 79.4 ms | 82.5 ms |
+
+  阈值 `gemm_min_rows`：q8_0 为 4，q4_k / q6_k 为 7（f16 未调，取 3）。0.6B 的 M = 6 慢约 0.3 ms，其余测过的点持平或更快。
+- **留给 P5**：MTP 验证（M = 2–4）仍要把权重读 M 遍。要让验证一步的耗时接近单 token，需要一个多 token 共享权重读取的 GEMV。
 
 ### ③ decode 注意力（M = 1）
 

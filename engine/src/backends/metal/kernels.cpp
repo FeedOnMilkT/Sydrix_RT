@@ -23,18 +23,15 @@ Result<MatmulKernels> load_matmul(MetalDevice& gpu, const backends::metal::ChipP
   }
   MatmulKernels k;
   k.gemm_min_rows = profile.gemm_min_rows[i];
-  k.gemv = {nullptr, "k_gemv_" + name, g.rows_per_sg * g.sgs_per_tg, 1, g.sgs_per_tg * kSimdWidth};
-  k.matmul = {nullptr, "k_matmul_" + name, SDX_MATMUL_ROWS_PER_TG, SDX_MATMUL_TOKENS,
-              SDX_MATMUL_ROWS_PER_TG * kSimdWidth};
-  k.gemm = {nullptr,          "k_gemm_" + name,     SDX_GEMM_ROWS, SDX_GEMM_TOKENS,
-            SDX_GEMM_THREADS, SDX_GEMM_SHMEM_BYTES, true};
+  k.gemv = {nullptr, "k_gemv_" + name, g.rows_per_sg * g.sgs_per_tg, g.sgs_per_tg * kSimdWidth};
+  k.gemm = {nullptr, "k_gemm_" + name, SDX_GEMM_ROWS, SDX_GEMM_THREADS, SDX_GEMM_SHMEM_BYTES};
   std::vector<MetalDevice::Constant> constants;
   if (shape != nullptr) {
     constants = {{SDX_FC_MATMUL_N, shape->rows},
                  {SDX_FC_MATMUL_K, shape->cols},
                  {SDX_FC_MATMUL_Y_STRIDE, shape->out_width}};
   }
-  for (auto* kernel : {&k.matmul, &k.gemm, &k.gemv}) {
+  for (auto* kernel : {&k.gemm, &k.gemv}) {
     if (kernel == &k.gemv) {
       constants.push_back({SDX_FC_GEMV_ROWS, g.rows_per_sg});
     }

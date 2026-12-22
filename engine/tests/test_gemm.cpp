@@ -1,7 +1,7 @@
 // k_gemm_<dtype> (simdgroup_matrix prefill GEMM, ADR-008 ②) on synthetic data: the kernel against
-// the CPU dequantizer and against k_matmul on the same planes (edge tiles, K tails, strided and
-// offset outputs, guard cells), then whole synthetic models against the CPU reference and the
-// k_matmul path. Nothing here loads a real model.
+// the CPU dequantizer and against k_gemv, run once per row, on the same planes (edge tiles, K
+// tails, strided and offset outputs, guard cells), then whole synthetic models against the CPU
+// reference and the k_gemv path. Nothing here loads a real model.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -69,7 +69,7 @@ std::unique_ptr<Runtime> make_runtime(const ChipProfile& chip) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Kernel level: one matrix, k_gemm vs the CPU dequantizer and vs k_matmul
+// Kernel level: one matrix, k_gemm and k_gemv vs the CPU dequantizer
 // ---------------------------------------------------------------------------------------------
 
 constexpr float kSentinel = -7777.0F;
@@ -195,7 +195,7 @@ void check_kernel_case(KernelRig& rig, const KernelCase& c, std::mt19937_64& rng
     }
   }
 
-  // k_gemm rounds weights to half in its tile; k_matmul and k_gemv (one row) are exact.
+  // k_gemm rounds weights to half in its tile; k_gemv is exact.
   for (const bool use_gemm : {true, false}) {
     for (const bool specialized : {false, true}) {
       const auto run = run_matmul(rig, c, stored, x, use_gemm ? 2 : kNever, specialized);
@@ -223,11 +223,10 @@ void check_kernel_case(KernelRig& rig, const KernelCase& c, std::mt19937_64& rng
       }
       const bool ok = rounded ? cos >= 0.99999 && rel < 2e-3 : cos >= 0.999999 && rel < 1e-4;
       if (!ok) {
-        std::fprintf(stderr, "  %s %s%s n=%u k=%u rows=%u row0=%u scale=%g: cos %.7f rel %.3g\n",
-                     c.rows == 1 ? "gemv" : (use_gemm ? "gemm" : "matmul"),
-                     std::string(sydrix::format::traits(c.dtype).name).c_str(),
-                     specialized ? " (specialized)" : "", c.n, c.k, c.rows, c.row0, c.x_scale, cos,
-                     rel);
+        std::fprintf(
+            stderr, "  %s %s%s n=%u k=%u rows=%u row0=%u scale=%g: cos %.7f rel %.3g\n",
+            rounded ? "gemm" : "gemv", std::string(sydrix::format::traits(c.dtype).name).c_str(),
+            specialized ? " (specialized)" : "", c.n, c.k, c.rows, c.row0, c.x_scale, cos, rel);
       }
       CHECK(ok);
     }
@@ -253,7 +252,7 @@ TEST_CASE("gemm: generic and specialized kernels vs CPU, edge tiles, K tails, st
     uint32_t cases = 0;
     for (const uint32_t k : d.ks) {
       for (const uint32_t n : {1U, 63U, 64U, 65U, 130U}) {
-        for (const uint32_t rows : {1U, 16U, 17U, 31U, 32U, 33U, 65U}) {
+        for (const uint32_t rows : {1U, 3U, 16U, 17U, 31U, 32U, 33U, 65U}) {
           // Odd n: the matrix part starts 3 columns into Y (unaligned output, like fused rows).
           check_kernel_case(*rig, {d.id, n, k, rows, (n % 2 == 1) ? 3U : 0U}, rng, worst);
           ++cases;
@@ -269,7 +268,7 @@ TEST_CASE("gemm: generic and specialized kernels vs CPU, edge tiles, K tails, st
 }
 
 // ---------------------------------------------------------------------------------------------
-// Model level: prefill logits, k_gemm path vs CPU reference and vs the k_matmul path
+// Model level: prefill logits, k_gemm path vs CPU reference and vs the k_gemv path
 // ---------------------------------------------------------------------------------------------
 
 std::vector<int32_t> token_seq(size_t n, uint32_t vocab, uint32_t seed) {
@@ -340,14 +339,14 @@ void check_model(const TinyConfig& c, const std::string& name) {
     // Weights are rounded to half in the GEMM tile (1.2e-2 at most on these models; 1e-3 with f32).
     constexpr float kMaxDiff = SDX_GEMM_HALF_WEIGHTS ? 2e-2F : 1e-2F;
     if (cos < 0.9999 || diff >= kMaxDiff) {
-      std::fprintf(stderr, "  [%s] %zu tokens: cosine %.7f, max |dlogit| vs matmul %.3g\n",
+      std::fprintf(stderr, "  [%s] %zu tokens: cosine %.7f, max |dlogit| vs gemv %.3g\n",
                    name.c_str(), count, cos, diff);
     }
     CHECK(cos >= 0.9999);
     CHECK(diff < kMaxDiff);
   }
   std::fprintf(stderr,
-               "  [%s] 9 prefill sizes: worst cosine vs CPU %.7f, max |dlogit| vs matmul %.3g\n",
+               "  [%s] 9 prefill sizes: worst cosine vs CPU %.7f, max |dlogit| vs gemv %.3g\n",
                name.c_str(), worst_cos, worst_diff);
 }
 

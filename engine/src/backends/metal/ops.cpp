@@ -54,31 +54,36 @@ void MetalOps::embed(BufView tokens, const format::WeightRef& table, uint32_t vo
   set(e, y, 2);
   set_params(e, SdxEmbedParams{rows, width}, 3);
   e->setComputePipelineState(k_.embed[format::index_of(table.dtype)]);
-  e->dispatchThreads(MTL::Size(width, rows, 1), line(width));
+  const uint32_t threads = ceil_div(width, 16);  // each thread writes 16 values
+  e->dispatchThreads(MTL::Size(threads, rows, 1), line(threads));
 }
 
-// One dispatch per row part of W, each writing its own output columns.
+// Every row part of W writes its own output columns.
 void MetalOps::matmul(BufView x, const format::MatrixRef& w, BufView y, uint32_t rows, uint32_t n,
                       uint32_t k) {
   for (const auto& part : w.parts) {
     const auto& kernels = part.shape < k_.shaped.size()
                               ? k_.shaped[part.shape]
                               : k_.generic[format::index_of(part.w.dtype)];
-    const auto& kernel = kernels.select(rows);
-    auto* e = stream_.begin(kernel.name.c_str(), part.w.bytes);
-    set(e, x, 0);
-    bind_weight(e, part.w, static_cast<uint64_t>(part.rows) * k);
-    set(e, y.f32_at(part.row0), 2);
-    set_params(e, SdxMatmulParams{rows, part.rows, k, k, n}, 3);
+    const bool tiled = rows != 1 && rows >= kernels.gemm_min_rows;
+    const auto& kernel = tiled ? kernels.gemm : kernels.gemv;
+    const uint32_t passes = tiled ? 1 : rows;  // a GEMV reads the weights once per input row
+    auto* e = stream_.begin(kernel.name.c_str(), passes * part.w.bytes);
     e->setComputePipelineState(kernel.pso);
+    bind_weight(e, part.w, static_cast<uint64_t>(part.rows) * k);
+    set_params(e, SdxMatmulParams{rows, part.rows, k, k, n}, 3);
     if (kernel.threadgroup_bytes != 0) {
       e->setThreadgroupMemoryLength(kernel.threadgroup_bytes, 0);
     }
+    const uint32_t token_tiles = tiled ? ceil_div(rows, SDX_GEMM_TOKENS) : 1;
     const uint32_t row_tiles = ceil_div(part.rows, kernel.rows_per_tg);
-    const uint32_t token_tiles = ceil_div(rows, kernel.tokens_per_tg);
-    e->dispatchThreadgroups(kernel.tokens_on_x ? MTL::Size(token_tiles, row_tiles, 1)
-                                               : MTL::Size(row_tiles, token_tiles, 1),
-                            MTL::Size(kernel.threads_per_tg, 1, 1));
+    for (uint64_t t = 0; t < passes; ++t) {
+      set(e, x.f32_at(t * k), 0);
+      set(e, y.f32_at(t * n + part.row0), 2);
+      e->dispatchThreadgroups(
+          tiled ? MTL::Size(token_tiles, row_tiles, 1) : MTL::Size(row_tiles, 1, 1),
+          MTL::Size(kernel.threads_per_tg, 1, 1));
+    }
   }
 }
 

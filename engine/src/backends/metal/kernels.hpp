@@ -29,23 +29,16 @@ struct HeadShape {
 struct MatmulKernel {
   MTL::ComputePipelineState* pso = nullptr;
   std::string name;
-  uint32_t rows_per_tg = 0;    // output rows (N) per threadgroup
-  uint32_t tokens_per_tg = 0;  // input rows (M) per threadgroup
+  uint32_t rows_per_tg = 0;  // output rows (N) per threadgroup
   uint32_t threads_per_tg = 0;
   uint32_t threadgroup_bytes = 0;  // threadgroup(0) memory length, 0 = none
-  bool tokens_on_x = false;        // grid x walks token tiles, y walks row tiles (k_gemm_*)
 };
 
 // The kernels of one matrix, by row count M (ADR-008 ②).
 struct MatmulKernels {
-  MatmulKernel gemv;    // M = 1
-  MatmulKernel matmul;  // small M: MTP verify, MoE experts
-  MatmulKernel gemm;    // M >= gemm_min_rows
+  MatmulKernel gemv;  // M < gemm_min_rows, one dispatch per input row
+  MatmulKernel gemm;  // M >= gemm_min_rows
   uint32_t gemm_min_rows = 0;
-
-  [[nodiscard]] const MatmulKernel& select(uint32_t m) const {
-    return m == 1 ? gemv : (m >= gemm_min_rows ? gemm : matmul);
-  }
 };
 
 // Compute pipelines of every kernel the ops dispatch, resolved once per model.

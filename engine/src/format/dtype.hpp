@@ -10,9 +10,9 @@ namespace sydrix::format {
 
 // Every per-dtype fact of the engine lives in kDtypes below (ADR-005 A): the .sdx name, element
 // or plane layout (sdx-format.md §2.4) and whether GPU matrix kernels exist. Adding a dtype = one
-// table row + its embed / matmul kernels (named k_embed_<name> / k_matmul_<name>) + one codec row
-// in engine/tests/reference/dtype_codec.cpp, which fails to compile until it is there (ADR-005
-// A′ ①). The Rust twin is sydrix_format::sdx::Dtype.
+// table row + its kernels (k_embed_<name>, k_gemv_<name>, k_gemm_<name>) + one codec row in
+// engine/tests/reference/dtype_codec.cpp, which fails to compile until it is there (ADR-005 A′ ①).
+// The Rust twin is sydrix_format::sdx::Dtype.
 enum class SdxDtype : uint8_t { kF32, kF16, kQ8_0, kQ4K, kQ6K };
 inline constexpr size_t kDtypeCount = 5;
 
@@ -30,7 +30,7 @@ struct DtypeTraits {
   std::string_view name;  // as written in the .sdx header
   uint32_t elem_bytes;    // f32 / f16; 0 for quantized dtypes
   SdxPlanes planes;       // quantized dtypes only
-  bool matrix_kernels;    // GPU k_embed_<name> / k_matmul_<name> exist (2-D weights allowed)
+  bool matrix_kernels;    // GPU kernels exist (2-D weights allowed)
 };
 
 inline constexpr std::array<DtypeTraits, kDtypeCount> kDtypes = {{

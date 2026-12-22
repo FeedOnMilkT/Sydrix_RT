@@ -37,9 +37,10 @@ struct ChipProfile {
   uint32_t attention_prefill_min_rows = 9;
   // Indexed by format::index_of(dtype): f32 (no matrix kernels), f16 (not tuned), q8_0, q4_k, q6_k.
   std::array<GemvShape, format::kDtypeCount> gemv = {{{4, 2}, {4, 2}, {4, 2}, {2, 2}, {2, 2}}};
-  // From this many token rows on, matmul uses the simdgroup_matrix GEMM (k_gemm_<dtype>) instead
-  // of k_matmul_<dtype> (8 tokens per pass); one row always uses the GEMV. Indexed like `gemv`.
-  std::array<uint32_t, format::kDtypeCount> gemm_min_rows = {9, 9, 5, 9, 9};
+  // From this many token rows on, matmul uses the simdgroup_matrix GEMM (k_gemm_<dtype>), whose
+  // cost hardly depends on the row count up to 32; below, one GEMV per row is faster. Indexed like
+  // `gemv`.
+  std::array<uint32_t, format::kDtypeCount> gemm_min_rows = {3, 3, 4, 7, 7};
 };
 
 }  // namespace sydrix::backends::metal

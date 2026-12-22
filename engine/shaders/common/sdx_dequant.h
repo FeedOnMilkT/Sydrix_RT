@@ -1,10 +1,9 @@
 // Per-dtype dequantization of 16 consecutive weights of one weight row into a T4x4 (T = half or
-// float, a template argument), straight
-// from the .sdx planes (sdx-format.md §2.4). Metal only. The functions know nothing about
-// matmul: they take the plane pointers of ONE row (already offset to that row) and the index k0
-// of the first weight inside the row (a multiple of 16), so the dense GEMM (k_gemm.metal) and the
-// P5 MoE GEMM share them. Values are the exact GGUF ones (same formulas and evaluation order as
-// k_matmul_*), computed in f32 and rounded once to T.
+// float, a template argument), straight from the .sdx planes (sdx-format.md §2.4). Metal only. The
+// functions know nothing about matmul: they take the plane pointers of ONE row (already offset to
+// that row) and the index k0 of the first weight inside the row (a multiple of 16), so the
+// embedding gather (k_embed.metal), the dense GEMM (k_gemm.metal) and the P5 MoE GEMM share them.
+// Values are the exact GGUF ones, computed in f32 and rounded once to T.
 //
 // Alignment: the row pointers must be 16-byte aligned for the 16-byte plane reads, which the
 // planes' 256-byte alignment gives for every row of a q4_k / q6_k / q8_0 matrix; f16 rows need

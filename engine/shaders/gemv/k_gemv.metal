@@ -1,4 +1,5 @@
-// y[n] = x . W[n, :] for ONE token (M = 1, the decode path); M > 1 uses k_matmul_* / k_gemm_*.
+// y[n] = x . W[n, :] for ONE token, the decode path. Few tokens run one dispatch each; from
+// ChipProfile::gemm_min_rows tokens on, k_gemm_* takes over.
 // x and y are f32. Each simdgroup owns kRows consecutive output rows and loads every x value once
 // for all of them; there is no reduction across simdgroups. Threadgroup = simdgroups_per_tg x 32
 // threads, shape from ChipProfile::gemv. Weight planes are the .sdx layout (sdx-format.md §2.4).

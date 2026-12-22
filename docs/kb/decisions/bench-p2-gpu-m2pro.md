@@ -61,8 +61,8 @@ KV 为 f16。有效带宽 = 每个 token 实际读取的权重与 KV 字节 ÷ �
 | # | 接缝 | 状态 | 依据 |
 | :--- | :--- | :--- | :--- |
 | ① | Block 同时声明状态和 scratch | 满足 | `blocks/block.hpp` 的 `BlockFootprint`，StatePool 据此分配 |
-| ② | 反量化内循环是按 dtype 共享的函数 | **部分满足** | GEMM 用 `sdx_dequant.h` 的 `sdx_dequant_*`；`k_gemv.metal` 与 `k_matmul_*` 的内循环仍写在各自内核里，只共享整数转 half。P5 写 Indexed GEMV 前要先抽出来，并重测 decode |
-| ③ | 保留小 M 路径，阈值查 ChipProfile | 满足 | M = 2–8 走 `k_matmul_*`；`ChipProfile::gemm_min_rows`。小 M 内核仍是 P1 版本，没有调优 |
+| ② | 反量化内循环是按 dtype 共享的函数 | **部分满足** | GEMM 与 embedding 用 `sdx_dequant.h` 的 `sdx_dequant_*`；`k_gemv.metal` 的反量化与点积交织（decode 速度靠它），P5 的 Indexed GEMV 要在它的基础上改，不能直接套共享函数 |
+| ③ | 保留小 M 路径，阈值查 ChipProfile | 满足 | M < `ChipProfile::gemm_min_rows` 时逐行跑 GEMV（2026-12-22 起取代更慢的 `k_matmul_*`，见 ADR-008 ②） |
 | ④ | `sdx_session_generate` 给投机解码留位置 | 满足 | 按接受的 token 逐个回调，未接受的步可丢弃（[c-abi.md](../../specs/c-abi.md) §4.3.1） |
 | ⑤ | 有效带宽按实际读取字节算 | 稠密模型满足 | `sydrix bench` 的 `bytes_model`；MoE 要改成只计激活的专家 |
 | ⑥ | decode 注意力预留滑动窗口起点 | 满足 | `SdxAttentionParams::kv_begin`，三个注意力内核都支持，目前恒为 0，没有非 0 的测试 |

@@ -1,6 +1,6 @@
 // Y[t, n] = X[t, :] . W[n, :] for many tokens (M >= ChipProfile::gemm_min_rows), on the
 // simdgroup_matrix units. x and y are f32 with row strides (x_stride % 4 == 0), W is a .sdx
-// matrix (planes of sdx-format.md §2.4). Buffer bindings as k_matmul_*: x 0, weight planes 1, 4,
+// matrix (planes of sdx-format.md §2.4). Buffer bindings as k_gemv_*: x 0, weight planes 1, 4,
 // 5, 6, y 2, SdxMatmulParams 3, threadgroup memory 0 (SDX_GEMM_SHMEM_BYTES).
 //
 // Launch: 128 threads (4 simdgroups as 2 x 2) per threadgroup, grid (ceil(rows / 32), ceil(n /
