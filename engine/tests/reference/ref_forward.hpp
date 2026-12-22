@@ -1,7 +1,8 @@
 #pragma once
 // CPU fp32 reference forward pass (test oracle). Straightforward full-sequence computation from
 // position 0 with no KV cache; matmuls go through Accelerate's cblas_sgemm with f16 weights
-// widened to f32. Same ExecutionPlan and weights as the engine, independent code path.
+// widened to f32. Same ExecutionPlan and weights as the engine, independent code path. The
+// operators themselves live in ref_ops.hpp; this file only composes them along the plan.
 #include <cstdint>
 #include <map>
 #include <span>

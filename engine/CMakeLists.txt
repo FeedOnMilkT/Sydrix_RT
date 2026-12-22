@@ -89,12 +89,14 @@ if(SYDRIX_BUILD_TESTS)
     tests/test_memory.cpp
     tests/test_model_load.cpp
     tests/test_portability.cpp
+    tests/test_ref_ops.cpp
     tests/test_sampler.cpp
     tests/test_sampler_gpu.cpp
     tests/test_sdx_file.cpp
     tests/test_watchdog.cpp
     tests/reference/dtype_codec.cpp
     tests/reference/ref_forward.cpp
+    tests/reference/ref_ops.cpp
     tests/support/compare.cpp
     tests/support/engine_fixture.cpp
     tests/support/npz.cpp

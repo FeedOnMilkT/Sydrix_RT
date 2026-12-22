@@ -18,6 +18,7 @@
 #include "format/sdx_file.hpp"
 #include "reference/dtype_codec.hpp"
 #include "reference/ref_forward.hpp"
+#include "reference/ref_ops.hpp"
 #include "support/compare.hpp"
 #include "support/engine_fixture.hpp"
 #include "test_harness.hpp"
@@ -160,17 +161,10 @@ void check_kernel_case(KernelRig& rig, const KernelCase& c, std::mt19937_64& rng
   }
 
   std::vector<float> ref(static_cast<size_t>(c.rows) * c.n);
+  sydrix::test::ref::matmul_naive(x, weights, ref, c.rows, c.n, c.k, c.n);
   float ref_max = 0.0F;
-  for (uint32_t t = 0; t < c.rows; ++t) {
-    for (uint32_t n = 0; n < c.n; ++n) {
-      double acc = 0.0;
-      for (uint32_t k = 0; k < c.k; ++k) {
-        acc += static_cast<double>(x[static_cast<size_t>(t) * c.k + k]) *
-               weights[static_cast<size_t>(n) * c.k + k];
-      }
-      ref[static_cast<size_t>(t) * c.n + n] = static_cast<float>(acc);
-      ref_max = std::max(ref_max, std::fabs(static_cast<float>(acc)));
-    }
+  for (const float v : ref) {
+    ref_max = std::max(ref_max, std::fabs(v));
   }
 
   // k_gemm rounds weights to half in its tile; k_gemv is exact.
