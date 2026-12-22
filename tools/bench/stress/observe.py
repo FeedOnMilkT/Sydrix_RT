@@ -4,6 +4,7 @@ engine's watchdog messages."""
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import json
 import re
 import signal
@@ -89,9 +90,10 @@ class StampedLines:
 
 
 def spawn_stamped(
-    cmd: list[str], env: dict[str, str]
+    cmd: list[str], env: dict[str, str], stdin: int | None = None
 ) -> tuple[subprocess.Popen, StampedLines, StampedLines]:
-    proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    pipe = subprocess.PIPE
+    proc = subprocess.Popen(cmd, env=env, stdin=stdin, stdout=pipe, stderr=pipe, text=True)
     return proc, StampedLines(proc.stdout), StampedLines(proc.stderr)
 
 
@@ -117,6 +119,46 @@ class SwapSampler:
                 self.error = f"{type(exc).__name__}: {exc}"
                 return
             self.samples.append((time.time(), used))
+            self._stop.wait(self._interval)
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=5)
+
+
+def probe_wired_mb() -> float:
+    vm = subprocess.check_output(["vm_stat"], text=True)
+    page = re.search(r"page size of (\d+) bytes", vm)
+    wired = re.search(r"Pages wired down:\s+(\d+)\.", vm)
+    if page is None or wired is None:
+        raise ValueError(f"unrecognised vm_stat output: {vm!r}")
+    return int(wired.group(1)) * int(page.group(1)) / 2**20
+
+
+class MemorySampler:
+    """Samples (time, footprint of one process, wired memory of the system), in MB.
+
+    The Neural Engine's copy of the weights is wired but in no process's footprint.
+    """
+
+    _RUSAGE_INFO_V0 = 0
+    _FOOTPRINT_WORD = 9  # ri_phys_footprint: after a 16-byte uuid and seven 64-bit counters
+
+    def __init__(self, pid: int, interval_s: float = 0.02) -> None:
+        self.samples: list[tuple[float, float, float]] = []
+        self._pid, self._interval = pid, interval_s
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+        info = (ctypes.c_uint64 * 64)()
+        while not self._stop.is_set():
+            if libproc.proc_pid_rusage(self._pid, self._RUSAGE_INFO_V0, info) != 0:
+                return  # the process is gone
+            footprint = info[self._FOOTPRINT_WORD] / 2**20
+            self.samples.append((time.time(), footprint, probe_wired_mb()))
             self._stop.wait(self._interval)
 
     def stop(self) -> None:

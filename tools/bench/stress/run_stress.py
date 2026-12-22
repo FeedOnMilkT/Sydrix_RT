@@ -16,6 +16,10 @@ Scenarios (ADR-007 acceptance table):
                   context does not fit. A real `run` attempt: pass when refused cleanly with
                   OutOfMemory or run with a clamped context, and swap delta < 100 MB. The
                   `sydrix mem` output is kept in the result.
+  6. release      Not in the default run, because it makes the system swap a little over 1 GiB. A
+                  4B `run` that stays open answers while a balloon grows until the watchdog
+                  itself reaches L3. Pass: within 1 s of L3 the process has given back the KV
+                  state and the Neural Engine's copy, and it is still running.
 
 Quant: q8_0 is the default (ADR-007). For single, balloon and prefill-2048, if `sydrix mem` says
 the weights cannot fit at any context, the scenario falls back to q4_k_m. The result records
@@ -25,7 +29,7 @@ Results are merged into .scratch/bench/<date>-stress/report.json by (scenario, m
 Each result carries its own timestamp, quant and git revision with a dirty flag. The exit status
 reflects only the scenarios run in this invocation.
 
-Usage: scripts/dev stress [--scenarios 1,2,3,4,5] [--model qwen3-4b] [--quant q8_0]
+Usage: scripts/dev stress [--scenarios 1,2,3,4,5,6] [--model qwen3-4b] [--quant q8_0]
                           [--ctx N]
 """
 
@@ -47,10 +51,11 @@ from typing import Any
 STRESS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(STRESS_DIR.parent))  # tools/bench
 
-from common import REPO_ROOT, SYDRIX_BIN, build_sydrix, git_revision  # noqa: E402
+from common import REPO_ROOT, SYDRIX_BIN, build_sydrix, git_revision, sydrix_home  # noqa: E402
 from gpu_slot import locked_registry, reserved_memory  # noqa: E402
 from observe import (  # noqa: E402
     SWAP_RATE_LIMIT_MB_S,
+    MemorySampler,
     StampedLines,
     SwapSampler,
     first_entry_epoch,
@@ -63,18 +68,19 @@ from observe import (  # noqa: E402
     swap_stop_latency,
 )
 
-ALL_SCENARIOS = ["single", "balloon", "prefill-2048", "two-procs", "moe-7gb"]
+ALL_SCENARIOS = ["single", "balloon", "prefill-2048", "two-procs", "moe-7gb", "release"]
 SCENARIO_ALIASES = {
     "1": "single",
     "2": "balloon",
     "3": "prefill-2048",
     "4": "two-procs",
     "5": "moe-7gb",
+    "6": "release",
 }
 
 DEFAULT_QUANT = "q8_0"
 FALLBACK_QUANT = "q4_k_m"
-QUANT_FALLBACK_SCENARIOS = frozenset({"single", "balloon", "prefill-2048"})
+QUANT_FALLBACK_SCENARIOS = frozenset({"single", "balloon", "prefill-2048", "release"})
 
 # Balloon: stop slightly under the 1024 MB L2 line (half of the 2048 MB dedicated headroom floor).
 BALLOON_STOP_BELOW_MB = 960.0
@@ -87,6 +93,13 @@ BALLOON_PROMPT = (
     "Write a long, detailed essay on how unified memory works on Apple Silicon: caches, "
     "bandwidth, paging and memory pressure. Keep writing for as long as you can."
 )
+# Release: past the 1 GiB of swap growth that is L3, but not far.
+RELEASE_SWAP_LIMIT_MB = 1280
+RELEASE_MAX_MB = 10240
+RELEASE_CTX = 4096  # leaves room for the Neural Engine's copy of a 4B model
+RELEASE_MAX_TOKENS = 3500
+RELEASE_LIMIT_S = 1.0
+RELEASE_WATCH_S = 3.0
 READY_TIMEOUT_S = 240
 MODEL_TIMEOUT_S = 300
 WATCHDOG_ENTRY_LIMIT_S = 1.0
@@ -97,6 +110,8 @@ MOE_SWAP_LIMIT_MB = 100.0
 LEVEL_NAMES = {0: "L0 (normal)", 1: "L1 (tighten)", 2: "L2 (throttle)", 3: "L3 (release)"}
 READY_RE = re.compile(r"^ready\s+context\s+(\d+) tokens")
 UNITS_RE = re.compile(r"^ready\s.* on ([a-z+]+),", re.MULTILINE)
+STATE_RE = re.compile(r"^state \(KV\)\s+([\d.]+) (GiB|MiB)", re.MULTILINE)
+L3_RE = re.compile(r"\[memory watchdog\] L3 \(")
 BALLOON_THRESHOLD_RE = re.compile(r"balloon: threshold crossed epoch=([\d.]+)")
 BALLOON_STOP_RE = re.compile(r"balloon: stopping growth \((\w+)\)")
 MEM_FIT_RE = re.compile(r"max fitting ctx\s+(\d+)\s*/\s*(\d+) tokens")
@@ -467,6 +482,121 @@ def scenario_balloon(
     }
 
 
+def drop_after(samples: list[tuple[float, float]], epoch: float, mb: float) -> dict[str, Any]:
+    """How much a memory reading fell after `epoch`, and how long it took to fall by `mb`."""
+    before = next((v for t, v in reversed(samples) if t <= epoch), 0.0)
+    after = [(t, v) for t, v in samples if t > epoch]
+    done = next((t for t, v in after if before - v >= mb), None)
+    return {
+        "expected_mb": round(mb),
+        "fell_mb": round(before - min((v for _, v in after), default=before)),
+        "latency_s": None if done is None else round(done - epoch, 3),
+    }
+
+
+def evaluate_release(
+    *,
+    release_epoch: float | None,
+    memory: list[tuple[float, float, float]],
+    state_mb: float,
+    ane_mb: float,
+    alive: bool,
+) -> dict[str, Any]:
+    """Were the KV state and the Neural Engine's copy given back in time after the L3?"""
+    if release_epoch is None:
+        return {"passed": False, "reasons": ["the watchdog never reached L3"]}
+    footprint = drop_after([(t, f) for t, f, _ in memory], release_epoch, state_mb)
+    wired = drop_after([(t, w) for t, _, w in memory], release_epoch, state_mb + ane_mb)
+    reasons = [] if alive else ["the process ended"]
+    for name, drop in (("footprint", footprint), ("wired memory", wired)):
+        if drop["latency_s"] is None:
+            reasons.append(f"{name} fell by {drop['fell_mb']} of {drop['expected_mb']} MB")
+        elif drop["latency_s"] > RELEASE_LIMIT_S:
+            reasons.append(f"{name} fell after {drop['latency_s']} s (limit {RELEASE_LIMIT_S} s)")
+    return {"passed": not reasons, "reasons": reasons, "footprint": footprint, "wired": wired}
+
+
+def release_sizes_mb(sydrix_bin: Path, model: str, quant: str | None) -> tuple[float, float]:
+    """(KV state of the release scenario's context, the Neural Engine's copy of the weights)"""
+    cmd = [str(sydrix_bin), "--profile", "dedicated", "mem", model, "--ctx", str(RELEASE_CTX)]
+    cmd += ["--quant", quant] if quant else []
+    # Exits 1 when the model would not fit at this moment, which does not matter here.
+    out = subprocess.run(cmd, capture_output=True, text=True, check=False).stdout
+    m = STATE_RE.search(out)
+    if m is None:
+        raise SystemExit(f"sydrix mem printed no state line:\n{out}")
+    state = float(m.group(1)) * (1024.0 if m.group(2) == "GiB" else 1.0)
+    found = sydrix_home().glob(f"calib/*/{model}/ane/{quant}/coreml-8bit/manifest.json")
+    ane = max((json.loads(p.read_text())["weight_bytes"] for p in found), default=0) / 2**20
+    return state, ane
+
+
+def scenario_release(
+    sydrix_bin: Path, probe_bin: Path, model: str, quant: str | None, out_dir: Path
+) -> dict[str, Any]:
+    probe_json = out_dir / "release-probe.json"
+    cmd = [str(sydrix_bin), "--profile", "dedicated", "run", model, "--ctx", str(RELEASE_CTX)]
+    cmd += ["--quant", quant] if quant else []
+    cmd += ["--no-think", "--max-tokens", str(RELEASE_MAX_TOKENS)]
+    balloon_cmd = [sys.executable, str(STRESS_DIR / "balloon.py"), "--through-warn"]
+    balloon_cmd += ["--interval-ms", "100", "--stop-below-mb", "0", "--hold-sec", "0"]
+    balloon_cmd += ["--max-mb", str(RELEASE_MAX_MB), "--max-seconds", str(BALLOON_MAX_SECONDS)]
+    balloon_cmd += ["--swap-limit-mb", str(RELEASE_SWAP_LIMIT_MB)]
+    sampler = SwapSampler()
+    release_epoch: float | None = None
+    memory: MemorySampler | None = None
+    balloon_proc: subprocess.Popen | None = None
+    b_err: StampedLines | None = None
+    alive = False
+    with running_probe(probe_bin, probe_json):
+        sampler.start()
+        proc, _out, err = spawn_stamped(cmd, dict(os.environ), stdin=subprocess.PIPE)
+        try:
+            if err.wait_for(READY_RE, READY_TIMEOUT_S) is not None:
+                memory = MemorySampler(proc.pid)
+                assert proc.stdin is not None
+                proc.stdin.write(BALLOON_PROMPT + "\n")
+                proc.stdin.flush()  # and left open: the process must outlive the release
+                balloon_proc, _b_out, b_err = spawn_stamped(balloon_cmd, dict(os.environ))
+                release_epoch = err.wait_for(L3_RE, BALLOON_MAX_SECONDS + 10)
+                time.sleep(RELEASE_WATCH_S if release_epoch is not None else 0)
+                alive = proc.poll() is None
+        finally:
+            if balloon_proc is not None:
+                stop_process(balloon_proc)
+            if memory is not None:
+                memory.stop()
+            proc.kill()
+            proc.wait()
+            sampler.stop()
+            for lines in (err, b_err):
+                if lines is not None:
+                    lines.join()
+    samples = memory.samples if memory is not None else []
+    (out_dir / "release-memory.json").write_text(json.dumps(samples))
+    units = used_units(err.text())
+    state_mb, ane_mb = release_sizes_mb(sydrix_bin, model, quant)
+    verdict = evaluate_release(
+        release_epoch=release_epoch,
+        memory=samples,
+        state_mb=state_mb,
+        ane_mb=ane_mb if "ane" in (units or "") else 0.0,
+        alive=alive,
+    )
+    swap_values = [used for _, used in sampler.samples]
+    probe = read_probe(probe_json)
+    return {
+        "scenario": "release",
+        "units": units,
+        **verdict,
+        "watchdog_output": err.text()[-600:],
+        "balloon_output": b_err.text()[-300:] if b_err is not None else "",
+        "swap_delta_mb": round(max(swap_values) - swap_values[0], 1) if swap_values else 0.0,
+        "max_pressure": probe.get("max_pressure", "normal"),
+        "gpu_probe": probe.get("gpu_probe", {}),
+    }
+
+
 def scenario_prefill_2048(
     sydrix_bin: Path, probe_bin: Path, model: str, quant: str | None, out_dir: Path
 ) -> dict[str, Any]:
@@ -683,6 +813,7 @@ def main() -> int:
         "prefill-2048": scenario_prefill_2048,
         "two-procs": scenario_two_procs,
         "moe-7gb": scenario_moe_7gb,
+        "release": scenario_release,
     }
 
     results: list[dict[str, Any]] = []

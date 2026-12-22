@@ -6,9 +6,10 @@ every step. By default it stops growing as soon as reclaimable memory falls belo
 growing through warn so the watchdog's L2 (reclaimable below half the headroom floor) is actually
 reached; it still stops at `--stop-below-mb`.
 
-Safety is never relaxed by an option:
+Always in force:
 - critical pressure (level 4): stop and release all memory immediately, no hold;
-- swap used more than 512 MB above its value at start: stop and release immediately, no hold;
+- swap used more than `--swap-limit-mb` (512; at most 1536) above its value at start: stop and
+  release immediately, no hold;
 - `--max-mb` is a hard cap on allocation, and `--max-seconds` a wall-clock limit.
 Near the threshold the step shrinks to 32 MB so the stop point is not overshot.
 
@@ -31,6 +32,7 @@ _STOP = False
 PRESSURE_WARN = 2
 PRESSURE_CRITICAL = 4
 SWAP_GROWTH_LIMIT_MB = 512.0
+MAX_SWAP_GROWTH_LIMIT_MB = 1536.0  # the engine's L3 needs more than 1 GiB
 NEAR_THRESHOLD_MB = 512.0
 FINE_STEP_MB = 32
 FILL_BLOCK_BYTES = 1024 * 1024
@@ -100,6 +102,7 @@ def decide_stop(
     max_mb: int,
     max_seconds: float,
     through_warn: bool,
+    swap_limit_mb: float = SWAP_GROWTH_LIMIT_MB,
 ) -> str:
     """Returns the reason to stop growing, or "" to keep growing.
 
@@ -107,7 +110,7 @@ def decide_stop(
     """
     if pressure >= PRESSURE_CRITICAL:
         return "critical"
-    if swap_growth_mb > SWAP_GROWTH_LIMIT_MB:
+    if swap_growth_mb > min(swap_limit_mb, MAX_SWAP_GROWTH_LIMIT_MB):
         return "swap"
     if reclaim_mb <= stop_below_mb:
         return "threshold"
@@ -139,6 +142,7 @@ def main() -> int:
     parser.add_argument(
         "--max-seconds", type=float, default=120.0, help="wall-clock limit for growing, seconds"
     )
+    parser.add_argument("--swap-limit-mb", type=float, default=SWAP_GROWTH_LIMIT_MB)
     parser.add_argument("--hold-sec", type=float, default=3.0, help="hold time after stopping")
     args = parser.parse_args()
 
@@ -170,6 +174,7 @@ def main() -> int:
             max_mb=args.max_mb,
             max_seconds=args.max_seconds,
             through_warn=args.through_warn,
+            swap_limit_mb=args.swap_limit_mb,
         )
         if reason:
             if reason == "threshold":
