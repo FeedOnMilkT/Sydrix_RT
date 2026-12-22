@@ -25,23 +25,25 @@ Status tap_point(MetalOps& ops, ForwardTap* tap, const std::string& name, BufVie
 
 Result<std::unique_ptr<GpuForward>> GpuForward::create(MetalDevice& gpu,
                                                        const runtime::ExecutionPlan& plan,
-                                                       MTL::Buffer* weights) {
-  auto kernels = Kernels::load(gpu);
+                                                       MTL::Buffer* weights,
+                                                       const runtime::ChipProfile& profile) {
+  auto kernels = Kernels::load(gpu, profile);
   if (!kernels.is_ok()) {
     return kernels.status();
   }
-  return std::unique_ptr<GpuForward>(new GpuForward(gpu, plan, weights, kernels.value()));
+  return std::unique_ptr<GpuForward>(new GpuForward(gpu, plan, weights, kernels.value(), profile));
 }
 
-Status GpuForward::run(const GpuState& s, uint32_t rows, uint32_t pos0, bool all_logits,
-                       ForwardTap* tap, ForwardMetrics* metrics, uint32_t layers_per_cb) const {
-  if (rows == 0 || rows > s.max_rows || (all_logits && rows > s.max_logit_rows) ||
+Status GpuForward::run(const GpuState& s, uint32_t rows, uint32_t pos0, const RunOptions& options,
+                       ForwardMetrics* metrics) const {
+  if (rows == 0 || rows > s.max_rows || (options.all_logits && rows > s.max_logit_rows) ||
       pos0 + rows > s.max_ctx) {
     return {Code::kInternal, "GpuForward::run: rows/positions exceed the StatePool"};
   }
   AutoreleaseScope pool;  // outlives `ops`, whose command buffers are autoreleased
-  MetalOps ops(gpu_.queue(), kernels_, weights_, profile_, tap == nullptr ? layers_per_cb : 0);
-  const Status st = encode(ops, s, rows, pos0, all_logits, tap);
+  MetalOps ops(gpu_.queue(), kernels_, weights_, profile_,
+               options.tap == nullptr ? options.layers_per_cb : 0, options.profiler);
+  const Status st = encode(ops, s, rows, pos0, options.all_logits, options.tap);
   if (metrics != nullptr) {
     metrics->gpu_seconds += ops.gpu_seconds();
     metrics->max_cb_gpu_seconds = std::max(metrics->max_cb_gpu_seconds, ops.max_cb_gpu_seconds());

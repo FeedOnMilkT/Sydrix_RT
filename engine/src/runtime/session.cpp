@@ -172,7 +172,12 @@ Status Session::forward(std::span<const int32_t> tokens, bool all_logits) {
   const auto pos0 = static_cast<uint32_t>(history_.size());
   const uint32_t layers_per_cb = choose_layers_per_cb(rows);
   backends::metal::ForwardMetrics metrics;
-  const Status s = model_.forward().run(st, rows, pos0, all_logits, tap_, &metrics, layers_per_cb);
+  const Status s = model_.forward().run(st, rows, pos0,
+                                        {.all_logits = all_logits,
+                                         .tap = tap_,
+                                         .layers_per_cb = layers_per_cb,
+                                         .profiler = profiler_},
+                                        &metrics);
   update_gpu_pacing(rows, metrics);
   if (!s.is_ok()) {
     return s;
@@ -306,7 +311,11 @@ Result<int32_t> Session::decode(const sampling::SamplingParams& params,
   const auto vocab = model_.plan().arch.vocab_size;
   auto* row = static_cast<float*>(pool_->gpu_state().logits->contents()) +
               static_cast<size_t>(logits_row_) * vocab;
-  auto token = sampler_.sample(std::span<float>(row, vocab), params, mask, history_);
+  // One draw per position: callers pass one seed per request, and reusing it unmixed would give
+  // every token of the reply the same random number.
+  auto step = params;
+  step.seed = sampling::step_seed(params.seed, history_.size());
+  auto token = sampler_.sample(std::span<float>(row, vocab), step, mask, history_);
   if (!token.is_ok()) {
     return token;
   }

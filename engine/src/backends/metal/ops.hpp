@@ -1,8 +1,10 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 #include "backends/metal/metal_device.hpp"
+#include "backends/metal/op_profiler.hpp"
 #include "core/status.hpp"
 #include "format/dtype.hpp"
 #include "runtime/chip_profile.hpp"
@@ -46,11 +48,21 @@ struct KvView {
   uint32_t max_ctx = 0;
 };
 
+// One matmul kernel and the launch shape it was compiled for.
+struct MatmulKernel {
+  MTL::ComputePipelineState* pso = nullptr;
+  std::string name;
+  uint32_t rows_per_tg = 0;    // output rows (N) per threadgroup
+  uint32_t tokens_per_tg = 0;  // input rows (M) per threadgroup
+  uint32_t threads_per_tg = 0;
+};
+
 // Compute pipelines of every kernel the ops dispatch, resolved once per model.
 struct Kernels {
   // Indexed by format::index_of(dtype); set for dtypes with matrix_kernels (ADR-005 A).
   MTL::ComputePipelineState* embed[format::kDtypeCount] = {};
-  MTL::ComputePipelineState* matmul[format::kDtypeCount] = {};
+  MatmulKernel gemv[format::kDtypeCount];    // M = 1
+  MatmulKernel matmul[format::kDtypeCount];  // any M (small M: MTP verify, MoE experts)
   MTL::ComputePipelineState* rmsnorm = nullptr;
   MTL::ComputePipelineState* bias = nullptr;
   MTL::ComputePipelineState* rope = nullptr;
@@ -59,7 +71,7 @@ struct Kernels {
   MTL::ComputePipelineState* add = nullptr;
   MTL::ComputePipelineState* swiglu = nullptr;
 
-  static Result<Kernels> load(MetalDevice& gpu);
+  static Result<Kernels> load(MetalDevice& gpu, const runtime::ChipProfile& profile);
 };
 
 // The operator layer (ADR-005 B): encodes one op per call into the current command buffer. It
@@ -71,12 +83,14 @@ class MetalOps {
  public:
   // `layers_per_cb`: commit a command buffer after every N split_point() calls (0 = single CB).
   MetalOps(MTL::CommandQueue* queue, const Kernels& kernels, MTL::Buffer* weights,
-           const runtime::ChipProfile& profile, uint32_t layers_per_cb = 0)
+           const runtime::ChipProfile& profile, uint32_t layers_per_cb = 0,
+           OpProfiler* profiler = nullptr)
       : queue_(queue),
         k_(kernels),
         weights_(weights),
         profile_(profile),
-        layers_per_cb_(layers_per_cb) {}
+        layers_per_cb_(layers_per_cb),
+        profiler_(profiler) {}
   ~MetalOps();
   MetalOps(const MetalOps&) = delete;
   MetalOps& operator=(const MetalOps&) = delete;
@@ -128,6 +142,8 @@ class MetalOps {
   static constexpr uint32_t kMaxCommitted = 128;
 
   MTL::ComputeCommandEncoder* enc();
+  // Encoder for the next op. `bytes`: weights / state the op reads, for the profiler.
+  MTL::ComputeCommandEncoder* begin(const char* op, uint64_t bytes = 0);
   void commit_current();
   void bind_weight(const runtime::WeightRef& w, uint64_t elements);
   // Threadgroup for an elementwise kernel over rows of `width` threads.
@@ -138,6 +154,7 @@ class MetalOps {
   MTL::Buffer* weights_;
   runtime::ChipProfile profile_;
   uint32_t layers_per_cb_ = 0;
+  OpProfiler* profiler_ = nullptr;
   uint32_t layers_in_cb_ = 0;
   MTL::CommandBuffer* cmd_ = nullptr;  // autoreleased; the caller holds an AutoreleaseScope
   MTL::ComputeCommandEncoder* enc_ = nullptr;

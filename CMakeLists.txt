@@ -77,6 +77,7 @@ endfunction()
 add_subdirectory(engine)
 
 if(SYDRIX_BUILD_BENCH)
+  add_subdirectory(tools/bench/kernels)
   add_subdirectory(tools/bench/roofline)
   add_subdirectory(tools/bench/stress)
 endif()

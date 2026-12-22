@@ -157,7 +157,8 @@ typedef struct sdx_sampling {
   uint32_t top_k;           /* 0 = off */
   float min_p;              /* 0 = off */
   float repetition_penalty; /* 1 = off; applied over the session's tokens */
-  uint64_t seed;            /* per-call RNG seed; same seed + same state = same token */
+  uint64_t seed;            /* mixed with the context position: one seed per request is enough,
+                               same seed + same session state = same token */
 } sdx_sampling;
 
 void sdx_sampling_init(sdx_sampling* sampling); /* greedy */

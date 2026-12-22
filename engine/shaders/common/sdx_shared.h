@@ -12,8 +12,12 @@
 // Launch geometry constants (host dispatch code and kernels must agree).
 #define SDX_MATMUL_ROWS_PER_TG 4  // output rows per threadgroup (one simdgroup each)
 #define SDX_MATMUL_TOKENS 8       // tokens per simdgroup pass: weights are read once per 8 tokens
+#define SDX_GEMV_MAX_ROWS 8       // upper bound of ChipProfile::gemv rows_per_sg
 #define SDX_NORM_THREADS 128      // threads per row in k_rmsnorm
 #define SDX_MAX_HEAD_DIM 256      // k_attention keeps head_dim / 32 values per lane
+
+// Function constant indices (one space for the whole metallib).
+#define SDX_FC_GEMV_ROWS 0  // k_gemv_*: output rows per simdgroup
 
 struct SdxAddParams {
   uint32_t n;

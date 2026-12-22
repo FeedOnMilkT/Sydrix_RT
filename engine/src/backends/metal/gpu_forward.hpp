@@ -49,6 +49,14 @@ struct ForwardMetrics {
   bool impacting_interactivity = false;
 };
 
+// How one GpuForward::run() call executes; none of it changes the results.
+struct RunOptions {
+  bool all_logits = false;     // logits of every token instead of the last one
+  ForwardTap* tap = nullptr;   // disables command buffer splitting
+  uint32_t layers_per_cb = 0;  // commit every N layers (0 = one command buffer)
+  OpProfiler* profiler = nullptr;
+};
+
 // Runs the ExecutionPlan on the GPU: embedding, then per layer
 // { norm; mixer; add; norm; ffn; add }, then the output head. Model structure lives in the Blocks,
 // kernels and launch geometry in MetalOps. Immutable after creation, so sessions share it.
@@ -56,19 +64,20 @@ class GpuForward {
  public:
   static Result<std::unique_ptr<GpuForward>> create(MetalDevice& gpu,
                                                     const runtime::ExecutionPlan& plan,
-                                                    MTL::Buffer* weights);
+                                                    MTL::Buffer* weights,
+                                                    const runtime::ChipProfile& profile);
 
   // Runs `rows` tokens (already written to state.tokens) at positions pos0 ... and writes the
-  // logits of the last token to state.logits row 0, or of every token when all_logits (rows must
-  // then be <= max_logit_rows). `layers_per_cb` splits the forward across command buffers at layer
-  // boundaries (0 = single CB). Blocks until the GPU is done; accumulates into *metrics if set.
-  Status run(const GpuState& state, uint32_t rows, uint32_t pos0, bool all_logits, ForwardTap* tap,
-             ForwardMetrics* metrics, uint32_t layers_per_cb = 0) const;
+  // logits of the last token to state.logits row 0, or of every token when
+  // options.all_logits (rows must then be <= max_logit_rows). Blocks until the GPU is done;
+  // accumulates into *metrics if set.
+  Status run(const GpuState& state, uint32_t rows, uint32_t pos0, const RunOptions& options,
+             ForwardMetrics* metrics) const;
 
  private:
   GpuForward(MetalDevice& gpu, const runtime::ExecutionPlan& plan, MTL::Buffer* weights,
-             const Kernels& kernels)
-      : gpu_(gpu), plan_(plan), weights_(weights), kernels_(kernels) {}
+             const Kernels& kernels, const runtime::ChipProfile& profile)
+      : gpu_(gpu), plan_(plan), weights_(weights), kernels_(kernels), profile_(profile) {}
 
   Status encode(MetalOps& ops, const GpuState& s, uint32_t rows, uint32_t pos0, bool all_logits,
                 ForwardTap* tap) const;

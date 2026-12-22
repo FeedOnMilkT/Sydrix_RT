@@ -319,6 +319,30 @@ TEST_CASE("session: truncate, context limit and argument errors") {
   CHECK(s->decode(greedy, short_mask).status().code() == Code::kInvalidArgument);
 }
 
+TEST_CASE("session: one request seed draws a different random number per position") {
+  // Flat-ish logits and a high temperature: with one shared draw the tokens would follow a single
+  // quantile; compare against re-running the same position, which must reproduce.
+  using sydrix::sampling::step_seed;
+  CHECK(step_seed(42, 10) == step_seed(42, 10));
+  CHECK(step_seed(42, 10) != step_seed(42, 11));
+  CHECK(step_seed(42, 10) != step_seed(43, 10));
+  constexpr uint32_t kVocab = 1024;
+  sydrix::sampling::Sampler sampler(kVocab);
+  sydrix::sampling::SamplingParams p;
+  p.temperature = 1.0F;
+  std::vector<int32_t> seen;
+  for (uint64_t pos = 0; pos < 64; ++pos) {
+    std::vector<float> uniform(kVocab, 0.0F);
+    p.seed = step_seed(7, pos);
+    const auto t = sampler.sample(uniform, p, {}, {});
+    CHECK(t.is_ok());
+    seen.push_back(t.value());
+  }
+  std::sort(seen.begin(), seen.end());
+  seen.erase(std::unique(seen.begin(), seen.end()), seen.end());
+  CHECK(seen.size() > 50);  // 64 draws from 1024 equally likely tokens
+}
+
 TEST_CASE("session: decode loop performs no heap allocation") {
   TinyConfig c;
   auto fx = load(c, "alloc_tiny.sdx");

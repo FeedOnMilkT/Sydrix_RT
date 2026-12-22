@@ -29,7 +29,7 @@ void set_params(MTL::ComputeCommandEncoder* enc, const P& params, NS::UInteger i
 
 }  // namespace
 
-Result<Kernels> Kernels::load(MetalDevice& gpu) {
+Result<Kernels> Kernels::load(MetalDevice& gpu, const runtime::ChipProfile& profile) {
   Kernels k;
   std::vector<std::pair<std::string, MTL::ComputePipelineState**>> wanted = {
       {"k_rmsnorm", &k.rmsnorm},   {"k_add_bias_f32", &k.bias},   {"k_rope", &k.rope},
@@ -38,7 +38,6 @@ Result<Kernels> Kernels::load(MetalDevice& gpu) {
   for (const auto& t : format::kDtypes) {  // matrix kernels per dtype (ADR-005 A)
     if (t.matrix_kernels) {
       wanted.emplace_back("k_embed_" + std::string(t.name), &k.embed[format::index_of(t.id)]);
-      wanted.emplace_back("k_matmul_" + std::string(t.name), &k.matmul[format::index_of(t.id)]);
     }
   }
   for (const auto& [name, slot] : wanted) {
@@ -47,6 +46,28 @@ Result<Kernels> Kernels::load(MetalDevice& gpu) {
       return pso.status();
     }
     *slot = pso.value();
+  }
+  for (const auto& t : format::kDtypes) {
+    if (!t.matrix_kernels) {
+      continue;
+    }
+    const auto i = format::index_of(t.id);
+    const auto& shape = profile.gemv[i];
+    if (shape.rows_per_sg == 0 || shape.rows_per_sg > SDX_GEMV_MAX_ROWS || shape.sgs_per_tg == 0) {
+      return Status(Code::kInternal, "ChipProfile: invalid gemv shape for " + std::string(t.name));
+    }
+    k.gemv[i] = {nullptr, "k_gemv_" + std::string(t.name), shape.rows_per_sg * shape.sgs_per_tg, 1,
+                 shape.sgs_per_tg * kSimdWidth};
+    k.matmul[i] = {nullptr, "k_matmul_" + std::string(t.name), SDX_MATMUL_ROWS_PER_TG,
+                   SDX_MATMUL_TOKENS, SDX_MATMUL_ROWS_PER_TG * kSimdWidth};
+    const MetalDevice::Constant rows{SDX_FC_GEMV_ROWS, shape.rows_per_sg};
+    auto gemv = gpu.pipeline(k.gemv[i].name, {&rows, 1});
+    auto matmul = gpu.pipeline(k.matmul[i].name);
+    if (!gemv.is_ok() || !matmul.is_ok()) {
+      return gemv.is_ok() ? matmul.status() : gemv.status();
+    }
+    k.gemv[i].pso = gemv.value();
+    k.matmul[i].pso = matmul.value();
   }
   return k;
 }
@@ -62,6 +83,21 @@ MTL::ComputeCommandEncoder* MetalOps::enc() {
     cmd_ = queue_->commandBuffer();
     enc_ = cmd_->computeCommandEncoder();
   }
+  return enc_;
+}
+
+MTL::ComputeCommandEncoder* MetalOps::begin(const char* op, uint64_t bytes) {
+  if (profiler_ == nullptr) {
+    return enc();
+  }
+  if (enc_ != nullptr) {
+    enc_->endEncoding();
+  }
+  if (cmd_ == nullptr) {
+    cmd_ = queue_->commandBuffer();
+  }
+  auto* pass = profiler_->begin(op, bytes);
+  enc_ = pass != nullptr ? cmd_->computeCommandEncoder(pass) : cmd_->computeCommandEncoder();
   return enc_;
 }
 
@@ -140,6 +176,9 @@ Status MetalOps::sync() {
   }
   committed_count_ = 0;
   layers_in_cb_ = 0;
+  if (profiler_ != nullptr) {
+    profiler_->resolve();
+  }
   return err_status;
 }
 
@@ -160,7 +199,7 @@ void MetalOps::bind_weight(const runtime::WeightRef& w, uint64_t elements) {
 
 void MetalOps::embed(BufView tokens, const runtime::WeightRef& table, uint32_t vocab, BufView y,
                      uint32_t rows, uint32_t width) {
-  auto* e = enc();
+  auto* e = begin("embed");
   set(e, tokens, 0);
   bind_weight(table, static_cast<uint64_t>(vocab) * width);
   set(e, y, 2);
@@ -172,22 +211,24 @@ void MetalOps::embed(BufView tokens, const runtime::WeightRef& table, uint32_t v
 // One dispatch per row part of W, each writing its own output columns.
 void MetalOps::matmul(BufView x, const runtime::MatrixRef& w, BufView y, uint32_t rows, uint32_t n,
                       uint32_t k) {
-  auto* e = enc();
-  set(e, x, 0);
   for (const auto& part : w.parts) {
+    const auto dtype = format::index_of(part.w.dtype);
+    const auto& kernel = rows == 1 ? k_.gemv[dtype] : k_.matmul[dtype];
+    auto* e = begin(kernel.name.c_str(), part.w.bytes);
+    set(e, x, 0);
     bind_weight(part.w, static_cast<uint64_t>(part.rows) * k);
     set(e, y.f32_at(part.row0), 2);
     set_params(e, SdxMatmulParams{rows, part.rows, k, k, n}, 3);
-    e->setComputePipelineState(k_.matmul[format::index_of(part.w.dtype)]);
-    e->dispatchThreadgroups(MTL::Size(ceil_div(part.rows, SDX_MATMUL_ROWS_PER_TG),
-                                      ceil_div(rows, SDX_MATMUL_TOKENS), 1),
-                            MTL::Size(SDX_MATMUL_ROWS_PER_TG * kSimdWidth, 1, 1));
+    e->setComputePipelineState(kernel.pso);
+    e->dispatchThreadgroups(
+        MTL::Size(ceil_div(part.rows, kernel.rows_per_tg), ceil_div(rows, kernel.tokens_per_tg), 1),
+        MTL::Size(kernel.threads_per_tg, 1, 1));
   }
 }
 
 void MetalOps::rmsnorm(BufView x, BufView y, const runtime::WeightRef& w, NormSpec norm,
                        uint32_t rows, uint32_t width) {
-  auto* e = enc();
+  auto* e = begin("rmsnorm");
   set(e, x, 0);
   e->setBuffer(weights_, w.offset, 1);
   set(e, y, 2);
@@ -200,7 +241,7 @@ void MetalOps::rmsnorm(BufView x, BufView y, const runtime::WeightRef& w, NormSp
 void MetalOps::head_rmsnorm(BufView heads, const runtime::WeightRef& w, NormSpec norm,
                             uint32_t rows, uint32_t n_heads, uint32_t head_dim,
                             uint32_t row_stride) {
-  auto* e = enc();
+  auto* e = begin("head_rmsnorm");
   set(e, heads, 0);
   e->setBuffer(weights_, w.offset, 1);
   set(e, heads, 2);
@@ -213,7 +254,7 @@ void MetalOps::head_rmsnorm(BufView heads, const runtime::WeightRef& w, NormSpec
 }
 
 void MetalOps::add_bias(BufView x, const runtime::WeightRef& b, uint32_t rows, uint32_t width) {
-  auto* e = enc();
+  auto* e = begin("add_bias");
   set(e, x, 0);
   e->setBuffer(weights_, b.offset, 1);
   set_params(e, SdxBiasParams{rows, width, width}, 2);
@@ -223,7 +264,7 @@ void MetalOps::add_bias(BufView x, const runtime::WeightRef& b, uint32_t rows, u
 
 void MetalOps::rope(BufView qkv, BufView inv_freq, const HeadShape& h, uint32_t rotary_dim,
                     bool neox, uint32_t rows, uint32_t pos0) {
-  auto* e = enc();
+  auto* e = begin("rope");
   set(e, qkv, 0);
   set(e, inv_freq, 1);
   const uint32_t heads = h.n_heads + h.n_kv_heads;  // Q and K heads are contiguous
@@ -236,7 +277,7 @@ void MetalOps::rope(BufView qkv, BufView inv_freq, const HeadShape& h, uint32_t 
 
 void MetalOps::kv_store(BufView qkv, const HeadShape& h, const KvView& kv, uint32_t rows,
                         uint32_t pos0) {
-  auto* e = enc();
+  auto* e = begin("kv_store");
   set(e, qkv, 0);
   set(e, kv.k, 1);
   set(e, kv.v, 2);
@@ -249,7 +290,7 @@ void MetalOps::kv_store(BufView qkv, const HeadShape& h, const KvView& kv, uint3
 
 void MetalOps::attention(BufView qkv, const HeadShape& h, const KvView& kv, BufView out,
                          uint32_t rows, uint32_t pos0) {
-  auto* e = enc();
+  auto* e = begin("attention", 2ULL * h.kv_width() * sizeof(uint16_t) * (pos0 + rows));
   set(e, qkv, 0);
   set(e, kv.k, 1);
   set(e, kv.v, 2);
@@ -265,7 +306,7 @@ void MetalOps::attention(BufView qkv, const HeadShape& h, const KvView& kv, BufV
 }
 
 void MetalOps::swiglu(BufView gate_up, BufView out, uint32_t rows, uint32_t width) {
-  auto* e = enc();
+  auto* e = begin("swiglu");
   set(e, gate_up, 0);
   set(e, out, 1);
   set_params(e, SdxSwigluParams{rows, width, 2 * width, width}, 2);
@@ -274,7 +315,7 @@ void MetalOps::swiglu(BufView gate_up, BufView out, uint32_t rows, uint32_t widt
 }
 
 void MetalOps::add(BufView x, BufView y, uint32_t n) {
-  auto* e = enc();
+  auto* e = begin("add");
   set(e, x, 0);
   set(e, y, 1);
   set_params(e, SdxAddParams{n}, 2);

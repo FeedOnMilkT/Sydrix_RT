@@ -4,6 +4,7 @@
 #include <Metal/Metal.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <unordered_map>
 
@@ -40,13 +41,20 @@ class MetalDevice {
   [[nodiscard]] uint64_t max_buffer_bytes() const { return device_->maxBufferLength(); }
   // Bytes of every Metal allocation of this process on the device (buffers, pipelines, heaps),
   // what the MemoryLedger is checked against in tests.
-  [[nodiscard]] uint64_t current_allocated_bytes() const {
-    return device_->currentAllocatedSize();
-  }
+  [[nodiscard]] uint64_t current_allocated_bytes() const { return device_->currentAllocatedSize(); }
 
   // Compute pipeline for kernel `name` from the engine metallib, created once and cached.
   // The returned pointer stays valid for the lifetime of this device.
-  Result<MTL::ComputePipelineState*> pipeline(const std::string& name);
+  Result<MTL::ComputePipelineState*> pipeline(const std::string& name) {
+    return pipeline(name, {});
+  }
+  // Same with uint function constants (SDX_FC_*); every combination is its own pipeline.
+  struct Constant {
+    uint32_t index = 0;
+    uint32_t value = 0;
+  };
+  Result<MTL::ComputePipelineState*> pipeline(const std::string& name,
+                                              std::span<const Constant> constants);
 
   // Shared-storage buffer (CPU and GPU see the same memory). kOutOfMemory on failure.
   Result<NS::SharedPtr<MTL::Buffer>> new_buffer(uint64_t bytes);

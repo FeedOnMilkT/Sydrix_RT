@@ -1,10 +1,13 @@
 // ADR-007: the MemoryLedger records and admits every allocation of a runtime.
 #include <unistd.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -499,9 +502,17 @@ TEST_CASE("gpu_pacing: split_point splits CBs bit-identically and adapts prefill
     return;
   }
   CHECK(s1.value()->adaptive_prefill_chunk() == 64);
-  CHECK(s1.value()->prefill(tokens).is_ok());
-  const auto logits1_span = s1.value()->pending_logits();
-  std::vector<float> logits1(logits1_span.begin(), logits1_span.end());
+  // The first 64 tokens are one chunk whatever the budget; the rest is chunked adaptively, and a
+  // different chunking may pick different kernels (ADR-008 ②), so only the first is bit-exact.
+  const std::span<const int32_t> all(tokens);
+  const auto copy_logits = [](const Session& s) {
+    const auto l = s.pending_logits();
+    return std::vector<float>(l.begin(), l.end());
+  };
+  CHECK(s1.value()->prefill(all.first(64)).is_ok());
+  const auto first1 = copy_logits(*s1.value());
+  CHECK(s1.value()->prefill(all.subspan(64)).is_ok());
+  const auto logits1 = copy_logits(*s1.value());
   const uint64_t cbs_big = rt->stats().command_buffer_count;
   CHECK(cbs_big >= 2);
   s1.value().reset();
@@ -516,10 +527,18 @@ TEST_CASE("gpu_pacing: split_point splits CBs bit-identically and adapts prefill
   if (!s2.is_ok()) {
     return;
   }
-  CHECK(s2.value()->prefill(tokens).is_ok());
-  const auto logits2_span = s2.value()->pending_logits();
-  CHECK(logits2_span.size() == logits1.size());
-  CHECK(std::memcmp(logits1.data(), logits2_span.data(), logits1.size() * sizeof(float)) == 0);
+  CHECK(s2.value()->prefill(all.first(64)).is_ok());
+  const auto first2 = copy_logits(*s2.value());
+  CHECK(first1.size() == c.vocab);
+  CHECK(first1 == first2);
+  CHECK(s2.value()->prefill(all.subspan(64)).is_ok());
+  const auto logits2 = copy_logits(*s2.value());
+  CHECK(logits2.size() == logits1.size());
+  float max_diff = 0.0F;
+  for (size_t i = 0; i < logits1.size(); ++i) {
+    max_diff = std::max(max_diff, std::fabs(logits1[i] - logits2[i]));
+  }
+  CHECK(max_diff < 1e-3F);
   // 6 layers + output head -> >= 7 CBs per chunk, so total CBs strictly exceeds single-CB pass.
   CHECK(rt->stats().command_buffer_count > cbs_big * 3);
   CHECK(rt->stats().max_cb_gpu_seconds > 0.0);

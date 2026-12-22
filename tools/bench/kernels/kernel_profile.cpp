@@ -1,0 +1,201 @@
+// Splits the GPU time of one model by kernel: which op costs what, and at which bandwidth.
+//
+//   sydrix_kernel_profile <model.sdx> [--depth D] [--tokens N] [--prefill P] [--reps R]
+//                         [--gemv <dtype>=<rows_per_sg>x<sgs_per_tg>]...
+//
+// Every phase runs twice: without the profiler for the true speed, then with it for the split.
+// --gemv overrides ChipProfile entries, to tune launch shapes without rebuilding.
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "backends/metal/op_profiler.hpp"
+#include "runtime/model.hpp"
+#include "runtime/runtime.hpp"
+#include "runtime/session.hpp"
+
+namespace {
+
+using sydrix::Status;
+using sydrix::backends::metal::OpProfiler;
+
+struct Args {
+  std::string model;
+  uint32_t depth = 0;
+  uint32_t tokens = 32;
+  uint32_t prefill = 0;
+  uint32_t reps = 3;
+  sydrix::runtime::ChipProfile chip;
+};
+
+[[noreturn]] void die(const std::string& message) {
+  std::fprintf(stderr, "sydrix_kernel_profile: %s\n", message.c_str());
+  std::exit(1);
+}
+
+void check(const Status& status) {
+  if (!status.is_ok()) {
+    die(status.message());
+  }
+}
+
+Args parse(int argc, char** argv) {
+  Args a;
+  for (int i = 1; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg.rfind("--", 0) != 0) {
+      a.model = arg;
+      continue;
+    }
+    if (i + 1 >= argc) {
+      die("missing value for " + arg);
+    }
+    const std::string value = argv[++i];
+    const auto number = static_cast<uint32_t>(std::strtoul(value.c_str(), nullptr, 10));
+    if (arg == "--depth") {
+      a.depth = number;
+    } else if (arg == "--tokens") {
+      a.tokens = number;
+    } else if (arg == "--prefill") {
+      a.prefill = number;
+    } else if (arg == "--reps") {
+      a.reps = std::max(1U, number);
+    } else if (arg == "--gemv") {
+      const auto eq = value.find('=');
+      const auto dtype = sydrix::format::parse_dtype(value.substr(0, eq));
+      unsigned rows = 0;
+      unsigned sgs = 0;
+      if (eq == std::string::npos || !dtype ||
+          std::sscanf(value.c_str() + eq + 1, "%ux%u", &rows, &sgs) != 2) {
+        die("--gemv expects <dtype>=<rows_per_sg>x<sgs_per_tg>");
+      }
+      a.chip.gemv[sydrix::format::index_of(*dtype)] = {rows, sgs};
+    } else {
+      die("unknown option " + arg);
+    }
+  }
+  if (a.model.empty()) {
+    die("usage: sydrix_kernel_profile <model.sdx> [options], see the file header");
+  }
+  return a;
+}
+
+std::vector<int32_t> prompt(uint32_t n, uint32_t vocab) {
+  std::vector<int32_t> t(n);
+  for (uint32_t i = 0; i < n; ++i) {
+    t[i] = static_cast<int32_t>(1000 + (static_cast<uint64_t>(i) * 7919) % (vocab / 2));
+  }
+  return t;
+}
+
+void print_table(const OpProfiler& profiler, uint32_t steps) {
+  auto totals = profiler.totals();
+  std::sort(totals.begin(), totals.end(),
+            [](const auto& x, const auto& y) { return x.seconds > y.seconds; });
+  double sum = 0.0;
+  for (const auto& t : totals) {
+    sum += t.seconds;
+  }
+  std::printf("  %-18s %10s %7s %9s %9s\n", "op", "ms/step", "share", "GB/s", "ops/step");
+  for (const auto& t : totals) {
+    std::printf("  %-18s %10.3f %6.1f%% ", t.op.c_str(), t.seconds * 1e3 / steps,
+                100.0 * t.seconds / sum);
+    if (t.bytes != 0) {
+      std::printf("%9.1f", static_cast<double>(t.bytes) / t.seconds * 1e-9);
+    } else {
+      std::printf("%9s", "-");
+    }
+    std::printf(" %9.1f\n", static_cast<double>(t.count) / steps);
+  }
+  std::printf("  %-18s %10.3f\n", "sum", sum * 1e3 / steps);
+  if (profiler.dropped() != 0) {
+    std::printf("  (%llu ops not timed)\n", static_cast<unsigned long long>(profiler.dropped()));
+  }
+}
+
+double seconds(const std::function<void()>& fn) {
+  const double t0 = sydrix::runtime::monotonic_seconds();
+  fn();
+  return sydrix::runtime::monotonic_seconds() - t0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  const Args a = parse(argc, argv);
+  sydrix::runtime::RuntimeConfig config;
+  config.metallib_path = SYDRIX_METALLIB_PATH;
+  config.memory_wait_seconds = 600;
+  config.chip = a.chip;
+  auto runtime = sydrix::runtime::Runtime::create(config);
+  check(runtime.is_ok() ? Status::ok() : runtime.status());
+  auto& rt = *runtime.value();
+  auto model = sydrix::runtime::Model::load(rt, a.model, {});
+  check(model.is_ok() ? Status::ok() : model.status());
+  sydrix::runtime::SessionOptions options;
+  options.max_context = std::max(a.depth + a.tokens + 2, a.prefill) + 1;
+  auto created = sydrix::runtime::Session::create(*model.value(), options);
+  check(created.is_ok() ? Status::ok() : created.status());
+  auto& session = *created.value();
+  auto profiler = OpProfiler::create(*rt.gpu());
+  check(profiler.is_ok() ? Status::ok() : profiler.status());
+  auto& prof = *profiler.value();
+  const uint32_t vocab = model.value()->plan().arch.vocab_size;
+
+  if (a.prefill != 0) {
+    const auto tokens = prompt(a.prefill, vocab);
+    double best = 1e30;
+    for (uint32_t r = 0; r <= a.reps; ++r) {  // the first pass calibrates chunk sizes
+      check(session.truncate(0));
+      const double s = seconds([&] { check(session.prefill(tokens)); });
+      best = r == 0 ? best : std::min(best, s);
+    }
+    std::printf("prefill %u tokens: %.1f tok/s (best of %u)\n", a.prefill, a.prefill / best,
+                a.reps);
+    session.set_profiler(&prof);
+    check(session.truncate(0));
+    check(session.prefill(tokens));
+    session.set_profiler(nullptr);
+    print_table(prof, 1);
+    prof.reset();
+  }
+  if (a.tokens != 0) {
+    const auto tokens = prompt(std::max(1U, a.depth), vocab);
+    const sydrix::sampling::SamplingParams greedy;
+    const auto decode = [&] {
+      for (uint32_t i = 0; i < a.tokens; ++i) {
+        const auto t = session.decode(greedy, {});
+        check(t.is_ok() ? Status::ok() : t.status());
+      }
+    };
+    double best = 1e30;
+    double gpu = 0.0;
+    check(session.truncate(0));
+    check(session.prefill(tokens));
+    for (uint32_t r = 0; r < a.reps; ++r) {
+      check(session.truncate(tokens.size()));
+      check(session.decode(greedy, {}).status());  // recomputes the truncated logits
+      const double gpu0 = rt.stats().gpu_seconds;
+      const double s = seconds(decode);
+      if (s < best) {
+        best = s;
+        gpu = rt.stats().gpu_seconds - gpu0;
+      }
+    }
+    std::printf("decode at depth %u: %.2f tok/s, %.3f ms/token, GPU %.3f ms/token (best of %u)\n",
+                a.depth, a.tokens / best, best * 1e3 / a.tokens, gpu * 1e3 / a.tokens, a.reps);
+    check(session.truncate(tokens.size()));
+    check(session.decode(greedy, {}).status());
+    session.set_profiler(&prof);
+    decode();
+    session.set_profiler(nullptr);
+    print_table(prof, a.tokens);
+  }
+  return 0;
+}

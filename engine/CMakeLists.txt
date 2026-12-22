@@ -28,6 +28,7 @@ add_library(sydrix STATIC
   src/backends/metal/gpu_forward.cpp
   src/backends/metal/metal_device.cpp
   src/backends/metal/metal_impl.cpp
+  src/backends/metal/op_profiler.cpp
   src/backends/metal/ops.cpp
   src/blocks/attention/gqa.cpp
   src/blocks/ffn/dense_swiglu.cpp

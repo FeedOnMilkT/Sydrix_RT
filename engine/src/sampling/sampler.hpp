@@ -20,6 +20,9 @@ struct SamplingParams {
 
 Status validate(const SamplingParams& params);
 
+// Seed of the draw at context position `position` for a request seeded with `seed`.
+uint64_t step_seed(uint64_t seed, uint64_t position);
+
 // Picks one token from a row of logits. Order: allowed-mask -> repetition penalty (HF style,
 // once per distinct token in `history`) -> greedy argmax, or temperature -> top-k -> top-p ->
 // min-p -> draw with a splitmix64 stream seeded by `seed`.

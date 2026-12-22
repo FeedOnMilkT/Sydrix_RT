@@ -61,6 +61,7 @@ class Session {
   [[nodiscard]] const StatePool& state_pool() const { return *pool_; }
   [[nodiscard]] uint32_t adaptive_prefill_chunk() const { return prefill_chunk_; }
   void set_tap(backends::metal::ForwardTap* tap) { tap_ = tap; }
+  void set_profiler(backends::metal::OpProfiler* profiler) { profiler_ = profiler; }
 
  private:
   Session(Model& model, uint32_t vocab) : model_(model), sampler_(vocab) {}
@@ -83,6 +84,7 @@ class Session {
   bool logits_valid_ = false;
   uint32_t logits_row_ = 0;
   backends::metal::ForwardTap* tap_ = nullptr;
+  backends::metal::OpProfiler* profiler_ = nullptr;
 };
 
 }  // namespace sydrix::runtime

@@ -55,26 +55,40 @@ uint64_t MetalDevice::recommended_working_set_bytes() const {
   return device_->recommendedMaxWorkingSetSize();
 }
 
-Result<MTL::ComputePipelineState*> MetalDevice::pipeline(const std::string& name) {
-  if (const auto it = pipelines_.find(name); it != pipelines_.end()) {
+Result<MTL::ComputePipelineState*> MetalDevice::pipeline(const std::string& name,
+                                                         std::span<const Constant> constants) {
+  std::string key = name;
+  for (const auto& c : constants) {
+    key += ":" + std::to_string(c.index) + "=" + std::to_string(c.value);
+  }
+  if (const auto it = pipelines_.find(key); it != pipelines_.end()) {
     return it->second.get();
   }
   if (!library_) {
     return Status(Code::kUnsupported, "GPU kernels unavailable: " + library_error_);
   }
   AutoreleaseScope pool;
-  auto fn = NS::TransferPtr(
-      library_->newFunction(NS::String::string(name.c_str(), NS::UTF8StringEncoding)));
+  NS::Error* error = nullptr;
+  auto* ns_name = NS::String::string(name.c_str(), NS::UTF8StringEncoding);
+  NS::SharedPtr<MTL::Function> fn;
+  if (constants.empty()) {
+    fn = NS::TransferPtr(library_->newFunction(ns_name));
+  } else {
+    auto values = NS::TransferPtr(MTL::FunctionConstantValues::alloc()->init());
+    for (const auto& c : constants) {
+      values->setConstantValue(&c.value, MTL::DataTypeUInt, c.index);
+    }
+    fn = NS::TransferPtr(library_->newFunction(ns_name, values.get(), &error));
+  }
   if (!fn) {
     return Status(Code::kInternal, "kernel " + name + " missing from metallib");
   }
-  NS::Error* error = nullptr;
   auto pso = NS::TransferPtr(device_->newComputePipelineState(fn.get(), &error));
   if (!pso) {
     return Status(Code::kDevice, "pipeline " + name + ": " + describe(error));
   }
   auto* raw = pso.get();
-  pipelines_.emplace(name, std::move(pso));
+  pipelines_.emplace(std::move(key), std::move(pso));
   return raw;
 }
 

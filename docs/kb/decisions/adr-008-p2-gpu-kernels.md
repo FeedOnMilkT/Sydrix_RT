@@ -1,0 +1,95 @@
+---
+title: "ADR-008: P2.4 GPU 性能设计（逐核计时、按 M 选核、decode / prefill 注意力、generate 流水线、融合）"
+slug: "adr-008-p2-gpu-kernels"
+source: "local"
+status: "accepted"
+updated: "2026-12-22"
+tags: [adr, p2, performance, metal, gemv, gemm, attention, sampling, c-abi]
+summary: "P2.4 的落地设计：先用 encoder 级时间戳逐核计时；matmul 按行数 M 选 GEMV / 小 M / GEMM 三类内核，线程组形状进 ChipProfile；decode 注意力在线程组内沿 KV 加宽；prefill 用 simdgroup_matrix GEMM 与分块注意力；sdx_session_generate 用 GPU 采样做两级流水线；融合最后做。含工作拆分、文件归属和验收。"
+---
+
+# ADR-008：P2.4 GPU 性能设计
+
+## 背景
+
+范围、验收门槛和 6 个接缝见 [ADR-006](adr-006-p2-scope-and-decisions.md)。本文只写怎么做。先建了逐核计时（①），再按数据定顺序。
+
+P1 内核在 4B q4_k_m 上 decode 14.5 tok/s。只加单 token GEMV 之后（2026-12-22，Release，`scripts/dev profile-ops`）：
+
+| 模型（q4_k_m，深度 0） | P1 | 单 token GEMV 后 | llama.cpp b13151 | 门槛 |
+| :--- | ---: | ---: | ---: | ---: |
+| 0.6B | 65.8 | 167.9 | 209.2 | 230 |
+| 1.7B | 31.0 | 104.5 | 108.0 | 119 |
+| 4B | 14.5 | 51.7 | 50.1 | 57.7（75% 带宽） |
+
+0.6B 剩下的时间：深度 0 时 GEMV 54%、注意力 26%、其余小算子 20%；深度 1024 时注意力占 90%（44 ms / 步，有效带宽只有 2.7 GB/s）。
+
+## 决策
+
+### ① 逐核计时
+
+`OpProfiler`（`engine/src/backends/metal/op_profiler.hpp`）挂上后，每个算子单独一个 encoder，用 GPU 计数器在 encoder 边界打时间戳（M2 不支持逐 dispatch 采样）。它只拆分时间，绝对速度一律以不挂计时器的运行为准。入口是 `scripts/dev profile-ops <model.sdx> [--depth D] [--prefill P] [--gemv q4_k=2x2]`，不进 C ABI。每个性能改动都附前后对照。
+
+### ② matmul 按 M 选核
+
+`MetalOps::matmul` 是唯一的选核处，内核与形状放在 `Kernels` 的表里（`MatmulKernel`）：
+
+| M（本次前向的行数） | 内核 | 状态 |
+| :--- | :--- | :--- |
+| 1 | `k_gemv_<dtype>`：每个 SIMD 组算 `rows_per_sg` 行，x 只读一次 | 完成 |
+| 2 … `gemm_min_rows` − 1 | `k_matmul_<dtype>`（P1 内核，一趟 8 个 token）；给 MTP 验证、MoE 小 M 留的路径 | 保留 |
+| ≥ `gemm_min_rows` | `k_gemm_<dtype>`：simdgroup_matrix，64 行 × 32 token × K 步长 32 的瓦片，权重在 threadgroup 内反量化 | 待做 |
+
+- 形状与阈值在 `ChipProfile`，经 function constant 或 dispatch 传入。M2 Pro 实测：q4_k、q6_k 用 2 行 × 2 个 SIMD 组，q8_0 用 4 × 2；一次 8 行会慢约 20%。
+- 反量化函数按 dtype 写在共享头文件 `common/sdx_dequant.h`，GEMM 只是外壳，P5 的 MoE GEMM 复用（接缝 ②）。
+
+### ③ decode 注意力（M = 1）
+
+- 新内核 `k_attention_decode`：一个线程组算一个 query head，组内多个 SIMD 组交错分担 key（第 s 个 SIMD 组处理 key s, s + S, …），每个 lane 持有 head_dim / 32 个维度，K、V 都连续读取；各自做在线 softmax，最后在 threadgroup 内存里合并。SIMD 组数进 ChipProfile。
+- 同一个 KV head 的多个 query head 共享读取（GQA）和跨线程组 split-K 都先不做，单线程组方案实测不够再加。
+- 参数预留 `kv_begin`（滑动窗口起点，接缝 ⑥），本阶段恒为 0。
+
+### ④ prefill 注意力（M 较大）
+
+`k_attention_prefill`：query 按 32 行一块、key 按 32 列一块，QKᵀ 与 PV 用 simdgroup_matrix，在线 softmax，因果掩码整块跳过。在 GEMM 之后做，阈值进 ChipProfile。
+
+### ⑤ `sdx_session_generate` 与 GPU 采样
+
+- 语义：最多生成 `max_tokens` 个 token，遇到停止 token、上下文满、回调要求停止或内存压力时结束，返回结束原因。回调按已接受的 token 逐个触发，将来投机解码一步可以接受多个（接缝 ④）。
+- GPU 采样：贪心，以及 temperature + top-k（1…64）+ top-p + min-p。其他组合（不限 top-k 的采样、重复惩罚）在 `generate` 内部退回 CPU 采样，逐步同步，结果规则不变。
+- 流水线：采样写进 token buffer，下一步前向直接读它，所以第 t + 1 步可以在第 t 步完成前提交，最多两步在飞。停止时丢弃多算的一步：KV 按位置覆盖，只需回退 `history`。
+- 停止时的状态与逐个 `decode` 完全一致：已接受的 token（含停止 token）都在上下文里。
+- 随机数：每个位置的种子是 `step_seed(seed, position)`，CPU 和 GPU 路径共用。
+- C ABI 版本升到 3；`sdx_session_decode` 保留，约束解码继续用它。
+
+### ⑥ 融合与编码
+
+最后做，且每一步都要实测有收益才保留（arXiv:2610.31479 测得单纯减少 dispatch 收益很小）。候选：并发 encoder 加显式 barrier、GEMV 尾部直接加残差、RMSNorm 与残差加合并。
+
+## 工作拆分
+
+| 工作 | 文件 | 谁做 |
+| :--- | :--- | :--- |
+| ① ② GEMV、③、④、⑥、全部实测与调参 | `gemv/`、`attention/`、`ops.*` | 主会话 |
+| ② GEMM | `gemm/`、`common/sdx_dequant.h`、`tests/test_gemm.cpp` | subagent |
+| ⑤ generate + GPU 采样 | `sampling/`、`session.*`、C ABI、Rust 三个 crate、`tests/test_generate.cpp` | subagent |
+| ADR-007 验收缺口、`smoke_models` 跳过 | `tools/bench/stress/`、`smoke_models.rs` | subagent |
+
+subagent 各自在独立 worktree 里工作，只跑合成小模型的测试；真实模型和所有计时由主会话串行执行（16 GB 机器曾因并行跑模型卡死，见 ADR-007）。
+
+## 验收
+
+- 数值：全部合成模型对拍、0.6B golden（q8_0、q4_k_m）、smoke 通过；decode 路径零堆分配。
+- 性能：ADR-006 第 3 条的门槛；报告写入 `bench-p2-gpu-m2pro.md`。
+- 交互：`scripts/dev stress` 重跑，单个命令缓冲不超过上限的 2 倍。
+
+## 备选方案
+
+- **逐算子一个命令缓冲来计时**：实现更简单，但每次提交都让 GPU 空转并降频，小算子的数字会偏大。不采用。
+- **小 M 直接用 simdgroup MMA 寄存器内反量化**（llama.cpp `mul_mv_mma`、MLX `qmv_mma`）：对 MTP 和 MoE 有价值，P2 没有使用者，留到 P5。
+- **照搬 llama.cpp 的跨线程组 split-K**：每层多一次归约 dispatch，先看单线程组方案够不够。
+
+## 关联
+
+- [ADR-006](adr-006-p2-scope-and-decisions.md)、[ADR-007](adr-007-memory-ledger-and-awareness.md)
+- 笔记：[llama-cpp-metal-kernels](../thesis/notes/llama-cpp-metal-kernels.md)、[mlx-metal-kernels](../thesis/notes/mlx-metal-kernels.md)、[flash-attention-and-flash-decoding](../thesis/notes/flash-attention-and-flash-decoding.md)
