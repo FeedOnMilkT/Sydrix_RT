@@ -28,6 +28,7 @@ struct GpuTiming {
 
 // Most command buffers one pass is split into; the last one takes whatever is left.
 inline constexpr uint32_t kMaxPassCbs = 128;
+static_assert(kMaxPassCbs * 2 <= kMaxOpenCbs);
 
 // Command buffers of one pass that were committed without waiting (CommandStream::submit()).
 // Fixed size, so a pipeline of them never allocates; reset by CommandStream::wait().

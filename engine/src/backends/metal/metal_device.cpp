@@ -27,7 +27,7 @@ Result<MetalDevice*> MetalDevice::create(const std::string& metallib_path) {
     delete self;
     return Status(Code::kDevice, "no Metal device available");
   }
-  self->queue_ = NS::TransferPtr(self->device_->newCommandQueue());
+  self->queue_ = NS::TransferPtr(self->device_->newCommandQueue(kMaxOpenCbs));
   if (!self->queue_) {
     delete self;
     return Status(Code::kDevice, "cannot create Metal command queue");

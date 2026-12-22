@@ -24,6 +24,11 @@ class AutoreleaseScope {
   NS::AutoreleasePool* pool_;
 };
 
+// Command buffers of the queue that may be unfinished at a time; opening one more blocks. A pass
+// split with the Neural Engine is encoded completely before the same thread lets the GPU go on, so
+// it must fit as a whole, next to a pass that is still running. Metal's default is 64.
+inline constexpr uint32_t kMaxOpenCbs = 256;
+
 // Owns the GPU device, its command queue and (optionally) the engine's metallib.
 class MetalDevice {
  public:
