@@ -14,6 +14,4 @@ hf = "Qwen/Qwen3-0.6B-GGUF"
 revision = "23749fefcc72300e3a2ad315e1317431b06b590a"  # scripts/dev hf-fetch, 2026-12-10
 file = "Qwen3-0.6B-Q8_0.gguf"
 
-[tolerance]
-f16_layer_cosine_min = 0.999
-top1_agreement_min = 0.99
+# Thresholds (cosine >= 0.999, top-1 >= 99%) live in engine/tests/test_golden_qwen3.cpp.
