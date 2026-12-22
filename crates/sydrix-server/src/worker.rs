@@ -19,6 +19,7 @@ use sydrix_chat::{ChatModel, Detokenizer, OutputEvent, OutputParser, RenderOptio
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::card::ResolvedModel;
+use crate::stop::StopMatcher;
 
 /// Generation limits and sampling for one request.
 #[derive(Debug, Clone)]
@@ -439,7 +440,7 @@ impl State<'_, '_> {
             }
         };
         let mut detok = Detokenizer::new();
-        let mut content = String::new(); // seen text, for stop strings
+        let mut matcher = StopMatcher::new(&params.stop);
         let t1 = Instant::now();
         // Why the callback stopped generation (stop string, client gone), and what went wrong in
         // it. The engine reports those as "callback"; stop tokens, the token limit and the full
@@ -451,7 +452,7 @@ impl State<'_, '_> {
             max_tokens: params.max_tokens.unwrap_or(u32::MAX),
             stop_tokens: &self.chat.stop_tokens,
         };
-        let finish = if events.is_closed() {
+        let mut finish = if events.is_closed() {
             FinishReason::Cancelled
         } else {
             // One engine call for the whole completion; the callback sees each accepted token
@@ -481,23 +482,15 @@ impl State<'_, '_> {
                     }
                 };
                 if !text.is_empty() {
-                    if !params.stop.is_empty() {
-                        let already = content.len();
-                        content.push_str(&text);
-                        let hit = params
-                            .stop
-                            .iter()
-                            .filter_map(|s| content.find(s.as_str()))
-                            .min();
-                        if let Some(at) = hit {
-                            if at > already {
-                                emit(parser.push(&content[already..at]));
-                            }
-                            stopped = Some(FinishReason::Stop);
-                            return ControlFlow::Break(());
-                        }
+                    // Text that may still become a stop string is held back by the matcher.
+                    let (safe, hit) = matcher.push(&text);
+                    if !safe.is_empty() {
+                        emit(parser.push(&safe));
                     }
-                    emit(parser.push(&text));
+                    if hit {
+                        stopped = Some(FinishReason::Stop);
+                        return ControlFlow::Break(());
+                    }
                 }
                 if events.is_closed() {
                     stopped = Some(FinishReason::Cancelled);
@@ -521,9 +514,25 @@ impl State<'_, '_> {
             }
         };
         if finish != FinishReason::Cancelled {
-            let tail = detok.finish(&self.chat.tokenizer)?;
-            if !tail.is_empty() {
-                emit(parser.push(&tail));
+            // After a stop string nothing more is emitted: not the detokenizer's tail, not the
+            // held-back text. Otherwise the tail goes through the matcher like any other text
+            // (it may complete a stop string), and what the matcher still holds is released.
+            if !matcher.is_hit() {
+                let tail = detok.finish(&self.chat.tokenizer)?;
+                let (safe, hit) = matcher.push(&tail);
+                if !safe.is_empty() {
+                    emit(parser.push(&safe));
+                }
+                if hit {
+                    if finish == FinishReason::Length {
+                        finish = FinishReason::Stop;
+                    }
+                } else {
+                    let held = matcher.finish();
+                    if !held.is_empty() {
+                        emit(parser.push(&held));
+                    }
+                }
             }
             emit(parser.finish());
         }

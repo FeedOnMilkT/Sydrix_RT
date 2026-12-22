@@ -4,9 +4,11 @@
 //! - [`api`]: the HTTP routes (axum)
 //! - [`card`]: embedded model cards; resolve a model id / `.sdx` path
 //! - [`worker`]: the engine thread (one session, requests in order, prefix KV reuse)
+//! - [`stop`]: stop strings across token boundaries
 //! - [`smoke`]: the fixed smoke questions (ADR-003)
 
 pub mod api;
 pub mod card;
 pub mod smoke;
+pub mod stop;
 pub mod worker;
