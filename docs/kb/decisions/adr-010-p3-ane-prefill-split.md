@@ -5,12 +5,12 @@ source: "local"
 status: "accepted"
 updated: "2026-12-22"
 tags: [adr, p3, ane, core-ml, core-ai, heterogeneous, prefill, roofline, calibration]
-summary: "prefill 时把每层 FFN 沿中间维切给 GPU 和 ANE 并行算；切分比例在校准阶段由扩展 roofline 模型预测、引擎实测修正后选定，运行时没有动态调度。ANE 副本默认 int8、可选 int4；Core ML 与 Core AI 在同一接口后，Core AI 待 macOS 27 SDK。DP Planner 与 CPU AMX 推迟。实测 pp512 1.22 / 1.72 / 1.71 倍。待定：数值验收的口径。"
+summary: "prefill 时把每层 FFN 沿中间维切给 GPU 和 ANE 并行算；切分比例在校准阶段由扩展 roofline 模型预测、引擎实测修正后选定，运行时没有动态调度。ANE 副本默认 int8、可选 int4；Core ML 与 Core AI 在同一接口后，Core AI 待 macOS 27 SDK。DP Planner 与 CPU AMX 推迟。实测 pp512 1.22 / 1.72 / 1.71 倍。ANE 路径按 99% 的 token 逐层余弦 ≥ 0.999 且 top-1 ≥ 99% 验收。"
 ---
 
 # ADR-010：P3 先只切 prefill 的 FFN，放置只选一个比例
 
-> **已实现（Core ML），数值验收口径待确认。** 实测 pp512 为纯 GPU 的 1.22 / 1.72 / 1.71 倍（0.6B / 1.7B / 4B），见 [`bench-p3-split-calibration-m2pro.md`](bench-p3-split-calibration-m2pro.md)；动手前的可行性测量见 [`bench-p3-ane-feasibility-m2pro.md`](bench-p3-ane-feasibility-m2pro.md)。下面标「估算」的数字是测量之前写的，以报告为准。
+> **已实现（Core ML）。** 实测 pp512 为纯 GPU 的 1.22 / 1.72 / 1.71 倍（0.6B / 1.7B / 4B），见 [`bench-p3-split-calibration-m2pro.md`](bench-p3-split-calibration-m2pro.md)；动手前的可行性测量见 [`bench-p3-ane-feasibility-m2pro.md`](bench-p3-ane-feasibility-m2pro.md)。下面标「估算」的数字是测量之前写的，以报告为准。
 
 ## 背景
 
@@ -96,7 +96,14 @@ T(n) = 固定部分 + 层数 × [ max( GPU(d_ff − n), ANE(n), 读取字节 / �
 - **Core ML 和 Core AI 都接在同一个接口后面**（用户决定）：`backends/ane/graph_set.hpp` 的 `GraphSet` 只有输入面、输出面和 `run(i)`；`frameworks.cpp` 里每个框架一行，按顺序取第一个可用的。框架名只出现在 `backends/ane/`、磁盘目录名和建图工具里，运行时、C ABI、Rust 都看不到。
 - **Core AI 目前只有占位的一行，没有实现**：它要 macOS 27 的 SDK，本机没有，写了也无法编译和测试。
 
-### ⑤ 推迟的部分
+### ⑤ ANE 路径的数值标准（用户 2026-12-22 确认）
+
+**≥ 99% 的 token 每层输出 `layers.N.out` 与纯 GPU 的余弦 ≥ 0.999，且 top-1 一致率 ≥ 99%。** 只用于 ANE 路径的 int8；int4 只报告；纯 GPU 仍按 [ADR-003](adr-003-validation-tiers.md)，每个 token 都要 ≥ 0.999。
+
+- 看层输出而不是 FFN 输出：第一个 token 的 FFN 输出范数只有约 0.1，绝对误差约 0.001 就会让余弦低于 0.999，加回残差后没有影响。
+- 按 token 比例而不是最差值：个别 token 会把小误差逐层放大。0.6B int8 的 256 个 token 里有 1 个最差到 0.972，之后收敛，其余都 ≥ 0.999。
+
+### ⑥ 推迟的部分
 
 | 内容 | 推迟到 | 理由 |
 | :--- | :--- | :--- |
@@ -105,8 +112,6 @@ T(n) = 固定部分 + 层数 × [ max( GPU(d_ff − n), ANE(n), 读取字节 / �
 | 分块之间的因果流水 | P3.1 不达标时再考虑 | 要同时持有两块的激活和 KV 写入顺序，复杂得多 |
 
 ## 待定
-
-**数值验收看哪个量（暂定，等用户确认）。** ANE 的 FFN 输出在第一个 token 上余弦会低于 0.999（该行范数约 0.1，绝对误差约 0.001），加回残差后没有影响，所以启用 ANE 时看层输出 `layers.N.out`。实测又发现，个别 token 会把小误差逐层放大：0.6B int8 的 256 个 token 里有 1 个最差到 0.972，其余都 ≥ 0.999。测试暂按「≥ 99% 的 token 每层余弦 ≥ 0.999，且 top-1 ≥ 99%」判。这比 ADR-003 宽，只用于 ANE 路径；纯 GPU 的标准不变。
 
 **Core AI 何时实现。** 要先有 macOS 27 和对应的 Xcode。它的 [`ComputeStream`](https://developer.apple.com/documentation/coreai/computestream) 可绑定 `MTLCommandQueue`，也许能省掉每层的 CPU 中转（未验证）；接口是 Swift，要加一层桥接并修改 D8。
 
@@ -129,7 +134,7 @@ T(n) = 固定部分 + 层数 × [ max( GPU(d_ff − n), ANE(n), 读取字节 / �
 | 项 | 标准 |
 | :--- | :--- |
 | 速度 | pp512 ≥ 1.3 倍 P2 基线。0.6B 只到 1.22 倍，按 ① 单独记录，不为它加复杂度 |
-| 数值 | int8：见「待定」；int4 只报告，不设门槛 |
+| 数值 | 见 ⑤ |
 | Decode | tg128 退化 < 1% |
 | 内存 | 不超预算；看门狗到 L3 时 1 秒内释放，含 ANE 侧 |
 | 退回 | 无校准文件、标识不符、Core ML 加载失败时自动用纯 GPU，结果与现在一致 |
