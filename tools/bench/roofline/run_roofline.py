@@ -21,7 +21,6 @@ import argparse
 import datetime as dt
 import itertools
 import json
-import os
 import platform
 import re
 import shutil
@@ -31,6 +30,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # tools/bench
 
+from common import sydrix_home  # noqa: E402
 from gpu_slot import gpu_slot  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -247,7 +247,7 @@ def main() -> None:
         (raw / "shared.json").write_text(json.dumps(shared, indent=2))
 
     result = summarize(chip, solo, ane, shared)
-    home = Path(os.environ.get("SYDRIX_HOME", Path.home() / ".sydrix"))
+    home = sydrix_home()
     target = home / "calib" / chip["id"] / "roofline.json"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(result, indent=2) + "\n")

@@ -27,7 +27,9 @@ def main() -> None:
         description=__doc__, formatter_class=argparse.RawTextHelpFormatter
     )
     parser.add_argument("cases_file", type=Path)
-    home = Path(os.environ.get("SYDRIX_HOME", Path.home() / ".sydrix"))
+    # Local copy of tools/bench/common.sydrix_home: `python -I` drops the script directory from
+    # sys.path, so this file cannot import the shared one. Keep the two in step.
+    home = Path(os.environ.get("SYDRIX_HOME") or Path.home() / ".sydrix")
     parser.add_argument(
         "--model-dir", type=Path, default=home / "models" / "qwen3-0.6b", help="tokenizer files"
     )

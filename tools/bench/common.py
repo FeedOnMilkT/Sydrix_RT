@@ -13,7 +13,8 @@ BUILD_SYDRIX = ["cargo", "build", "--release", "-p", "sydrix-cli"]
 
 
 def sydrix_home() -> Path:
-    return Path(os.environ.get("SYDRIX_HOME", Path.home() / ".sydrix"))
+    """$SYDRIX_HOME, or ~/.sydrix when it is unset or empty (as in coordinator.cpp)."""
+    return Path(os.environ.get("SYDRIX_HOME") or Path.home() / ".sydrix")
 
 
 def tool_env() -> dict[str, str]:
