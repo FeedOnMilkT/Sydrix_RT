@@ -38,10 +38,15 @@ MTL::Size norm_group(uint32_t width) {
 Result<Kernels> Kernels::load(MetalDevice& gpu, const runtime::ChipProfile& profile) {
   Kernels k;
   std::vector<std::pair<std::string, MTL::ComputePipelineState**>> wanted = {
-      {"k_rmsnorm", &k.rmsnorm},     {"k_add_bias_f32", &k.bias},
-      {"k_rope", &k.rope},           {"k_kv_store", &k.kv_store},
-      {"k_attention", &k.attention}, {"k_attention_decode", &k.attention_decode},
-      {"k_add_inplace_f32", &k.add}, {"k_swiglu_f32", &k.swiglu}};
+      {"k_rmsnorm", &k.rmsnorm},
+      {"k_add_bias_f32", &k.bias},
+      {"k_rope", &k.rope},
+      {"k_kv_store", &k.kv_store},
+      {"k_attention", &k.attention},
+      {"k_attention_decode", &k.attention_decode},
+      {"k_attention_prefill", &k.attention_prefill},
+      {"k_add_inplace_f32", &k.add},
+      {"k_swiglu_f32", &k.swiglu}};
   for (const auto& t : format::kDtypes) {  // matrix kernels per dtype (ADR-005 A)
     if (t.matrix_kernels) {
       wanted.emplace_back("k_embed_" + std::string(t.name), &k.embed[format::index_of(t.id)]);
@@ -67,14 +72,23 @@ Result<Kernels> Kernels::load(MetalDevice& gpu, const runtime::ChipProfile& prof
                  shape.sgs_per_tg * kSimdWidth};
     k.matmul[i] = {nullptr, "k_matmul_" + std::string(t.name), SDX_MATMUL_ROWS_PER_TG,
                    SDX_MATMUL_TOKENS, SDX_MATMUL_ROWS_PER_TG * kSimdWidth};
+    k.gemm[i] = {nullptr,
+                 "k_gemm_" + std::string(t.name),
+                 SDX_GEMM_ROWS,
+                 SDX_GEMM_TOKENS,
+                 SDX_GEMM_THREADS,
+                 SDX_GEMM_SHMEM_BYTES,
+                 true};
     const MetalDevice::Constant rows{SDX_FC_GEMV_ROWS, shape.rows_per_sg};
     auto gemv = gpu.pipeline(k.gemv[i].name, {&rows, 1});
     auto matmul = gpu.pipeline(k.matmul[i].name);
-    if (!gemv.is_ok() || !matmul.is_ok()) {
-      return gemv.is_ok() ? matmul.status() : gemv.status();
+    auto gemm = gpu.pipeline(k.gemm[i].name);
+    if (!gemv.is_ok() || !matmul.is_ok() || !gemm.is_ok()) {
+      return !gemv.is_ok() ? gemv.status() : (!matmul.is_ok() ? matmul.status() : gemm.status());
     }
     k.gemv[i].pso = gemv.value();
     k.matmul[i].pso = matmul.value();
+    k.gemm[i].pso = gemm.value();
   }
   return k;
 }
@@ -220,16 +234,24 @@ void MetalOps::matmul(BufView x, const runtime::MatrixRef& w, BufView y, uint32_
                       uint32_t k) {
   for (const auto& part : w.parts) {
     const auto dtype = format::index_of(part.w.dtype);
-    const auto& kernel = rows == 1 ? k_.gemv[dtype] : k_.matmul[dtype];
+    // 1 row: GEMV; many rows: simdgroup_matrix GEMM; in between the P1 kernel (ADR-008 ②).
+    const auto& kernel = rows == 1                               ? k_.gemv[dtype]
+                         : rows >= profile_.gemm_min_rows[dtype] ? k_.gemm[dtype]
+                                                                 : k_.matmul[dtype];
     auto* e = begin(kernel.name.c_str(), part.w.bytes);
     set(e, x, 0);
     bind_weight(part.w, static_cast<uint64_t>(part.rows) * k);
     set(e, y.f32_at(part.row0), 2);
     set_params(e, SdxMatmulParams{rows, part.rows, k, k, n}, 3);
     e->setComputePipelineState(kernel.pso);
-    e->dispatchThreadgroups(
-        MTL::Size(ceil_div(part.rows, kernel.rows_per_tg), ceil_div(rows, kernel.tokens_per_tg), 1),
-        MTL::Size(kernel.threads_per_tg, 1, 1));
+    if (kernel.threadgroup_bytes != 0) {
+      e->setThreadgroupMemoryLength(kernel.threadgroup_bytes, 0);
+    }
+    const uint32_t row_tiles = ceil_div(part.rows, kernel.rows_per_tg);
+    const uint32_t token_tiles = ceil_div(rows, kernel.tokens_per_tg);
+    e->dispatchThreadgroups(kernel.tokens_on_x ? MTL::Size(token_tiles, row_tiles, 1)
+                                               : MTL::Size(row_tiles, token_tiles, 1),
+                            MTL::Size(kernel.threads_per_tg, 1, 1));
   }
 }
 
@@ -298,7 +320,11 @@ void MetalOps::kv_store(BufView qkv, const HeadShape& h, const KvView& kv, uint3
 void MetalOps::attention(BufView qkv, const HeadShape& h, const KvView& kv, BufView out,
                          uint32_t rows, uint32_t pos0) {
   const bool few = rows <= profile_.attention_decode_max_rows;
-  auto* e = begin(few ? "k_attention_decode" : "k_attention",
+  // The matrix kernel reads keys in groups of 8, which must not run past the cache.
+  const bool many = !few && rows >= profile_.attention_prefill_min_rows &&
+                    h.head_dim == SDX_ATTN_MMA_HEAD_DIM &&
+                    ceil_div(pos0 + rows, 8) * 8 <= kv.max_ctx;
+  auto* e = begin(few ? "k_attention_decode" : (many ? "k_attention_prefill" : "k_attention"),
                   2ULL * h.kv_width() * sizeof(uint16_t) * (pos0 + rows));
   set(e, qkv, 0);
   set(e, kv.k, 1);
@@ -324,6 +350,12 @@ void MetalOps::attention(BufView qkv, const HeadShape& h, const KvView& kv, BufV
     const uint32_t sgs = std::min({wanted, profile_.attention_decode_max_sgs, pso_sgs,
                                    uint32_t{SDX_ATTN_MERGE_FLOATS} / h.head_dim});
     e->dispatchThreadgroups(MTL::Size(h.n_heads, rows, 1), MTL::Size(sgs * kSimdWidth, 1, 1));
+    return;
+  }
+  if (many) {
+    e->setComputePipelineState(k_.attention_prefill);
+    e->dispatchThreadgroups(MTL::Size(h.n_heads, ceil_div(rows, SDX_ATTN_MMA_ROWS), 1),
+                            MTL::Size(4 * kSimdWidth, 1, 1));
     return;
   }
   e->setComputePipelineState(k_.attention);

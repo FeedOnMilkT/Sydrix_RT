@@ -1,11 +1,13 @@
 // Splits the GPU time of one model by kernel: which op costs what, and at which bandwidth.
 //
 //   sydrix_kernel_profile <model.sdx> [--depth D] [--tokens N] [--prefill P] [--reps R]
-//                         [--gemv <dtype>=<rows_per_sg>x<sgs_per_tg>]... [--attn-sgs S]
-//                         [--attn-keys-per-sg K]
+//                         [--gemv <dtype>=<rows_per_sg>x<sgs_per_tg>]...
+//                         [--gemm-min-rows <dtype>=<rows>]... [--attn-sgs S] [--attn-keys-per-sg K]
+//                         [--attn-prefill-min-rows R]
 //
 // Every phase runs twice: without the profiler for the true speed, then with it for the split.
-// --gemv and --attn-* override ChipProfile entries, to tune launch shapes without rebuilding.
+// --gemv, --gemm-min-rows and --attn-* override ChipProfile entries, to tune launch shapes and
+// kernel thresholds without rebuilding.
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -80,8 +82,21 @@ Args parse(int argc, char** argv) {
     } else if (arg == "--attn-sgs") {
       a.chip.attention_decode_min_sgs = number;
       a.chip.attention_decode_max_sgs = number;
+    } else if (arg == "--attn-prefill-min-rows") {
+      a.chip.attention_prefill_min_rows = number;
     } else if (arg == "--attn-keys-per-sg") {
       a.chip.attention_decode_keys_per_sg = std::max(1U, number);
+    } else if (arg == "--gemm-min-rows") {
+      const auto eq = value.find('=');
+      const auto dtype = sydrix::format::parse_dtype(value.substr(0, eq));
+      char* end = nullptr;
+      const unsigned long rows =
+          eq == std::string::npos ? 0 : std::strtoul(value.c_str() + eq + 1, &end, 10);
+      if (!dtype || eq == std::string::npos || end == value.c_str() + eq + 1 || *end != '\0' ||
+          rows == 0) {
+        die("--gemm-min-rows expects <dtype>=<rows>");
+      }
+      a.chip.gemm_min_rows[sydrix::format::index_of(*dtype)] = static_cast<uint32_t>(rows);
     } else {
       die("unknown option " + arg);
     }

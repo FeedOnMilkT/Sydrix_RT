@@ -31,8 +31,15 @@ struct ChipProfile {
   uint32_t attention_decode_keys_per_sg = 16;
   uint32_t attention_decode_min_sgs = 8;
   uint32_t attention_decode_max_sgs = 32;
+  // k_attention_prefill (simdgroup_matrix) from this many query tokens on; k_attention below it and
+  // for head widths it does not support. Under 48 tokens k_attention is 2-3% faster on an empty
+  // context, but its cost per key is several times higher, so short turns on a long one lose.
+  uint32_t attention_prefill_min_rows = 9;
   // Indexed by format::index_of(dtype): f32 (no matrix kernels), f16 (not tuned), q8_0, q4_k, q6_k.
   std::array<GemvShape, format::kDtypeCount> gemv = {{{4, 2}, {4, 2}, {4, 2}, {2, 2}, {2, 2}}};
+  // From this many token rows on, matmul uses the simdgroup_matrix GEMM (k_gemm_<dtype>) instead
+  // of k_matmul_<dtype> (8 tokens per pass); one row always uses the GEMV. Indexed like `gemv`.
+  std::array<uint32_t, format::kDtypeCount> gemm_min_rows = {9, 9, 5, 9, 9};
 };
 
 }  // namespace sydrix::runtime

@@ -302,11 +302,61 @@ TEST_CASE("attention: decode kernel matches the prefill kernel over long context
   }
 }
 
+TEST_CASE("attention: matrix prefill kernel matches the per-token kernel") {
+  // Chunks around the 32-query and 128-key block edges, deep contexts, GQA and MQA, and a cache
+  // whose end is not a multiple of 8 (where the op must fall back to k_attention).
+  for (const uint32_t n_kv_heads : {1U, 2U, 4U}) {
+    TinyConfig c;
+    c.head_dim = 128;
+    c.n_heads = 4;
+    c.n_kv_heads = n_kv_heads;
+    c.context_length = 1024;
+    std::vector<std::vector<float>> logits[2];
+    for (const bool matrix : {false, true}) {
+      sydrix::runtime::ChipProfile chip;
+      chip.attention_prefill_min_rows = matrix ? 9 : 100000;
+      auto fx = load(c, "attn_prefill.sdx", chip);
+      if (!fx) {
+        SKIP("GPU runtime / metallib unavailable");
+      }
+      auto s = session(*fx->model, 1021, 512, 300);
+      CHECK(s != nullptr);
+      const auto tokens = token_seq(1021, c.vocab, 9);
+      const std::span<const int32_t> all(tokens);
+      size_t at = 0;
+      for (const size_t rows : {9, 32, 33, 53, 1, 128, 129, 31, 300, 64, 200, 41}) {
+        std::vector<float> l(rows * c.vocab);
+        const auto collect = [&](size_t first, uint32_t n, const float* data) {
+          std::copy_n(data, static_cast<size_t>(n) * c.vocab, l.data() + first * c.vocab);
+        };
+        CHECK(s->prefill_all_logits(all.subspan(at, rows), collect).is_ok());
+        at += rows;
+        logits[matrix ? 1 : 0].push_back(std::move(l));
+      }
+      CHECK(at == 1021);
+    }
+    float max_diff = 0.0F;
+    for (size_t i = 0; i < logits[0].size(); ++i) {
+      for (size_t j = 0; j < logits[0][i].size(); ++j) {
+        const float d = std::fabs(logits[0][i][j] - logits[1][i][j]);
+        max_diff = std::isfinite(d) ? std::max(max_diff, d) : INFINITY;
+      }
+    }
+    std::fprintf(stderr, "  %u kv heads: max |logit diff| %.2e over 1021 rows\n", n_kv_heads,
+                 static_cast<double>(max_diff));
+    CHECK(max_diff < 5e-3F);
+  }
+}
+
 TEST_CASE("session: incremental KV cache matches one-shot prefill") {
   TinyConfig c;
   c.rope = "neox";
   c.rotary_dim = 32;
-  auto fx = load(c, "kv_tiny.sdx");
+  // Keep every chunk size on exact matmul kernels: k_gemm rounds weights to half, which would
+  // drown the cache errors this test looks for.
+  sydrix::runtime::ChipProfile chip;
+  chip.gemm_min_rows.fill(100000);
+  auto fx = load(c, "kv_tiny.sdx", chip);
   if (!fx) {
     SKIP("GPU runtime / metallib unavailable");
   }

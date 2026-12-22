@@ -15,7 +15,21 @@
 #define SDX_GEMV_MAX_ROWS 8         // upper bound of ChipProfile::gemv rows_per_sg
 #define SDX_NORM_THREADS 256        // upper bound of threads per row in k_rmsnorm
 #define SDX_ATTN_MERGE_FLOATS 4096  // threadgroup floats k_attention_decode merges through
+#define SDX_ATTN_MMA_HEAD_DIM 128   // the only head width of k_attention_prefill
+#define SDX_ATTN_MMA_ROWS 32        // query tokens per threadgroup of k_attention_prefill
 #define SDX_MAX_HEAD_DIM 256        // k_attention keeps head_dim / 32 values per lane
+// k_gemm_*: one threadgroup (4 simdgroups) computes a 64 (n) x 32 (token) output tile, K in
+// steps of 32; threadgroup memory holds the dequantized weight tile and the f32 x tile (4 KiB),
+// reused as the f32 output staging area (8 KiB) of edge tiles. The weight tile is half, as in
+// llama.cpp: at most half's rounding (3e-4 relative at kernel level), and pp512 of the 4B q4_k_m
+// is 447 instead of 401 tok/s. SDX_GEMM_HALF_WEIGHTS 0 gives an f32 tile.
+#define SDX_GEMM_ROWS 64
+#define SDX_GEMM_TOKENS 32
+#define SDX_GEMM_K 32
+#define SDX_GEMM_THREADS 128
+#define SDX_GEMM_HALF_WEIGHTS 1
+#define SDX_GEMM_WEIGHT_TILE_BYTES (SDX_GEMM_ROWS * SDX_GEMM_K * (SDX_GEMM_HALF_WEIGHTS ? 2 : 4))
+#define SDX_GEMM_SHMEM_BYTES (SDX_GEMM_WEIGHT_TILE_BYTES + SDX_GEMM_TOKENS * SDX_GEMM_K * 4)
 
 // Function constant indices (one space for the whole metallib).
 #define SDX_FC_GEMV_ROWS 0  // k_gemv_*: output rows per simdgroup

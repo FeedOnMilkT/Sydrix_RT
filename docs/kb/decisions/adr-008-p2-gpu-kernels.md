@@ -38,7 +38,7 @@ P1 内核在 4B q4_k_m 上 decode 14.5 tok/s。只加单 token GEMV 之后（202
 | :--- | :--- | :--- |
 | 1 | `k_gemv_<dtype>`：每个 SIMD 组算 `rows_per_sg` 行，x 只读一次 | 完成 |
 | 2 … `gemm_min_rows` − 1 | `k_matmul_<dtype>`（P1 内核，一趟 8 个 token）；给 MTP 验证、MoE 小 M 留的路径 | 保留 |
-| ≥ `gemm_min_rows` | `k_gemm_<dtype>`：simdgroup_matrix，64 行 × 32 token × K 步长 32 的瓦片，权重在 threadgroup 内反量化 | 待做 |
+| ≥ `gemm_min_rows` | `k_gemm_<dtype>`：simdgroup_matrix，64 行 × 32 token × K 步长 32 的瓦片，权重在 threadgroup 内反量化成 half（舍入误差 ≤ 3e-4，golden 不变；4B pp512 比 f32 瓦片快 11%） | 完成 |
 
 - 形状与阈值在 `ChipProfile`，经 function constant 或 dispatch 传入。M2 Pro 实测：q4_k、q6_k 用 2 行 × 2 个 SIMD 组，q8_0 用 4 × 2；一次 8 行会慢约 20%。
 - 反量化函数按 dtype 写在共享头文件 `common/sdx_dequant.h`，GEMM 只是外壳，P5 的 MoE GEMM 复用（接缝 ②）。
@@ -51,7 +51,11 @@ P1 内核在 4B q4_k_m 上 decode 14.5 tok/s。只加单 token GEMV 之后（202
 
 ### ④ prefill 注意力（M 较大）
 
-`k_attention_prefill`：query 按 32 行一块、key 按 32 列一块，QKᵀ 与 PV 用 simdgroup_matrix，在线 softmax，因果掩码整块跳过。在 GEMM 之后做，阈值进 ChipProfile。
+`k_attention_prefill`（已完成）：一个线程组（4 个 SIMD 组）处理一个头的 32 个 query，key 每步 128 个；每个 SIMD 组先算 32 个 key 的 QKᵀ，再算 32 个输出维度的 PV，都用 simdgroup_matrix。在线 softmax 在 threadgroup 内存里做，块之后的 key 整块跳过。
+
+- 只支持 head_dim 128（全部 Qwen3）；其他头宽，以及最后一组 8 个 key 会越过缓存末尾时，用 `k_attention`。
+- 9 个 query 起使用。浅上下文下 48 行以内比 `k_attention` 慢 2–3%，但每个 key 的开销低数倍，「长上下文 + 短追加」更划算。
+- pp512 注意力耗时：0.6B 148 → 24 ms，4B 364 → 62 ms。
 
 ### ⑤ `sdx_session_generate` 与 GPU 采样
 
