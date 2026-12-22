@@ -8,12 +8,12 @@
 #include "core/arch_descriptor.hpp"
 #include "core/status.hpp"
 #include "format/sdx_file.hpp"
-#include "runtime/weight_ref.hpp"
+#include "format/weight_ref.hpp"
 
 namespace sydrix::runtime {
 
 struct LayerPlan {
-  WeightRef attn_norm, ffn_norm;  // pre-norms, applied by the layer loop
+  format::WeightRef attn_norm, ffn_norm;  // pre-norms, applied by the layer loop
   std::unique_ptr<blocks::Block> mixer;
   std::unique_ptr<blocks::Block> ffn;
   uint64_t state_bytes_per_position = 0;  // mixer state, then ffn state
@@ -24,12 +24,12 @@ struct LayerPlan {
 // Blocks' footprints). P2 runs it on the GPU only.
 struct ExecutionPlan {
   core::ArchDescriptor arch;
-  WeightRef tok_embd;
-  WeightRef output_norm;  // present iff arch.final_norm
-  MatrixRef lm_head;      // one part == tok_embd when arch.tie_embeddings
+  format::WeightRef tok_embd;
+  format::WeightRef output_norm;  // present iff arch.final_norm
+  format::MatrixRef lm_head;      // one part == tok_embd when arch.tie_embeddings
   std::vector<LayerPlan> layers;
   // Distinct shapes of every matrix above and in the Blocks; the backend compiles kernels for each.
-  std::vector<MatrixShape> matrix_shapes;
+  std::vector<format::MatrixShape> matrix_shapes;
   // Distinct attention head geometries of the mixers, likewise.
   std::vector<backends::metal::HeadShape> head_shapes;
 

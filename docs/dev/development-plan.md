@@ -54,7 +54,7 @@ BaseRT 只开源了**格式规范、Rust CLI、C API 头文件和语言绑定**�
 | 架构描述符：引擎**从不按模型名分支** | `.sdx` 头部内嵌 ArchDescriptor，Block Registry 组装执行计划（§4） |
 | 零分配解码循环 | StatePool 加载期一次性分配，热路径零分配，有测试守护 |
 | 每种量化格式各一个 GEMV（M=1）和 GEMM（M>1）内核，反量化在寄存器内完成 | `shaders/gemv/`、`shaders/gemm/` 按格式分文件 |
-| 按芯片自适应的内核参数 | `runtime/chip_profile`：M2 Pro 参数表 |
+| 按芯片自适应的内核参数 | `backends/metal/chip_profile.hpp`：M2 Pro 参数表 |
 | 分块 Prefill、FlashAttention 式注意力、多 token 摊薄同步 | P2 实现 |
 | `.base` 格式：JSON 头 + 64 KiB 对齐，转换期完成融合和重排 | 自有 `.sdx`，结构参考 `.base` v1 |
 | Rust CLI，新架构只需加一个映射文件 | `crates/sydrix-convert/src/arch/<family>.rs` |

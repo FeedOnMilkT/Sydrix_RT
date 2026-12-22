@@ -23,10 +23,10 @@ struct GqaParams {
 };
 
 struct GqaWeights {
-  runtime::MatrixRef qkv;             // [qkv_width, hidden], rows Q | K | V
-  runtime::WeightRef bias;            // [qkv_width], when params.bias
-  runtime::WeightRef q_norm, k_norm;  // [head_dim], when params.qk_norm
-  runtime::MatrixRef o;               // [hidden, q_width]
+  format::MatrixRef qkv;             // [qkv_width, hidden], rows Q | K | V
+  format::WeightRef bias;            // [qkv_width], when params.bias
+  format::WeightRef q_norm, k_norm;  // [head_dim], when params.qk_norm
+  format::MatrixRef o;               // [hidden, q_width]
 };
 
 // Largest head_dim the attention kernel handles (8 values per SIMD lane).

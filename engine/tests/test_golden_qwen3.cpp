@@ -108,7 +108,7 @@ Shared* shared(const Variant& v) {
   return s.get();
 }
 
-class Collect : public sydrix::backends::metal::ForwardTap {
+class Collect : public sydrix::runtime::ForwardTap {
  public:
   void on_tensor(std::string_view name, const float* data, uint32_t rows, uint32_t width) override {
     taps[std::string(name)].assign(data, data + static_cast<size_t>(rows) * width);

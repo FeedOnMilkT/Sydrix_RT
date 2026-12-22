@@ -52,7 +52,7 @@ class Binder final : public blocks::WeightBinder {
   }
 
   // 1-D tensors must be f32; matrices one of the dtypes with matmul / embedding kernels.
-  Status bind(const TensorRequirement& req, WeightRef& out) {
+  Status bind(const TensorRequirement& req, format::WeightRef& out) {
     const auto it = by_name_.find(req.name);
     if (it == by_name_.end()) {
       return {Code::kFormat, "missing tensor \"" + req.name + "\""};
@@ -71,9 +71,9 @@ class Binder final : public blocks::WeightBinder {
   }
 
   // Files the part under its shape, so that the backend selects its kernels once, at load.
-  void assign_shape(MatrixPart& part, uint64_t cols, uint64_t out_width) {
-    const MatrixShape shape{part.w.dtype, part.rows, static_cast<uint32_t>(cols),
-                            static_cast<uint32_t>(out_width)};
+  void assign_shape(format::MatrixPart& part, uint64_t cols, uint64_t out_width) {
+    const format::MatrixShape shape{part.w.dtype, part.rows, static_cast<uint32_t>(cols),
+                                    static_cast<uint32_t>(out_width)};
     const auto it = std::find(shapes_.begin(), shapes_.end(), shape);
     part.shape = static_cast<uint32_t>(it - shapes_.begin());
     if (it == shapes_.end()) {
@@ -83,13 +83,13 @@ class Binder final : public blocks::WeightBinder {
 
   // A matrix stored whole as `name`, or as row parts `name.part0`, `name.part1`, ... whose
   // rows add up to the required shape (arch-descriptor.md §5).
-  Status bind_matrix(const TensorRequirement& req, MatrixRef& out) {
+  Status bind_matrix(const TensorRequirement& req, format::MatrixRef& out) {
     out.parts.clear();
     if (by_name_.count(req.name) != 0) {
       if (by_name_.count(req.name + ".part0") != 0) {
         return {Code::kFormat, "\"" + req.name + "\" is stored both whole and as row parts"};
       }
-      MatrixPart part{{}, 0, static_cast<uint32_t>(req.shape[0])};
+      format::MatrixPart part{{}, 0, static_cast<uint32_t>(req.shape[0])};
       if (auto st = bind(req, part.w); !st.is_ok()) {
         return st;
       }
@@ -109,7 +109,7 @@ class Binder final : public blocks::WeightBinder {
         return {Code::kFormat, "row part \"" + name + "\" has shape " + shape_text(shape) +
                                    ", which does not fit " + shape_text(req.shape)};
       }
-      MatrixPart part{{}, static_cast<uint32_t>(rows), static_cast<uint32_t>(shape[0])};
+      format::MatrixPart part{{}, static_cast<uint32_t>(rows), static_cast<uint32_t>(shape[0])};
       if (auto st = bind({name, shape}, part.w); !st.is_ok()) {
         return st;
       }
@@ -127,10 +127,11 @@ class Binder final : public blocks::WeightBinder {
     return Status::ok();
   }
 
-  Status vector(const std::string& name, uint64_t length, WeightRef& out) override {
+  Status vector(const std::string& name, uint64_t length, format::WeightRef& out) override {
     return bind({name, {length}}, out);
   }
-  Status matrix(const std::string& name, uint64_t rows, uint64_t cols, MatrixRef& out) override {
+  Status matrix(const std::string& name, uint64_t rows, uint64_t cols,
+                format::MatrixRef& out) override {
     return bind_matrix({name, {rows, cols}}, out);
   }
   void heads(backends::metal::HeadShape& h) override {
@@ -153,7 +154,7 @@ class Binder final : public blocks::WeightBinder {
 
  private:
   const format::SdxHeader& header_;
-  std::vector<MatrixShape>& shapes_;
+  std::vector<format::MatrixShape>& shapes_;
   std::vector<backends::metal::HeadShape>& head_shapes_;
   std::unordered_map<std::string, const format::SdxTensor*> by_name_;
   std::unordered_set<std::string> used_;

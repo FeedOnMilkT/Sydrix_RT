@@ -11,9 +11,9 @@
 #include <string>
 #include <vector>
 
-#include "backends/metal/gpu_forward.hpp"
 #include "backends/metal/ops.hpp"
 #include "common/sdx_shared.h"
+#include "runtime/gpu_forward.hpp"
 #include "runtime/model.hpp"
 #include "runtime/runtime.hpp"
 #include "runtime/session.hpp"
@@ -523,7 +523,8 @@ size_t compare_batch(SamplerBench& sb, uint32_t vocab, const std::vector<Row>& r
   }
   {
     sydrix::backends::metal::AutoreleaseScope pool;
-    sydrix::backends::metal::MetalOps ops(gpu->queue(), sb.kernels, nullptr, sb.rt->chip_profile());
+    sydrix::backends::metal::CommandStream stream(gpu->queue());
+    sydrix::backends::metal::MetalOps ops(stream, sb.kernels, nullptr, sb.rt->chip_profile());
     for (size_t r = 0; r < n; ++r) {
       const auto& p = rows[r].params;
       SdxSampleParams sp{};
@@ -540,7 +541,7 @@ size_t compare_batch(SamplerBench& sb, uint32_t vocab, const std::vector<Row>& r
                  BufView{scratch.value().get()}, BufView{out.value().get(), r * sizeof(int32_t)},
                  sp);
     }
-    CHECK(ops.sync().is_ok());
+    CHECK(stream.sync().is_ok());
   }
   const auto* got = static_cast<const int32_t*>(out.value()->contents());
   sydrix::sampling::Sampler cpu(vocab);

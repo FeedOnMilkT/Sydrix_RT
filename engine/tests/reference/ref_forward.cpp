@@ -16,7 +16,7 @@ namespace sydrix::test {
 
 namespace {
 
-using runtime::WeightRef;
+using format::WeightRef;
 
 // The reference implements one Block kind per role; reach its parameters and weights by kind.
 template <typename B>
@@ -37,7 +37,7 @@ std::vector<float> load(const uint8_t* base, const WeightRef& w, size_t n = 0) {
 
 // y[T, N] = x[T, K] . W[N, K]^T, one sgemm per row part of W (into columns row0.. of y).
 std::vector<float> matmul(const std::vector<float>& x, size_t T, size_t K, const uint8_t* base,
-                          const runtime::MatrixRef& w, size_t N) {
+                          const format::MatrixRef& w, size_t N) {
   std::vector<float> y(T * N);
   for (const auto& part : w.parts) {
     const auto W = load(base, part.w, static_cast<size_t>(part.rows) * K);

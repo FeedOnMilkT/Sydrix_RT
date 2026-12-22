@@ -7,9 +7,9 @@
 
 #include "backends/ane/ane_probe.hpp"
 #include "backends/cpu/cpu_info.hpp"
+#include "backends/metal/chip_profile.hpp"
 #include "backends/metal/metal_device.hpp"
 #include "core/status.hpp"
-#include "runtime/chip_profile.hpp"
 #include "runtime/coordinator.hpp"
 #include "runtime/memory.hpp"
 #include "runtime/watchdog.hpp"
@@ -27,7 +27,8 @@ struct RuntimeConfig {
   std::string metallib_path;
   // Seconds to wait for the machine-wide GPU heavy-task slot (0 = use $SYDRIX_MEMORY_WAIT or 0).
   uint32_t memory_wait_seconds = 0;
-  ChipProfile chip;  // kernel launch parameters; only the kernel benchmark overrides them
+  backends::metal::ChipProfile
+      chip;  // kernel launch parameters; only the kernel benchmark overrides them
 };
 
 // Runtime-wide counters behind sdx_runtime_stats (c-abi.md §4.5).
@@ -84,7 +85,7 @@ class Runtime {
 
   [[nodiscard]] const DeviceInfo& device_info() const { return info_; }
   [[nodiscard]] Profile profile() const { return config_.profile; }
-  [[nodiscard]] const ChipProfile& chip_profile() const { return config_.chip; }
+  [[nodiscard]] const backends::metal::ChipProfile& chip_profile() const { return config_.chip; }
   Status selftest();
 
   // nullptr when the GPU unit is disabled for this runtime.

@@ -5,10 +5,10 @@
 #include <memory>
 #include <string>
 
-#include "backends/metal/gpu_forward.hpp"
 #include "core/status.hpp"
 #include "format/mapped_file.hpp"
 #include "runtime/execution_plan.hpp"
+#include "runtime/gpu_forward.hpp"
 #include "runtime/memory.hpp"
 #include "runtime/runtime.hpp"
 
@@ -34,7 +34,7 @@ class Model {
   [[nodiscard]] const std::string& model_id() const { return model_id_; }
   [[nodiscard]] uint64_t weight_bytes() const { return weight_bytes_; }
   [[nodiscard]] uint32_t placed_units() const { return kUnitGpu; }
-  [[nodiscard]] const backends::metal::GpuForward& forward() const { return *forward_; }
+  [[nodiscard]] const runtime::GpuForward& forward() const { return *forward_; }
 
   // Sessions register themselves so destroying a model under a live session can be reported.
   void attach_session() { ++live_sessions_; }
@@ -52,7 +52,7 @@ class Model {
   std::string model_id_;
   uint64_t weight_bytes_ = 0;
   NS::SharedPtr<MTL::Buffer> weights_;
-  std::unique_ptr<backends::metal::GpuForward> forward_;
+  std::unique_ptr<runtime::GpuForward> forward_;
   int live_sessions_ = 0;
 };
 

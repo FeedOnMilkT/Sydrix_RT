@@ -15,7 +15,7 @@ usage: scripts/dev <command> [args]
   build        configure + build the C++ engine (build/dev) and the Rust workspace
   test         run engine tests (ctest) and Rust tests
   fmt          format Rust, Python (and C++ if clang-format is installed)
-  lint         clippy -D warnings, ruff check
+  lint         clippy -D warnings, ruff check, engine module layering
   py-sync      create/update the Python tooling env (tools/.venv) with uv
   hf-fetch ..  download a Hugging Face repo into $SYDRIX_HOME/hf-cache (prints path + commit sha)
   golden ...   export HF reference activations   (tools/golden/export_reference.py)
@@ -68,6 +68,7 @@ case "$cmd" in
     fi
     ;;
   lint)
+    python3 scripts/check_layers.py
     cargo clippy --workspace --all-targets -- -D warnings
     uv run --project tools ruff check tools
     ;;

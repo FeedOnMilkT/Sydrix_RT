@@ -89,8 +89,8 @@ Result<std::unique_ptr<Model>> Model::load(Runtime& runtime, const std::filesyst
     return weights.status();
   }
   model->weights_ = std::move(weights.value());
-  auto forward = backends::metal::GpuForward::create(*gpu, model->plan_, model->weights_.get(),
-                                                     runtime.chip_profile());
+  auto forward = runtime::GpuForward::create(*gpu, model->plan_, model->weights_.get(),
+                                             runtime.chip_profile());
   if (!forward.is_ok()) {
     return forward.status();
   }

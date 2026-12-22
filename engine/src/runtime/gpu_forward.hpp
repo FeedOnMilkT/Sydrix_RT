@@ -5,13 +5,15 @@
 #include <span>
 #include <string_view>
 
+#include "backends/metal/chip_profile.hpp"
+#include "backends/metal/command_stream.hpp"
+#include "backends/metal/kernels.hpp"
 #include "backends/metal/metal_device.hpp"
 #include "backends/metal/ops.hpp"
 #include "core/status.hpp"
-#include "runtime/chip_profile.hpp"
 #include "runtime/execution_plan.hpp"
 
-namespace sydrix::backends::metal {
+namespace sydrix::runtime {
 
 // Debug/test hook: receives intermediate activations (f32, row-major) after the GPU has finished
 // them. Names follow the golden dumps: "embd", "layers.{i}.attn_out", "layers.{i}.ffn_out",
@@ -29,7 +31,7 @@ class ForwardTap {
 inline constexpr uint32_t kGenSlots = 2;
 inline constexpr uint32_t kGenSlotWords = 4;
 
-// Per-session GPU buffers, all allocated once by runtime::StatePool. Activation buffers hold up
+// Per-session GPU buffers, all allocated once by StatePool. Activation buffers hold up
 // to max_rows tokens; logits hold max_logit_rows rows of vocab_size.
 struct GpuState {
   MTL::Buffer* tokens = nullptr;          // int32 [max_rows]
@@ -49,28 +51,19 @@ struct GpuState {
   uint32_t max_logit_rows = 0;
 };
 
-// Timing and GPU watchdog observations from one GpuForward::run() call (ADR-007 ⑤).
-struct ForwardMetrics {
-  double gpu_seconds = 0.0;
-  double max_cb_gpu_seconds = 0.0;
-  double cb_gap_seconds = 0.0;
-  uint32_t cb_count = 0;
-  bool impacting_interactivity = false;
-};
-
 // How one GpuForward::run() call executes; none of it changes the results.
 struct RunOptions {
   bool all_logits = false;     // logits of every token instead of the last one
   ForwardTap* tap = nullptr;   // disables command buffer splitting
   uint32_t layers_per_cb = 0;  // commit every N layers (0 = one command buffer)
-  OpProfiler* profiler = nullptr;
+  backends::metal::OpProfiler* profiler = nullptr;
 };
 
 // One step of generate(): draw a token from `logits_in` on the GPU, then run that token.
 struct SampledStep {
-  BufView logits_in;   // the row the token is drawn from
-  BufView token_slot;  // the draw is written here (word 0) and embedded from here
-  BufView logits_out;  // receives the logits of the drawn token (row 0)
+  backends::metal::BufView logits_in;   // the row the token is drawn from
+  backends::metal::BufView token_slot;  // the draw is written here (word 0) and embedded from here
+  backends::metal::BufView logits_out;  // receives the logits of the drawn token (row 0)
   SdxSampleParams sample;
 };
 
@@ -79,42 +72,40 @@ struct SampledStep {
 // kernels and launch geometry in MetalOps. Immutable after creation, so sessions share it.
 class GpuForward {
  public:
-  static Result<std::unique_ptr<GpuForward>> create(MetalDevice& gpu,
-                                                    const runtime::ExecutionPlan& plan,
-                                                    MTL::Buffer* weights,
-                                                    const runtime::ChipProfile& profile);
+  static Result<std::unique_ptr<GpuForward>> create(backends::metal::MetalDevice& gpu,
+                                                    const ExecutionPlan& plan, MTL::Buffer* weights,
+                                                    const backends::metal::ChipProfile& profile);
 
   // Runs `rows` tokens (already written to state.tokens) at positions pos0 ... and writes the
   // logits of the last token to state.logits row 0, or of every token when
   // options.all_logits (rows must then be <= max_logit_rows). Blocks until the GPU is done;
-  // accumulates into *metrics if set.
+  // adds the pass to `timing`.
   Status run(const GpuState& state, uint32_t rows, uint32_t pos0, const RunOptions& options,
-             ForwardMetrics* metrics) const;
+             backends::metal::GpuTiming& timing) const;
 
   // One single-token step with GPU sampling in front, committed without waiting: `out` takes the
   // command buffers. The step reads its token from the GPU, so it may be submitted while the step
   // that produced `step.logits_in` is still running (command buffers of a queue run in order).
-  // layers_per_cb as in RunOptions. Pair with wait().
+  // layers_per_cb as in RunOptions. Pair with CommandStream::wait() in an AutoreleaseScope.
   Status submit_sampled(const GpuState& state, const SampledStep& step, uint32_t pos0,
-                        uint32_t layers_per_cb, PendingCbs& out) const;
-  // Waits for a submit_sampled() step and adds its timing to *metrics (may be null).
-  static Status wait(PendingCbs& pending, ForwardMetrics* metrics);
+                        uint32_t layers_per_cb, backends::metal::PendingCbs& out) const;
 
  private:
-  GpuForward(MetalDevice& gpu, const runtime::ExecutionPlan& plan, MTL::Buffer* weights,
-             const Kernels& kernels, const runtime::ChipProfile& profile)
+  GpuForward(backends::metal::MetalDevice& gpu, const ExecutionPlan& plan, MTL::Buffer* weights,
+             const backends::metal::Kernels& kernels, const backends::metal::ChipProfile& profile)
       : gpu_(gpu), plan_(plan), weights_(weights), kernels_(kernels), profile_(profile) {}
 
-  // Encodes the whole pass reading its tokens from `tokens` and writing logits to `logits`; ends
-  // with ops.sync() when `wait`.
-  Status encode(MetalOps& ops, const GpuState& s, uint32_t rows, uint32_t pos0, bool all_logits,
-                ForwardTap* tap, BufView tokens, BufView logits, bool wait) const;
+  // Encodes the whole pass reading its tokens from `tokens` and writing logits to `logits`. The
+  // caller ends the stream; only a tap syncs it in between.
+  Status encode(backends::metal::CommandStream& stream, backends::metal::MetalOps& ops,
+                const GpuState& s, uint32_t rows, uint32_t pos0, bool all_logits, ForwardTap* tap,
+                backends::metal::BufView tokens, backends::metal::BufView logits) const;
 
-  MetalDevice& gpu_;
-  const runtime::ExecutionPlan& plan_;
+  backends::metal::MetalDevice& gpu_;
+  const ExecutionPlan& plan_;
   MTL::Buffer* weights_;
-  Kernels kernels_;
-  runtime::ChipProfile profile_;
+  backends::metal::Kernels kernels_;
+  backends::metal::ChipProfile profile_;
 };
 
-}  // namespace sydrix::backends::metal
+}  // namespace sydrix::runtime

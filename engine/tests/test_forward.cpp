@@ -35,7 +35,7 @@ struct Fixture {
 };
 
 std::unique_ptr<Fixture> load(const TinyConfig& c, const std::string& name,
-                              const sydrix::runtime::ChipProfile& chip = {}) {
+                              const sydrix::backends::metal::ChipProfile& chip = {}) {
   const auto path = sydrix::test::write_tiny_model(c, name);
   auto fx = std::make_unique<Fixture>();
   sydrix::runtime::RuntimeConfig cfg;
@@ -77,7 +77,7 @@ std::vector<int32_t> token_seq(size_t n, uint32_t vocab, uint32_t seed) {
   return t;
 }
 
-class Collect : public sydrix::backends::metal::ForwardTap {
+class Collect : public sydrix::runtime::ForwardTap {
  public:
   void on_tensor(std::string_view name, const float* data, uint32_t rows, uint32_t width) override {
     taps[std::string(name)].assign(data, data + static_cast<size_t>(rows) * width);
@@ -296,7 +296,7 @@ TEST_CASE("attention: decode kernel matches the prefill kernel over long context
     c.context_length = 1024;
     std::vector<std::vector<float>> logits[2];
     for (const bool decode_kernel : {false, true}) {
-      sydrix::runtime::ChipProfile chip;
+      sydrix::backends::metal::ChipProfile chip;
       chip.attention_decode_max_rows = decode_kernel ? 8 : 0;
       auto fx = load(c, "attn_decode.sdx", chip);
       if (!fx) {
@@ -348,7 +348,7 @@ TEST_CASE("attention: matrix prefill kernel matches the per-token kernel") {
     c.context_length = 1024;
     std::vector<std::vector<float>> logits[2];
     for (const bool matrix : {false, true}) {
-      sydrix::runtime::ChipProfile chip;
+      sydrix::backends::metal::ChipProfile chip;
       chip.attention_prefill_min_rows = matrix ? 9 : 100000;
       auto fx = load(c, "attn_prefill.sdx", chip);
       if (!fx) {
@@ -389,7 +389,7 @@ TEST_CASE("session: incremental KV cache matches one-shot prefill") {
   c.rotary_dim = 32;
   // Keep every chunk size on exact matmul kernels: k_gemm rounds weights to half, which would
   // drown the cache errors this test looks for.
-  sydrix::runtime::ChipProfile chip;
+  sydrix::backends::metal::ChipProfile chip;
   chip.gemm_min_rows.fill(100000);
   auto fx = load(c, "kv_tiny.sdx", chip);
   if (!fx) {

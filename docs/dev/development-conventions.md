@@ -37,13 +37,13 @@ Sydrix_RT/
 │   ├── include/sydrix/         #   公开 C ABI 头（唯一跨语言边界）
 │   ├── src/
 │   │   ├── core/               #   基础类型、Status/Result、ArchDescriptor、日志
-│   │   ├── format/             #   .sdx 读取与 mmap
-│   │   ├── runtime/            #   Runtime、StatePool、ExecutionPlan、Scheduler、ResourceGovernor、ChipProfile
+│   │   ├── format/             #   .sdx 读取与 mmap、dtype 表、权重引用（WeightRef / MatrixRef）
+│   │   ├── runtime/            #   Runtime、Model、Session、ExecutionPlan、GpuForward（层循环）、GpuPacer、StatePool、内存记账与看门狗
 │   │   ├── hetero/             #   RooflineModel、CostTable、Planner、PlacementPlan
 │   │   ├── blocks/             #   attention/ linear_attn/ ssm/ ffn/ moe/ mtp/（每种 Block 一个子目录）
 │   │   ├── sampling/
 │   │   ├── backends/
-│   │   │   ├── metal/          #     Metal 设备、管线缓存、编码（metal-cpp）
+│   │   │   ├── metal/          #     Metal 设备、内核加载、命令缓冲、算子编码、ChipProfile（metal-cpp）
 │   │   │   ├── ane/            #     Core ML 子图执行（唯一允许 Objective-C++ .mm 的目录）
 │   │   │   └── cpu/            #     Accelerate / NEON / sysctl
 │   │   └── capi/               #   C ABI 实现
@@ -93,6 +93,19 @@ Sydrix_RT/
 ```
 
 **禁止**：在根目录新建零散文件或目录；在 `engine/src` 里建 `misc/`、`utils2/`、`old/`、`backup/`、`tmp/` 这类目录；按模型名建引擎代码目录（如 `engine/src/qwen3/`）。模型差异必须通过描述符和 Block 表达。
+
+### 2.1 引擎模块的依赖方向
+
+`engine/src` 的模块只能依赖比自己低的层，不允许反向或循环：
+
+```
+core ← format ← backends/{cpu,ane,metal} ← blocks ← runtime ← capi
+core ← sampling ←──────────────────────────────────┘
+```
+
+- `backends/*` 只懂张量和硬件，不认识 `ExecutionPlan`、`Session`；各后端之间互不依赖。
+- `blocks/` 用后端的算子表达一层的计算；把 Block 串成前向的层循环在 `runtime/`。
+- 由 `scripts/check_layers.py` 检查，`scripts/dev lint` 会运行它。新增模块（如 P3 的 `hetero/`）要先在脚本里登记它能依赖谁。
 
 ---
 

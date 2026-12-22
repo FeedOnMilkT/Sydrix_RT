@@ -5,7 +5,7 @@
 
 #include "format/dtype.hpp"
 
-namespace sydrix::runtime {
+namespace sydrix::format {
 
 // Location of one weight tensor inside the mapped .sdx file.
 struct WeightRef {
@@ -41,4 +41,4 @@ struct MatrixRef {
   std::vector<MatrixPart> parts;
 };
 
-}  // namespace sydrix::runtime
+}  // namespace sydrix::format

@@ -9,7 +9,7 @@ namespace sydrix::runtime {
 
 namespace {
 
-using backends::metal::GpuState;
+using runtime::GpuState;
 
 // Every per-session activation buffer with its size: the one list both fixed_bytes() (memory
 // budgeting) and create() (allocation) read.
@@ -28,8 +28,7 @@ std::vector<std::pair<uint64_t, MTL::Buffer**>> activation_buffers(const Executi
       {static_cast<uint64_t>(s.max_logit_rows) * plan.arch.vocab_size * sizeof(float), &st.logits},
       // generate(): a second logits row, the token slots, the GPU sampler's candidate lists
       {static_cast<uint64_t>(plan.arch.vocab_size) * sizeof(float), &st.logits_alt},
-      {backends::metal::kGenSlots * backends::metal::kGenSlotWords * sizeof(int32_t),
-       &st.gen_tokens},
+      {runtime::kGenSlots * runtime::kGenSlotWords * sizeof(int32_t), &st.gen_tokens},
       {static_cast<uint64_t>(SDX_SAMPLE_GROUPS) * SDX_SAMPLE_MAX_K * sizeof(SdxCand),
        &st.sample_scratch}};
 }

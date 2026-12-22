@@ -10,8 +10,9 @@
 #include <type_traits>
 #include <vector>
 
-#include "backends/metal/gpu_forward.hpp"
 #include "core/status.hpp"
+#include "runtime/gpu_forward.hpp"
+#include "runtime/gpu_pacer.hpp"
 #include "runtime/model.hpp"
 #include "runtime/state_pool.hpp"
 #include "sampling/sampler.hpp"
@@ -121,16 +122,22 @@ class Session {
   [[nodiscard]] std::span<const float> pending_logits() const;
 
   [[nodiscard]] const StatePool& state_pool() const { return *pool_; }
-  [[nodiscard]] uint32_t adaptive_prefill_chunk() const { return prefill_chunk_; }
-  void set_tap(backends::metal::ForwardTap* tap) { tap_ = tap; }
+  [[nodiscard]] uint32_t adaptive_prefill_chunk() const { return pacer_.prefill_chunk(); }
+  void set_tap(ForwardTap* tap) { tap_ = tap; }
   void set_profiler(backends::metal::OpProfiler* profiler) { profiler_ = profiler; }
 
  private:
-  Session(Model& model, uint32_t vocab) : model_(model), sampler_(vocab) {}
+  Session(Model& model, std::unique_ptr<StatePool> pool, const StatePool::Shape& shape);
 
   Status check_tokens(std::span<const int32_t> tokens) const;
-  [[nodiscard]] uint32_t choose_layers_per_cb(uint32_t rows) const;
-  void update_gpu_pacing(uint32_t rows, const backends::metal::ForwardMetrics& metrics);
+  // kMemoryPressure once the state has been released.
+  [[nodiscard]] Status check_state() const;
+  // kMemoryPressure with `what` and the watchdog's reason.
+  [[nodiscard]] Status pressure_error(const char* what) const;
+  Status wait_out_pressure();
+  [[nodiscard]] uint32_t layers_per_cb(uint32_t rows) const;
+  // Adds a finished pass to the statistics and lets the pacer learn from it.
+  void record_timing(uint32_t rows, const backends::metal::GpuTiming& timing);
   // One forward chunk (rows <= max_rows; <= max_logit_rows when all_logits).
   Status forward(std::span<const int32_t> tokens, bool all_logits);
   Status ensure_logits();
@@ -157,14 +164,12 @@ class Session {
   sampling::Sampler sampler_;
   std::vector<int32_t> history_;  // capacity max_ctx_, reserved up front
   uint32_t max_ctx_ = 0;
-  uint32_t prefill_chunk_ = 64;  // conservative first chunk (ADR-007 ⑤), adapts from GPU timing
-  double prefill_layer_tok_s_ = 0.0;
-  double decode_layer_s_ = 0.0;
+  GpuPacer pacer_;
   bool logits_valid_ = false;
   uint32_t logits_row_ = 0;
   bool logits_in_alt_ = false;  // pending logits are in GpuState::logits_alt (after generate())
-  std::array<backends::metal::PendingCbs, backends::metal::kGenSlots> pending_;  // generate()
-  backends::metal::ForwardTap* tap_ = nullptr;
+  std::array<backends::metal::PendingCbs, kGenSlots> pending_;  // generate()
+  ForwardTap* tap_ = nullptr;
   backends::metal::OpProfiler* profiler_ = nullptr;
 };
 

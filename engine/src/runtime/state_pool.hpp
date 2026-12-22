@@ -5,10 +5,10 @@
 #include <span>
 #include <vector>
 
-#include "backends/metal/gpu_forward.hpp"
 #include "backends/metal/metal_device.hpp"
 #include "core/status.hpp"
 #include "runtime/execution_plan.hpp"
+#include "runtime/gpu_forward.hpp"
 #include "runtime/memory.hpp"
 
 namespace sydrix::runtime {
@@ -39,7 +39,7 @@ class StatePool {
                                                    const Shape& shape,
                                                    std::span<const float> rope_inv_freq);
 
-  [[nodiscard]] const backends::metal::GpuState& gpu_state() const { return state_; }
+  [[nodiscard]] const runtime::GpuState& gpu_state() const { return state_; }
   [[nodiscard]] size_t buffer_count() const { return buffers_.size(); }
 
  private:
@@ -50,7 +50,7 @@ class StatePool {
   Reservation state_reservation_;
   std::vector<NS::SharedPtr<MTL::Buffer>> buffers_;
   std::vector<MTL::Buffer*> layer_state_;
-  backends::metal::GpuState state_;
+  runtime::GpuState state_;
 };
 
 }  // namespace sydrix::runtime

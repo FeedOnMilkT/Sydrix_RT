@@ -1,19 +1,30 @@
-#include "backends/metal/gpu_forward.hpp"
+#include "runtime/gpu_forward.hpp"
 
 #include <algorithm>
 #include <string>
 
-namespace sydrix::backends::metal {
+namespace sydrix::runtime {
+
+using backends::metal::AutoreleaseScope;
+using backends::metal::BufView;
+using backends::metal::ChipProfile;
+using backends::metal::CommandStream;
+using backends::metal::GpuTiming;
+using backends::metal::Kernels;
+using backends::metal::MetalDevice;
+using backends::metal::MetalOps;
+using backends::metal::NormSpec;
+using backends::metal::PendingCbs;
 
 namespace {
 
 // Ends the command buffer so the tapped buffer is final, then hands it to the tap.
-Status tap_point(MetalOps& ops, ForwardTap* tap, const std::string& name, BufView v, uint32_t rows,
-                 uint32_t width) {
+Status tap_point(CommandStream& stream, ForwardTap* tap, const std::string& name, BufView v,
+                 uint32_t rows, uint32_t width) {
   if (tap == nullptr) {
     return Status::ok();
   }
-  if (auto st = ops.sync(); !st.is_ok()) {
+  if (auto st = stream.sync(); !st.is_ok()) {
     return st;
   }
   const auto* base = static_cast<const uint8_t*>(v.buf->contents()) + v.offset;
@@ -23,10 +34,9 @@ Status tap_point(MetalOps& ops, ForwardTap* tap, const std::string& name, BufVie
 
 }  // namespace
 
-Result<std::unique_ptr<GpuForward>> GpuForward::create(MetalDevice& gpu,
-                                                       const runtime::ExecutionPlan& plan,
+Result<std::unique_ptr<GpuForward>> GpuForward::create(MetalDevice& gpu, const ExecutionPlan& plan,
                                                        MTL::Buffer* weights,
-                                                       const runtime::ChipProfile& profile) {
+                                                       const ChipProfile& profile) {
   auto kernels = Kernels::load(gpu, profile, plan.matrix_shapes, plan.head_shapes);
   if (!kernels.is_ok()) {
     return kernels.status();
@@ -35,24 +45,21 @@ Result<std::unique_ptr<GpuForward>> GpuForward::create(MetalDevice& gpu,
 }
 
 Status GpuForward::run(const GpuState& s, uint32_t rows, uint32_t pos0, const RunOptions& options,
-                       ForwardMetrics* metrics) const {
+                       GpuTiming& timing) const {
   if (rows == 0 || rows > s.max_rows || (options.all_logits && rows > s.max_logit_rows) ||
       pos0 + rows > s.max_ctx) {
     return {Code::kInternal, "GpuForward::run: rows/positions exceed the StatePool"};
   }
-  AutoreleaseScope pool;  // outlives `ops`, whose command buffers are autoreleased
-  MetalOps ops(gpu_.queue(), kernels_, weights_, profile_,
-               options.tap == nullptr ? options.layers_per_cb : 0, options.profiler);
-  const Status st =
-      encode(ops, s, rows, pos0, options.all_logits, options.tap, {s.tokens}, {s.logits}, true);
-  if (metrics != nullptr) {
-    metrics->gpu_seconds += ops.gpu_seconds();
-    metrics->max_cb_gpu_seconds = std::max(metrics->max_cb_gpu_seconds, ops.max_cb_gpu_seconds());
-    metrics->cb_gap_seconds += ops.cb_gap_seconds();
-    metrics->cb_count += ops.cb_count();
-    metrics->impacting_interactivity =
-        metrics->impacting_interactivity || ops.impacting_interactivity();
+  AutoreleaseScope pool;  // outlives `stream`, whose command buffers are autoreleased
+  CommandStream stream(gpu_.queue(), options.tap == nullptr ? options.layers_per_cb : 0,
+                       options.profiler);
+  MetalOps ops(stream, kernels_, weights_, profile_);
+  Status st =
+      encode(stream, ops, s, rows, pos0, options.all_logits, options.tap, {s.tokens}, {s.logits});
+  if (st.is_ok()) {
+    st = stream.sync();
   }
+  timing.add(stream.timing());
   return st;
 }
 
@@ -62,32 +69,18 @@ Status GpuForward::submit_sampled(const GpuState& s, const SampledStep& step, ui
     return {Code::kInternal, "GpuForward::submit_sampled: position exceeds the StatePool"};
   }
   AutoreleaseScope pool;  // the command buffers are autoreleased; `out` retains them
-  MetalOps ops(gpu_.queue(), kernels_, weights_, profile_, layers_per_cb);
+  CommandStream stream(gpu_.queue(), layers_per_cb);
+  MetalOps ops(stream, kernels_, weights_, profile_);
   ops.sample(step.logits_in, {s.sample_scratch}, step.token_slot, step.sample);
   const Status st =
-      encode(ops, s, 1, pos0, false, nullptr, step.token_slot, step.logits_out, false);
-  ops.submit(out);
+      encode(stream, ops, s, 1, pos0, false, nullptr, step.token_slot, step.logits_out);
+  stream.submit(out);
   return st;
 }
 
-Status GpuForward::wait(PendingCbs& pending, ForwardMetrics* metrics) {
-  AutoreleaseScope pool;
-  CbTotals totals;
-  const Status st = MetalOps::wait(pending, totals);
-  if (metrics != nullptr) {
-    metrics->gpu_seconds += totals.gpu_seconds;
-    metrics->max_cb_gpu_seconds = std::max(metrics->max_cb_gpu_seconds, totals.max_cb_gpu_seconds);
-    metrics->cb_gap_seconds += totals.cb_gap_seconds;
-    metrics->cb_count += totals.cb_count;
-    metrics->impacting_interactivity =
-        metrics->impacting_interactivity || totals.impacting_interactivity;
-  }
-  return st;
-}
-
-Status GpuForward::encode(MetalOps& ops, const GpuState& s, uint32_t rows, uint32_t pos0,
-                          bool all_logits, ForwardTap* tap, BufView tokens, BufView logits,
-                          bool wait) const {
+Status GpuForward::encode(CommandStream& stream, MetalOps& ops, const GpuState& s, uint32_t rows,
+                          uint32_t pos0, bool all_logits, ForwardTap* tap, BufView tokens,
+                          BufView logits) const {
   const auto& a = plan_.arch;
   const uint32_t H = a.hidden;
   const NormSpec norm{a.norm.eps, a.norm.offset};
@@ -97,7 +90,7 @@ Status GpuForward::encode(MetalOps& ops, const GpuState& s, uint32_t rows, uint3
   const BufView ffn_out{s.ffn_out};
 
   ops.embed(tokens, plan_.tok_embd, a.vocab_size, x, rows, H);
-  if (auto st = tap_point(ops, tap, "embd", x, rows, H); !st.is_ok()) {
+  if (auto st = tap_point(stream, tap, "embd", x, rows, H); !st.is_ok()) {
     return st;
   }
 
@@ -108,7 +101,7 @@ Status GpuForward::encode(MetalOps& ops, const GpuState& s, uint32_t rows, uint3
   const uint32_t out_rows = all_logits ? rows : 1;
   const uint64_t head_row = static_cast<uint64_t>(rows - out_rows) * H;
   const BufView head_x = x.f32_at(head_row);
-  const auto trims_rows = [&](const runtime::LayerPlan& l) {
+  const auto trims_rows = [&](const LayerPlan& l) {
     return tap == nullptr && &l == &plan_.layers.back() &&
            l.ffn->footprint().state_bytes_per_position == 0;
   };
@@ -151,13 +144,13 @@ Status GpuForward::encode(MetalOps& ops, const GpuState& s, uint32_t rows, uint3
 
     if (tap == nullptr) {
       ffn_pending = true;
-      ops.split_point();
+      stream.split_point();
     } else {
       ops.add(x, ffn_out, rows * H);  // the first tap point waits for the layer, the others read
       const std::string prefix = "layers." + std::to_string(li) + ".";
       for (const auto& [name, v] :
            {std::pair{"attn_out", mix_out}, std::pair{"ffn_out", ffn_out}, std::pair{"out", x}}) {
-        if (auto st = tap_point(ops, tap, prefix + name, v, rows, H); !st.is_ok()) {
+        if (auto st = tap_point(stream, tap, prefix + name, v, rows, H); !st.is_ok()) {
           return st;
         }
       }
@@ -175,12 +168,12 @@ Status GpuForward::encode(MetalOps& ops, const GpuState& s, uint32_t rows, uint3
       ops.rmsnorm(head_in, xn, plan_.output_norm, norm, out_rows, H);
     }
     head_in = xn;
-    if (auto st = tap_point(ops, tap, "output_norm", xn, out_rows, H); !st.is_ok()) {
+    if (auto st = tap_point(stream, tap, "output_norm", xn, out_rows, H); !st.is_ok()) {
       return st;
     }
   }
   ops.matmul(head_in, plan_.lm_head, logits, out_rows, a.vocab_size, H);
-  return wait ? ops.sync() : Status::ok();
+  return Status::ok();
 }
 
-}  // namespace sydrix::backends::metal
+}  // namespace sydrix::runtime

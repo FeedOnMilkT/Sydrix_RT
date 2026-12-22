@@ -5,7 +5,7 @@
 
 #include "format/dtype.hpp"
 
-namespace sydrix::runtime {
+namespace sydrix::backends::metal {
 
 // Launch shape of the single-token matmul (k_gemv_<dtype>): each simdgroup computes rows_per_sg
 // output rows, so x is loaded once per rows_per_sg rows; simdgroups of a threadgroup own disjoint
@@ -42,4 +42,4 @@ struct ChipProfile {
   std::array<uint32_t, format::kDtypeCount> gemm_min_rows = {9, 9, 5, 9, 9};
 };
 
-}  // namespace sydrix::runtime
+}  // namespace sydrix::backends::metal

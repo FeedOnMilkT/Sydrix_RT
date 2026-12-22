@@ -25,7 +25,8 @@ target_compile_definitions(sydrix_nlohmann_json INTERFACE JSON_USE_IMPLICIT_CONV
 add_library(sydrix STATIC
   src/backends/ane/ane_probe.mm
   src/backends/cpu/cpu_info.cpp
-  src/backends/metal/gpu_forward.cpp
+  src/backends/metal/command_stream.cpp
+  src/backends/metal/kernels.cpp
   src/backends/metal/metal_device.cpp
   src/backends/metal/metal_impl.cpp
   src/backends/metal/op_profiler.cpp
@@ -41,10 +42,13 @@ add_library(sydrix STATIC
   src/format/sdx_file.cpp
   src/runtime/coordinator.cpp
   src/runtime/execution_plan.cpp
+  src/runtime/gpu_forward.cpp
+  src/runtime/gpu_pacer.cpp
   src/runtime/memory.cpp
   src/runtime/model.cpp
   src/runtime/runtime.cpp
   src/runtime/session.cpp
+  src/runtime/session_generate.cpp
   src/runtime/state_pool.cpp
   src/runtime/watchdog.cpp
   src/sampling/sampler.cpp)
@@ -76,6 +80,7 @@ if(SYDRIX_BUILD_TESTS)
     tests/test_forward.cpp
     tests/test_gemm.cpp
     tests/test_generate.cpp
+    tests/test_gpu_pacer.cpp
     tests/test_memory.cpp
     tests/test_golden_qwen3.cpp
     tests/reference/ref_forward.cpp

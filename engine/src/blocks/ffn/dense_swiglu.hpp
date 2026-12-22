@@ -15,8 +15,8 @@ struct DenseSwigluParams {
 };
 
 struct DenseSwigluWeights {
-  runtime::MatrixRef gate_up;  // [2 * intermediate, hidden], rows gate | up
-  runtime::MatrixRef down;     // [hidden, intermediate]
+  format::MatrixRef gate_up;  // [2 * intermediate, hidden], rows gate | up
+  format::MatrixRef down;     // [hidden, intermediate]
 };
 
 Result<DenseSwigluParams> parse_dense_swiglu(const core::SubBlockDesc& ffn);

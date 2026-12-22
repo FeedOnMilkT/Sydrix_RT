@@ -34,7 +34,7 @@ struct Args {
   uint32_t tokens = 32;
   uint32_t prefill = 0;
   uint32_t reps = 3;
-  sydrix::runtime::ChipProfile chip;
+  sydrix::backends::metal::ChipProfile chip;
 };
 
 [[noreturn]] void die(const std::string& message) {

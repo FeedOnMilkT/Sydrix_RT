@@ -76,7 +76,7 @@ class FfnBlock { /* 同上 */ };
 - **Block 自己绑定权重**：`bind(WeightBinder&, layer)` 按规范名取张量，执行计划里原来那份「名字 → 槽位」映射删掉了。
 - **`BlockFootprint` 代替 `LayerState`**：Block 声明每位置状态字节、每行 scratch 字节和 rotary_dim（ADR-006 接缝 ①）；StatePool 每层分一块状态缓冲，所有 Block 共用一块 scratch。Block 在这些区域里自己排布。
 - **`MetalOps` 是每次前向一个的栈对象**，持有那次前向的命令缓冲（第一次编码时打开，`sync()` 结束），所以多个会话共享的 `GpuForward` 不需要可变状态。逐元素内核的 threadgroup 宽度取自最小 `runtime::ChipProfile`；内核本身的几何约定仍在 `sdx_shared.h`。
-- `WeightRef` / `MatrixRef` 移到 `runtime/weight_ref.hpp`，避免 Block 与执行计划互相包含。
+- `WeightRef` / `MatrixRef` 移到 `runtime/weight_ref.hpp`，避免 Block 与执行计划互相包含。（2026-12-22 起在 `format/weight_ref.hpp`；`GpuForward` 移到 `runtime/`，消除 `backends/metal` 与 `runtime` 的循环依赖，规则见 development-conventions §2.1。）
 
 ## 不改的部分
 

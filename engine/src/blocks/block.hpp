@@ -5,7 +5,7 @@
 
 #include "backends/metal/ops.hpp"
 #include "core/status.hpp"
-#include "runtime/weight_ref.hpp"
+#include "format/weight_ref.hpp"
 
 namespace sydrix::blocks {
 
@@ -30,9 +30,9 @@ struct BlockFootprint {
 // mapped file; fails with kFormat for missing or mis-shaped tensors.
 class WeightBinder {
  public:
-  virtual Status vector(const std::string& name, uint64_t length, runtime::WeightRef& out) = 0;
+  virtual Status vector(const std::string& name, uint64_t length, format::WeightRef& out) = 0;
   virtual Status matrix(const std::string& name, uint64_t rows, uint64_t cols,
-                        runtime::MatrixRef& out) = 0;
+                        format::MatrixRef& out) = 0;
   // Files an attention head geometry under its index, so that kernels are compiled for it.
   virtual void heads(backends::metal::HeadShape& h) = 0;
 

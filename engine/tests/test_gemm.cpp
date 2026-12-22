@@ -28,10 +28,11 @@ namespace {
 
 using sydrix::backends::metal::AutoreleaseScope;
 using sydrix::backends::metal::BufView;
+using sydrix::backends::metal::ChipProfile;
+using sydrix::backends::metal::CommandStream;
 using sydrix::backends::metal::Kernels;
 using sydrix::backends::metal::MetalOps;
 using sydrix::format::SdxDtype;
-using sydrix::runtime::ChipProfile;
 using sydrix::runtime::Model;
 using sydrix::runtime::Runtime;
 using sydrix::runtime::Session;
@@ -119,11 +120,11 @@ KernelResult run_matmul(KernelRig& rig, const KernelCase& c, const std::vector<u
   auto ybuf = gpu->new_buffer(y_cells * sizeof(float)).value();
   std::fill_n(static_cast<float*>(ybuf->contents()), y_cells, kSentinel);
 
-  sydrix::runtime::MatrixRef w;
+  sydrix::format::MatrixRef w;
   w.parts.push_back({{kWeightOffset, stored.size(), c.dtype, true}, c.row0, c.n});
   // The row threshold is resolved into the kernel set, so each path needs its own set.
   const auto chip = gemm_chip(gemm_min_rows);
-  const sydrix::runtime::MatrixShape shape{c.dtype, c.n, c.k, y_stride};
+  const sydrix::format::MatrixShape shape{c.dtype, c.n, c.k, y_stride};
   auto loaded = specialized ? Kernels::load(*gpu, chip, {&shape, 1}) : Kernels::load(*gpu, chip);
   CHECK(loaded.is_ok());
   if (!loaded.is_ok()) {
@@ -133,9 +134,10 @@ KernelResult run_matmul(KernelRig& rig, const KernelCase& c, const std::vector<u
   if (specialized) {
     w.parts[0].shape = 0;
   }
-  MetalOps ops(gpu->queue(), loaded.value(), wbuf.get(), chip);
+  CommandStream stream(gpu->queue());
+  MetalOps ops(stream, loaded.value(), wbuf.get(), chip);
   ops.matmul({xbuf.get(), 0}, w, {ybuf.get(), 0}, c.rows, y_stride, c.k);
-  CHECK(ops.sync().is_ok());
+  CHECK(stream.sync().is_ok());
 
   KernelResult r;
   r.y.assign(static_cast<float*>(ybuf->contents()),
