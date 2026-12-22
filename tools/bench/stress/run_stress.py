@@ -76,9 +76,9 @@ QUANT_FALLBACK_SCENARIOS = frozenset({"single", "balloon", "prefill-2048"})
 
 # Balloon: stop slightly under the 1024 MB L2 line (half of the 2048 MB dedicated headroom floor).
 BALLOON_STOP_BELOW_MB = 960.0
-# Large enough to reach the line on an idle 16 GB machine next to a 4B model; the balloon's real
-# stops are the line itself, critical pressure and swap growth.
-BALLOON_MAX_MB = 4096
+# Large enough to reach the line on an idle 16 GB machine next to a 4B q4_k_m model; the balloon's
+# real stops are the line itself, critical pressure and swap growth.
+BALLOON_MAX_MB = 6144
 BALLOON_MAX_SECONDS = 90
 BALLOON_MAX_TOKENS = 1024  # keeps decoding until the balloon has reached the line
 BALLOON_PROMPT = (
