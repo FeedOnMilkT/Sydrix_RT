@@ -43,6 +43,18 @@ TEST_CASE("xxh64: reference vectors") {
   CHECK(xxh64("", 0) == 0xEF46DB3751D8E999ULL);
   CHECK(xxh64("abc", 3) == 0x44BC2CF5AD770999ULL);
   CHECK(sydrix::core::xxh64_hex(0xEF46DB3751D8E999ULL) == "ef46db3751d8e999");
+  // Inputs of at least 32 bytes take the four-lane stripe path, which "" and "abc" never reach.
+  // Expected values come from the xxhash-rust 0.8.21 crate (the one crates/sydrix-format uses),
+  // an implementation independent of ours; the unseeded fox digest is also the published XXH64
+  // test vector for this sentence.
+  const std::string fox = "The quick brown fox jumps over the lazy dog";  // 43 bytes
+  CHECK(xxh64(fox.data(), fox.size()) == 0x0B242D361FDA71BCULL);
+  CHECK(xxh64(fox.data(), fox.size(), 1) == 0xDF5091B6DAD2C6DBULL);
+  std::string ramp(100, '\0');  // byte i = i
+  for (size_t i = 0; i < ramp.size(); ++i) {
+    ramp[i] = static_cast<char>(i);
+  }
+  CHECK(xxh64(ramp.data(), ramp.size()) == 0x6AC1E58032166597ULL);
   std::string long_input(1000, '\0');
   for (size_t i = 0; i < long_input.size(); ++i) {
     long_input[i] = static_cast<char>(i * 31 + 7);
