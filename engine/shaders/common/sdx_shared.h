@@ -15,6 +15,18 @@
 #define SDX_GEMV_MAX_ROWS 8       // upper bound of ChipProfile::gemv rows_per_sg
 #define SDX_NORM_THREADS 128      // threads per row in k_rmsnorm
 #define SDX_MAX_HEAD_DIM 256      // k_attention keeps head_dim / 32 values per lane
+// k_gemm_*: one threadgroup (4 simdgroups) computes a 64 (n) x 32 (token) output tile, K in
+// steps of 32; threadgroup memory holds the dequantized weight tile and the f32 x tile (4 KiB),
+// reused as the f32 output staging area (8 KiB) of edge tiles. The weight tile is f32 by default:
+// rounding dequantized weights to half costs ~1e-3 relative on the logits of the synthetic
+// models (llama.cpp accepts it); SDX_GEMM_HALF_WEIGHTS 1 halves the tile (4 KiB) and registers.
+#define SDX_GEMM_ROWS 64
+#define SDX_GEMM_TOKENS 32
+#define SDX_GEMM_K 32
+#define SDX_GEMM_THREADS 128
+#define SDX_GEMM_HALF_WEIGHTS 0
+#define SDX_GEMM_WEIGHT_TILE_BYTES (SDX_GEMM_ROWS * SDX_GEMM_K * (SDX_GEMM_HALF_WEIGHTS ? 2 : 4))
+#define SDX_GEMM_SHMEM_BYTES (SDX_GEMM_WEIGHT_TILE_BYTES + SDX_GEMM_TOKENS * SDX_GEMM_K * 4)
 
 // Function constant indices (one space for the whole metallib).
 #define SDX_FC_GEMV_ROWS 0  // k_gemv_*: output rows per simdgroup

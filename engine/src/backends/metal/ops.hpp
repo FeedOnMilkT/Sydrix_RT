@@ -55,6 +55,8 @@ struct MatmulKernel {
   uint32_t rows_per_tg = 0;    // output rows (N) per threadgroup
   uint32_t tokens_per_tg = 0;  // input rows (M) per threadgroup
   uint32_t threads_per_tg = 0;
+  uint32_t threadgroup_bytes = 0;  // threadgroup(0) memory length, 0 = none
+  bool tokens_on_x = false;        // grid x walks token tiles, y walks row tiles (k_gemm_*)
 };
 
 // Compute pipelines of every kernel the ops dispatch, resolved once per model.
@@ -63,6 +65,7 @@ struct Kernels {
   MTL::ComputePipelineState* embed[format::kDtypeCount] = {};
   MatmulKernel gemv[format::kDtypeCount];    // M = 1
   MatmulKernel matmul[format::kDtypeCount];  // any M (small M: MTP verify, MoE experts)
+  MatmulKernel gemm[format::kDtypeCount];    // M >= ChipProfile::gemm_min_rows
   MTL::ComputePipelineState* rmsnorm = nullptr;
   MTL::ComputePipelineState* bias = nullptr;
   MTL::ComputePipelineState* rope = nullptr;

@@ -2,9 +2,11 @@
 //
 //   sydrix_kernel_profile <model.sdx> [--depth D] [--tokens N] [--prefill P] [--reps R]
 //                         [--gemv <dtype>=<rows_per_sg>x<sgs_per_tg>]...
+//                         [--gemm-min-rows <dtype>=<rows>]...
 //
 // Every phase runs twice: without the profiler for the true speed, then with it for the split.
-// --gemv overrides ChipProfile entries, to tune launch shapes without rebuilding.
+// --gemv and --gemm-min-rows override ChipProfile entries, to tune launch shapes and the M at
+// which the simdgroup_matrix GEMM takes over, without rebuilding.
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -76,6 +78,17 @@ Args parse(int argc, char** argv) {
         die("--gemv expects <dtype>=<rows_per_sg>x<sgs_per_tg>");
       }
       a.chip.gemv[sydrix::format::index_of(*dtype)] = {rows, sgs};
+    } else if (arg == "--gemm-min-rows") {
+      const auto eq = value.find('=');
+      const auto dtype = sydrix::format::parse_dtype(value.substr(0, eq));
+      char* end = nullptr;
+      const unsigned long rows =
+          eq == std::string::npos ? 0 : std::strtoul(value.c_str() + eq + 1, &end, 10);
+      if (!dtype || eq == std::string::npos || end == value.c_str() + eq + 1 || *end != '\0' ||
+          rows == 0) {
+        die("--gemm-min-rows expects <dtype>=<rows>");
+      }
+      a.chip.gemm_min_rows[sydrix::format::index_of(*dtype)] = static_cast<uint32_t>(rows);
     } else {
       die("unknown option " + arg);
     }

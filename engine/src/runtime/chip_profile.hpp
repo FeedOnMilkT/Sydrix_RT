@@ -27,6 +27,10 @@ struct ChipProfile {
   uint32_t elementwise_threads = 256;
   // Indexed by format::index_of(dtype): f32 (no matrix kernels), f16 (not tuned), q8_0, q4_k, q6_k.
   std::array<GemvShape, format::kDtypeCount> gemv = {{{4, 2}, {4, 2}, {4, 2}, {2, 2}, {2, 2}}};
+  // From this many token rows on, matmul uses the simdgroup_matrix GEMM (k_gemm_<dtype>) instead
+  // of k_matmul_<dtype>; one row always uses the GEMV. Same indexing as `gemv`. Placeholder until
+  // measured (ADR-008 ②).
+  std::array<uint32_t, format::kDtypeCount> gemm_min_rows = {16, 16, 16, 16, 16};
 };
 
 }  // namespace sydrix::runtime

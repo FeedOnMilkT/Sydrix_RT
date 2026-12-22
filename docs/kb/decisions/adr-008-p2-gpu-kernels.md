@@ -38,7 +38,7 @@ P1 内核在 4B q4_k_m 上 decode 14.5 tok/s。只加单 token GEMV 之后（202
 | :--- | :--- | :--- |
 | 1 | `k_gemv_<dtype>`：每个 SIMD 组算 `rows_per_sg` 行，x 只读一次 | 完成 |
 | 2 … `gemm_min_rows` − 1 | `k_matmul_<dtype>`（P1 内核，一趟 8 个 token）；给 MTP 验证、MoE 小 M 留的路径 | 保留 |
-| ≥ `gemm_min_rows` | `k_gemm_<dtype>`：simdgroup_matrix，64 行 × 32 token × K 步长 32 的瓦片，权重在 threadgroup 内反量化 | 待做 |
+| ≥ `gemm_min_rows` | `k_gemm_<dtype>`：simdgroup_matrix，64 行 × 32 token × K 步长 32 的瓦片，权重在 threadgroup 内反量化（默认 f32 瓦片；半精度瓦片是 `SDX_GEMM_HALF_WEIGHTS`，q4_k 合成模型 logit 差约 1.1e-2） | 内核完成；阈值与速度待实测 |
 
 - 形状与阈值在 `ChipProfile`，经 function constant 或 dispatch 传入。M2 Pro 实测：q4_k、q6_k 用 2 行 × 2 个 SIMD 组，q8_0 用 4 × 2；一次 8 行会慢约 20%。
 - 反量化函数按 dtype 写在共享头文件 `common/sdx_dequant.h`，GEMM 只是外壳，P5 的 MoE GEMM 复用（接缝 ②）。
