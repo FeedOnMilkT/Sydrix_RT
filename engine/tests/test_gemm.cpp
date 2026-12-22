@@ -60,6 +60,8 @@ struct KernelCase {
   uint32_t rows;  // tokens
   uint32_t row0;  // first output column of the matrix part inside Y
   float x_scale = 1.0F;
+  uint32_t first_row = 0;   // rows of the stored tensor before the ones used
+  uint32_t extra_cols = 0;  // stored columns after the first k
 };
 
 struct KernelRig {
@@ -100,10 +102,17 @@ KernelResult run_matmul(KernelRig& rig, const KernelCase& c, const std::vector<u
   std::fill_n(static_cast<float*>(ybuf->contents()), y_cells, kSentinel);
 
   sydrix::format::MatrixRef w;
-  w.parts.push_back({{kWeightOffset, stored.size(), c.dtype, true}, c.row0, c.n});
+  const uint32_t stored_cols = c.k + c.extra_cols;
+  sydrix::format::MatrixPart part{{kWeightOffset, stored.size(), c.dtype, true}, c.row0, c.n};
+  if (c.first_row != 0 || c.extra_cols != 0) {
+    part.first_row = c.first_row;
+    part.stored_rows = c.first_row + c.n;
+    part.stored_cols = stored_cols;
+  }
+  w.parts.push_back(part);
   // The row threshold is resolved into the kernel set, so each path needs its own set.
   const auto chip = gemm_chip(gemm_min_rows);
-  const sydrix::format::MatrixShape shape{c.dtype, c.n, c.k, y_stride};
+  const sydrix::format::MatrixShape shape{c.dtype, c.n, c.k, y_stride, stored_cols};
   auto loaded = specialized ? Kernels::load(*gpu, chip, {&shape, 1}) : Kernels::load(*gpu, chip);
   CHECK(loaded.is_ok());
   if (!loaded.is_ok()) {
@@ -140,21 +149,27 @@ struct Worst {
 
 void check_kernel_case(KernelRig& rig, const KernelCase& c, std::mt19937_64& rng, Worst& worst) {
   std::uniform_real_distribution<float> dist(-0.5F, 0.5F);
-  std::vector<float> values(static_cast<size_t>(c.n) * c.k);
+  const uint32_t stored_rows = c.first_row + c.n;
+  const uint32_t stored_cols = c.k + c.extra_cols;
+  std::vector<float> values(static_cast<size_t>(stored_rows) * stored_cols);
   for (auto& v : values) {
     v = dist(rng);
   }
   const auto& codec = sydrix::test::codec(c.dtype);
   const auto planes = codec.quantize_row(values);
-  const std::vector<uint64_t> shape = {c.n, c.k};
+  const std::vector<uint64_t> shape = {stored_rows, stored_cols};
   const uint64_t bytes = sydrix::format::tensor_bytes(c.dtype, shape).value();
   std::vector<uint8_t> stored(bytes, 0);
   for (uint32_t i = 0; i < planes.size(); ++i) {
     std::memcpy(stored.data() + sydrix::format::plane_offset(c.dtype, values.size(), i),
                 planes[i].data(), planes[i].size());
   }
-  const auto weights =
-      codec.dequant_row({c.dtype, stored.data(), bytes, static_cast<size_t>(c.n) * c.k});
+  const auto all = codec.dequant_row({c.dtype, stored.data(), bytes, values.size()});
+  std::vector<float> weights;
+  for (uint32_t r = c.first_row; r < stored_rows; ++r) {
+    const auto row = all.begin() + static_cast<ptrdiff_t>(r) * stored_cols;
+    weights.insert(weights.end(), row, row + c.k);
+  }
   std::vector<float> x(static_cast<size_t>(c.rows) * c.k);
   for (auto& v : x) {
     v = dist(rng) * 2.0F * c.x_scale;
@@ -200,6 +215,24 @@ void check_kernel_case(KernelRig& rig, const KernelCase& c, std::mt19937_64& rng
             specialized ? " (specialized)" : "", c.n, c.k, c.rows, c.row0, c.x_scale, cos, rel);
       }
       CHECK(ok);
+    }
+  }
+}
+
+TEST_CASE("gemm: a window of a stored matrix (inner rows, first columns) vs CPU") {
+  auto rig = make_rig();
+  if (!rig) {
+    SKIP("GPU runtime / metallib unavailable");
+  }
+  std::mt19937_64 rng(2027);
+  Worst worst;
+  for (const SdxDtype d : {SdxDtype::kF16, SdxDtype::kQ8_0, SdxDtype::kQ4K, SdxDtype::kQ6K}) {
+    for (const uint32_t n : {63U, 64U, 130U}) {
+      for (const uint32_t rows : {1U, 3U, 33U}) {
+        check_kernel_case(*rig, {d, n, 256, rows, 0, 1.0F, 7, 512}, rng, worst);
+        check_kernel_case(*rig, {d, n, 512, rows, 3, 1.0F, 0, 256}, rng, worst);
+        check_kernel_case(*rig, {d, n, 256, rows, 0, 1.0F, 64, 0}, rng, worst);
+      }
     }
   }
 }

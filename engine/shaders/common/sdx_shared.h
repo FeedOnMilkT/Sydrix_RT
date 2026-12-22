@@ -41,18 +41,21 @@
 #define SDX_FC_ATTN_HEADS 4  // k_attention_decode: head geometry, always set
 #define SDX_FC_ATTN_KV_HEADS 5
 #define SDX_FC_ATTN_HEAD_DIM 6
+#define SDX_FC_MATMUL_W_STRIDE 7  // with the other SDX_FC_MATMUL_*
 
 struct SdxAddParams {
   uint32_t n;
 };
 
-// y[t, n] = sum_k x[t, k] * w[n, k]; x/y f32 with row strides in elements, w f16 [n, k].
+// y[t, n] = sum_k x[t, k] * w[n, k]; x/y f32 with row strides in elements. w_stride: weights per
+// stored row of W; > k when only the first k columns are used (whole quantization groups).
 struct SdxMatmulParams {
   uint32_t rows;
   uint32_t n;
   uint32_t k;
   uint32_t x_stride;
   uint32_t y_stride;
+  uint32_t w_stride;
 };
 
 // y = x * rsqrt(mean(x^2) + eps) * (w + offset) over contiguous rows.
@@ -138,7 +141,7 @@ struct SdxSampleParams {
 
 #ifndef __METAL_VERSION__
 static_assert(sizeof(SdxAddParams) == 4, "SdxAddParams layout changed");
-static_assert(sizeof(SdxMatmulParams) == 20, "SdxMatmulParams layout changed");
+static_assert(sizeof(SdxMatmulParams) == 24, "SdxMatmulParams layout changed");
 static_assert(sizeof(SdxRmsNormParams) == 16, "SdxRmsNormParams layout changed");
 static_assert(sizeof(SdxQkPrepParams) == 48, "SdxQkPrepParams layout changed");
 static_assert(sizeof(SdxAttentionParams) == 40, "SdxAttentionParams layout changed");

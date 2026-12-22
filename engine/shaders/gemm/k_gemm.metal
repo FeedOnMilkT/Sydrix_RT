@@ -36,17 +36,19 @@ typedef matrix<WeightT, 4, 4> Weight4x4;
 struct GemmF16 {
   device const half* w;
   uint k;
+  uint stride;
   Weight4x4 load(uint row, uint k0) const {
-    return sdx_dequant_f16<WeightT>(w + (ulong)row * k, k0, k);
+    return sdx_dequant_f16<WeightT>(w + (ulong)row * stride, k0, k);
   }
 };
 
 struct GemmQ8 {
   device const char* qs;
   device const half* scales;
-  uint k;
+  uint stride;
   Weight4x4 load(uint row, uint k0) const {
-    return sdx_dequant_q8_0<WeightT>(qs + (ulong)row * k, scales + (ulong)row * (k / 32), k0);
+    return sdx_dequant_q8_0<WeightT>(qs + (ulong)row * stride,
+                                     scales + (ulong)row * (stride / 32), k0);
   }
 };
 
@@ -54,9 +56,9 @@ struct GemmQ4K {
   device const uchar* qs;
   device const uchar* scales;
   device const half* dm;
-  uint k;
+  uint stride;
   Weight4x4 load(uint row, uint k0) const {
-    const ulong nb = k / 256;
+    const ulong nb = stride / 256;
     return sdx_dequant_q4_k<WeightT>(qs + row * nb * 128, scales + row * nb * 12, dm + row * nb * 2,
                                      k0);
   }
@@ -67,9 +69,9 @@ struct GemmQ6K {
   device const uchar* qh;
   device const char* scales;
   device const half* d;
-  uint k;
+  uint stride;
   Weight4x4 load(uint row, uint k0) const {
-    const ulong nb = k / 256;
+    const ulong nb = stride / 256;
     return sdx_dequant_q6_k<WeightT>(ql + row * nb * 128, qh + row * nb * 64,
                                      scales + row * nb * 16, d + row * nb, k0);
   }
@@ -185,21 +187,21 @@ static inline void sdx_gemm(Loader w, device const float* x, device float* y,
 kernel void k_gemm_f16(device const float* x [[buffer(0)]], device const half* w [[buffer(1)]],
                        device float* y [[buffer(2)]], SDX_GEMM_ARGS) {
   const SdxMatmulParams p = sdx_specialized(args);
-  sdx_gemm<GemmF16, true>(GemmF16{w, p.k}, x, y, p, shmem, tg, tid, sg);
+  sdx_gemm<GemmF16, true>(GemmF16{w, p.k, p.w_stride}, x, y, p, shmem, tg, tid, sg);
 }
 
 kernel void k_gemm_q8_0(device const float* x [[buffer(0)]], device const char* qs [[buffer(1)]],
                         device float* y [[buffer(2)]], device const half* scales [[buffer(4)]],
                         SDX_GEMM_ARGS) {
   const SdxMatmulParams p = sdx_specialized(args);
-  sdx_gemm<GemmQ8, false>(GemmQ8{qs, scales, p.k}, x, y, p, shmem, tg, tid, sg);
+  sdx_gemm<GemmQ8, false>(GemmQ8{qs, scales, p.w_stride}, x, y, p, shmem, tg, tid, sg);
 }
 
 kernel void k_gemm_q4_k(device const float* x [[buffer(0)]], device const uchar* qs [[buffer(1)]],
                         device float* y [[buffer(2)]], device const uchar* scales [[buffer(4)]],
                         device const half* dm [[buffer(5)]], SDX_GEMM_ARGS) {
   const SdxMatmulParams p = sdx_specialized(args);
-  sdx_gemm<GemmQ4K, false>(GemmQ4K{qs, scales, dm, p.k}, x, y, p, shmem, tg, tid, sg);
+  sdx_gemm<GemmQ4K, false>(GemmQ4K{qs, scales, dm, p.w_stride}, x, y, p, shmem, tg, tid, sg);
 }
 
 kernel void k_gemm_q6_k(device const float* x [[buffer(0)]], device const uchar* ql [[buffer(1)]],
@@ -207,5 +209,5 @@ kernel void k_gemm_q6_k(device const float* x [[buffer(0)]], device const uchar*
                         device const char* scales [[buffer(5)]], device const half* d [[buffer(6)]],
                         SDX_GEMM_ARGS) {
   const SdxMatmulParams p = sdx_specialized(args);
-  sdx_gemm<GemmQ6K, false>(GemmQ6K{ql, qh, scales, d, p.k}, x, y, p, shmem, tg, tid, sg);
+  sdx_gemm<GemmQ6K, false>(GemmQ6K{ql, qh, scales, d, p.w_stride}, x, y, p, shmem, tg, tid, sg);
 }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
@@ -15,13 +16,15 @@ struct WeightRef {
   bool present = false;
 };
 
-// Geometry of a stored matrix part: what a matmul kernel can be compiled for. `out_width` is the
-// row count of the whole matrix, i.e. the stride of the output rows.
+// Geometry of a matrix part: what a matmul kernel can be compiled for. `out_width` is the row
+// count of the whole matrix, i.e. the stride of the output rows; `stored_cols` the length of the
+// stored rows, of which the first `cols` are used.
 struct MatrixShape {
   format::SdxDtype dtype = format::SdxDtype::kF32;
   uint32_t rows = 0;
   uint32_t cols = 0;
   uint32_t out_width = 0;
+  uint32_t stored_cols = 0;
   bool operator==(const MatrixShape&) const = default;
 };
 inline constexpr uint32_t kNoMatrixShape = 0xFFFFFFFFU;
@@ -38,12 +41,16 @@ struct HeadShape {
   [[nodiscard]] uint32_t qkv_width() const { return q_width() + 2 * kv_width(); }
 };
 
-// Rows [row0, row0 + rows) of a matrix, stored as one tensor.
+// Rows [row0, row0 + rows) of a matrix, read from one stored tensor: all of it, or a window of it
+// (slice()).
 struct MatrixPart {
   WeightRef w;
   uint32_t row0 = 0;
   uint32_t rows = 0;
   uint32_t shape = kNoMatrixShape;  // index into ExecutionPlan::matrix_shapes
+  uint32_t first_row = 0;           // the tensor row that `row0` is read from
+  uint32_t stored_rows = 0;         // the tensor's own shape; 0 = this part is the whole tensor
+  uint32_t stored_cols = 0;
 };
 
 // A matrix multiplied by the activations: one tensor, or row parts of different dtypes when the
@@ -52,5 +59,23 @@ struct MatrixPart {
 struct MatrixRef {
   std::vector<MatrixPart> parts;
 };
+
+// Appends rows [first, first + rows) of the unsliced matrix `m` (`stored_cols` columns) to `out`, as
+// its rows row0 ... No weights are copied. The slices still need their shapes filed.
+inline void append_rows(const MatrixRef& m, uint32_t stored_cols, uint32_t first, uint32_t rows,
+                        uint32_t row0, MatrixRef& out) {
+  for (const auto& p : m.parts) {
+    const uint32_t begin = std::max(first, p.row0);
+    const uint32_t end = std::min(first + rows, p.row0 + p.rows);
+    if (begin < end) {
+      out.parts.push_back({.w = p.w,
+                           .row0 = row0 + begin - first,
+                           .rows = end - begin,
+                           .first_row = begin - p.row0,
+                           .stored_rows = p.rows,
+                           .stored_cols = stored_cols});
+    }
+  }
+}
 
 }  // namespace sydrix::format

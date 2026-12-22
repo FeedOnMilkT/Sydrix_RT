@@ -12,13 +12,15 @@
 constant uint kSpecN [[function_constant(SDX_FC_MATMUL_N)]];
 constant uint kSpecK [[function_constant(SDX_FC_MATMUL_K)]];
 constant uint kSpecYStride [[function_constant(SDX_FC_MATMUL_Y_STRIDE)]];
+constant uint kSpecWStride [[function_constant(SDX_FC_MATMUL_W_STRIDE)]];
 constant bool kSpecialized = is_function_constant_defined(kSpecN) &&
                              is_function_constant_defined(kSpecK) &&
-                             is_function_constant_defined(kSpecYStride);
+                             is_function_constant_defined(kSpecYStride) &&
+                             is_function_constant_defined(kSpecWStride);
 
 static inline SdxMatmulParams sdx_specialized(constant SdxMatmulParams& args) {
   if (kSpecialized) {
-    return SdxMatmulParams{args.rows, kSpecN, kSpecK, kSpecK, kSpecYStride};
+    return SdxMatmulParams{args.rows, kSpecN, kSpecK, kSpecK, kSpecYStride, kSpecWStride};
   }
   return args;
 }

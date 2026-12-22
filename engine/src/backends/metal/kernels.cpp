@@ -42,7 +42,8 @@ Result<MatmulKernels> load_matmul(MetalDevice& gpu, const backends::metal::ChipP
   if (shape != nullptr) {
     constants = {{SDX_FC_MATMUL_N, shape->rows},
                  {SDX_FC_MATMUL_K, shape->cols},
-                 {SDX_FC_MATMUL_Y_STRIDE, shape->out_width}};
+                 {SDX_FC_MATMUL_Y_STRIDE, shape->out_width},
+                 {SDX_FC_MATMUL_W_STRIDE, shape->stored_cols}};
   }
   for (auto* kernel : {&k.gemm, &k.gemv}) {
     if (kernel == &k.gemv) {

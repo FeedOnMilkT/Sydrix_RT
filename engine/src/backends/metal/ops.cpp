@@ -38,11 +38,16 @@ MTL::Size MetalOps::line(uint32_t width) const {
 // Plane 0 (or the f16 data) at buffer(1), further planes of a quantized dtype at buffer(4), (5),
 // (6) — the convention of every embed / matmul kernel.
 void MetalOps::bind_weight(MTL::ComputeCommandEncoder* e, const format::WeightRef& w,
-                           uint64_t elements) {
-  e->setBuffer(weights_, w.offset, 1);
+                           uint64_t elements, uint64_t first) {
   const auto planes = format::planes_of(w.dtype);
-  for (uint32_t i = 1; i < planes.count; ++i) {
-    e->setBuffer(weights_, w.offset + format::plane_offset(w.dtype, elements, i), 3 + i);
+  if (planes.count == 0) {
+    e->setBuffer(weights_, w.offset + first * format::traits(w.dtype).elem_bytes, 1);
+    return;
+  }
+  for (uint32_t i = 0; i < planes.count; ++i) {
+    const uint64_t skipped = first / planes.group * planes.bytes[i];
+    e->setBuffer(weights_, w.offset + format::plane_offset(w.dtype, elements, i) + skipped,
+                 i == 0 ? 1 : 3 + i);
   }
 }
 
@@ -68,10 +73,16 @@ void MetalOps::matmul(BufView x, const format::MatrixRef& w, BufView y, uint32_t
     const bool tiled = rows != 1 && rows >= kernels.gemm_min_rows;
     const auto& kernel = tiled ? kernels.gemm : kernels.gemv;
     const uint32_t passes = tiled ? 1 : rows;  // a GEMV reads the weights once per input row
-    auto* e = stream_.begin(kernel.name.c_str(), passes * part.w.bytes);
+    const bool sliced = part.stored_rows != 0;
+    const uint64_t stored_rows = sliced ? part.stored_rows : part.rows;
+    const uint32_t stored_cols = sliced ? part.stored_cols : k;
+    const uint64_t read_bytes =
+        part.w.bytes * part.rows * k / (stored_rows * std::max(stored_cols, 1U));
+    auto* e = stream_.begin(kernel.name.c_str(), passes * read_bytes);
     e->setComputePipelineState(kernel.pso);
-    bind_weight(e, part.w, static_cast<uint64_t>(part.rows) * k);
-    set_params(e, SdxMatmulParams{rows, part.rows, k, k, n}, 3);
+    bind_weight(e, part.w, stored_rows * stored_cols,
+                static_cast<uint64_t>(part.first_row) * stored_cols);
+    set_params(e, SdxMatmulParams{rows, part.rows, k, k, n, stored_cols}, 3);
     if (kernel.threadgroup_bytes != 0) {
       e->setThreadgroupMemoryLength(kernel.threadgroup_bytes, 0);
     }

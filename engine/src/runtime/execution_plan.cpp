@@ -73,7 +73,9 @@ class Binder final : public blocks::WeightBinder {
   // Files the part under its shape, so that the backend selects its kernels once, at load.
   void assign_shape(format::MatrixPart& part, uint64_t cols, uint64_t out_width) {
     const format::MatrixShape shape{part.w.dtype, part.rows, static_cast<uint32_t>(cols),
-                                    static_cast<uint32_t>(out_width)};
+                                    static_cast<uint32_t>(out_width),
+                                    part.stored_rows != 0 ? part.stored_cols
+                                                          : static_cast<uint32_t>(cols)};
     const auto it = std::find(shapes_.begin(), shapes_.end(), shape);
     part.shape = static_cast<uint32_t>(it - shapes_.begin());
     if (it == shapes_.end()) {

@@ -46,15 +46,16 @@ kernel void k_gemv_f16(device const float* x [[buffer(0)]], device const half* w
     return;
   }
   const uint k4 = p.k / 4;
+  const uint stride4 = p.w_stride / 4;
   device const float4* x4 = (device const float4*)x;
-  device const half4* w0 = (device const half4*)w + (ulong)first * k4;
+  device const half4* w0 = (device const half4*)w + (ulong)first * stride4;
   float sum[kMaxRows] = {0.0f};
   for (uint i = lane; i < k4; i += 32) {
     const float4 xv = x4[i];
     device const half4* wr = w0 + i;
     for (uint r = 0; r < kRows; ++r) {
       sum[r] += dot(xv, float4(*wr));
-      wr += row_step(first, r, p.n, k4);
+      wr += row_step(first, r, p.n, stride4);
     }
   }
   write_rows(y, sum, first, p.n, lane);
@@ -76,8 +77,8 @@ kernel void k_gemv_q8_0(device const float* x [[buffer(0)]], device const char* 
   const uint groups = p.k / 32;
   const uint il = lane % 4;
   device const float4* x4 = (device const float4*)x + 2 * il;
-  device const char4* q0 = (device const char4*)(qs + (ulong)first * p.k) + 2 * il;
-  device const half* s0 = scales + (ulong)first * groups;
+  device const char4* q0 = (device const char4*)(qs + (ulong)first * p.w_stride) + 2 * il;
+  device const half* s0 = scales + (ulong)first * (p.w_stride / 32);
   float sum[kMaxRows] = {0.0f};
   for (uint g = lane / 4; g < groups; g += 8) {
     const float4 xa = x4[8 * g];
@@ -86,8 +87,8 @@ kernel void k_gemv_q8_0(device const float* x [[buffer(0)]], device const char* 
     device const half* s = s0 + g;
     for (uint r = 0; r < kRows; ++r) {
       sum[r] += float(*s) * (dot(xa, float4(q[0])) + dot(xb, float4(q[1])));
-      q += row_step(first, r, p.n, p.k / 4);
-      s += row_step(first, r, p.n, groups);
+      q += row_step(first, r, p.n, p.w_stride / 4);
+      s += row_step(first, r, p.n, p.w_stride / 32);
     }
   }
   write_rows(y, sum, first, p.n, lane);
@@ -108,12 +109,13 @@ kernel void k_gemv_q4_k(device const float* x [[buffer(0)]], device const ushort
     return;
   }
   const uint nb = p.k / 256;
+  const uint snb = p.w_stride / 256;  // super-blocks per stored row
   const uint iq = (lane % 8) / 4;  // 64-weight chunk pair: chunks iq and iq + 2
   const uint ir = lane % 4;        // 8 consecutive positions inside a 32-weight sub-block
   device const float* xb = x + 64 * iq + 8 * ir;
-  device const ushort* q0 = qs + (ulong)first * nb * 64 + 16 * iq + 4 * ir;
-  device const ushort* s0 = scales + (ulong)first * nb * 6 + iq;
-  device const half* d0 = dm + (ulong)first * nb * 2;
+  device const ushort* q0 = qs + (ulong)first * snb * 64 + 16 * iq + 4 * ir;
+  device const ushort* s0 = scales + (ulong)first * snb * 6 + iq;
+  device const half* d0 = dm + (ulong)first * snb * 2;
 
   float sum[kMaxRows] = {0.0f};
   for (uint b = lane / 8; b < nb; b += 4) {
@@ -160,9 +162,9 @@ kernel void k_gemv_q4_k(device const float* x [[buffer(0)]], device const ushort
       const float4 mn =
           float4(sdx_u10_to_half(ushort4(m_lo & 0xFF, m_lo >> 8, m_hi & 0xFF, m_hi >> 8)));
       sum[r] += float(d[0]) * dot(acc, sc) - float(d[1]) * dot(sumx, mn);
-      q += row_step(first, r, p.n, nb * 64);
-      s += row_step(first, r, p.n, nb * 6);
-      d += row_step(first, r, p.n, nb * 2);
+      q += row_step(first, r, p.n, snb * 64);
+      s += row_step(first, r, p.n, snb * 6);
+      d += row_step(first, r, p.n, snb * 2);
     }
   }
   write_rows(y, sum, first, p.n, lane);
@@ -183,13 +185,14 @@ kernel void k_gemv_q6_k(device const float* x [[buffer(0)]], device const uchar*
     return;
   }
   const uint nb = p.k / 256;
+  const uint snb = p.w_stride / 256;  // super-blocks per stored row
   const uint h = (lane % 16) / 8;  // 128-weight half
   const uint l0 = (lane % 8) * 4;
   device const float4* xh = (device const float4*)(x + 128 * h + l0);
-  device const uchar* l_base = ql + (ulong)first * nb * 128 + 64 * h + l0;
-  device const uchar* h_base = qh + (ulong)first * nb * 64 + 32 * h + l0;
-  device const char* s_base = scales + (ulong)first * nb * 16 + 8 * h + l0 / 16;
-  device const half* d_base = d + (ulong)first * nb;
+  device const uchar* l_base = ql + (ulong)first * snb * 128 + 64 * h + l0;
+  device const uchar* h_base = qh + (ulong)first * snb * 64 + 32 * h + l0;
+  device const char* s_base = scales + (ulong)first * snb * 16 + 8 * h + l0 / 16;
+  device const half* d_base = d + (ulong)first * snb;
 
   float sum[kMaxRows] = {0.0f};
   for (uint b = lane / 16; b < nb; b += 2) {
@@ -209,10 +212,10 @@ kernel void k_gemv_q6_k(device const float* x [[buffer(0)]], device const uchar*
       const float4 w3 = float4(sdx_u6_minus32_to_half(ushort4((c >> 4) | ((hb & 0xC0) >> 2))));
       sum[r] += float(*dp) * (dot(x0, w0) * float(sp[0]) + dot(x1, w1) * float(sp[2]) +
                               dot(x2, w2) * float(sp[4]) + dot(x3, w3) * float(sp[6]));
-      lp += row_step(first, r, p.n, nb * 128);
-      hp += row_step(first, r, p.n, nb * 64);
-      sp += row_step(first, r, p.n, nb * 16);
-      dp += row_step(first, r, p.n, nb);
+      lp += row_step(first, r, p.n, snb * 128);
+      hp += row_step(first, r, p.n, snb * 64);
+      sp += row_step(first, r, p.n, snb * 16);
+      dp += row_step(first, r, p.n, snb);
     }
   }
   write_rows(y, sum, first, p.n, lane);

@@ -59,7 +59,7 @@ class MetalOps {
   // y[rows, width] = table[tokens[r]]
   void embed(BufView tokens, const format::WeightRef& table, uint32_t vocab, BufView y,
              uint32_t rows, uint32_t width);
-  // y[rows, n] = x[rows, k] . W^T (row strides k and n)
+  // y[rows, n] = x[rows, k] . W^T (row strides k and n). A sliced W may store longer rows than k.
   void matmul(BufView x, const format::MatrixRef& w, BufView y, uint32_t rows, uint32_t n,
               uint32_t k);
   // RMSNorm of `rows` contiguous rows of `width`; x == y is allowed.
@@ -87,7 +87,9 @@ class MetalOps {
   void sample(BufView logits, BufView scratch, BufView out_token, const SdxSampleParams& params);
 
  private:
-  void bind_weight(MTL::ComputeCommandEncoder* e, const format::WeightRef& w, uint64_t elements);
+  // `first`: the weight to start at, the beginning of a row.
+  void bind_weight(MTL::ComputeCommandEncoder* e, const format::WeightRef& w, uint64_t elements,
+                   uint64_t first = 0);
   // Threadgroup for an elementwise kernel over rows of `width` threads.
   [[nodiscard]] MTL::Size line(uint32_t width) const;
 
