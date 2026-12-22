@@ -101,6 +101,16 @@ if(SYDRIX_BUILD_TESTS)
     tests/support/engine_fixture.cpp
     tests/support/npz.cpp
     tests/support/tiny_model.cpp)
+  # The CPU side of the comparisons does the bulk of the work (300 M random logits in the sampler
+  # test alone), so it is optimised in Debug builds too. The engine under test is not.
+  set_source_files_properties(
+    tests/test_sampler_gpu.cpp
+    tests/test_gemm.cpp
+    tests/reference/dtype_codec.cpp
+    tests/reference/ref_forward.cpp
+    tests/reference/ref_ops.cpp
+    tests/support/compare.cpp
+    PROPERTIES COMPILE_OPTIONS "-O2")
   target_include_directories(sydrix_engine_tests PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/tests"
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders")
