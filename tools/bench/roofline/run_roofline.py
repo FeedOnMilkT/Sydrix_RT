@@ -29,6 +29,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # tools/bench
+
+from gpu_slot import gpu_slot  # noqa: E402
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_BIN = REPO_ROOT / "build" / "release" / "tools" / "bench" / "roofline" / "sydrix_roofline"
 ANE_SCRIPT = Path(__file__).resolve().parent / "ane_roofline.py"
@@ -209,33 +213,38 @@ def main() -> None:
     raw.mkdir(parents=True, exist_ok=True)
     log(f"chip {chip['id']}  raw output -> {raw}")
 
-    log("[1/3] CPU/GPU solo")
-    solo = run_json([str(args.bin), "solo"], raw / "solo.log")
-    (raw / "solo.json").write_text(json.dumps(solo, indent=2))
+    # The measuring steps saturate the GPU and the memory bus, so they hold the machine-wide
+    # GPU slot like run_bench.py does. The child processes (sydrix_roofline, ane_roofline.py)
+    # never take the slot themselves, so there is no self-deadlock. The slot is released by
+    # gpu_slot's finally block even when a step raises.
+    with gpu_slot("roofline", wait_seconds=600):
+        log("[1/3] CPU/GPU solo")
+        solo = run_json([str(args.bin), "solo"], raw / "solo.log")
+        (raw / "solo.json").write_text(json.dumps(solo, indent=2))
 
-    log("[2/3] ANE solo (first run builds ~0.6 GB of Core ML models)")
-    ane = run_json(
-        [
-            "uv",
-            "run",
-            "--project",
-            str(REPO_ROOT / "tools"),
-            "python",
-            str(ANE_SCRIPT),
-            "solo",
-            "--work-dir",
-            str(ane_dir),
-        ],
-        raw / "ane.log",
-    )
-    (raw / "ane.json").write_text(json.dumps(ane, indent=2))
+        log("[2/3] ANE solo (first run builds ~0.6 GB of Core ML models)")
+        ane = run_json(
+            [
+                "uv",
+                "run",
+                "--project",
+                str(REPO_ROOT / "tools"),
+                "python",
+                str(ANE_SCRIPT),
+                "solo",
+                "--work-dir",
+                str(ane_dir),
+            ],
+            raw / "ane.log",
+        )
+        (raw / "ane.json").write_text(json.dumps(ane, indent=2))
 
-    log("[3/3] shared-bandwidth contention matrix")
-    shared = {}
-    for r in (1, 2, 3):
-        for units in itertools.combinations(("gpu", "cpu", "ane"), r):
-            shared["+".join(units)] = contend(units, args, ane_dir, raw)
-    (raw / "shared.json").write_text(json.dumps(shared, indent=2))
+        log("[3/3] shared-bandwidth contention matrix")
+        shared = {}
+        for r in (1, 2, 3):
+            for units in itertools.combinations(("gpu", "cpu", "ane"), r):
+                shared["+".join(units)] = contend(units, args, ane_dir, raw)
+        (raw / "shared.json").write_text(json.dumps(shared, indent=2))
 
     result = summarize(chip, solo, ane, shared)
     home = Path(os.environ.get("SYDRIX_HOME", Path.home() / ".sydrix"))
