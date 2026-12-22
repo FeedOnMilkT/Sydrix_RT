@@ -18,8 +18,9 @@ Scenarios (ADR-007 acceptance table):
                   `sydrix mem` output is kept in the result.
   6. release      Not in the default run, because it makes the system swap a little over 1 GiB. A
                   4B `run` that stays open answers while a balloon grows until the watchdog
-                  itself reaches L3. Pass: within 1 s of L3 the process has given back the KV
-                  state and the Neural Engine's copy, and it is still running.
+                  itself reaches L3. Pass: the process has given back the KV state within 1 s
+                  of L3, the system has the KV state and the Neural Engine's copy back within
+                  1.5 s, and the process is still running.
 
 Quant: q8_0 is the default (ADR-007). For single, balloon and prefill-2048, if `sydrix mem` says
 the weights cannot fit at any context, the scenario falls back to q4_k_m. The result records
@@ -99,6 +100,8 @@ RELEASE_MAX_MB = 10240
 RELEASE_CTX = 4096  # leaves room for the Neural Engine's copy of a 4B model
 RELEASE_MAX_TOKENS = 3500
 RELEASE_LIMIT_S = 1.0
+# The GPU driver keeps memory wired for about 1 s after its last use (ADR-010).
+RELEASE_WIRED_LIMIT_S = 1.5
 RELEASE_WATCH_S = 3.0
 READY_TIMEOUT_S = 240
 MODEL_TIMEOUT_S = 300
@@ -508,11 +511,14 @@ def evaluate_release(
     footprint = drop_after([(t, f) for t, f, _ in memory], release_epoch, state_mb)
     wired = drop_after([(t, w) for t, _, w in memory], release_epoch, state_mb + ane_mb)
     reasons = [] if alive else ["the process ended"]
-    for name, drop in (("footprint", footprint), ("wired memory", wired)):
+    for name, drop, limit in (
+        ("footprint", footprint, RELEASE_LIMIT_S),
+        ("wired memory", wired, RELEASE_WIRED_LIMIT_S),
+    ):
         if drop["latency_s"] is None:
             reasons.append(f"{name} fell by {drop['fell_mb']} of {drop['expected_mb']} MB")
-        elif drop["latency_s"] > RELEASE_LIMIT_S:
-            reasons.append(f"{name} fell after {drop['latency_s']} s (limit {RELEASE_LIMIT_S} s)")
+        elif drop["latency_s"] > limit:
+            reasons.append(f"{name} fell after {drop['latency_s']} s (limit {limit} s)")
     return {"passed": not reasons, "reasons": reasons, "footprint": footprint, "wired": wired}
 
 
