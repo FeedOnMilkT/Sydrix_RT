@@ -46,10 +46,6 @@ impl Tokenizer {
             .token_to_id(token)
             .and_then(|id| i32::try_from(id).ok())
     }
-
-    pub fn vocab_size(&self) -> usize {
-        self.inner.get_vocab_size(true)
-    }
 }
 
 /// Turns a stream of token ids into text pieces. Byte-level BPE tokens can end in the middle of

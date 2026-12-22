@@ -26,7 +26,6 @@ const CARDS: &[(&str, &str)] = &[
 #[derive(Debug, Clone, Deserialize)]
 pub struct CardModel {
     pub id: String,
-    pub family: String,
     pub chat_format: String,
     pub default_quant: String,
 }

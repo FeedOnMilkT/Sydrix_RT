@@ -407,10 +407,6 @@ impl Header {
             })
             .unwrap_or_default()
     }
-
-    pub fn tensor(&self, name: &str) -> Option<TensorEntry> {
-        self.tensors().into_iter().find(|t| t.name == name)
-    }
 }
 
 /// Reads and checks the preamble and JSON header (not the tensor data, nor the deep checks of
@@ -606,7 +602,7 @@ mod tests {
         let h = read_header(&path)?;
         assert_eq!(h.model_id(), Some("m"));
         assert_eq!(h.data_offset, written.data_offset);
-        assert_eq!(h.tensor("w").map(|t| t.shape), Some(vec![2]));
+        assert_eq!(h.tensors().first().map(|t| t.shape.clone()), Some(vec![2]));
         std::fs::write(&path, b"NOPE0000000000000000")?;
         assert!(read_header(&path).is_err());
         Ok(())

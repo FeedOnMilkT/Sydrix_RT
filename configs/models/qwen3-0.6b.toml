@@ -3,11 +3,9 @@
 # `sydrix` binary (crates/sydrix-server/src/card.rs).
 [model]
 id = "qwen3-0.6b"
-family = "qwen3"
-source = "hf:unsloth/Qwen3-0.6B-GGUF"   # GGUF repo; config + tokenizer from hf:Qwen/Qwen3-0.6B
+# Provenance (not read by the code): hf:unsloth/Qwen3-0.6B-GGUF -- GGUF repo; config + tokenizer from hf:Qwen/Qwen3-0.6B
 chat_format = "qwen3"
 default_quant = "q4_k_m"
-phase = "P1"
 
 # Recommended sampling (Qwen3 model card): thinking mode, and with enable_thinking = false.
 [sampling]
