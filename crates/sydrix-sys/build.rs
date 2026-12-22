@@ -28,9 +28,4 @@ fn main() {
     }
     println!("cargo:rustc-link-lib=dylib=objc");
     println!("cargo:rustc-link-lib=dylib=c++");
-    // Exposed to dependents as DEP_SYDRIX_METALLIB.
-    println!(
-        "cargo:metallib={}",
-        lib_dir.join("sydrix.metallib").display()
-    );
 }

@@ -3,9 +3,9 @@
 
 use std::path::{Path, PathBuf};
 
-/// `$SYDRIX_HOME`, default `~/.sydrix`.
+/// `$SYDRIX_HOME`, or `~/.sydrix` when it is unset or empty (as in the engine's coordinator).
 pub fn sydrix_home() -> std::io::Result<PathBuf> {
-    if let Some(home) = std::env::var_os("SYDRIX_HOME") {
+    if let Some(home) = std::env::var_os("SYDRIX_HOME").filter(|h| !h.is_empty()) {
         return Ok(PathBuf::from(home));
     }
     let home = std::env::var_os("HOME").ok_or_else(|| {

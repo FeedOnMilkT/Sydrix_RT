@@ -1,7 +1,6 @@
 /*
  * Sydrix_RT public C ABI — the ONLY boundary between the C++ engine and any other language.
- * Spec: docs/specs/c-abi.md. Unstable until the end of P1 (SDX_ABI_VERSION will be bumped on
- * change).
+ * Spec: docs/specs/c-abi.md. Every incompatible change bumps SDX_ABI_VERSION.
  *
  * Rules: no exceptions cross this boundary; all objects are opaque handles; every struct passed in
  * or out starts with `struct_size` so it can grow without breaking callers.

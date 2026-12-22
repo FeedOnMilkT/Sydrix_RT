@@ -1,5 +1,5 @@
-//! `sydrix` CLI. Commands: `info`, `selftest`, `inspect`, `convert`, `run`, `smoke`, `serve`,
-//! `bench`. Later: calibrate, profile (development-plan.md §3).
+//! `sydrix` CLI; `sydrix help` lists the commands. Later: calibrate, profile
+//! (development-plan.md §3).
 mod bench;
 mod chat;
 

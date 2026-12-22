@@ -14,7 +14,7 @@ set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0" CACHE STRING "Minimum macOS (MLAllCompute
 
 option(SYDRIX_BUILD_TESTS "Build engine unit tests" ON)
 option(SYDRIX_WERROR "Treat warnings as errors in engine sources" ON)
-option(SYDRIX_BUILD_BENCH "Build microbenchmarks (tools/bench/roofline)" ON)
+option(SYDRIX_BUILD_BENCH "Build the C++ tools under tools/bench (roofline, kernels, stress)" ON)
 
 if(SYDRIX_BUILD_TESTS)
   enable_testing()
