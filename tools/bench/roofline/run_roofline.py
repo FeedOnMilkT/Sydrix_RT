@@ -51,14 +51,13 @@ def sysctl(name: str) -> str:
     return sh("sysctl", "-n", name)
 
 
-def chip_metadata() -> dict:
+def chip_metadata(roofline_bin: Path) -> dict:
     brand = sysctl("machdep.cpu.brand_string")
     match = re.search(r'"gpu-core-count" = (\d+)', sh("ioreg", "-rc", "AGXAccelerator", "-d1"))
     gpu_cores = int(match.group(1)) if match else 0
-    slug = re.sub(r"[^a-z0-9]+", "-", brand.lower()).strip("-")
     power = sh("pmset", "-g", "batt").splitlines()[0]
     return {
-        "id": f"{slug}-{gpu_cores}gc",
+        "id": sh(str(roofline_bin), "chip-id"),  # the engine looks calibration up by this id
         "brand": brand,
         "gpu_cores": gpu_cores,
         "performance_cores": int(sysctl("hw.perflevel0.physicalcpu")),
@@ -203,7 +202,7 @@ def main() -> None:
             f"{args.bin} not found: build it with `scripts/dev roofline` or the release preset"
         )
 
-    chip = chip_metadata()
+    chip = chip_metadata(args.bin)
     if args.cpu_threads == 0:
         args.cpu_threads = chip["performance_cores"]
     if chip["power_source"] != "ac":

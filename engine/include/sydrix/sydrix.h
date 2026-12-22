@@ -147,7 +147,7 @@ typedef enum sdx_kv_dtype { SDX_KV_DEFAULT = 0, SDX_KV_F16 = 1, SDX_KV_Q8 = 2 } 
 typedef struct sdx_session_options {
   uint32_t struct_size;
   uint32_t max_context;  /* 0 = min(model context_length, what fits) */
-  sdx_kv_dtype kv_dtype; /* DEFAULT = profile decides */
+  sdx_kv_dtype kv_dtype; /* DEFAULT = f16; SDX_KV_Q8 is UNSUPPORTED for now */
   uint32_t flags;        /* SDX_SESSION_* */
 } sdx_session_options;
 

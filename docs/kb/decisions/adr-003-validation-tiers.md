@@ -28,7 +28,7 @@ summary: "2026-12-10 决定（全局标准）：每个新模型只做固定问�
 
 - **不再做**：同一架构换尺寸（Qwen3 0.6B → 4B → 8B）或换已验证过的量化类型时与 HF 对拍；大模型上的逐词生成对拍。
 - 冒烟用例与期望答案集中维护在一处：`crates/sydrix-server/src/smoke.rs`（文本提示：3 道续写题 + 2 道走聊天模板的问答题）。运行：`sydrix smoke <model>` 或 `sydrix smoke --all`；`cargo test` 里的 `crates/sydrix-server/tests/smoke_models.rs` 对 `$SYDRIX_HOME/models` 下所有已转换模型跑同一组题。
-- 档位 2、3 的数据和阈值沿用 P1：逐层余弦 ≥ 0.999，top-1 一致率 ≥ 99%（`tests/golden/*.toml`）。
+- 档位 2、3 的数据和阈值沿用 P1：逐层余弦 ≥ 0.999，top-1 一致率 ≥ 99%（`engine/tests/test_golden_qwen3.cpp`）。
 - 改动已有 kernel / Block / 转换器时，重跑已有的档位 2、3 用例（只涉及小模型，分钟级）。
 
 ## 备选方案

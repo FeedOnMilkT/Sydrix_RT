@@ -403,6 +403,7 @@ pub fn run(args: &BenchArgs, options: &sydrix::RuntimeOptions) -> anyhow::Result
             "tool": "sydrix bench",
             "timestamp": utc_timestamp(),
             "engine": sydrix::engine_version(),
+            "chip": sydrix::chip_id(),
             "model_id": model_id,
             "quant": quant,
             "sdx_path": sdx_path,

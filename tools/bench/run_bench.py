@@ -49,15 +49,6 @@ def pinned_llama() -> tuple[str, str]:
     return tag.group(1), sha.group(1)
 
 
-def chip_id() -> str:
-    """Same id as the roofline calibration (e.g. apple-m2-pro-16gc)."""
-    sys.path.insert(0, str(BENCH_DIR / "roofline"))
-    # Imported late: run_roofline is a script, not a package, and only --baseline/--check need it.
-    from run_roofline import chip_metadata
-
-    return str(chip_metadata()["id"])
-
-
 def run_logged(cmd: list[str], log_path: Path, stdout_path: Path | None = None) -> str:
     """Runs a tool, keeps its stderr in a log file and returns its stdout."""
     with log_path.open("w") as log:
@@ -313,7 +304,7 @@ def main() -> int:
         llama_meta["gguf"] = str(gguf)
 
     rows = summarize(sydrix, llama)
-    chip = chip_id()
+    chip = sydrix["chip"]
     commit, dirty = git_revision()
     summary = {
         "model_id": model,

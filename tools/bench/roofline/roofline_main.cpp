@@ -3,6 +3,7 @@
 //   sydrix_roofline solo    [--metallib PATH] [--gpu-bytes N] [--cpu-bytes N] [--no-gpu] [--no-cpu]
 //   sydrix_roofline contend [--metallib PATH] [--gpu] [--cpu-threads N] [--seconds S] [--bytes N]
 //                           [--wait-go]
+//   sydrix_roofline chip-id     the engine's id of this chip, as plain text
 //
 // Prints one JSON object on stdout; progress goes to stderr. The ANE half lives in
 // ane_roofline.py; run_roofline.py drives both and assembles roofline.json.
@@ -18,6 +19,7 @@
 #include "bench_common.hpp"
 #include "cpu_bench.hpp"
 #include "gpu_bench.hpp"
+#include "sydrix/sydrix.h"
 
 #ifndef SYDRIX_ROOFLINE_METALLIB
 #define SYDRIX_ROOFLINE_METALLIB ""
@@ -43,7 +45,8 @@ struct Args {
                "usage: sydrix_roofline solo [--metallib P] [--gpu-bytes N] [--cpu-bytes N] "
                "[--no-gpu] [--no-cpu]\n"
                "       sydrix_roofline contend [--metallib P] [--gpu] [--cpu-threads N] "
-               "[--seconds S] [--bytes N] [--wait-go]\n");
+               "[--seconds S] [--bytes N] [--wait-go]\n"
+               "       sydrix_roofline chip-id\n");
   std::exit(2);
 }
 
@@ -191,6 +194,10 @@ int run_contend(const Args& a) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc == 2 && std::strcmp(argv[1], "chip-id") == 0) {
+    std::puts(sdx_chip_id());
+    return 0;
+  }
   const Args a = parse(argc, argv);
   return a.mode == "solo" ? run_solo(a) : run_contend(a);
 }
