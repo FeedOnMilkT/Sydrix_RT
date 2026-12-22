@@ -10,6 +10,8 @@ summary: "P2 开工前确认的决定：llama.cpp 按固定 release 源码构建
 
 # ADR-006：P2 的范围与决定
 
+> **2026-12-22 更新**：对照只剩 llama.cpp。MLX 对照由用户决定取消，`mlx-lm` 依赖与 `--mlx-model` 已删除。
+
 ## 背景
 
 P1 完成后（[交接](../../dev/handoffs/2026-12-10-p1-complete.md)），P2 的目标是 GPU 单单元性能对标（[development-plan](../../dev/development-plan.md) §7 P2）。开工前对代码做了一次梳理，P1 的瓶颈都已在代码里确认：

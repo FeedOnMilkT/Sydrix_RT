@@ -226,7 +226,9 @@ const char* sdx_last_error(void);
 
 16 GB 的 M2 Pro 上，日常使用时**最稀缺的是内存容量和内存带宽**，其次才是 GPU 时间片。异构计算让我们多了一个调节维度：**companion 档位里尽量把工作放到 ANE（和少量 CPU），给前台应用留出 GPU**。但 ANE 也吃总线带宽，所以带宽占空比节流仍然是必需的。这正是你设想的「ANE 跑满、CPU/GPU 留余量」，再加上带宽约束。
 
-### 6.2 两个档位（`configs/profiles/*.toml`）
+### 6.2 两个档位
+
+> 目前两档的预算、命令缓冲上限等写在引擎里（`runtime/runtime.hpp`）。P4 做调控器时再决定要不要配置文件；在那之前不放没人读的 TOML。
 
 | 维度 | `dedicated`（整机） | `companion`（日常） |
 | :--- | :--- | :--- |
@@ -271,7 +273,7 @@ const char* sdx_last_error(void);
 
 ### P2 GPU 性能对标（已完成 2026-12-22，范围与决定见 [ADR-006](../kb/decisions/adr-006-p2-scope-and-decisions.md)）
 
-> 验收：[bench-p2-gpu-m2pro](../kb/decisions/bench-p2-gpu-m2pro.md)，门槛全部通过；MLX 对照未测。下面是当时的计划，实际做法见 [ADR-008](../kb/decisions/adr-008-p2-gpu-kernels.md)。
+> 验收：[bench-p2-gpu-m2pro](../kb/decisions/bench-p2-gpu-m2pro.md)，门槛全部通过；MLX 对照按用户决定取消（2026-12-22）。下面是当时的计划，实际做法见 [ADR-008](../kb/decisions/adr-008-p2-gpu-kernels.md)。
 
 - **P2.0 前置**：论文 / 实现笔记（FlashAttention-2 + Flash-Decoding、llama.cpp Metal 内核、MLX Metal 内核、arXiv:2610.31479）；对照环境（llama.cpp 按固定 release 源码构建到 `$SYDRIX_HOME/tools/`，mlx-lm 进 `tools/` 环境）；补 Qwen3-1.7B 的 q4_k_m（不上 8B dense，见 ADR-006）。
 - **P2.1 B**：按 [ADR-005](../kb/decisions/adr-005-structure-consolidation.md) 把 `GpuForward::run()` 拆成 `MetalOps` 算子层 + 按 kind 创建的 `MixerBlock` / `FfnBlock`，`run()` 只剩层循环；建最小 ChipProfile（线程组大小等不再写死）；数值逐位不变。

@@ -1,11 +1,10 @@
-"""Benchmark Sydrix against llama.cpp (and optionally MLX-LM) on the same model.
+"""Benchmark Sydrix against llama.cpp on the same model.
 
 Steps:
   1. cargo build --release -p sydrix-cli, then `sydrix bench` (pp and tg tests, JSON out)
   2. llama-bench on the GGUF the .sdx was converted from, same -p/-n/-d/-r, -ngl 99, -fa 1
      (the pinned build from build_llama_cpp.sh; flash-attention setting is recorded)
-  3. optional: mlx_lm.benchmark for an MLX model given with --mlx-model (pp and tg@d0 only;
-     MLX-LM has no context-depth option). Never downloads anything: the model must exist.
+Never downloads anything: the model must exist.
 
 Outputs:
   .scratch/bench/<YYYYMMDD>-<topic>/   raw JSON and logs of every tool, summary.json, summary.md
@@ -14,7 +13,7 @@ Outputs:
   --check      compare with that baseline; exit 1 if tg128@d0 or pp512 dropped more than 5%
 
 Usage: scripts/dev bench <model-id | path.sdx> [--quant q4_k_m] [-p 128,512] [-n 128]
-                         [-d 0,1024] [-r 5] [--warmup 1] [--topic NAME] [--mlx-model REPO]
+                         [-d 0,1024] [-r 5] [--warmup 1] [--topic NAME]
                          [--skip-llama] [--skip-build] [--baseline | --check]
 """
 
@@ -22,7 +21,6 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
-import importlib.metadata
 import json
 import os
 import re
@@ -160,54 +158,12 @@ def llama_bench_rows(
     return rows
 
 
-def mlx_rows(model: str, args: argparse.Namespace, run_dir: Path) -> dict[str, dict[str, Any]]:
-    """mlx_lm.benchmark results for pp<p> (prompt_tps) and tg<n>@d0 (generation_tps).
-
-    The tool prints `Averages: prompt_tps=..., generation_tps=..., peak_memory=...` and draws
-    its own random prompt ids, so its prompts are not the same ids as sydrix's.
-    """
-    average = re.compile(r"^Averages: (.*)$", re.MULTILINE)
-
-    def averages(cmd: list[str], log: str) -> dict[str, float]:
-        out = run_logged(cmd, run_dir / f"mlx-{log}.err.log")
-        match = average.search(out)
-        if match is None:
-            raise SystemExit(f"no 'Averages:' line in mlx_lm.benchmark output ({log})")
-        return {k: float(v) for k, v in re.findall(r"(\w+)=([\d.]+)", match.group(1))}
-
-    base = [sys.executable, "-m", "mlx_lm.benchmark", "--model", model, "-n", str(args.reps)]
-    rows: dict[str, dict[str, Any]] = {}
-    for p in parse_list(args.prompt):
-        avg = averages([*base, "-p", str(p), "-g", "1"], f"pp{p}")
-        rows[f"pp{p}"] = {"tokens_per_second": avg["prompt_tps"], "stddev": None}
-    for n in parse_list(args.gen):
-        avg = averages([*base, "-p", "1", "-g", str(n)], f"tg{n}")
-        rows[f"tg{n}@d0"] = {"tokens_per_second": avg["generation_tps"], "stddev": None}
-    return rows
-
-
-def parse_list(text: str) -> list[int]:
-    return [int(x) for x in text.split(",") if x]
-
-
-def mlx_version() -> str | None:
-    try:
-        return importlib.metadata.version("mlx-lm")
-    except importlib.metadata.PackageNotFoundError:
-        return None
-
-
-def summarize(
-    sydrix: dict[str, Any],
-    llama: dict[str, dict[str, Any]],
-    mlx: dict[str, dict[str, Any]],
-) -> list[dict[str, Any]]:
+def summarize(sydrix: dict[str, Any], llama: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
     rows = []
     for test in sydrix["tests"]:
         name = test["name"]
         ours = test["tokens_per_second"]
         ref = llama.get(name)
-        mlx_ref = mlx.get(name)
         bandwidth = test["bandwidth_gb_s"]
         rows.append(
             {
@@ -218,7 +174,6 @@ def summarize(
                 "gpu_busy_fraction": test["gpu_busy_fraction"],
                 "llama_tps": ref["tokens_per_second"] if ref else None,
                 "llama_stddev": ref["stddev"] if ref else None,
-                "mlx_tps": mlx_ref["tokens_per_second"] if mlx_ref else None,
                 "ratio_sydrix_over_llama": ours["mean"] / ref["tokens_per_second"] if ref else None,
             }
         )
@@ -233,14 +188,14 @@ def markdown_table(model: str, quant: str, rows: list[dict[str, Any]]) -> str:
     lines = [
         f"Model `{model}` quant `{quant}`",
         "",
-        "| test | sydrix t/s | llama.cpp t/s | MLX t/s | sydrix/llama | sydrix GB/s | GPU busy |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| test | sydrix t/s | llama.cpp t/s | sydrix/llama | sydrix GB/s | GPU busy |",
+        "| --- | ---: | ---: | ---: | ---: | ---: |",
     ]
     for r in rows:
         busy = f"{r['gpu_busy_fraction'] * 100:.1f}%"
         lines.append(
             f"| {r['test']} | {fmt(r['sydrix_tps'])} ± {fmt(r['sydrix_stddev'])} "
-            f"| {fmt(r['llama_tps'])} | {fmt(r['mlx_tps'])} "
+            f"| {fmt(r['llama_tps'])} "
             f"| {fmt(r['ratio_sydrix_over_llama'], 3)} | {fmt(r['sydrix_gb_s'], 1)} | {busy} |"
         )
     return "\n".join(lines) + "\n"
@@ -255,7 +210,6 @@ def write_baseline(
     sydrix: dict[str, Any],
     rows: list[dict[str, Any]],
     llama_meta: dict[str, Any],
-    mlx: dict[str, dict[str, Any]],
     chip: str,
     commit: str,
 ) -> None:
@@ -282,13 +236,11 @@ def write_baseline(
                 for r in rows
                 if r["llama_tps"] is not None
             },
-            "mlx": {name: {"tok_s": v["tokens_per_second"]} for name, v in mlx.items()},
         },
         "versions": {
             "sydrix_engine": sydrix["engine"],
             # No local paths here: this file is committed.
             "llama_cpp": {k: v for k, v in llama_meta.items() if k != "gguf"},
-            "mlx_lm": mlx_version(),
         },
     }
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -325,7 +277,6 @@ def main() -> int:
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--profile", choices=["dedicated", "companion"], default="dedicated")
     parser.add_argument("--topic", help="run directory suffix (default: model and quant)")
-    parser.add_argument("--mlx-model", help="MLX model repo id or local path (not downloaded)")
     parser.add_argument("--skip-llama", action="store_true", help="do not run llama-bench")
     parser.add_argument("--skip-build", action="store_true", help="use the existing release binary")
     mode = parser.add_mutually_exclusive_group()
@@ -380,12 +331,7 @@ def main() -> int:
         llama_meta["flash_attn"] = "on" if flash == {1} else "off" if flash == {0} else "mixed"
         llama_meta["gguf"] = str(gguf)
 
-    mlx: dict[str, dict[str, Any]] = {}
-    if args.mlx_model:
-        with gpu_slot(f"mlx-lm {args.mlx_model}", wait_seconds=600):
-            mlx = mlx_rows(args.mlx_model, args, run_dir)
-
-    rows = summarize(sydrix, llama, mlx)
+    rows = summarize(sydrix, llama)
     chip = chip_id()
     commit = git("rev-parse", "--short", "HEAD")
     dirty = bool(git("status", "--porcelain"))
@@ -398,7 +344,6 @@ def main() -> int:
         "timestamp": dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "sydrix": {k: v for k, v in sydrix.items() if k != "tests"},
         "llama_cpp": llama_meta,
-        "mlx_lm": {"version": mlx_version(), "model": args.mlx_model} if args.mlx_model else None,
         "rows": rows,
         "raw_dir": str(run_dir),
     }
@@ -410,7 +355,7 @@ def main() -> int:
 
     if args.baseline:
         path = baseline_path(model, quant, chip)
-        write_baseline(path, sydrix, rows, llama_meta, mlx, chip, commit)
+        write_baseline(path, sydrix, rows, llama_meta, chip, commit)
         print(f"baseline {path}")
     if args.check:
         return check_against(baseline_path(model, quant, chip), rows)

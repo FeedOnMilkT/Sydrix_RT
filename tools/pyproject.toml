@@ -12,7 +12,6 @@ dependencies = [
   "gguf>=0.17",
   "coremltools>=8.3",
   "tqdm>=4.66",
-  "mlx-lm>=0.32.2",
 ]
 
 [dependency-groups]

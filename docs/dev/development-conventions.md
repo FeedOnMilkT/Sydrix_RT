@@ -61,7 +61,6 @@ Sydrix_RT/
 │
 ├── configs/                    # 持久配置（小、可审阅的文本）
 │   ├── models/<model-id>.toml  #   模型卡
-│   ├── profiles/               #   dedicated.toml  companion.toml
 │   └── pi/models.json          #   pi agent 接入模板
 │
 ├── tools/                      # 离线工具（不参与运行期），一个 uv 项目：pyproject.toml + uv.lock

@@ -92,7 +92,7 @@ def gpu_slot(
     reserved_bytes: int = 0,
     directory: Path | None = None,
 ) -> Iterator[None]:
-    """Acquires the single machine-wide GPU heavy-task slot for external tools (llama-bench/MLX)."""
+    """Acquires the single machine-wide GPU heavy-task slot for external tools (llama-bench)."""
     my_pid = os.getpid()
     deadline = time.monotonic() + wait_seconds
     logged = False
