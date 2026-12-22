@@ -37,5 +37,6 @@ __pycache__/
 *.trace
 *.gputrace
 
-# Claude Code personal overrides
+# Claude Code personal overrides and subagent worktrees
 .claude/settings.local.json
+.claude/worktrees/
