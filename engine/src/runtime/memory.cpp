@@ -5,7 +5,9 @@
 #include <sys/sysctl.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <thread>
 #include <utility>
 
 namespace sydrix::runtime {
@@ -219,6 +221,20 @@ Result<Reservation> MemoryLedger::reserve(MemCategory c, uint64_t bytes, std::st
   usage_.total += bytes;
   usage_.peak = std::max(usage_.peak, usage_.total);
   return Reservation(this, c, bytes);
+}
+
+Result<Reservation> MemoryLedger::reserve_within(MemCategory c, uint64_t bytes,
+                                                 std::string_view what, double max_wait_seconds) {
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::duration<double>(max_wait_seconds);
+  for (;;) {
+    auto granted = reserve(c, bytes, what);
+    if (granted.is_ok() || bytes > admission_view().profile_remaining ||
+        std::chrono::steady_clock::now() >= deadline) {
+      return granted;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
 }
 
 void MemoryLedger::give_back(MemCategory c, uint64_t bytes) {

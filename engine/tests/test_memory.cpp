@@ -2,6 +2,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -257,6 +258,37 @@ TEST_CASE("memory: admission obeys headroom floor, peers, and pressure veto") {
   fake.process_footprint_bytes = 2 * kGiB + 512 * kMiB;
   fake.reclaimable_bytes = 2 * kGiB + 512 * kMiB;
   CHECK(ledger.available() == 512 * kMiB);
+}
+
+TEST_CASE("memory: reserve_within waits for memory being reclaimed, not for the budget") {
+  constexpr uint64_t kGiB = 1ULL << 30;
+  sydrix::runtime::SystemMemorySnapshot fake;
+  fake.valid = true;
+  fake.total_bytes = 16 * kGiB;
+  int probes = 0;
+  int low_probes = 3;  // short of memory for this many probes, then reclaimed
+  MemoryLedger ledger(10 * kGiB);
+  ledger.set_system_policy(
+      [&]() {
+        fake.reclaimable_bytes = ++probes > low_probes ? 8 * kGiB : 3 * kGiB;
+        return fake;
+      },
+      2 * kGiB);
+  CHECK(ledger.reserve_within(MemCategory::kWeights, 4 * kGiB, "w", 5.0).is_ok());
+
+  // No wait allowed: a single attempt, as reserve().
+  low_probes = 1000000;
+  const auto start = std::chrono::steady_clock::now();
+  const auto refused = ledger.reserve_within(MemCategory::kWeights, 4 * kGiB, "w", 0.0);
+  CHECK(refused.status().code() == Code::kOutOfMemory);
+  // Beyond the profile budget: waiting cannot help, so it does not wait either.
+  const auto over = ledger.reserve_within(MemCategory::kWeights, 11 * kGiB, "w", 60.0);
+  CHECK(over.status().code() == Code::kOutOfMemory);
+  const auto instant = std::chrono::steady_clock::now() - start;
+  CHECK(instant < std::chrono::seconds(5));
+  // Memory that never comes back: refused once the time is up.
+  const auto late = ledger.reserve_within(MemCategory::kWeights, 4 * kGiB, "w", 0.25);
+  CHECK(late.status().code() == Code::kOutOfMemory);
 }
 
 TEST_CASE("memory: Session::create clamps context when allow_clamp_context is set") {

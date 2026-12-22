@@ -22,6 +22,9 @@ Status verify_checksums(const format::SdxHeader& header, const format::MappedFil
   return Status::ok();
 }
 
+// Longest wait for the system to reclaim the memory of the previous GPU slot holder.
+constexpr double kReclaimSettleSeconds = 5.0;
+
 }  // namespace
 
 Result<std::unique_ptr<Model>> Model::load(Runtime& runtime, const std::filesystem::path& path,
@@ -52,8 +55,12 @@ Result<std::unique_ptr<Model>> Model::load(Runtime& runtime, const std::filesyst
   model->gpu_slot_ = std::move(slot.value());
 
   // Counted in full: the GPU wires whatever it reads (ADR-007 ②).
-  auto reserved = runtime.memory().reserve(MemCategory::kWeights, model->weight_bytes_,
-                                           "weights of " + model->model_id_);
+  // A caller that queues for the slot gets it the moment the previous holder exits, before the
+  // system has reclaimed that process's weights, so it also waits for the memory to come back.
+  const double settle =
+      std::min(static_cast<double>(runtime.memory_wait_seconds()), kReclaimSettleSeconds);
+  auto reserved = runtime.memory().reserve_within(MemCategory::kWeights, model->weight_bytes_,
+                                                  "weights of " + model->model_id_, settle);
   if (!reserved.is_ok()) {
     return reserved.status();
   }

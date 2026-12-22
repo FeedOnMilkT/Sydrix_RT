@@ -117,6 +117,11 @@ class MemoryLedger {
 
   // Grants `bytes` if they fit; otherwise kOutOfMemory naming `what` and the current breakdown.
   Result<Reservation> reserve(MemCategory c, uint64_t bytes, std::string_view what);
+  // reserve(), retried for up to `max_wait_seconds` while only the system's free memory is short:
+  // macOS takes a moment to reclaim the wired pages of a process that has just exited. A request
+  // beyond the profile budget is refused at once.
+  Result<Reservation> reserve_within(MemCategory c, uint64_t bytes, std::string_view what,
+                                     double max_wait_seconds);
   // Bytes reserve() would grant right now.
   [[nodiscard]] uint64_t available() const;
   [[nodiscard]] AdmissionView admission_view() const;
