@@ -147,6 +147,19 @@ TEST_CASE("memory: a model over the budget is refused before it is mapped") {
   CHECK(rt->memory().usage().total == 0);
 }
 
+TEST_CASE("memory: file cache is reclaimable, other programs' data is not") {
+  vm_statistics64 vm{};
+  vm.free_count = 100;
+  vm.speculative_count = 30;     // part of free_count and of external_page_count
+  vm.external_page_count = 500;  // active and inactive file cache
+  vm.purgeable_count = 7;
+  CHECK(sydrix::resource::reclaimable_pages(vm) == 70 + 500 + 7);
+  vm.active_count = 900;
+  vm.inactive_count = 800;
+  vm.internal_page_count = 1200;
+  CHECK(sydrix::resource::reclaimable_pages(vm) == 577);
+}
+
 TEST_CASE("memory: SystemMemory::probe reports valid host memory") {
   const auto snap = sydrix::resource::SystemMemory::probe();
   CHECK(snap.valid);
@@ -193,19 +206,31 @@ TEST_CASE("memory: admission obeys headroom floor, peers, and pressure veto") {
   fake.pressure = sydrix::resource::PressureLevel::kCritical;
   CHECK(ledger.available() == 0);
 
-  // Lazy-mapped weights not yet in phys_footprint cannot be double-spent by a subsequent session.
+  // Weights are mapped lazily: until the GPU has used them, their memory is still among what the
+  // system reports, and a session must not be granted it a second time.
   fake.pressure = sydrix::resource::PressureLevel::kNormal;
-  fake.reclaimable_bytes = 5 * kGiB;
+  fake.reclaimable_bytes = 6 * kGiB;
+  auto weights = ledger.reserve(MemCategory::kWeights, 2 * kGiB, "weights");
+  CHECK(weights.is_ok());
+  CHECK(ledger.available() == 2 * kGiB);
+  auto state = ledger.reserve(MemCategory::kState, 1 * kGiB, "state");
+  CHECK(state.is_ok());
+  CHECK(ledger.available() == 1 * kGiB);
+  // Once taken from the system, state shows up in the footprint and weights are marked: neither
+  // is subtracted twice.
+  fake.reclaimable_bytes = 3 * kGiB;
+  fake.process_footprint_bytes = 1 * kGiB;
+  weights.value().mark_taken();
+  weights.value().mark_taken();
+  CHECK(ledger.admission_view().self_uncommitted == 0);
+  CHECK(ledger.available() == 1 * kGiB);
+  // The mark moves with the reservation and goes with it.
+  {
+    const auto moved = std::move(weights.value());
+    CHECK(ledger.admission_view().self_uncommitted == 0);
+  }
   fake.process_footprint_bytes = 0;
-  CHECK(ledger.available() == 3 * kGiB);
-  auto w = ledger.reserve(MemCategory::kWeights, 2 * kGiB + 512 * kMiB, "lazy weights");
-  CHECK(w.is_ok());
-  CHECK(ledger.available() == 512 * kMiB);
-  // Once those bytes are physically faulted (footprint rises and reclaimable drops equally),
-  // available stays invariant.
-  fake.process_footprint_bytes = 2 * kGiB + 512 * kMiB;
-  fake.reclaimable_bytes = 2 * kGiB + 512 * kMiB;
-  CHECK(ledger.available() == 512 * kMiB);
+  CHECK(ledger.admission_view().self_uncommitted == 1 * kGiB);
 }
 
 TEST_CASE("memory: reserve_within waits for memory being reclaimed, not for the budget") {

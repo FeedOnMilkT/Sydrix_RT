@@ -1,5 +1,7 @@
 #pragma once
 
+#include <mach/vm_statistics.h>
+
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -26,7 +28,7 @@ std::string_view pressure_name(PressureLevel level);
 // Point-in-time snapshot of system-wide memory health on macOS.
 struct SystemMemorySnapshot {
   uint64_t total_bytes = 0;              // hw.memsize
-  uint64_t reclaimable_bytes = 0;        // free + inactive + purgeable
+  uint64_t reclaimable_bytes = 0;        // see reclaimable_pages()
   uint64_t process_footprint_bytes = 0;  // this process's task_vm_info.phys_footprint
   uint64_t swap_used_bytes = 0;          // vm.swapusage xsu_used
   uint64_t swapouts_bytes = 0;           // cumulative vm_statistics64.swapouts * page_size
@@ -34,6 +36,10 @@ struct SystemMemorySnapshot {
   PressureLevel pressure = PressureLevel::kNormal;
   bool valid = false;
 };
+
+// Pages the system can hand out without compressing or swapping anything: free, file cache (active
+// or not) and purgeable. Inactive anonymous pages are other programs' data and do not count.
+uint64_t reclaimable_pages(const vm_statistics64& vm);
 
 // Queries macOS VM statistics and sysctl counters (host_statistics64, vm.swapusage,
 // kern.memorystatus_vm_pressure_level). Injectable into MemoryLedger and MemoryWatchdog for tests.
@@ -82,6 +88,11 @@ class Reservation {
 
   [[nodiscard]] uint64_t bytes() const { return bytes_; }
 
+  // Tells the ledger that the system has handed out this memory although it never shows up in the
+  // process's footprint: weights the GPU has used, anything the Neural Engine holds. Until then
+  // it counts as still to be taken from what the system has left. Cheap to repeat.
+  void mark_taken();
+
  private:
   friend class MemoryLedger;
   Reservation(MemoryLedger* ledger, MemCategory c, uint64_t bytes)
@@ -91,6 +102,7 @@ class Reservation {
   MemoryLedger* ledger_ = nullptr;
   MemCategory category_ = MemCategory::kStaging;
   uint64_t bytes_ = 0;
+  bool taken_ = false;
 };
 
 // The one place that records the memory a Runtime holds (ADR-007 ①) and admits new allocations
@@ -133,7 +145,7 @@ class MemoryLedger {
 
  private:
   friend class Reservation;
-  void give_back(MemCategory c, uint64_t bytes);
+  void give_back(MemCategory c, uint64_t bytes, bool taken);
   [[nodiscard]] AdmissionView admission_view_locked() const;
   [[nodiscard]] std::string describe_locked(const AdmissionView& view) const;
 
@@ -145,6 +157,7 @@ class MemoryLedger {
   bool growth_veto_ = false;
   std::string veto_reason_;
   MemoryUsage usage_;
+  uint64_t taken_ = 0;  // bytes of reservations marked as taken
 };
 
 // Human-readable size: "512 MiB", "3.98 GiB".

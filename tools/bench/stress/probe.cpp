@@ -5,10 +5,7 @@
 //   3. Every 250 ms: system swap usage, reclaimable RAM, and memory pressure timeline.
 // Stops on SIGTERM / SIGINT or after --duration seconds, and emits JSON to --out (or stdout).
 
-#include <mach/mach.h>
-#include <mach/mach_host.h>
 #include <signal.h>
-#include <sys/sysctl.h>
 
 #include <Foundation/Foundation.hpp>
 #include <Metal/Metal.hpp>
@@ -25,8 +22,12 @@
 #include <thread>
 #include <vector>
 
+#include "resource/memory.hpp"
+
 namespace {
 
+using sydrix::resource::PressureLevel;
+using sydrix::resource::SystemMemory;
 using Clock = std::chrono::steady_clock;
 
 std::atomic<bool> g_stop{false};
@@ -37,37 +38,17 @@ struct SysSample {
   double t_s = 0.0;
   double reclaimable_mb = 0.0;
   double swap_used_mb = 0.0;
-  int pressure = 1;
+  PressureLevel pressure = PressureLevel::kNormal;
 };
 
+// The engine's own reading, so that a scenario and the watchdog it judges agree on it.
 SysSample sample_system(double t_s) {
-  SysSample s;
-  s.t_s = t_s;
-  mach_port_t host = mach_host_self();
-  vm_size_t page_size = 0;
-  if (host_page_size(host, &page_size) == KERN_SUCCESS && page_size > 0) {
-    vm_statistics64_data_t vm{};
-    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    if (host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &count) ==
-        KERN_SUCCESS) {
-      const uint64_t pages = static_cast<uint64_t>(vm.free_count) +
-                             static_cast<uint64_t>(vm.inactive_count) +
-                             static_cast<uint64_t>(vm.purgeable_count);
-      s.reclaimable_mb =
-          static_cast<double>(pages * static_cast<uint64_t>(page_size)) / (1024.0 * 1024.0);
-    }
-  }
-  struct xsw_usage swap{};
-  size_t len = sizeof(swap);
-  if (sysctlbyname("vm.swapusage", &swap, &len, nullptr, 0) == 0) {
-    s.swap_used_mb = static_cast<double>(swap.xsu_used) / (1024.0 * 1024.0);
-  }
-  int32_t level = 1;
-  len = sizeof(level);
-  if (sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &len, nullptr, 0) == 0) {
-    s.pressure = level;
-  }
-  return s;
+  constexpr double kMiB = 1024.0 * 1024.0;
+  const auto snap = SystemMemory::probe();
+  return {.t_s = t_s,
+          .reclaimable_mb = static_cast<double>(snap.reclaimable_bytes) / kMiB,
+          .swap_used_mb = static_cast<double>(snap.swap_used_bytes) / kMiB,
+          .pressure = snap.pressure};
 }
 
 struct LatencySummary {
@@ -93,16 +74,6 @@ LatencySummary summarize(std::vector<double> samples) {
   out.p99_ms = pct(0.99);
   out.max_ms = samples.back();
   return out;
-}
-
-const char* pressure_label(int raw) {
-  if (raw >= 4) {
-    return "critical";
-  }
-  if (raw >= 2) {
-    return "warn";
-  }
-  return "normal";
 }
 
 }  // namespace
@@ -218,8 +189,9 @@ int main(int argc, char** argv) {
   double swap_init = timeline.empty() ? 0.0 : timeline.front().swap_used_mb;
   double swap_peak = swap_init;
   double swap_end = timeline.empty() ? 0.0 : timeline.back().swap_used_mb;
-  int max_pressure = 1;
-  int init_pressure = timeline.empty() ? 1 : timeline.front().pressure;
+  PressureLevel max_pressure = PressureLevel::kNormal;
+  const PressureLevel init_pressure =
+      timeline.empty() ? PressureLevel::kNormal : timeline.front().pressure;
   for (const auto& s : timeline) {
     swap_peak = std::max(swap_peak, s.swap_used_mb);
     max_pressure = std::max(max_pressure, s.pressure);
@@ -235,8 +207,8 @@ int main(int argc, char** argv) {
   oss << "  \"swap_peak_mb\": " << swap_peak << ",\n";
   oss << "  \"swap_end_mb\": " << swap_end << ",\n";
   oss << "  \"swap_delta_mb\": " << (swap_peak - swap_init) << ",\n";
-  oss << "  \"initial_pressure\": \"" << pressure_label(init_pressure) << "\",\n";
-  oss << "  \"max_pressure\": \"" << pressure_label(max_pressure) << "\",\n";
+  oss << "  \"initial_pressure\": \"" << pressure_name(init_pressure) << "\",\n";
+  oss << "  \"max_pressure\": \"" << pressure_name(max_pressure) << "\",\n";
   oss << "  \"timeline\": [";
   for (size_t i = 0; i < timeline.size(); ++i) {
     const auto& s = timeline[i];
@@ -244,7 +216,7 @@ int main(int argc, char** argv) {
       oss << ", ";
     }
     oss << "{\"t_s\": " << s.t_s << ", \"reclaimable_mb\": " << s.reclaimable_mb
-        << ", \"swap_mb\": " << s.swap_used_mb << ", \"pressure\": \"" << pressure_label(s.pressure)
+        << ", \"swap_mb\": " << s.swap_used_mb << ", \"pressure\": \"" << pressure_name(s.pressure)
         << "\"}";
   }
   oss << "]\n}\n";

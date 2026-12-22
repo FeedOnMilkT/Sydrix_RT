@@ -12,28 +12,6 @@
 
 namespace sydrix::runtime {
 
-namespace {
-
-// StatePool::size() once memory given back a moment ago is available again; the system takes a
-// while to unwire it.
-Result<StatePool::Sizing> size_after_release(const ExecutionPlan& plan,
-                                             const SessionOptions& options,
-                                             const resource::MemoryLedger& ledger) {
-  constexpr double kSettleSeconds = 2.0;
-  const double deadline = core::monotonic_seconds() + kSettleSeconds;
-  while (true) {
-    auto sized = StatePool::size(plan, options.pool_shape(), options.allow_clamp_context,
-                                 ledger.available());
-    if (!sized.is_ok() || sized.value().fit_context >= std::max(1U, options.max_context) ||
-        core::monotonic_seconds() >= deadline) {
-      return sized;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(25));
-  }
-}
-
-}  // namespace
-
 Result<std::unique_ptr<Session>> Session::create(Model& model, const SessionOptions& options) {
   const auto& plan = model.plan();
   auto& rt = model.runtime();
@@ -52,8 +30,8 @@ Result<std::unique_ptr<Session>> Session::create(Model& model, const SessionOpti
   if (sized.is_ok() && sized.value().fit_context < std::max(1U, options.max_context) &&
       model.offload() != nullptr) {
     model.drop_offload("its memory is needed for the context");
-    sized = size_after_release(plan, options, ledger);
     available = ledger.available();
+    sized = StatePool::size(plan, wanted, options.allow_clamp_context, available);
   }
   if (!sized.is_ok()) {
     return sized.status();
@@ -195,6 +173,7 @@ Status Session::forward(std::span<const int32_t> tokens, bool all_logits) {
   if (!s.is_ok()) {
     return s;
   }
+  model_.note_weights_used();
   history_.insert(history_.end(), tokens.begin(), tokens.end());
   logits_valid_ = true;
   logits_in_alt_ = false;

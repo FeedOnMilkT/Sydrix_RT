@@ -54,13 +54,9 @@ def probe_reclaimable_mb() -> tuple[float, int]:
         m = re.search(rf"{re.escape(label)}:\s+(\d+)\.", vm)
         return int(m.group(1)) if m else 0
 
-    # vm_stat prints free excluding speculative, so add speculative here.
-    reclaim_pages = (
-        pages("Pages free")
-        + pages("Pages speculative")
-        + pages("Pages inactive")
-        + pages("Pages purgeable")
-    )
+    # As reclaimable_pages() in engine/src/resource/memory.cpp; vm_stat's "free" already leaves out
+    # the speculative pages, which are file-backed.
+    reclaim_pages = pages("Pages free") + pages("File-backed pages") + pages("Pages purgeable")
     reclaim_mb = reclaim_pages * page_size / (1024.0 * 1024.0)
     pressure_out = subprocess.check_output(
         ["sysctl", "-n", "kern.memorystatus_vm_pressure_level"], text=True

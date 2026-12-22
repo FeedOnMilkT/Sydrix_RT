@@ -46,6 +46,8 @@ class Model {
   [[nodiscard]] const ExecutionPlan& plan() const { return plan_; }
   [[nodiscard]] const std::string& model_id() const { return model_id_; }
   [[nodiscard]] uint64_t weight_bytes() const { return weight_bytes_; }
+  // The GPU has run over the weights: from now on they are out of the system's hands.
+  void note_weights_used() { weights_reservation_.mark_taken(); }
   [[nodiscard]] uint32_t placed_units() const {
     return kUnitGpu | (offload() != nullptr ? kUnitAne : 0U);
   }

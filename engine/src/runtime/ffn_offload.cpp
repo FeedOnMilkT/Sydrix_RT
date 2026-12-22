@@ -90,6 +90,7 @@ Result<std::unique_ptr<FfnOffload>> FfnOffload::create(backends::metal::MetalDev
       return st;
     }
   }
+  o->reservation_.mark_taken();
   return o;
 }
 

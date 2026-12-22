@@ -52,6 +52,12 @@ std::string format_bytes(uint64_t bytes) {
   return buf;
 }
 
+uint64_t reclaimable_pages(const vm_statistics64& vm) {
+  // Speculative (read-ahead) pages are in both free_count and external_page_count.
+  const uint64_t free = vm.free_count - std::min(vm.free_count, vm.speculative_count);
+  return free + vm.external_page_count + vm.purgeable_count;
+}
+
 SystemMemorySnapshot SystemMemory::probe() {
   SystemMemorySnapshot snap;
 
@@ -68,14 +74,8 @@ SystemMemorySnapshot SystemMemory::probe() {
     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
     if (host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &count) ==
         KERN_SUCCESS) {
-      // Reclaimable without paging: free (which in XNU already includes speculative_count per
-      // <mach/vm_statistics.h>) + inactive + purgeable (ADR-007 ②). macOS does not expose
-      // os_proc_available_memory.
-      const uint64_t pages = static_cast<uint64_t>(vm.free_count) +
-                             static_cast<uint64_t>(vm.inactive_count) +
-                             static_cast<uint64_t>(vm.purgeable_count);
       const uint64_t ps = static_cast<uint64_t>(page_size);
-      snap.reclaimable_bytes = pages * ps;
+      snap.reclaimable_bytes = reclaimable_pages(vm) * ps;
       if (snap.total_bytes != 0 && snap.reclaimable_bytes > snap.total_bytes) {
         snap.reclaimable_bytes = snap.total_bytes;
       }
@@ -116,7 +116,8 @@ SystemMemorySnapshot SystemMemory::probe() {
 Reservation::Reservation(Reservation&& other) noexcept
     : ledger_(std::exchange(other.ledger_, nullptr)),
       category_(other.category_),
-      bytes_(std::exchange(other.bytes_, 0)) {}
+      bytes_(std::exchange(other.bytes_, 0)),
+      taken_(std::exchange(other.taken_, false)) {}
 
 Reservation& Reservation::operator=(Reservation&& other) noexcept {
   if (this != &other) {
@@ -124,16 +125,27 @@ Reservation& Reservation::operator=(Reservation&& other) noexcept {
     ledger_ = std::exchange(other.ledger_, nullptr);
     category_ = other.category_;
     bytes_ = std::exchange(other.bytes_, 0);
+    taken_ = std::exchange(other.taken_, false);
   }
   return *this;
 }
 
 void Reservation::release() {
   if (ledger_ != nullptr) {
-    ledger_->give_back(category_, bytes_);
+    ledger_->give_back(category_, bytes_, taken_);
     ledger_ = nullptr;
     bytes_ = 0;
+    taken_ = false;
   }
+}
+
+void Reservation::mark_taken() {
+  if (ledger_ == nullptr || taken_) {
+    return;
+  }
+  std::lock_guard lock(ledger_->mu_);
+  ledger_->taken_ += bytes_;
+  taken_ = true;
 }
 
 void MemoryLedger::set_system_policy(ProbeFn probe, uint64_t headroom_bytes) {
@@ -176,13 +188,10 @@ AdmissionView MemoryLedger::admission_view_locked() const {
       if (peer_reserved_) {
         v.peer_uncommitted = peer_reserved_();
       }
-      // Subtract our own ledger reservations that are not yet reflected in phys_footprint (e.g.,
-      // freshly mmap'd weights before Metal faults/wires them) so Session::create cannot
-      // double-spend the same system_reclaimable bytes right after Model::load.
-      // The Neural Engine's share is wired as soon as it is loaded, but outside the footprint.
-      const uint64_t in_process = usage_.total - usage_.of(MemCategory::kNeuralEngine);
-      v.self_uncommitted =
-          in_process > snap.process_footprint_bytes ? in_process - snap.process_footprint_bytes : 0;
+      // Reservations the system has not handed out yet must not be granted twice. What it has shows
+      // up in the footprint or was marked as taken.
+      const uint64_t accounted = snap.process_footprint_bytes + taken_;
+      v.self_uncommitted = usage_.total > accounted ? usage_.total - accounted : 0;
       const uint64_t reserved_floor = v.headroom + v.peer_uncommitted + v.self_uncommitted;
       v.system_remaining =
           v.system_reclaimable > reserved_floor ? v.system_reclaimable - reserved_floor : 0;
@@ -232,8 +241,9 @@ Result<Reservation> MemoryLedger::reserve_within(MemCategory c, uint64_t bytes,
   }
 }
 
-void MemoryLedger::give_back(MemCategory c, uint64_t bytes) {
+void MemoryLedger::give_back(MemCategory c, uint64_t bytes, bool taken) {
   std::lock_guard lock(mu_);
+  taken_ -= taken ? bytes : 0;
   usage_.bytes[static_cast<size_t>(c)] -= bytes;
   usage_.total -= bytes;
 }

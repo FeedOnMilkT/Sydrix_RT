@@ -262,7 +262,7 @@ typedef struct sdx_memory_plan {
   uint64_t total_bytes;       /* weights + state + activations */
   uint64_t available_bytes;   /* min(profile remaining, system reclaimable - peers - headroom) */
   uint64_t profile_budget_bytes;
-  uint64_t system_reclaimable_bytes;
+  uint64_t system_reclaimable_bytes; /* free + file cache + purgeable */
   uint64_t headroom_bytes;
   uint32_t fits;           /* 1 if it fits right now, 0 otherwise */
   uint32_t pressure_level; /* sdx_memory_pressure */
