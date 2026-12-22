@@ -10,7 +10,7 @@ summary: "草案。P3 分四步：先用一天量级的实验判断能不能做�
 
 # ADR-010：P3 先只切 prefill 的 FFN，放置只选一个比例
 
-> **草案，代码未开始。** 标「估算」的数字没有实测，P3.0 的任务就是验证它们。
+> **草案，引擎代码未开始。P3.0 已完成，结论是继续**：按实测推算三个模型约 1.4 倍，见 [`bench-p3-ane-feasibility-m2pro.md`](bench-p3-ane-feasibility-m2pro.md)。下面标「估算」的数字是测量之前写的，以报告为准。
 
 ## 背景
 
@@ -66,8 +66,8 @@ FFN 输入 ─┤                         ├─ 两份部分结果相加 → �
 
 **运行时没有动态调度**，只有固定的同步：
 
-- **分块只取固定档位。** 现在的 `GpuPacer` 从 64 token 起按实测耗时调整分块，结果可以是任意数，而 ANE 只接受固定形状。启用 ANE 时，它只在 128 / 256 / 512 里选；为防卡死仍可以降档。
-- **每块只判断一次。** 大小正好是某个档位，就整块走 GPU + ANE；否则（包括尾块）整块走纯 GPU。
+- **ANE 只做 256 一档**（P3.0：512 的加速比与它几乎相同，多一档要多一份模型）。现在的 `GpuPacer` 从 64 token 起按实测耗时调整分块，结果可以是任意数，而 ANE 只接受固定形状。启用 ANE 时，分块取 256；为防卡死需要更小时，那一块走纯 GPU。
+- **每块只判断一次。** 大小正好是 256，就整块走 GPU + ANE；否则（包括尾块）整块走纯 GPU。
 - **不做运行时调优。** 不按负载改比例，不做任务窃取；一边慢了，另一边就等。只有 ANE 出错或内存紧张时，才整体退回纯 GPU。
 
 ### ③ P3.2：`sydrix calibrate`
@@ -92,7 +92,7 @@ FFN 输入 ─┤                         ├─ 两份部分结果相加 → �
 
 ## 待定
 
-**ANE 用哪个框架，P3.0 之后、P3.1 动手之前定。** 苹果在 macOS 27 推出了 Core AI，也支持 ANE。本机是 macOS 26.5.1，目前只能用 Core ML。
+**ANE 用哪个框架。P3.0 之后建议用 Core ML**：往返开销已经够小，没有必要为此升级系统。 苹果在 macOS 27 推出了 Core AI，也支持 ANE。本机是 macOS 26.5.1，目前只能用 Core ML。
 
 | | Core ML | Core AI |
 | :--- | :--- | :--- |
@@ -104,7 +104,9 @@ FFN 输入 ─┤                         ├─ 两份部分结果相加 → �
 - 如果瓶颈是每层的同步，且用户愿意升级系统，就优先试 Core AI。
 - 不论选哪个，框架类型都不出 `backends/ane/`。
 
-**int8 权重与 ADR-002 冲突。** ADR-002 要求无损保留源量化。fp16 副本不需要再量化一次，但 4B 要多占约 1.7 GiB；int8 减半，却是对 `q4_k` / `q6_k` 解码值的二次量化。等 P3.0 给出速度、内存和误差后，由用户决定。
+**int8 权重与 ADR-002 冲突。** ADR-002 要求无损保留源量化。fp16 副本不需要再量化一次，但 4B 要多占约 1.7 GiB；int8 减半，却是对 `q4_k` / `q6_k` 解码值的二次量化。P3.0 实测：两者大体同速，int8 内存减半（4B 切 42% 时约 1.05 对 2.1 GiB），加回残差后的最差余弦为 0.99994 对 0.99996。由用户决定。
+
+**数值验收看哪个量。** ANE 的 FFN 输出在第一个 token 上余弦会低于 0.999（该行范数约 0.1，绝对误差约 0.001），加回残差后没有影响。建议启用 ANE 时逐层余弦改看层输出 `layers.N.out`，logits 和 top-1 的标准不变。这会放宽 ADR-003 的用法，由用户决定。
 
 ## 备选方案
 
@@ -117,7 +119,7 @@ FFN 输入 ─┤                         ├─ 两份部分结果相加 → �
 ## 后果
 
 - P3 的新代码集中在 `backends/ane/`、`hetero/` 和 FFN Block 的一条分支；decode 路径不变。
-- 额外内存计入 `MemoryLedger`，准入时一并计算；内存不够就退回纯 GPU，不缩短上下文。
+- 额外内存计入 `MemoryLedger`，准入时一并计算。它是系统级 wired 内存，不出现在进程占用里，必须主动登记；内存不够就退回纯 GPU，不缩短上下文。
 - ANE 前向的数值与 GPU 不再逐位相同，验收按余弦和 top-1，不按逐位一致。
 
 ## 验收（P3.4）
@@ -134,5 +136,5 @@ FFN 输入 ─┤                         ├─ 两份部分结果相加 → �
 ## 关联
 
 - 修改 development-plan.md §5.2 第 3 条、§7 P3 和 D7 的实施顺序；目标不变。
-- 依据：[`bench-roofline-m2pro.md`](bench-roofline-m2pro.md)、[`bench-p2-gpu-m2pro.md`](bench-p2-gpu-m2pro.md)。
+- 依据：[`bench-p3-ane-feasibility-m2pro.md`](bench-p3-ane-feasibility-m2pro.md)、[`bench-roofline-m2pro.md`](bench-roofline-m2pro.md)、[`bench-p2-gpu-m2pro.md`](bench-p2-gpu-m2pro.md)。
 - 约束：[ADR-002](adr-002-gguf-input-lossless-quant.md)（无损）、[ADR-003](adr-003-validation-tiers.md)（验证分档）、[ADR-007](adr-007-memory-ledger-and-awareness.md)（内存准入）。
