@@ -294,7 +294,9 @@ const char* sdx_last_error(void);
 - `hetero/`：代价表采集（`sydrix calibrate`）、RooflineModel、DP Planner、PlacementPlan；Scheduler 跨单元依赖和 Prefill 因果流水。
 - **退出标准**：Qwen3（0.6B–4B）Prefill **比 P2 的 GPU 基线快 ≥ 1.3×**（目标值在 roofline 实测后修正写入 ADR），Decode 不退化；数值对拍仍然通过。
 
-### P4 资源档位与调控器
+### P4 评测、资源档位与调控器
+
+> 顺序（用户 2026-12-22 确认，见 [ADR-011](../kb/decisions/adr-011-evaluation-framework.md)）：恢复 macOS 27 环境 → 评测框架 v1 → Core AI 试做（与 Core ML 对比后决定去留） → KV 存 SSD → 资源档位。之后进入 P5。
 
 - **闲置会话的 KV 存到 SSD**（设计见 [ADR-009](../kb/decisions/adr-009-kv-session-store.md)）：只在请求之间存取，生成循环不加任何判断；引擎给导出 / 导入两个原语，策略在独立的 Rust 模块；早写晚丢，默认关闭。在 P5 之前完成。
 - dedicated / companion 两档：每个档位的 Planner 目标函数、内存预算、KV 精度、节流、QoS、内存压力响应、空闲释放。

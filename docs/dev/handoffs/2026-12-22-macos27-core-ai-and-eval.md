@@ -5,7 +5,7 @@ source: "local"
 status: "accepted"
 updated: "2026-12-22"
 tags: [handoff, macos-27, core-ai, evaluation, p4, next-steps]
-summary: "P3 已全部合并进 main 并推送；本机当晚升级 macOS 27，列出升级前后的检查单；Core AI 的后端要实现，写明接口、做法和要回答的问题；评测框架提案见 ADR-011，待用户确认顺序。"
+summary: "P3 已全部合并进 main 并推送；本机当晚升级 macOS 27，列出升级前后的检查单；Core AI 的后端要实现，写明接口、做法和要回答的问题；P4 先做评测框架（ADR-011），顺序已由用户确认。"
 ---
 
 # 交接：macOS 27、Core AI 与 P4 的起点（2026-12-22）
@@ -14,11 +14,11 @@ summary: "P3 已全部合并进 main 并推送；本机当晚升级 macOS 27，�
 
 ## 1. 一句话状态
 
-`main`（`b09606b`）含 P3 的全部内容，已推送。用户决定当晚把本机升级到 macOS 27，并要求加入 Core AI 支持。P4 还没有写代码。
+P3 的全部内容和本文件都在 `main` 上，已推送。用户决定当晚把本机升级到 macOS 27，并要求加入 Core AI 支持。P4 还没有写代码。
 
 ## 2. 升级 macOS 27
 
-写作时本机是 macOS 26.5.1（25F80）、Xcode 26.3，**磁盘只剩约 13 GB**。
+写作时本机是 macOS 26.5.1（25F80）、Xcode 26.3，磁盘紧张：写作前只剩约 13 GB，随后经用户同意删除了 `~/.sydrix/hf-cache`（8.3 GB）。
 
 升级后按顺序做，前一步不过就不做后一步：
 
@@ -27,6 +27,8 @@ summary: "P3 已全部合并进 main 并推送；本机当晚升级 macOS 27，�
 3. **重建 ANE 图**：`scripts/dev ane-calibrate <模型>`，三个模型依次做。系统更新会换掉 ANE 编译器，旧图的速度和精度都不能沿用。
 4. 重跑精度：`sydrix_engine_tests "split with the Neural"`。**4B 只比及格线多 1 个 token，最可能在这里掉下去**；掉了如实报告，不要改标准。
 5. 重跑 `scripts/dev roofline`、`scripts/dev bench` 和 `scripts/dev stress`。
+
+**原始模型已删**：转换好的 5 个 `.sdx` 都在，运行、校准和现有测试不受影响。`scripts/dev bench` 的 llama.cpp 对照、重新转换和 `scripts/dev golden` 需要它们，先用 `scripts/dev hf-fetch` 下载；只测自己就加 `--skip-llama`。
 
 对照数据（macOS 26.5.1，q4_k_m，tok/s，纯 GPU → GPU + ANE）：
 
@@ -70,7 +72,7 @@ summary: "P3 已全部合并进 main 并推送；本机当晚升级 macOS 27，�
 
 ## 4. P4 的顺序
 
-提案见 [ADR-011](../../kb/decisions/adr-011-evaluation-framework.md)，**写作时用户还没有确认**：环境恢复 → 评测框架 v1 → Core AI 试做 → KV 存 SSD 与资源档位 → Mellum（P5）。
+用户已确认（[ADR-011](../../kb/decisions/adr-011-evaluation-framework.md)）：环境恢复 → 评测框架 v1 → Core AI 试做 → KV 存 SSD 与资源档位 → Mellum（P5）。prefill 和 decode 要分开评测，不合成一个总分。
 
 ## 5. 遗留项
 
