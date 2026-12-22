@@ -1,5 +1,6 @@
 #include "runtime/watchdog.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -32,6 +33,25 @@ std::string_view watchdog_level_name(WatchdogLevel level) {
   return "unknown";
 }
 
+double WatchdogEvaluator::swapout_rate(uint64_t swapouts, double now_s) {
+  double rate = 0.0;
+  const uint32_t stored = std::min(swap_count_, kSwapSamples);
+  for (uint32_t back = 1; back <= stored; ++back) {
+    const auto& s = swap_ring_[(swap_count_ - back) % kSwapSamples];
+    const double age = now_s - s.time;
+    if (age >= cfg_.swapout_window_seconds) {
+      rate = swapouts > s.swapouts ? static_cast<double>(swapouts - s.swapouts) / age : 0.0;
+      break;
+    }
+  }
+  if (swap_count_ == 0 ||
+      now_s - swap_ring_[(swap_count_ - 1) % kSwapSamples].time >= kSwapSampleSpacing) {
+    swap_ring_[swap_count_ % kSwapSamples] = {now_s, swapouts};
+    ++swap_count_;
+  }
+  return rate;
+}
+
 bool WatchdogEvaluator::step(const SystemMemorySnapshot& snap, double now_s) {
   if (!snap.valid) {
     return false;
@@ -39,27 +59,10 @@ bool WatchdogEvaluator::step(const SystemMemorySnapshot& snap, double now_s) {
   if (!initialized_) {
     initialized_ = true;
     initial_swap_used_ = snap.swap_used_bytes;
-    prev_swapouts_ = snap.swapouts_bytes;
-    prev_time_ = now_s;
   }
 
-  double swapout_bps = 0.0;
-  const double dt = now_s - prev_time_;
-  if (dt > 1e-6 && snap.swapouts_bytes >= prev_swapouts_) {
-    swapout_bps = static_cast<double>(snap.swapouts_bytes - prev_swapouts_) / dt;
-  }
-  prev_swapouts_ = snap.swapouts_bytes;
-  prev_time_ = now_s;
-
-  if (swapout_bps > static_cast<double>(cfg_.swapout_rate_threshold_bps)) {
-    if (swapout_high_since_ < 0.0) {
-      swapout_high_since_ = now_s;
-    }
-  } else {
-    swapout_high_since_ = -1.0;
-  }
-  const bool sustained_swapout =
-      swapout_high_since_ >= 0.0 && (now_s - swapout_high_since_) >= cfg_.swapout_sustained_seconds;
+  const double swapout_bps = swapout_rate(snap.swapouts_bytes, now_s);
+  const bool sustained_swapout = swapout_bps > static_cast<double>(cfg_.swapout_rate_threshold_bps);
 
   const uint64_t swap_growth =
       snap.swap_used_bytes > initial_swap_used_ ? snap.swap_used_bytes - initial_swap_used_ : 0;

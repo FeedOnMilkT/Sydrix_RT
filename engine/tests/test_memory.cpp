@@ -427,15 +427,28 @@ TEST_CASE("watchdog: L1/L2/L3 escalation triggers and 5s step-down hysteresis") 
   CHECK(ev.step(s, 17.0));
   CHECK(ev.state().level == WatchdogLevel::kL0Normal);
 
-  // Sustained swapout > 64 MiB/s for >= 1 s triggers L2.
+  // Swapout averaging more than 64 MiB/s over the last second triggers L2, also when it comes in
+  // bursts with idle samples in between (what macOS does under pressure).
+  WatchdogEvaluator bursty(cfg);
   s = base();
-  ev.step(s, 20.0);
-  s.swapouts_bytes = 80 * kMiB;  // 80 MiB/s at t=21.0 starts high-swapout timer
-  CHECK(!ev.step(s, 21.0));
-  CHECK(ev.state().level == WatchdogLevel::kL0Normal);
-  s.swapouts_bytes = 160 * kMiB;  // 80 MiB/s sustained for 1.0 s -> L2
-  CHECK(ev.step(s, 22.0));
-  CHECK(ev.state().level == WatchdogLevel::kL2Throttle);
+  bursty.step(s, 20.0);
+  const uint64_t burst_mib[] = {40, 40, 80, 80};  // cumulative, at 20.25 .. 21.0
+  for (int i = 0; i < 4; ++i) {
+    CHECK(bursty.state().level == WatchdogLevel::kL0Normal);
+    s.swapouts_bytes = burst_mib[i] * kMiB;
+    bursty.step(s, 20.25 + 0.25 * i);
+  }
+  CHECK(bursty.state().level == WatchdogLevel::kL2Throttle);
+
+  // One 30 MiB burst per second stays below the threshold even when two fall into one window, also
+  // with extra event wakeups.
+  WatchdogEvaluator slow(cfg);
+  s = base();
+  for (int i = 0; i <= 400; ++i) {  // 4 s at 10 ms
+    s.swapouts_bytes = static_cast<uint64_t>(i / 100) * 30 * kMiB;
+    slow.step(s, 30.0 + 0.01 * i);
+    CHECK(slow.state().level == WatchdogLevel::kL0Normal);
+  }
 }
 
 TEST_CASE("watchdog: L3 aborts decode, releases StatePool back to ledger, and fires callback") {

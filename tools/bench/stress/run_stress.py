@@ -3,10 +3,12 @@
 Scenarios (ADR-007 acceptance table):
   1. single       Single 4B q8_0 (dedicated, default ctx): swap delta < 100 MB, normal pressure,
                   probe p99 < 50 ms, max < 200 ms.
-  2. balloon      Single 4B generating while a balloon (--through-warn, stopping at 960 MB
-                  reclaimable so the watchdog enters L2) grows. Pass: the watchdog reaches L2 or
-                  L3 within 1 s of the balloon crossing the threshold, swap growth stops within
-                  2 s of that entry, probe max < 500 ms. Never passes when L2 was not reached.
+  2. balloon      Single 4B generating while a balloon (--through-warn) grows until an L2
+                  condition holds: reclaimable below 960 MB, or swap growing faster than 64 MB/s
+                  over 1 s (sampled here, independently of the engine). Pass: the watchdog
+                  reaches L2 or L3 within 1 s of the first of the two, swap growth stops within
+                  2 s of L3 when L3 was entered (L2 frees nothing), probe max < 500 ms. Never
+                  passes when L2 was not reached.
   3. prefill-2048 4B prefill 2048 tokens: peak CB < 2x budget (100 ms), probe p99 < 50 ms.
   4. two-procs    Two concurrent 4B processes with SYDRIX_MEMORY_WAIT=600: second queues, never
                   simultaneously holding GPU slot or overlapping excess memory.
@@ -74,9 +76,11 @@ QUANT_FALLBACK_SCENARIOS = frozenset({"single", "balloon", "prefill-2048"})
 
 # Balloon: stop slightly under the 1024 MB L2 line (half of the 2048 MB dedicated headroom floor).
 BALLOON_STOP_BELOW_MB = 960.0
-BALLOON_MAX_MB = 3072
+# Large enough to reach the line on an idle 16 GB machine next to a 4B model; the balloon's real
+# stops are the line itself, critical pressure and swap growth.
+BALLOON_MAX_MB = 4096
 BALLOON_MAX_SECONDS = 90
-BALLOON_MAX_TOKENS = 512
+BALLOON_MAX_TOKENS = 1024  # keeps decoding until the balloon has reached the line
 BALLOON_PROMPT = (
     "Write a long, detailed essay on how unified memory works on Apple Silicon: caches, "
     "bandwidth, paging and memory pressure. Keep writing for as long as you can."
@@ -86,6 +90,9 @@ MODEL_TIMEOUT_S = 300
 WATCHDOG_ENTRY_LIMIT_S = 1.0
 SWAP_STOP_LIMIT_S = 2.0
 SWAP_STEP_MB = 1.0
+# The engine's swapout condition for L2 (WatchdogConfig in engine/src/runtime/watchdog.hpp).
+SWAP_RATE_LIMIT_MB_S = 64.0
+SWAP_RATE_WINDOW_S = 1.0
 PROBE_MAX_LIMIT_MS = 500.0
 MOE_SWAP_LIMIT_MB = 100.0
 
@@ -274,6 +281,15 @@ def swap_stop_latency(samples: list[tuple[float, float]], reference: float) -> f
     return 0.0 if last_growth is None else last_growth - reference
 
 
+def swap_rate_epoch(samples: list[tuple[float, float]]) -> float | None:
+    """First time swap grew faster than the L2 limit, averaged over the last window."""
+    for i, (now, used) in enumerate(samples):
+        past = next((s for s in reversed(samples[:i]) if now - s[0] >= SWAP_RATE_WINDOW_S), None)
+        if past is not None and (used - past[1]) / (now - past[0]) > SWAP_RATE_LIMIT_MB_S:
+            return now
+    return None
+
+
 def evaluate_balloon(
     *,
     ready: bool,
@@ -299,10 +315,13 @@ def evaluate_balloon(
         reasons.append(f"swap sampling failed: {swap_error}")
 
     highest = max((lvl for _, lvl in watchdog_events), default=0)
-    if threshold_epoch is None:
+    swap_epoch = swap_rate_epoch(swap_samples)
+    condition_epoch = min((e for e in (threshold_epoch, swap_epoch) if e is not None), default=None)
+    if condition_epoch is None:
         reasons.append(
-            "balloon never crossed the "
-            f"{BALLOON_STOP_BELOW_MB:.0f} MB reclaimable threshold "
+            "no L2 condition was created: reclaimable stayed above "
+            f"{BALLOON_STOP_BELOW_MB:.0f} MB and swap grew slower than "
+            f"{SWAP_RATE_LIMIT_MB_S:.0f} MB/s "
             f"(stop reason: {balloon_stop_reason or 'unknown'})"
         )
     entry = first_entry_epoch(watchdog_events, 2)
@@ -311,17 +330,19 @@ def evaluate_balloon(
     if entry is None:
         reasons.append(f"watchdog never reached L2 (highest level {LEVEL_NAMES[highest]})")
     else:
-        if threshold_epoch is not None:
-            entry_latency = entry - threshold_epoch
+        if condition_epoch is not None:
+            entry_latency = entry - condition_epoch
             if entry_latency > WATCHDOG_ENTRY_LIMIT_S:
                 reasons.append(
-                    f"watchdog entered L2 {entry_latency:.2f} s after the threshold "
+                    f"watchdog entered L2 {entry_latency:.2f} s after its condition held "
                     f"(limit {WATCHDOG_ENTRY_LIMIT_S:.0f} s)"
                 )
-        swap_latency = swap_stop_latency(swap_samples, entry)
+    release = first_entry_epoch(watchdog_events, 3)
+    if release is not None:
+        swap_latency = swap_stop_latency(swap_samples, release)
         if swap_latency > SWAP_STOP_LIMIT_S:
             reasons.append(
-                f"swap still growing {swap_latency:.2f} s after L2 "
+                f"swap still growing {swap_latency:.2f} s after L3 "
                 f"(limit {SWAP_STOP_LIMIT_S:.0f} s)"
             )
     if gpu_max_ms >= PROBE_MAX_LIMIT_MS:
@@ -331,6 +352,9 @@ def evaluate_balloon(
         "passed": not reasons,
         "reasons": reasons,
         "highest_watchdog_level": LEVEL_NAMES[highest],
+        "l2_condition": None
+        if condition_epoch is None
+        else ("reclaimable" if condition_epoch == threshold_epoch else "swap_rate"),
         "watchdog_entry_latency_s": None if entry_latency is None else round(entry_latency, 3),
         "swap_stop_latency_s": None if swap_latency is None else round(swap_latency, 3),
     }
@@ -579,6 +603,7 @@ def scenario_balloon(
         swap_error=sampler.error,
         gpu_max_ms=float(gpu.get("max_ms", 9999.0)),
     )
+    (out_dir / "balloon-swap-samples.json").write_text(json.dumps(sampler.samples))
     swap_values = [used for _, used in sampler.samples]
     swap_delta = (max(swap_values) - swap_values[0]) if swap_values else 0.0
     return {
@@ -588,6 +613,7 @@ def scenario_balloon(
         "exit_code": model_rc,
         "timed_out": timed_out,
         "highest_watchdog_level": verdict["highest_watchdog_level"],
+        "l2_condition": verdict["l2_condition"],
         "watchdog_entry_latency_s": verdict["watchdog_entry_latency_s"],
         "swap_stop_latency_s": verdict["swap_stop_latency_s"],
         "threshold_epoch": threshold_m.group(1) if threshold_m else None,

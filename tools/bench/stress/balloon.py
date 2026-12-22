@@ -19,6 +19,7 @@ freeze the machine.
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import signal
 import subprocess
@@ -32,7 +33,7 @@ PRESSURE_CRITICAL = 4
 SWAP_GROWTH_LIMIT_MB = 512.0
 NEAR_THRESHOLD_MB = 512.0
 FINE_STEP_MB = 32
-PAGE_TOUCH_BYTES = 16384
+FILL_BLOCK_BYTES = 1024 * 1024
 
 # Reasons that release memory without holding. Everything else holds for --hold-sec first.
 IMMEDIATE_RELEASE_REASONS = frozenset({"critical", "swap"})
@@ -148,6 +149,9 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
 
+    # Random data: macOS compresses idle zero pages to almost nothing, so a zero-filled balloon
+    # takes no memory from the system. Compression works per page, so one repeated block is enough.
+    fill = os.urandom(FILL_BLOCK_BYTES)
     chunks: list[bytearray] = []
     allocated_mb = 0
     swap_start_mb = probe_swap_used_mb()
@@ -193,11 +197,7 @@ def main() -> int:
             reclaim_mb, args.stop_below_mb, args.step_mb, args.max_mb - allocated_mb
         )
         step_bytes = step_mb * 1024 * 1024
-        buf = bytearray(step_bytes)
-        # Touch one byte per 16 KiB page so pages are physically backed.
-        for off in range(0, step_bytes, PAGE_TOUCH_BYTES):
-            buf[off] = 1
-        chunks.append(buf)
+        chunks.append(bytearray(fill * (step_bytes // FILL_BLOCK_BYTES)))
         allocated_mb += step_mb
         time.sleep(args.interval_ms / 1000.0)
 

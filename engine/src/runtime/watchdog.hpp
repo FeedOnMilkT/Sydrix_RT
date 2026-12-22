@@ -30,8 +30,10 @@ struct WatchdogConfig {
   bool is_companion = false;
   uint32_t poll_interval_ms = 250;
   double hysteresis_seconds = 5.0;
+  // Swapout rate averaged over the last window. macOS swaps out in bursts, so single 250 ms
+  // intervals are often empty even while the average is far above the threshold.
   uint64_t swapout_rate_threshold_bps = 64ULL << 20;  // 64 MiB/s
-  double swapout_sustained_seconds = 1.0;
+  double swapout_window_seconds = 1.0;
   uint64_t swap_growth_l3_bytes = 1ULL << 30;  // 1 GiB since runtime start
   uint32_t l2_prefill_wait_ms = 2000;          // max pause on L2 before returning kMemoryPressure
 };
@@ -60,13 +62,24 @@ class WatchdogEvaluator {
   [[nodiscard]] const WatchdogState& state() const { return state_; }
 
  private:
+  // Swapout bytes per second since the newest stored sample that is at least one window old;
+  // 0 until there is one.
+  double swapout_rate(uint64_t swapouts, double now_s);
+
   WatchdogConfig cfg_;
   WatchdogState state_;
   bool initialized_ = false;
   uint64_t initial_swap_used_ = 0;
-  uint64_t prev_swapouts_ = 0;
-  double prev_time_ = 0.0;
-  double swapout_high_since_ = -1.0;
+  // Recent swapout counters, at least kSwapSampleSpacing apart so that pressure-event wakeups
+  // cannot push the window's start out of the ring.
+  struct SwapSample {
+    double time = 0.0;
+    uint64_t swapouts = 0;
+  };
+  static constexpr uint32_t kSwapSamples = 16;
+  static constexpr double kSwapSampleSpacing = 0.1;
+  SwapSample swap_ring_[kSwapSamples];
+  uint32_t swap_count_ = 0;  // samples ever stored; the newest is at (swap_count_ - 1) % size
   double below_since_ = -1.0;
 };
 
