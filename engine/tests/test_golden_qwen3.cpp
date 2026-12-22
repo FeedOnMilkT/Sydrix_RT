@@ -24,6 +24,7 @@
 
 #include "core/clock.hpp"
 #include "reference/ref_forward.hpp"
+#include "support/compare.hpp"
 #include "support/engine_fixture.hpp"
 #include "support/npz.hpp"
 #include "sydrix/sydrix.h"

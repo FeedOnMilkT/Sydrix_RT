@@ -18,6 +18,7 @@
 #include "format/sdx_file.hpp"
 #include "reference/dtype_codec.hpp"
 #include "reference/ref_forward.hpp"
+#include "support/compare.hpp"
 #include "support/engine_fixture.hpp"
 #include "test_harness.hpp"
 
@@ -183,14 +184,13 @@ void check_kernel_case(KernelRig& rig, const KernelCase& c, std::mt19937_64& rng
         return;
       }
       std::vector<float> got(ref.size());
-      float max_err = 0.0F;
       for (uint32_t t = 0; t < c.rows; ++t) {
         for (uint32_t n = 0; n < c.n; ++n) {
-          const size_t i = static_cast<size_t>(t) * c.n + n;
-          got[i] = run.y[static_cast<size_t>(t) * y_stride + c.row0 + n];
-          max_err = std::max(max_err, std::fabs(got[i] - ref[i]));
+          got[static_cast<size_t>(t) * c.n + n] =
+              run.y[static_cast<size_t>(t) * y_stride + c.row0 + n];
         }
       }
+      const float max_err = sydrix::test::max_abs_diff(got, ref);
       const bool rounded = use_gemm && c.rows > 1;
       const double cos = sydrix::test::cosine(got, ref);
       const double rel = max_err / std::max(ref_max, 1e-30F);
@@ -299,10 +299,7 @@ void check_model(const TinyConfig& c, const std::string& name) {
     const auto got = all_logits(*a.value(), tokens, c.vocab);
     const auto base = all_logits(*b.value(), tokens, c.vocab);
     const double cos = sydrix::test::min_row_cosine(got, ref.logits, c.vocab);
-    float diff = 0.0F;
-    for (size_t i = 0; i < got.size(); ++i) {
-      diff = std::max(diff, std::fabs(got[i] - base[i]));
-    }
+    const float diff = sydrix::test::max_abs_diff(got, base);
     worst_cos = std::min(worst_cos, cos);
     worst_diff = std::max(worst_diff, diff);
     // Weights are rounded to half in the GEMM tile (1.2e-2 at most on these models; 1e-3 with f32).

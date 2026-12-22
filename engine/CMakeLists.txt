@@ -79,6 +79,7 @@ if(SYDRIX_BUILD_TESTS)
   add_executable(sydrix_engine_tests
     tests/test_main.cpp
     tests/test_capi.cpp
+    tests/test_compare.cpp
     tests/test_coordinator.cpp
     tests/test_forward.cpp
     tests/test_gemm.cpp
@@ -94,6 +95,7 @@ if(SYDRIX_BUILD_TESTS)
     tests/test_watchdog.cpp
     tests/reference/dtype_codec.cpp
     tests/reference/ref_forward.cpp
+    tests/support/compare.cpp
     tests/support/engine_fixture.cpp
     tests/support/npz.cpp
     tests/support/tiny_model.cpp)

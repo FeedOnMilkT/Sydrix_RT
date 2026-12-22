@@ -20,10 +20,4 @@ struct RefOutput {
 RefOutput ref_forward(const runtime::ExecutionPlan& plan, const uint8_t* file_base,
                       std::span<const int32_t> tokens, bool want_taps);
 
-// Cosine similarity of two equally sized vectors (double accumulation).
-double cosine(std::span<const float> a, std::span<const float> b);
-
-// Smallest per-row cosine of [rows, width] matrices.
-double min_row_cosine(std::span<const float> a, std::span<const float> b, size_t width);
-
 }  // namespace sydrix::test

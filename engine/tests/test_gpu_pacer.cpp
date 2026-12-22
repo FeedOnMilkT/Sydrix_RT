@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "runtime/gpu_pacer.hpp"
+#include "support/compare.hpp"
 #include "support/engine_fixture.hpp"
 #include "test_harness.hpp"
 
@@ -134,10 +135,7 @@ TEST_CASE("gpu_pacing: split_point splits CBs bit-identically and adapts prefill
   CHECK(s2.value()->prefill(all.subspan(64)).is_ok());
   const auto logits2 = copy_logits(*s2.value());
   CHECK(logits2.size() == logits1.size());
-  float max_diff = 0.0F;
-  for (size_t i = 0; i < logits1.size(); ++i) {
-    max_diff = std::max(max_diff, std::fabs(logits1[i] - logits2[i]));
-  }
+  const float max_diff = sydrix::test::max_abs_diff(logits1, logits2);
   CHECK(max_diff < 2e-2F);  // k_gemm rounds weights to half, the other kernels do not
   // 6 layers + output head -> >= 7 CBs per chunk, so total CBs strictly exceeds single-CB pass.
   CHECK(rt->stats().command_buffer_count > cbs_big * 3);

@@ -211,27 +211,4 @@ RefOutput ref_forward(const runtime::ExecutionPlan& plan, const uint8_t* base,
   return out;
 }
 
-double cosine(std::span<const float> a, std::span<const float> b) {
-  double ab = 0.0;
-  double aa = 0.0;
-  double bb = 0.0;
-  for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
-    ab += static_cast<double>(a[i]) * b[i];
-    aa += static_cast<double>(a[i]) * a[i];
-    bb += static_cast<double>(b[i]) * b[i];
-  }
-  if (aa == 0.0 && bb == 0.0) {
-    return 1.0;
-  }
-  return ab / std::sqrt(aa * bb + 1e-300);
-}
-
-double min_row_cosine(std::span<const float> a, std::span<const float> b, size_t width) {
-  double worst = 1.0;
-  for (size_t r = 0; r * width < a.size(); ++r) {
-    worst = std::min(worst, cosine(a.subspan(r * width, width), b.subspan(r * width, width)));
-  }
-  return worst;
-}
-
 }  // namespace sydrix::test

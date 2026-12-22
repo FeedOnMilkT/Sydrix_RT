@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "reference/ref_forward.hpp"
+#include "support/compare.hpp"
 #include "support/engine_fixture.hpp"
 #include "test_harness.hpp"
 
@@ -51,7 +52,7 @@ void check_against_reference(const TinyConfig& c, const std::string& name) {
       ref_rows = ref_rows.last(c.hidden);
     }
     const double cos = sydrix::test::min_row_cosine(tap.taps[tap_name], ref_rows, c.hidden);
-    if (cos < worst) {
+    if (cos < worst) {  // min_row_cosine never returns NaN, so a failing row cannot be skipped
       worst = cos;
       worst_name = tap_name;
     }
@@ -195,11 +196,7 @@ TEST_CASE("forward: prefill logits match the last row of all-row evaluation") {
               .is_ok());
     const auto got = last->pending_logits();
     CHECK(got.size() == want.size());
-    float max_diff = 0.0F;
-    for (size_t i = 0; i < got.size(); ++i) {
-      const float d = std::fabs(got[i] - want[i]);
-      max_diff = std::isfinite(d) ? std::max(max_diff, d) : INFINITY;
-    }
+    const float max_diff = sydrix::test::max_abs_diff(got, want);
     // The last FFN and the head see one row here and n there, so GEMV (f32 weights) is compared
     // with GEMM (half weights), about 1e-3 apart; logits of a wrong row differ by about 1.
     CHECK(max_diff < 5e-3F);
@@ -247,12 +244,9 @@ TEST_CASE("attention: decode kernel matches the prefill kernel over long context
         }
       }
     }
-    float max_diff = 0.0F;
-    for (size_t i = 0; i < logits[0].size(); ++i) {
-      for (size_t j = 0; j < logits[0][i].size(); ++j) {
-        const float d = std::fabs(logits[0][i][j] - logits[1][i][j]);
-        max_diff = std::isfinite(d) ? std::max(max_diff, d) : INFINITY;
-      }
+    float max_diff = logits[0].size() == logits[1].size() ? 0.0F : INFINITY;
+    for (size_t i = 0; i < logits[0].size() && i < logits[1].size(); ++i) {
+      max_diff = std::max(max_diff, sydrix::test::max_abs_diff(logits[0][i], logits[1][i]));
     }
     std::fprintf(stderr, "  head_dim %u: %zu steps, max |logit diff| %.2e\n", shape.head_dim,
                  logits[0].size(), static_cast<double>(max_diff));
@@ -294,12 +288,9 @@ TEST_CASE("attention: matrix prefill kernel matches the per-token kernel") {
       }
       CHECK(at == 1021);
     }
-    float max_diff = 0.0F;
-    for (size_t i = 0; i < logits[0].size(); ++i) {
-      for (size_t j = 0; j < logits[0][i].size(); ++j) {
-        const float d = std::fabs(logits[0][i][j] - logits[1][i][j]);
-        max_diff = std::isfinite(d) ? std::max(max_diff, d) : INFINITY;
-      }
+    float max_diff = logits[0].size() == logits[1].size() ? 0.0F : INFINITY;
+    for (size_t i = 0; i < logits[0].size() && i < logits[1].size(); ++i) {
+      max_diff = std::max(max_diff, sydrix::test::max_abs_diff(logits[0][i], logits[1][i]));
     }
     std::fprintf(stderr, "  %u kv heads: max |logit diff| %.2e over 1021 rows\n", n_kv_heads,
                  static_cast<double>(max_diff));
@@ -332,10 +323,7 @@ TEST_CASE("session: incremental KV cache matches one-shot prefill") {
     CHECK(parts->prefill(all.subspan(i, 1)).is_ok());
   }
   const auto got = parts->pending_logits();
-  float max_diff = 0.0F;
-  for (size_t i = 0; i < want.size(); ++i) {
-    max_diff = std::max(max_diff, std::fabs(got[i] - want[i]));
-  }
+  const float max_diff = sydrix::test::max_abs_diff(got, want);
   std::fprintf(stderr, "  incremental vs one-shot max |dlogit| %.3g\n", max_diff);
   CHECK(max_diff < 1e-3F);
 }
