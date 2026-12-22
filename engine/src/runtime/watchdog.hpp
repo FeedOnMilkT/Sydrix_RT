@@ -1,0 +1,118 @@
+#pragma once
+
+#include <dispatch/dispatch.h>
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string_view>
+#include <thread>
+
+#include "runtime/memory.hpp"
+
+namespace sydrix::runtime {
+
+// Watchdog degradation tiers (ADR-007 ④). Each tier includes all actions of lower tiers.
+enum class WatchdogLevel : uint8_t {
+  kL0Normal = 0,
+  kL1Tighten = 1,   // refuse growth; companion yields between decode tokens
+  kL2Throttle = 2,  // pause prefill chunks; slow decode; server returns 503 Retry-After
+  kL3Release = 3,   // abort generation (memory_pressure), release StatePools, companion unloads
+};
+
+std::string_view watchdog_level_name(WatchdogLevel level);
+
+struct WatchdogConfig {
+  uint64_t headroom_bytes = 0;
+  bool is_companion = false;
+  uint32_t poll_interval_ms = 250;
+  double hysteresis_seconds = 5.0;
+  uint64_t swapout_rate_threshold_bps = 64ULL << 20;  // 64 MiB/s
+  double swapout_sustained_seconds = 1.0;
+  uint64_t swap_growth_l3_bytes = 1ULL << 30;  // 1 GiB since runtime start
+  uint32_t l2_prefill_wait_ms = 2000;          // max pause on L2 before returning kMemoryPressure
+};
+
+// Fixed-size state snapshot so steady-state polling performs zero heap allocations.
+struct WatchdogState {
+  WatchdogLevel level = WatchdogLevel::kL0Normal;
+  PressureLevel pressure = PressureLevel::kNormal;
+  uint64_t reclaimable_bytes = 0;
+  uint64_t swap_used_bytes = 0;
+  double swapout_bytes_per_sec = 0.0;
+  char reason[64] = {};
+};
+
+// Pure state machine for L0-L3 transitions and 5 s step-down hysteresis (testable without threads
+// or real memory pressure). Zero heap allocations.
+class WatchdogEvaluator {
+ public:
+  explicit WatchdogEvaluator(const WatchdogConfig& config) : cfg_(config) {}
+
+  void set_headroom(uint64_t headroom_bytes) { cfg_.headroom_bytes = headroom_bytes; }
+  [[nodiscard]] const WatchdogConfig& config() const { return cfg_; }
+
+  // Advances state with one sample at monotonic timestamp `now_s`. Returns true if level changed.
+  bool step(const SystemMemorySnapshot& snap, double now_s);
+  [[nodiscard]] const WatchdogState& state() const { return state_; }
+
+ private:
+  WatchdogConfig cfg_;
+  WatchdogState state_;
+  bool initialized_ = false;
+  uint64_t initial_swap_used_ = 0;
+  uint64_t prev_swapouts_ = 0;
+  double prev_time_ = 0.0;
+  double swapout_high_since_ = -1.0;
+  double below_since_ = -1.0;
+};
+
+// Background monitor (ADR-007 ④): samples every 250 ms and wakes immediately on macOS
+// DISPATCH_SOURCE_TYPE_MEMORYPRESSURE events. Steady-state polling allocates zero heap memory so
+// the engine's zero-allocation decode tests are never perturbed.
+class MemoryWatchdog {
+ public:
+  using CallbackFn =
+      std::function<void(WatchdogLevel level, PressureLevel pressure, const char* reason)>;
+
+  MemoryWatchdog(MemoryLedger& ledger, MemoryLedger::ProbeFn probe, const WatchdogConfig& config);
+  ~MemoryWatchdog();
+  MemoryWatchdog(const MemoryWatchdog&) = delete;
+  MemoryWatchdog& operator=(const MemoryWatchdog&) = delete;
+
+  void start();
+  void stop();
+
+  void set_callback(CallbackFn cb);
+  void set_probe(MemoryLedger::ProbeFn probe);
+
+  // Lock-free hot-path read (zero allocations).
+  [[nodiscard]] WatchdogLevel level() const { return level_.load(std::memory_order_acquire); }
+  [[nodiscard]] WatchdogState state() const;
+  [[nodiscard]] const WatchdogConfig& config() const { return evaluator_.config(); }
+
+  // Injects a synthetic sample directly (for unit tests); applies all side effects synchronously.
+  void evaluate_now(const SystemMemorySnapshot& snap, double now_s);
+
+ private:
+  void run_loop();
+  void handle_sample(const SystemMemorySnapshot& snap, double now_s);
+
+  MemoryLedger& ledger_;
+  mutable std::mutex mu_;
+  std::condition_variable cv_;
+  std::shared_ptr<const MemoryLedger::ProbeFn> probe_;
+  WatchdogEvaluator evaluator_;
+  CallbackFn callback_;
+  std::atomic<WatchdogLevel> level_{WatchdogLevel::kL0Normal};
+  bool running_ = false;
+  bool wake_now_ = false;
+  std::thread thread_;
+  dispatch_queue_t dispatch_queue_ = nullptr;
+  dispatch_source_t pressure_source_ = nullptr;
+};
+
+}  // namespace sydrix::runtime

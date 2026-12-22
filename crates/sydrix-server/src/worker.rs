@@ -6,10 +6,14 @@
 //! pi resends the whole conversation every turn, so this is what makes multi-turn cheap.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Instant;
 
 use anyhow::Context;
-use sydrix::{LoadOptions, Runtime, RuntimeOptions, Sampling, SessionOptions};
+use sydrix::{
+    ErrorKind, LoadOptions, Profile, Runtime, RuntimeOptions, Sampling, SessionOptions,
+    WatchdogLevel,
+};
 use sydrix_chat::{ChatModel, Detokenizer, OutputEvent, OutputParser, RenderOptions};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -44,6 +48,8 @@ pub enum FinishReason {
     Stop,
     Length,
     ToolCalls,
+    /// Stopped by the memory pressure watchdog (ADR-007 ④).
+    MemoryPressure,
     /// The client went away.
     Cancelled,
 }
@@ -54,6 +60,7 @@ impl FinishReason {
             Self::Stop | Self::Cancelled => "stop",
             Self::Length => "length",
             Self::ToolCalls => "tool_calls",
+            Self::MemoryPressure => "memory_pressure",
         }
     }
 }
@@ -86,37 +93,64 @@ pub struct Worker {
     jobs: UnboundedSender<Job>,
     pub model: Arc<ResolvedModel>,
     pub max_context: u32,
+    watchdog_level: Arc<AtomicU8>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
 pub struct WorkerOptions {
-    /// 0 = the card's dedicated-profile context.
+    /// Resource profile of the engine runtime (memory budget, pacing).
+    pub profile: sydrix::Profile,
+    /// 0 = the card's context for `profile`.
     pub max_context: u32,
+    /// Seconds to wait for the machine-wide GPU heavy-task slot (0 = `$SYDRIX_MEMORY_WAIT` or 0).
+    pub memory_wait_seconds: u32,
 }
 
 impl Worker {
     /// Loads the model on a new thread; returns once it is ready (or failed).
     pub fn start(model: ResolvedModel, options: &WorkerOptions) -> anyhow::Result<Self> {
-        let max_context = if options.max_context > 0 {
+        let allow_clamp = options.max_context == 0;
+        let requested_context = if options.max_context > 0 {
             options.max_context
         } else {
-            model.card.profiles.dedicated.max_context
+            model.card.profiles.get(options.profile).max_context
         };
+        let profile = options.profile;
+        let memory_wait_seconds = options.memory_wait_seconds;
         let (jobs_tx, jobs_rx) = unbounded_channel();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let watchdog_level = Arc::new(AtomicU8::new(WatchdogLevel::Normal as u8));
+        let wd_thread = Arc::clone(&watchdog_level);
         let model = Arc::new(model);
         let thread_model = Arc::clone(&model);
         std::thread::Builder::new()
             .name("sydrix-engine".into())
-            .spawn(move || run(&thread_model, max_context, jobs_rx, ready_tx))
+            .spawn(move || {
+                run(
+                    &thread_model,
+                    profile,
+                    requested_context,
+                    allow_clamp,
+                    memory_wait_seconds,
+                    wd_thread,
+                    jobs_rx,
+                    ready_tx,
+                )
+            })
             .context("spawning the engine thread")?;
-        ready_rx
+        let max_context = ready_rx
             .recv()
             .context("engine thread exited during load")??;
         Ok(Self {
             jobs: jobs_tx,
             model,
             max_context,
+            watchdog_level,
         })
+    }
+
+    pub fn watchdog_level(&self) -> WatchdogLevel {
+        WatchdogLevel::from_u8(self.watchdog_level.load(Ordering::Acquire))
     }
 
     pub fn chat(&self, request: ChatRequest) -> anyhow::Result<()> {
@@ -137,27 +171,53 @@ fn common_prefix(a: &[i32], b: &[i32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
-struct State<'m> {
+struct State<'m, 'c> {
     session: sydrix::Session<'m>,
     /// Tokens currently in the session's KV cache (prompt + generated).
     history: Vec<i32>,
-    chat: ChatModel,
+    chat: &'c ChatModel,
     max_context: usize,
     /// `SYDRIX_DEBUG_TOKENS=1`: log every generated token on stderr.
     debug_tokens: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     model: &ResolvedModel,
-    max_context: u32,
+    profile: Profile,
+    requested_context: u32,
+    allow_clamp_context: bool,
+    memory_wait_seconds: u32,
+    watchdog_level: Arc<AtomicU8>,
     mut jobs: UnboundedReceiver<Job>,
-    ready: std::sync::mpsc::Sender<anyhow::Result<()>>,
+    ready: std::sync::mpsc::Sender<anyhow::Result<u32>>,
 ) {
     let setup = || -> anyhow::Result<(Runtime, ChatModel)> {
         let chat = ChatModel::load(&model.dir, model.card.chat_format()?).with_context(|| {
             format!("loading tokenizer / template from {}", model.dir.display())
         })?;
-        let rt = Runtime::new(&RuntimeOptions::default())?;
+        let mut rt = Runtime::new(&RuntimeOptions {
+            profile,
+            memory_wait_seconds,
+            ..RuntimeOptions::default()
+        })?;
+        if let Ok(stats) = rt.stats(false) {
+            watchdog_level.store(stats.watchdog_level as u8, Ordering::Release);
+        }
+        let wd_cb = Arc::clone(&watchdog_level);
+        rt.set_memory_callback(move |level, pressure, reason| {
+            wd_cb.store(level as u8, Ordering::Release);
+            if level > WatchdogLevel::Normal {
+                eprintln!(
+                    "[memory watchdog] {} (pressure: {}): {}",
+                    level.as_str(),
+                    pressure.as_str(),
+                    reason
+                );
+            } else {
+                eprintln!("[memory watchdog] returned to normal");
+            }
+        });
         Ok((rt, chat))
     };
     let (rt, chat) = match setup() {
@@ -167,54 +227,134 @@ fn run(
             return;
         }
     };
-    let loaded = rt
-        .load_model(&model.sdx, &LoadOptions::default())
-        .with_context(|| format!("loading {}", model.sdx.display()));
-    let engine_model = match loaded {
-        Ok(m) => m,
-        Err(e) => {
-            let _ = ready.send(Err(e));
-            return;
-        }
-    };
-    let session = match engine_model.session(&SessionOptions {
-        max_context,
-        ..SessionOptions::default()
-    }) {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = ready.send(Err(anyhow::Error::from(e).context("creating the session")));
-            return;
-        }
-    };
-    let mut state = State {
-        session,
-        history: Vec::new(),
-        chat,
-        max_context: max_context as usize,
-        debug_tokens: std::env::var_os("SYDRIX_DEBUG_TOKENS").is_some_and(|v| v == "1"),
-    };
-    let _ = ready.send(Ok(()));
+    let debug_tokens = std::env::var_os("SYDRIX_DEBUG_TOKENS").is_some_and(|v| v == "1");
+    let mut ready = Some(ready);
+    let mut pending_job: Option<Job> = None;
 
-    while let Some(job) = jobs.blocking_recv() {
-        let (events, result) = match job {
-            Job::Chat(req) => {
-                let events = req.events.clone();
-                (events, state.chat_job(req))
-            }
-            Job::Raw(req) => {
-                let events = req.events.clone();
-                (events, state.raw_job(req))
+    // Outer reload loop: on L3 release, Session (and in companion mode, Model too) drop at the end
+    // of the inner scope to hand memory back to macOS immediately (ADR-007 ④).
+    loop {
+        let engine_model = match rt
+            .load_model(&model.sdx, &LoadOptions::default())
+            .with_context(|| format!("loading {}", model.sdx.display()))
+        {
+            Ok(m) => m,
+            Err(e) => {
+                if let Some(tx) = ready.take() {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+                if let Some(job) = pending_job.take() {
+                    send_job_error(job, format!("{e:#}"));
+                }
+                // Wait for the next job before retrying load.
+                match jobs.blocking_recv() {
+                    Some(job) => {
+                        pending_job = Some(job);
+                        continue;
+                    }
+                    None => return,
+                }
             }
         };
-        if let Err(e) = result {
-            let _ = events.send(GenEvent::Error(format!("{e:#}")));
-            // The session may be half-updated: forget the history so the next request
-            // starts from a clean prefill.
-            state.history.clear();
-            let _ = state.session.truncate(0);
+
+        // Dedicated keeps Model resident across L3 session releases; companion unloads Model too.
+        loop {
+            let session = match engine_model.session(&SessionOptions {
+                max_context: requested_context,
+                allow_clamp_context,
+                ..SessionOptions::default()
+            }) {
+                Ok(s) => s,
+                Err(e) => {
+                    let err = anyhow::Error::from(e).context("creating the session");
+                    if let Some(tx) = ready.take() {
+                        let _ = tx.send(Err(err));
+                        return;
+                    }
+                    if let Some(job) = pending_job.take() {
+                        send_job_error(job, format!("{err:#}"));
+                    }
+                    if profile == Profile::Companion {
+                        break;
+                    }
+                    match jobs.blocking_recv() {
+                        Some(job) => {
+                            pending_job = Some(job);
+                            continue;
+                        }
+                        None => return,
+                    }
+                }
+            };
+            let actual_context = session.max_context();
+            if let Some(tx) = ready.take() {
+                let _ = tx.send(Ok(actual_context));
+            }
+            let mut state = State {
+                session,
+                history: Vec::new(),
+                chat: &chat,
+                max_context: actual_context as usize,
+                debug_tokens,
+            };
+
+            loop {
+                let job = match pending_job.take() {
+                    Some(j) => j,
+                    None => match jobs.blocking_recv() {
+                        Some(j) => j,
+                        None => return,
+                    },
+                };
+                let (events, result) = match job {
+                    Job::Chat(req) => {
+                        let events = req.events.clone();
+                        (events, state.chat_job(req))
+                    }
+                    Job::Raw(req) => {
+                        let events = req.events.clone();
+                        (events, state.raw_job(req))
+                    }
+                };
+                if let Err(e) = result {
+                    let _ = events.send(GenEvent::Error(format!("{e:#}")));
+                    state.history.clear();
+                    let _ = state.session.truncate(0);
+                }
+                if WatchdogLevel::from_u8(watchdog_level.load(Ordering::Acquire))
+                    == WatchdogLevel::Release
+                {
+                    // Drop Session immediately to release KV cache back to Metal/ledger.
+                    break;
+                }
+            }
+            drop(state);
+            if profile == Profile::Companion {
+                // Drop engine_model too to release mapped weights.
+                break;
+            }
+            // Wait for the next request after pressure subsides (or channel closes).
+            match jobs.blocking_recv() {
+                Some(job) => pending_job = Some(job),
+                None => return,
+            }
+        }
+        // Companion unloaded Model on L3: unmap weights before waiting for the next job.
+        drop(engine_model);
+        match jobs.blocking_recv() {
+            Some(job) => pending_job = Some(job),
+            None => return,
         }
     }
+}
+
+fn send_job_error(job: Job, message: String) {
+    let events = match job {
+        Job::Chat(req) => req.events,
+        Job::Raw(req) => req.events,
+    };
+    let _ = events.send(GenEvent::Error(message));
 }
 
 /// Raw completion: every piece of text is content.
@@ -229,7 +369,7 @@ impl OutputParser for PassThrough {
     }
 }
 
-impl State<'_> {
+impl State<'_, '_> {
     fn chat_job(&mut self, req: ChatRequest) -> anyhow::Result<()> {
         let (_, prompt) = self.chat.prompt_tokens(&req.messages, &req.render)?;
         let mut parser = self.chat.format.parser();
@@ -271,7 +411,19 @@ impl State<'_> {
         self.session.truncate(keep)?;
         self.history.truncate(keep);
         if keep < prompt.len() {
-            self.session.prefill(&prompt[keep..])?;
+            if let Err(e) = self.session.prefill(&prompt[keep..]) {
+                if e.kind == ErrorKind::MemoryPressure {
+                    self.history.clear();
+                    usage.cached_tokens = keep as u32;
+                    usage.prefill_seconds = t0.elapsed().as_secs_f64();
+                    let _ = events.send(GenEvent::Done {
+                        finish: FinishReason::MemoryPressure,
+                        usage,
+                    });
+                    return Ok(());
+                }
+                return Err(e.into());
+            }
             self.history.extend_from_slice(&prompt[keep..]);
         }
         usage.cached_tokens = keep as u32;
@@ -301,7 +453,14 @@ impl State<'_> {
             {
                 break FinishReason::Length;
             }
-            let token = self.session.decode(&params.sampling, None)?;
+            let token = match self.session.decode(&params.sampling, None) {
+                Ok(t) => t,
+                Err(e) if e.kind == ErrorKind::MemoryPressure => {
+                    self.history.clear();
+                    break FinishReason::MemoryPressure;
+                }
+                Err(e) => return Err(e.into()),
+            };
             if self.debug_tokens {
                 eprintln!(
                     "[token] {token} {:?}",

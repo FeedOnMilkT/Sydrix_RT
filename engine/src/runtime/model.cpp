@@ -44,14 +44,21 @@ Result<std::unique_ptr<Model>> Model::load(Runtime& runtime, const std::filesyst
   model->model_id_ = header.value().model_id;
   model->weight_bytes_ = header.value().file.file_bytes - header.value().file.data_offset;
 
-  const uint64_t budget = runtime.memory_budget_bytes();
-  if (runtime.resident_bytes() + model->weight_bytes_ > budget) {
-    return Status(Code::kOutOfMemory,
-                  "model weights (" + std::to_string(model->weight_bytes_ >> 20) +
-                      " MiB) exceed the remaining memory budget (" +
-                      std::to_string((budget - std::min(budget, runtime.resident_bytes())) >> 20) +
-                      " MiB)");
+  // Acquire the machine-wide GPU heavy-task slot before mapping weights (ADR-007 ⑥).
+  auto slot = runtime.coordinator().acquire_gpu_slot(runtime.memory_wait_seconds());
+  if (!slot.is_ok()) {
+    return slot.status();
   }
+  model->gpu_slot_ = std::move(slot.value());
+
+  // Counted in full: the GPU wires whatever it reads (ADR-007 ②).
+  auto reserved = runtime.memory().reserve(MemCategory::kWeights, model->weight_bytes_,
+                                           "weights of " + model->model_id_);
+  if (!reserved.is_ok()) {
+    return reserved.status();
+  }
+  model->weights_reservation_ = std::move(reserved.value());
+  runtime.coordinator().update_usage(runtime.memory().usage().total, model->weight_bytes_);
 
   auto file = format::MappedFile::open(path);
   if (!file.is_ok()) {
@@ -80,7 +87,6 @@ Result<std::unique_ptr<Model>> Model::load(Runtime& runtime, const std::filesyst
     return forward.status();
   }
   model->forward_ = std::move(forward.value());
-  runtime.add_resident(model->weight_bytes_);
   log::info("loaded " + model->model_id_ + " (" + std::to_string(model->plan_.layers.size()) +
             " layers, " + std::to_string(model->weight_bytes_ >> 20) + " MiB)");
   return model;
@@ -91,9 +97,13 @@ Model::~Model() {
     log::error("model " + model_id_ + " destroyed with " + std::to_string(live_sessions_) +
                " live session(s); destroy sessions first");
   }
-  if (forward_) {
-    runtime_.sub_resident(weight_bytes_);
-  }
+  // Explicitly unmap and return ledger bytes before updating the coordinator and freeing the slot.
+  forward_.reset();
+  weights_.reset();
+  file_.reset();
+  weights_reservation_ = Reservation{};
+  gpu_slot_.release();
+  runtime_.coordinator().update_usage(runtime_.memory().usage().total, 0);
 }
 
 }  // namespace sydrix::runtime

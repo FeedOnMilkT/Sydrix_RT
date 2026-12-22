@@ -1,50 +1,82 @@
 #include "runtime/state_pool.hpp"
 
+#include <algorithm>
 #include <cstring>
+#include <string>
+#include <utility>
 
 namespace sydrix::runtime {
 
 namespace {
 
-constexpr uint64_t kF32 = sizeof(float);
+using backends::metal::GpuState;
 
-struct ScratchSizes {
-  uint64_t tokens, x, qkv, attn, gate_up, act, logits;
-};
+// Every per-session activation buffer with its size: the one list both fixed_bytes() (memory
+// budgeting) and create() (allocation) read.
+std::vector<std::pair<uint64_t, MTL::Buffer**>> activation_buffers(const ExecutionPlan& plan,
+                                                                   const StatePool::Shape& s,
+                                                                   GpuState& st) {
+  const uint64_t rows = s.max_rows;
+  const uint64_t residual = rows * plan.arch.hidden * sizeof(float);
+  return {
+      {rows * sizeof(int32_t), &st.tokens},
+      {residual, &st.x},
+      {residual, &st.xn},
+      {residual, &st.mix_out},
+      {residual, &st.ffn_out},
+      {rows * plan.scratch_bytes_per_row, &st.scratch},
+      {static_cast<uint64_t>(s.max_logit_rows) * plan.arch.vocab_size * sizeof(float), &st.logits}};
+}
 
-ScratchSizes scratch(const ExecutionPlan& plan, const StatePool::Shape& s) {
-  const uint64_t r = s.max_rows;
-  return {r * sizeof(int32_t),
-          r * plan.arch.hidden * kF32,
-          r * plan.max_qkv_width * kF32,
-          r * plan.max_q_width * kF32,
-          r * 2 * plan.max_intermediate * kF32,
-          r * plan.max_intermediate * kF32,
-          static_cast<uint64_t>(s.max_logit_rows) * plan.arch.vocab_size * kF32};
+// The RoPE table: f32 [rotary_dim / 2].
+uint64_t rope_table_bytes(const ExecutionPlan& plan) {
+  return static_cast<uint64_t>(plan.rotary_dim / 2) * sizeof(float);
 }
 
 }  // namespace
 
-uint64_t StatePool::kv_bytes(const ExecutionPlan& plan, uint32_t max_ctx) {
-  return plan.kv_bytes_per_token * max_ctx;
+uint64_t StatePool::fixed_bytes(const ExecutionPlan& plan, const Shape& shape) {
+  GpuState unused;
+  uint64_t total = rope_table_bytes(plan);
+  for (const auto& [bytes, slot] : activation_buffers(plan, shape, unused)) {
+    total += bytes;
+  }
+  return total;
 }
 
-uint64_t StatePool::scratch_bytes(const ExecutionPlan& plan, const Shape& shape) {
-  const auto s = scratch(plan, shape);
-  return s.tokens + 4 * s.x + s.qkv + s.attn + s.gate_up + s.act + s.logits;
+uint64_t StatePool::state_bytes(const ExecutionPlan& plan, uint32_t max_ctx) {
+  return plan.state_bytes_per_position * max_ctx;
+}
+
+uint32_t StatePool::fit_context(const ExecutionPlan& plan, const Shape& shape,
+                                uint64_t available) {
+  const uint64_t fixed = fixed_bytes(plan, shape);
+  if (fixed > available) {
+    return 0;
+  }
+  const uint64_t limit = plan.arch.context_length;
+  if (plan.state_bytes_per_position == 0) {
+    return static_cast<uint32_t>(limit);
+  }
+  return static_cast<uint32_t>(
+      std::min(limit, (available - fixed) / plan.state_bytes_per_position));
 }
 
 Result<MTL::Buffer*> StatePool::add(backends::metal::MetalDevice& gpu, uint64_t bytes) {
+  if (bytes > gpu.max_buffer_bytes()) {
+    return Status(Code::kOutOfMemory, "a session buffer of " + format_bytes(bytes) +
+                                          " exceeds the largest Metal buffer");
+  }
   auto buf = gpu.new_buffer(bytes);
   if (!buf.is_ok()) {
     return buf.status();
   }
-  bytes_ += bytes;
   buffers_.push_back(std::move(buf.value()));
   return buffers_.back().get();
 }
 
 Result<std::unique_ptr<StatePool>> StatePool::create(backends::metal::MetalDevice& gpu,
+                                                     MemoryLedger& ledger,
                                                      const ExecutionPlan& plan, const Shape& shape,
                                                      std::span<const float> rope_inv_freq) {
   if (shape.max_ctx == 0 || shape.max_rows == 0 || shape.max_logit_rows == 0 ||
@@ -52,36 +84,28 @@ Result<std::unique_ptr<StatePool>> StatePool::create(backends::metal::MetalDevic
     return Status(Code::kInvalidArgument, "StatePool: invalid shape");
   }
   std::unique_ptr<StatePool> pool(new StatePool());
+  // Reserve everything first, so a pool that does not fit fails before any allocation.
+  auto fixed = ledger.reserve(MemCategory::kActivations, fixed_bytes(plan, shape),
+                              "session activations");
+  if (!fixed.is_ok()) {
+    return fixed.status();
+  }
+  pool->fixed_ = std::move(fixed.value());
+  auto state = ledger.reserve(MemCategory::kState, state_bytes(plan, shape.max_ctx),
+                              "session state (KV cache) for " + std::to_string(shape.max_ctx) +
+                                  " positions");
+  if (!state.is_ok()) {
+    return state.status();
+  }
+  pool->state_reservation_ = std::move(state.value());
+
   auto& st = pool->state_;
   st.max_ctx = shape.max_ctx;
   st.max_rows = shape.max_rows;
   st.max_logit_rows = shape.max_logit_rows;
 
-  uint64_t kv_off = 0;
-  for (const auto& layer : plan.layers) {
-    pool->kv_offsets_.push_back(kv_off);
-    kv_off += static_cast<uint64_t>(layer.blocks.gqa.kv_width()) * shape.max_ctx * sizeof(uint16_t);
-  }
-  if (kv_off > gpu.max_buffer_bytes()) {
-    return Status(Code::kOutOfMemory, "KV cache for max_context " + std::to_string(shape.max_ctx) +
-                                          " exceeds the largest Metal buffer");
-  }
-  st.kv_offsets = &pool->kv_offsets_;
-
-  const auto s = scratch(plan, shape);
-  const std::pair<uint64_t, MTL::Buffer**> wanted[] = {{s.tokens, &st.tokens},
-                                                       {s.x, &st.x},
-                                                       {s.x, &st.xn},
-                                                       {s.qkv, &st.qkv},
-                                                       {s.attn, &st.attn},
-                                                       {s.x, &st.mix_out},
-                                                       {s.x, &st.ffn_out},
-                                                       {s.gate_up, &st.gate_up},
-                                                       {s.act, &st.act},
-                                                       {s.logits, &st.logits},
-                                                       {kv_off, &st.k_cache},
-                                                       {kv_off, &st.v_cache},
-                                                       {rope_inv_freq.size_bytes(), &st.inv_freq}};
+  auto wanted = activation_buffers(plan, shape, st);
+  wanted.emplace_back(rope_inv_freq.size_bytes(), &st.rope_inv_freq);
   for (const auto& [bytes, slot] : wanted) {
     auto buf = pool->add(gpu, bytes);
     if (!buf.is_ok()) {
@@ -90,8 +114,23 @@ Result<std::unique_ptr<StatePool>> StatePool::create(backends::metal::MetalDevic
     *slot = buf.value();
   }
   if (!rope_inv_freq.empty()) {
-    std::memcpy(st.inv_freq->contents(), rope_inv_freq.data(), rope_inv_freq.size_bytes());
+    std::memcpy(st.rope_inv_freq->contents(), rope_inv_freq.data(), rope_inv_freq.size_bytes());
   }
+
+  // One state buffer per layer whose Blocks keep state (the KV cache of an attention mixer).
+  pool->layer_state_.reserve(plan.layers.size());
+  for (const auto& layer : plan.layers) {
+    MTL::Buffer* buf = nullptr;
+    if (const uint64_t bytes = layer.state_bytes_per_position * shape.max_ctx; bytes != 0) {
+      auto added = pool->add(gpu, bytes);
+      if (!added.is_ok()) {
+        return added.status();
+      }
+      buf = added.value();
+    }
+    pool->layer_state_.push_back(buf);
+  }
+  st.layer_state = pool->layer_state_;
   return pool;
 }
 

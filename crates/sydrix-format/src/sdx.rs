@@ -38,7 +38,9 @@ pub const fn align_up(value: u64, alignment: u64) -> u64 {
     value.div_ceil(alignment) * alignment
 }
 
-/// Stored element formats (sdx-format.md §2.4).
+/// Stored element formats (sdx-format.md §2.4). Every per-dtype fact lives in [`DTYPES`] and the
+/// methods below only read that table. Adding a dtype = one variant here, one row in [`DTYPES`],
+/// one row in sydrix-convert's GGUF table, and the engine kernels (ADR-005 A′).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dtype {
     F32,
@@ -49,8 +51,6 @@ pub enum Dtype {
     Q4K,
     /// GGUF `Q6_K` re-laid out as planes (bit-exact, ADR-002).
     Q6K,
-    Q8G128,
-    Q4G64,
 }
 
 /// Plane layout of a quantized dtype (§2.4): every row of a `[out, in]` tensor is cut into
@@ -62,35 +62,96 @@ pub struct Planes {
     pub bytes: &'static [u64],
 }
 
+/// How the elements of a dtype are stored in a `row_major` tensor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    /// Fixed-size elements, with this many bytes each (f32, f16).
+    Element(u64),
+    Planes(Planes),
+}
+
+/// One row of [`DTYPES`]: the `.sdx`-level facts of a stored dtype.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DtypeInfo {
+    pub dtype: Dtype,
+    /// As written in the header's `dtype` field.
+    pub name: &'static str,
+    pub layout: Layout,
+}
+
+/// The dtype table, the Rust twin of `kDtypes` in engine/src/format/dtype.hpp. Rows follow the
+/// [`Dtype`] declaration order, which [`Dtype::info`] relies on (checked at compile time below).
+pub const DTYPES: &[DtypeInfo] = &[
+    DtypeInfo {
+        dtype: Dtype::F32,
+        name: "f32",
+        layout: Layout::Element(4),
+    },
+    DtypeInfo {
+        dtype: Dtype::F16,
+        name: "f16",
+        layout: Layout::Element(2),
+    },
+    DtypeInfo {
+        dtype: Dtype::Q8_0,
+        name: "q8_0",
+        // qs, scales
+        layout: Layout::Planes(Planes {
+            group: 32,
+            bytes: &[32, 2],
+        }),
+    },
+    DtypeInfo {
+        dtype: Dtype::Q4K,
+        name: "q4_k",
+        // qs, scales (6-bit packed), dm (d, dmin)
+        layout: Layout::Planes(Planes {
+            group: 256,
+            bytes: &[128, 12, 4],
+        }),
+    },
+    DtypeInfo {
+        dtype: Dtype::Q6K,
+        name: "q6_k",
+        // ql, qh, scales (int8), d
+        layout: Layout::Planes(Planes {
+            group: 256,
+            bytes: &[128, 64, 16, 2],
+        }),
+    },
+];
+
+// `Dtype::info` indexes DTYPES by discriminant, so a misordered row would silently answer for
+// the wrong dtype. Catch that at compile time.
+const _: () = {
+    let mut i = 0;
+    while i < DTYPES.len() {
+        assert!(DTYPES[i].dtype as usize == i);
+        i += 1;
+    }
+};
+
 impl Dtype {
+    /// The table row of this dtype.
+    pub const fn info(self) -> &'static DtypeInfo {
+        &DTYPES[self as usize]
+    }
+
+    /// Parses a header `dtype` name; `None` for names this version does not know.
+    pub fn from_name(name: &str) -> Option<Dtype> {
+        DTYPES.iter().find(|d| d.name == name).map(|d| d.dtype)
+    }
+
     pub const fn as_str(self) -> &'static str {
-        match self {
-            Dtype::F32 => "f32",
-            Dtype::F16 => "f16",
-            Dtype::Q8_0 => "q8_0",
-            Dtype::Q4K => "q4_k",
-            Dtype::Q6K => "q6_k",
-            Dtype::Q8G128 => "q8g128",
-            Dtype::Q4G64 => "q4g64",
-        }
+        self.info().name
     }
 
     /// Plane layout of the quantized dtypes (sdx-format.md §2.4); `None` for f32 / f16.
     pub const fn planes(self) -> Option<Planes> {
-        let (group, bytes): (u64, &'static [u64]) = match self {
-            Dtype::F32 | Dtype::F16 => return None,
-            // qs, scales
-            Dtype::Q8_0 => (32, &[32, 2]),
-            // qs, scales (6-bit packed), dm (d, dmin)
-            Dtype::Q4K => (256, &[128, 12, 4]),
-            // ql, qh, scales (int8), d
-            Dtype::Q6K => (256, &[128, 64, 16, 2]),
-            // qs, scales
-            Dtype::Q8G128 => (128, &[128, 2]),
-            // qs, scales, biases
-            Dtype::Q4G64 => (64, &[32, 2, 2]),
-        };
-        Some(Planes { group, bytes })
+        match self.info().layout {
+            Layout::Planes(p) => Some(p),
+            Layout::Element(_) => None,
+        }
     }
 
     /// Byte size of a `row_major` tensor of this dtype, or `None` when the shape violates the
@@ -100,13 +161,9 @@ impl Dtype {
             return None;
         }
         let n = shape.iter().try_fold(1_u64, |acc, &d| acc.checked_mul(d))?;
-        match self {
-            Dtype::F32 | Dtype::F16 if shape.len() <= 2 => {
-                n.checked_mul(if self == Dtype::F32 { 4 } else { 2 })
-            }
-            _ if shape.len() == 2 => {
-                let p = self.planes()?;
-                let (rows, cols) = (shape[0], shape[1]);
+        match (self.info().layout, shape) {
+            (Layout::Element(size), [_] | [_, _]) => n.checked_mul(size),
+            (Layout::Planes(p), &[rows, cols]) => {
                 if cols % p.group != 0 {
                     return None;
                 }
@@ -438,10 +495,6 @@ mod tests {
 
     #[test]
     fn tensor_bytes_matches_spec() {
-        // Same numbers as engine/tests/test_sdx_file.cpp and sdx-format.md §2.1.
-        assert_eq!(Dtype::Q4G64.tensor_bytes(&[151936, 1024]), Some(87_515_136));
-        assert_eq!(Dtype::Q4G64.tensor_bytes(&[2, 128]), Some(520));
-        assert_eq!(Dtype::Q8G128.tensor_bytes(&[2, 128]), Some(260));
         // q8_0: qs 256 (already aligned) + 2 rows x 4 groups x 2 bytes; the Qwen3-0.6B
         // embedding is exactly as large as its GGUF block_q8_0 form (34 bytes per 32).
         assert_eq!(Dtype::Q8_0.tensor_bytes(&[2, 128]), Some(272));
@@ -461,10 +514,27 @@ mod tests {
         assert_eq!(Dtype::Q4K.tensor_bytes(&[4096, 1024]), Some(4096 * 4 * 144));
         assert_eq!(Dtype::F16.tensor_bytes(&[4096, 1024]), Some(8_388_608));
         assert_eq!(Dtype::F32.tensor_bytes(&[1024]), Some(4096));
-        assert_eq!(Dtype::Q8G128.tensor_bytes(&[1024]), None);
-        assert_eq!(Dtype::Q4G64.tensor_bytes(&[8, 96]), None);
+        assert_eq!(Dtype::Q4K.tensor_bytes(&[1024]), None);
         assert_eq!(Dtype::F16.tensor_bytes(&[1 << 40, 1 << 40]), None);
         assert_eq!(Dtype::F16.tensor_bytes(&[2, 2, 2]), None);
+    }
+
+    #[test]
+    fn dtype_table_is_the_single_source() {
+        const ALL: [Dtype; 5] = [Dtype::F32, Dtype::F16, Dtype::Q8_0, Dtype::Q4K, Dtype::Q6K];
+        assert_eq!(DTYPES.len(), ALL.len());
+        for d in ALL {
+            assert_eq!(d.info().dtype, d);
+            assert_eq!(Dtype::from_name(d.as_str()), Some(d));
+            assert_eq!(
+                d.planes().is_some(),
+                matches!(d.info().layout, Layout::Planes(_))
+            );
+        }
+        // Names of dtypes this format no longer stores are rejected, not silently mapped.
+        assert_eq!(Dtype::from_name("q8g128"), None);
+        assert_eq!(Dtype::from_name("q4g64"), None);
+        assert_eq!(Dtype::from_name("Q4_K"), None);
     }
 
     #[test]

@@ -32,15 +32,16 @@ struct sdx_session {
 };
 
 // Layouts mirrored by crates/sydrix-sys (its tests assert the same sizes).
-static_assert(sizeof(sdx_runtime_config) == 24);
+static_assert(sizeof(sdx_runtime_config) == 32);
 static_assert(sizeof(sdx_device_info) == 104);
 static_assert(sizeof(sdx_file_info) == 32);
 static_assert(sizeof(sdx_load_options) == 16);
 static_assert(sizeof(sdx_model_info) == 160);
-static_assert(sizeof(sdx_session_options) == 12);
+static_assert(sizeof(sdx_session_options) == 16);
 static_assert(sizeof(sdx_sampling) == 32);
+static_assert(sizeof(sdx_memory_plan) == 96);
 static_assert(sizeof(sdx_pacing) == 24);
-static_assert(sizeof(sdx_stats) == 72);
+static_assert(sizeof(sdx_stats) == 248);
 
 namespace {
 
@@ -115,6 +116,7 @@ void sdx_runtime_config_init(sdx_runtime_config* config) {
   config->profile = SDX_PROFILE_DEDICATED;
   config->allowed_units = SDX_UNIT_ALL;
   config->metallib_path = nullptr;
+  config->memory_wait_seconds = 0;
 }
 
 sdx_status sdx_runtime_create(const sdx_runtime_config* config, sdx_runtime** out_runtime) {
@@ -122,15 +124,17 @@ sdx_status sdx_runtime_create(const sdx_runtime_config* config, sdx_runtime** ou
     if (config == nullptr || out_runtime == nullptr) {
       return invalid("sdx_runtime_create: null argument");
     }
-    if (config->struct_size < sizeof(sdx_runtime_config)) {
+    sdx_runtime_config in;
+    sdx_runtime_config_init(&in);
+    if (!read_struct(config, in)) {
       return invalid("sdx_runtime_create: struct_size too small (call sdx_runtime_config_init)");
     }
     sydrix::runtime::RuntimeConfig cfg;
-    cfg.profile = config->profile == SDX_PROFILE_COMPANION ? sydrix::runtime::Profile::kCompanion
-                                                           : sydrix::runtime::Profile::kDedicated;
-    cfg.allowed_units = config->allowed_units;
-    cfg.metallib_path =
-        config->metallib_path != nullptr ? config->metallib_path : SYDRIX_DEFAULT_METALLIB;
+    cfg.profile = in.profile == SDX_PROFILE_COMPANION ? sydrix::runtime::Profile::kCompanion
+                                                      : sydrix::runtime::Profile::kDedicated;
+    cfg.allowed_units = in.allowed_units;
+    cfg.metallib_path = in.metallib_path != nullptr ? in.metallib_path : SYDRIX_DEFAULT_METALLIB;
+    cfg.memory_wait_seconds = in.memory_wait_seconds;
 
     auto rt = sydrix::runtime::Runtime::create(cfg);
     if (!rt.is_ok()) {
@@ -272,6 +276,7 @@ void sdx_session_options_init(sdx_session_options* options) {
   options->struct_size = sizeof(sdx_session_options);
   options->max_context = 0;
   options->kv_dtype = SDX_KV_DEFAULT;
+  options->flags = 0;
 }
 
 sdx_status sdx_session_create(sdx_model* model, const sdx_session_options* options,
@@ -291,6 +296,7 @@ sdx_status sdx_session_create(sdx_model* model, const sdx_session_options* optio
     sydrix::runtime::SessionOptions so;
     so.max_context = opts.max_context;
     so.kv_dtype = static_cast<sydrix::runtime::KvDtype>(opts.kv_dtype);
+    so.allow_clamp_context = (opts.flags & SDX_SESSION_CLAMP_CONTEXT) != 0;
     auto session = sydrix::runtime::Session::create(*model->impl, so);
     if (!session.is_ok()) {
       return report(session.status());
@@ -348,6 +354,55 @@ size_t sdx_session_n_tokens(const sdx_session* session) {
   return session == nullptr ? 0 : session->impl->n_tokens();
 }
 
+size_t sdx_session_max_context(const sdx_session* session) {
+  return session == nullptr ? 0 : session->impl->max_context();
+}
+
+void sdx_memory_plan_init(sdx_memory_plan* plan) {
+  if (plan == nullptr) {
+    return;
+  }
+  *plan = sdx_memory_plan{};
+  plan->struct_size = sizeof(sdx_memory_plan);
+}
+
+sdx_status sdx_memory_estimate(const sdx_runtime* runtime, const char* sdx_path,
+                               const sdx_session_options* options, sdx_memory_plan* out_plan) {
+  return guarded("sdx_memory_estimate", [&]() -> sdx_status {
+    if (runtime == nullptr || sdx_path == nullptr || out_plan == nullptr) {
+      return invalid("sdx_memory_estimate: null argument");
+    }
+    sdx_session_options opts;
+    sdx_session_options_init(&opts);
+    if (options != nullptr && !read_struct(options, opts)) {
+      return invalid("sdx_memory_estimate: struct_size too small (call sdx_session_options_init)");
+    }
+    auto est = runtime->impl->estimate_memory(sdx_path, opts.max_context,
+                                              (opts.flags & SDX_SESSION_CLAMP_CONTEXT) != 0);
+    if (!est.is_ok()) {
+      return report(est.status());
+    }
+    const auto& e = est.value();
+    *out_plan = sdx_memory_plan{};
+    out_plan->struct_size = sizeof(sdx_memory_plan);
+    out_plan->max_context = e.max_context;
+    out_plan->fit_context = e.fit_context;
+    out_plan->model_context_length = e.model_context_length;
+    out_plan->weight_bytes = e.weight_bytes;
+    out_plan->state_bytes = e.state_bytes;
+    out_plan->state_bytes_per_token = e.state_bytes_per_token;
+    out_plan->activations_bytes = e.activations_bytes;
+    out_plan->total_bytes = e.total_bytes;
+    out_plan->available_bytes = e.admission.available;
+    out_plan->profile_budget_bytes = e.admission.profile_budget;
+    out_plan->system_reclaimable_bytes = e.admission.system_reclaimable;
+    out_plan->headroom_bytes = e.admission.headroom;
+    out_plan->fits = e.fits ? 1U : 0U;
+    out_plan->pressure_level = static_cast<uint32_t>(e.admission.pressure);
+    return SDX_OK;
+  });
+}
+
 void sdx_pacing_init(sdx_pacing* pacing) {
   if (pacing == nullptr) {
     return;
@@ -374,9 +429,9 @@ sdx_status sdx_runtime_set_pacing(sdx_runtime* runtime, const sdx_pacing* pacing
     pc.max_command_buffer_us = p.max_command_buffer_us;
     pc.gpu_duty_cycle_pct = p.gpu_duty_cycle_pct;
     pc.memory_budget_bytes = p.memory_budget_bytes;
-    if (pc.max_command_buffer_us == 0 &&
-        runtime->impl->profile() == sydrix::runtime::Profile::kCompanion) {
-      pc.max_command_buffer_us = 4000;
+    if (pc.max_command_buffer_us == 0) {
+      pc.max_command_buffer_us =
+          runtime->impl->profile() == sydrix::runtime::Profile::kCompanion ? 4000U : 50000U;
     }
     runtime->impl->set_pacing(pc);
     return SDX_OK;
@@ -390,19 +445,55 @@ sdx_status sdx_runtime_stats(const sdx_runtime* runtime, sdx_stats* out_stats, i
     }
     auto& rt = *runtime->impl;
     const auto& st = rt.stats();
+    const auto usage = rt.memory().usage();
+    const auto av = rt.memory().admission_view();
     *out_stats = sdx_stats{};
     out_stats->struct_size = sizeof(sdx_stats);
     out_stats->prefill_tokens = st.prefill_tokens;
     out_stats->decode_tokens = st.decode_tokens;
     out_stats->prefill_seconds = st.prefill_seconds;
     out_stats->decode_seconds = st.decode_seconds;
-    out_stats->resident_bytes = rt.resident_bytes();
+    out_stats->resident_bytes = usage.total;
     const double wall = sydrix::runtime::monotonic_seconds() - st.since;
     out_stats->unit_busy_fraction[1] = wall > 0.0 ? std::min(1.0, st.gpu_seconds / wall) : 0.0;
+    out_stats->weights_bytes = usage.of(sydrix::runtime::MemCategory::kWeights);
+    out_stats->state_bytes = usage.of(sydrix::runtime::MemCategory::kState);
+    out_stats->activations_bytes = usage.of(sydrix::runtime::MemCategory::kActivations);
+    out_stats->staging_bytes = usage.of(sydrix::runtime::MemCategory::kStaging);
+    out_stats->peak_resident_bytes = usage.peak;
+    out_stats->memory_budget_bytes = av.profile_budget;
+    out_stats->available_bytes = av.available;
+    out_stats->system_reclaimable_bytes = av.system_reclaimable;
+    out_stats->headroom_bytes = av.headroom;
+    out_stats->swap_used_bytes = av.swap_used;
+    const auto wd_state = rt.watchdog().state();
+    out_stats->pressure_level = static_cast<uint32_t>(av.pressure);
+    out_stats->watchdog_level = static_cast<uint32_t>(wd_state.level);
+    std::memcpy(out_stats->watchdog_reason, wd_state.reason, sizeof(out_stats->watchdog_reason));
+    out_stats->watchdog_reason[sizeof(out_stats->watchdog_reason) - 1] = '\0';
+    out_stats->max_cb_gpu_us = static_cast<uint64_t>(st.max_cb_gpu_seconds * 1e6);
+    out_stats->command_buffer_count = st.command_buffer_count;
+    out_stats->cb_gap_seconds = st.cb_gap_seconds;
     if (reset != 0) {
       rt.reset_stats();
     }
     return SDX_OK;
+  });
+}
+
+void sdx_set_memory_callback(sdx_runtime* runtime, sdx_memory_fn fn, void* user) {
+  if (runtime == nullptr) {
+    return;
+  }
+  if (fn == nullptr) {
+    runtime->impl->watchdog().set_callback({});
+    return;
+  }
+  runtime->impl->watchdog().set_callback([fn, user](sydrix::runtime::WatchdogLevel level,
+                                                    sydrix::runtime::PressureLevel pressure,
+                                                    const char* reason) {
+    fn(static_cast<sdx_watchdog_level>(level), static_cast<sdx_memory_pressure>(pressure),
+       reason != nullptr ? reason : "", user);
   });
 }
 

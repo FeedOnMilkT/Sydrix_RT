@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -20,7 +20,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
-use sydrix::Sampling;
+use sydrix::{Sampling, WatchdogLevel};
 use sydrix_chat::template::json_to_value;
 use sydrix_chat::{OutputEvent, RenderOptions};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -66,6 +66,21 @@ fn now() -> u64 {
 fn error(status: StatusCode, message: impl Into<String>) -> Response {
     let body = json!({"error": {"message": message.into(), "type": "invalid_request_error"}});
     (status, Json(body)).into_response()
+}
+
+fn memory_pressure_503(level: WatchdogLevel) -> Response {
+    let body = json!({
+        "error": {
+            "message": format!("server busy under memory pressure ({})", level.as_str()),
+            "type": "server_error"
+        }
+    });
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::RETRY_AFTER, "5")],
+        Json(body),
+    )
+        .into_response()
 }
 
 async fn models(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -235,6 +250,10 @@ fn usage_json(u: &Usage) -> Value {
 }
 
 async fn chat_completions(State(state): State<Arc<AppState>>, body: axum::body::Bytes) -> Response {
+    let wd = state.worker.watchdog_level();
+    if wd >= WatchdogLevel::Throttle {
+        return memory_pressure_503(wd);
+    }
     let req: CompletionRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return error(StatusCode::BAD_REQUEST, format!("bad request body: {e}")),
@@ -488,5 +507,17 @@ mod tests {
         assert_eq!(keys, ["z", "a"]);
         assert!(text_of(&json!([{"type": "image_url"}])).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn memory_pressure_503_includes_retry_after() {
+        let resp = memory_pressure_503(WatchdogLevel::Throttle);
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp.headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("5")
+        );
     }
 }

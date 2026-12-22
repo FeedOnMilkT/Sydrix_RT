@@ -1,13 +1,25 @@
-//! Rust converter -> C++ engine -> Rust session, end to end:
-//! a synthetic Qwen3 Q8_0 GGUF is converted by `sydrix-convert`, loaded through the C ABI and run
-//! (prefill, greedy and sampled decode, truncate, context limit, stats).
+//! Rust converter -> C++ engine -> Rust session, end to end. Synthetic tiny Qwen3 models, one per
+//! matrix dtype the engine runs (q8_0, f16, q4_k, q6_k) and a Q4_K_M-like mix of q4_k and q6_k,
+//! are converted by `sydrix-convert`, loaded through the C ABI and decoded.
+//!
+//! The load is the cross-language check (ADR-005 A′ ③): the C++ loader validates every tensor's
+//! byte count against its own dtype table, so a plane layout that differs between the Rust table
+//! (sydrix-format) and the C++ one (engine/src/format/dtype.hpp) fails here.
 //! The smoke test on real models (ADR-003) lives in crates/sydrix-server/tests/smoke_models.rs.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use sydrix::{ErrorKind, LoadOptions, Runtime, RuntimeOptions, Sampling, SessionOptions};
 use sydrix_convert::testing::{Hub, TinyQwen3};
+use sydrix_format::sdx::{Dtype, read_header};
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type BoxError = Box<dyn std::error::Error>;
+type TestResult = Result<(), BoxError>;
+
+// GGML type ids (ggml.h) of the matrices the variants use.
+const GGML_F16: u32 = 1;
+const GGML_Q8_0: u32 = 8;
+const GGML_Q4_K: u32 = 12;
+const GGML_Q6_K: u32 = 14;
 
 // Shapes the P1 kernels support: head_dim multiple of 32; Q8_0 needs inner dims % 32.
 const TINY: TinyQwen3 = TinyQwen3 {
@@ -22,56 +34,201 @@ const TINY: TinyQwen3 = TinyQwen3 {
 };
 const VOCAB: usize = TINY.vocab as usize;
 
+/// K-quant super-blocks are 256 wide, so every `in` dimension must be a multiple of 256: hidden,
+/// attn_output's Q width and ff. head_dim 96 gives a KV width of 96, whose scale and dm planes are
+/// not multiples of 256. The odd vocabulary makes every plane of the embedding unaligned, so a
+/// plane-order mismatch changes that tensor's byte count (the mutation check relies on this).
+const WIDE: TinyQwen3 = TinyQwen3 {
+    vocab: 129,
+    hidden: 256,
+    layers: 1,
+    heads: 8,
+    kv_heads: 1,
+    head_dim: 96,
+    ff: 512,
+    context: 64,
+};
+
+/// Which GGML type each matrix of a synthetic model gets.
+#[derive(Clone, Copy)]
+enum Matrices {
+    /// Every matrix has this GGML type.
+    All(u32),
+    /// As llama.cpp makes Q4_K_M: Q6_K for attn_v, ffn_down and the tied embedding, Q4_K elsewhere.
+    Q4KM,
+}
+
+impl Matrices {
+    fn ty(self, name: &str) -> u32 {
+        match self {
+            Matrices::All(t) => t,
+            Matrices::Q4KM
+                if ["attn_v", "ffn_down", "token_embd"]
+                    .iter()
+                    .any(|k| name.contains(k)) =>
+            {
+                GGML_Q6_K
+            }
+            Matrices::Q4KM => GGML_Q4_K,
+        }
+    }
+}
+
+/// One synthetic model to convert and run.
+struct Variant {
+    name: &'static str,
+    cfg: TinyQwen3,
+    /// `general.file_type`, as llama.cpp writes it for this mix.
+    file_type: u32,
+    matrices: Matrices,
+    /// The matrix dtypes the converted file must use (norms are always f32).
+    dtypes: &'static [Dtype],
+}
+
+const Q8_0_MODEL: Variant = Variant {
+    name: "q8_0",
+    cfg: TINY,
+    file_type: 7,
+    matrices: Matrices::All(GGML_Q8_0),
+    dtypes: &[Dtype::Q8_0],
+};
+const F16_MODEL: Variant = Variant {
+    name: "f16",
+    cfg: TINY,
+    file_type: 1,
+    matrices: Matrices::All(GGML_F16),
+    dtypes: &[Dtype::F16],
+};
+const Q4_K_MODEL: Variant = Variant {
+    name: "q4_k",
+    cfg: WIDE,
+    file_type: 14,
+    matrices: Matrices::All(GGML_Q4_K),
+    dtypes: &[Dtype::Q4K],
+};
+const Q6_K_MODEL: Variant = Variant {
+    name: "q6_k",
+    cfg: WIDE,
+    file_type: 18,
+    matrices: Matrices::All(GGML_Q6_K),
+    dtypes: &[Dtype::Q6K],
+};
+const Q4_K_M_MODEL: Variant = Variant {
+    name: "q4_k_m",
+    cfg: WIDE,
+    file_type: 15,
+    matrices: Matrices::Q4KM,
+    dtypes: &[Dtype::Q4K, Dtype::Q6K],
+};
+
 fn tmp(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name)
 }
 
-/// The synthetic Q8_0 GGUF (plus base repo) converted to `.sdx`.
-fn convert_synthetic() -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let root = tmp("e2e-hub");
+/// Writes `v` as a GGUF repo and a base repo in a fresh hub cache, converts it to `.sdx` and
+/// returns the output path. Each variant has its own cache, so tests can run in parallel.
+fn convert_variant(v: &Variant) -> Result<PathBuf, BoxError> {
+    let root = tmp(&format!("e2e-hub-{}", v.name));
     let _ = std::fs::remove_dir_all(&root);
     let hub = Hub { root: &root };
     let (sha_gguf, sha_base) = ("89abcdef".repeat(5), "01234567".repeat(5));
-    hub.write_base_repo("Test/E2e", &sha_base, &TINY.config())?;
+    let gguf_file = format!("E2e-{}.gguf", v.name);
+    hub.write_base_repo("Test/E2e", &sha_base, &v.cfg.config())?;
     hub.write_gguf_repo(
         "Test/E2e-GGUF",
         &sha_gguf,
-        "E2e-Q8_0.gguf",
-        &TINY.metadata(7),
-        &TINY.tensors(&|_| 8),
+        &gguf_file,
+        &v.cfg.metadata(v.file_type),
+        &v.cfg.tensors(&|name| v.matrices.ty(name)),
     )?;
     let resolve = |repo| sydrix_convert::source::resolve(repo, None, &root);
-    let out_path = tmp("e2e-out").join("q8_0.sdx");
-    std::fs::create_dir_all(tmp("e2e-out"))?;
+    let out_dir = tmp(&format!("e2e-out-{}", v.name));
+    std::fs::create_dir_all(&out_dir)?;
+    let out_path = out_dir.join("model.sdx");
     sydrix_convert::convert(&sydrix_convert::ConvertOptions {
         snapshot: resolve("Test/E2e-GGUF")?,
-        gguf_file: "E2e-Q8_0.gguf".into(),
+        gguf_file,
         tokenizer_from: Some(resolve("Test/E2e")?),
-        model_id: "e2e-tiny".into(),
+        model_id: format!("e2e-{}", v.name),
         out_path: out_path.clone(),
     })?;
     Ok(out_path)
 }
 
-#[test]
-fn converted_model_runs_through_the_engine() -> TestResult {
-    let sdx = convert_synthetic()?;
+/// The header's tensor dtypes, parsed with the Rust table: every expected matrix dtype occurs,
+/// and no other matrix dtype does (f32 is for the norms).
+fn check_dtypes(sdx: &Path, expected: &[Dtype]) -> TestResult {
+    let seen = read_header(sdx)?
+        .tensors()
+        .iter()
+        .map(|t| Dtype::from_name(&t.dtype).ok_or_else(|| format!("unknown dtype '{}'", t.dtype)))
+        .collect::<Result<Vec<Dtype>, String>>()?;
+    for d in expected {
+        assert!(
+            seen.contains(d),
+            "no {} tensor in {}",
+            d.as_str(),
+            sdx.display()
+        );
+    }
+    for d in &seen {
+        assert!(
+            *d == Dtype::F32 || expected.contains(d),
+            "unexpected {} tensor in {}",
+            d.as_str(),
+            sdx.display()
+        );
+    }
+    Ok(())
+}
+
+/// Converts, loads through the C ABI and runs a prompt plus a few greedy decode steps.
+fn run_variant(v: &Variant) -> TestResult {
+    let sdx = convert_variant(v)?;
+    check_dtypes(&sdx, v.dtypes)?;
+    let vocab = v.cfg.vocab as usize;
     let rt = Runtime::new(&RuntimeOptions::default())?;
-    let model = match rt.load_model(
+    let model = rt.load_model(
         &sdx,
         &LoadOptions {
             verify_checksums: true,
         },
-    ) {
-        Ok(m) => m,
-        Err(e) if e.kind == ErrorKind::Unsupported => {
-            eprintln!("skip: {e}");
-            return Ok(());
-        }
-        Err(e) => return Err(e.into()),
-    };
+    )?;
     let info = model.info()?;
-    assert_eq!(info.model_id, "e2e-tiny");
+    assert_eq!(info.model_id, format!("e2e-{}", v.name));
+    assert_eq!(info.vocab_size as usize, vocab);
+    assert_eq!(u64::from(info.n_layers), v.cfg.layers);
+
+    let mut s = model.session(&SessionOptions {
+        max_context: 32,
+        ..SessionOptions::default()
+    })?;
+    let prompt: Vec<i32> = (0..10).map(|i| (i * 13 + 5) % vocab as i32).collect();
+    s.prefill(&prompt)?;
+    for _ in 0..4 {
+        let t = s.decode(&Sampling::default(), None)?;
+        assert!(
+            (0..vocab as i32).contains(&t),
+            "token {t} outside the vocabulary"
+        );
+    }
+    assert_eq!(s.n_tokens(), prompt.len() + 4);
+    Ok(())
+}
+
+#[test]
+fn q8_0_model_runs_through_the_engine() -> TestResult {
+    let sdx = convert_variant(&Q8_0_MODEL)?;
+    check_dtypes(&sdx, Q8_0_MODEL.dtypes)?;
+    let rt = Runtime::new(&RuntimeOptions::default())?;
+    let model = rt.load_model(
+        &sdx,
+        &LoadOptions {
+            verify_checksums: true,
+        },
+    )?;
+    let info = model.info()?;
+    assert_eq!(info.model_id, "e2e-q8_0");
     assert_eq!(info.vocab_size as usize, VOCAB);
     assert_eq!(u64::from(info.n_layers), TINY.layers);
     assert_eq!(info.context_length, 64);
@@ -131,4 +288,24 @@ fn converted_model_runs_through_the_engine() -> TestResult {
     assert!(stats.decode_tokens >= 14);
     assert!(stats.resident_bytes > 0);
     Ok(())
+}
+
+#[test]
+fn f16_model_runs_through_the_engine() -> TestResult {
+    run_variant(&F16_MODEL)
+}
+
+#[test]
+fn q4_k_model_runs_through_the_engine() -> TestResult {
+    run_variant(&Q4_K_MODEL)
+}
+
+#[test]
+fn q6_k_model_runs_through_the_engine() -> TestResult {
+    run_variant(&Q6_K_MODEL)
+}
+
+#[test]
+fn q4_k_m_mixed_model_runs_through_the_engine() -> TestResult {
+    run_variant(&Q4_K_M_MODEL)
 }

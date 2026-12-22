@@ -9,7 +9,6 @@ use serde_json::{Map, Value, json};
 
 use crate::arch::{self, ArchError, ArchPlan};
 use crate::dtype::{self, DtypeError};
-use crate::gguf::GgmlType;
 use crate::sdx::{self, Dtype, TENSOR_ALIGNMENT, TensorSpec, WriteError, align_up};
 use crate::source::{HfSnapshot, SourceError, SrcType, WeightSet};
 
@@ -128,23 +127,24 @@ fn check_plan(plan: &ArchPlan, weights: &WeightSet) -> Result<(), ConvertError> 
     Ok(())
 }
 
-/// The stored dtype of one source matrix: its own GGUF quantization, kept bit-exact. F16
-/// matrices (occasionally left unquantized inside quantized files) are copied as f16; BF16 /
-/// F32 matrices mean a float model, which is not converted (ADR-004).
+/// The stored dtype of one source matrix: its own GGUF quantization, kept bit-exact, as the
+/// GGUF table in `dtype` maps it. F16 matrices (occasionally left unquantized inside quantized
+/// files) are copied as f16; BF16 / F32 matrices mean a float model, which is not converted
+/// (ADR-004).
 fn matrix_dtype(name: &str, src: SrcType) -> Result<Dtype, ConvertError> {
-    match src {
-        SrcType::F16 => Ok(Dtype::F16),
-        SrcType::Q8_0 => Ok(Dtype::Q8_0),
-        SrcType::Ggml(GgmlType::Q4K) => Ok(Dtype::Q4K),
-        SrcType::Ggml(GgmlType::Q6K) => Ok(Dtype::Q6K),
-        SrcType::BF16 | SrcType::F32 => Err(ConvertError::Check(format!(
+    dtype::dtype_of_source(src).ok_or_else(|| match src {
+        SrcType::BF16 | SrcType::F32 => ConvertError::Check(format!(
             "'{name}': {src} matrix — float models are not supported, use a quantized GGUF \
              (ADR-004)"
-        ))),
-        other => Err(ConvertError::Check(format!(
-            "'{name}': source type {other} is not supported yet (so far: Q8_0, Q4_K, Q6_K, F16)"
-        ))),
-    }
+        )),
+        other => {
+            let supported: Vec<String> = dtype::stored_sources().map(|s| s.to_string()).collect();
+            ConvertError::Check(format!(
+                "'{name}': source type {other} is not supported yet (so far: {})",
+                supported.join(", ")
+            ))
+        }
+    })
 }
 
 /// One tensor as written to the file: a planned output tensor, or a row part of one.
@@ -220,26 +220,18 @@ fn produce(seg: &Segment, weights: &WeightSet) -> Result<Vec<u8>, ConvertError> 
             .get(name)
             .ok_or_else(|| ConvertError::Check(format!("missing source '{name}'")))?;
         // Row-major [out, in] sources stack along dim 0 by plain concatenation (per plane).
-        match seg.dtype {
-            Dtype::F32 => dtype::append_f32(src.dtype, src.data, &mut bytes).map_err(tag)?,
-            Dtype::F16 => {
-                if src.dtype != SrcType::F16 {
-                    return Err(tag(DtypeError::Unsupported(src.dtype)));
-                }
-                bytes.extend_from_slice(src.data); // bit-exact copy
-            }
-            Dtype::Q8_0 | Dtype::Q4K | Dtype::Q6K => {
-                if dtype::gguf_source(seg.dtype) != Some(src.dtype) {
-                    return Err(tag(DtypeError::Unsupported(src.dtype)));
-                }
-                dtype::split_blocks(seg.dtype, src.data, &mut planes).map_err(tag)?;
-            }
-            Dtype::Q8G128 | Dtype::Q4G64 => {
-                return Err(ConvertError::Check(format!(
-                    "{} is not implemented yet",
-                    seg.dtype.as_str()
-                )));
-            }
+        if seg.dtype == Dtype::F32 {
+            dtype::append_f32(src.dtype, src.data, &mut bytes).map_err(tag)?;
+            continue;
+        }
+        // A matrix must come from the GGUF type this dtype stores losslessly (dtype table).
+        if dtype::gguf_source(seg.dtype) != Some(src.dtype) {
+            return Err(tag(DtypeError::Unsupported(src.dtype)));
+        }
+        if seg.dtype.planes().is_some() {
+            dtype::split_blocks(seg.dtype, src.data, &mut planes).map_err(tag)?;
+        } else {
+            bytes.extend_from_slice(src.data); // f16: bit-exact copy, no planes
         }
     }
     for plane in planes {

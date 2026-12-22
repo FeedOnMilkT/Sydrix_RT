@@ -269,19 +269,24 @@ const char* sdx_last_error(void);
 - 实测（2026-12-10）：pi + Qwen3-4B Q4_K_M 两轮会话、两次工具调用（读文件、追加一行）结果正确，每轮只重算 25–53 个新 token。长上下文解码偏慢（4B 在 1.4K 上下文 7 tok/s、prefill 66 tok/s），由 P2 解决。
 - **退出标准**：Qwen3-0.6B 的 Q8_0 与 Q4_K_M 与同一份 GGUF 解量化后的 HF 参考对拍：逐层余弦相似度 ≥ 0.999，top-1 一致率 ≥ 99%；Qwen3-4B 的 Q8_0 与 Q4_K_M 通过固定问题冒烟测试（验证分档见 [ADR-003](../kb/decisions/adr-003-validation-tiers.md)）；pi 端到端多轮对话加至少一次工具调用。
 
-### P2 GPU 性能对标
+### P2 GPU 性能对标（进行中，范围与决定见 [ADR-006](../kb/decisions/adr-006-p2-scope-and-decisions.md)）
 
-- 开头先按 [ADR-005](../kb/decisions/adr-005-structure-consolidation.md) 把 `GpuForward::run()` 拆成算子层 + Block（数值逐位不变），并补完 dtype 表。
-- 一次前向一个 CommandBuffer、多 token 摊薄同步、常见融合；simdgroup_matrix GEMM、FlashAttention（长上下文解码）、分块 Prefill、GPU 采样；前缀缓存（P1 已有单会话最长公共前缀复用）。
-- 基准对比：同机 llama.cpp、mlx-lm，Qwen3-0.6B/1.7B/4B/8B，pp128–pp2048、tg128。
-- **退出标准**：q4 Decode **≥ 1.1× llama.cpp**；Decode 有效带宽 ≥ 75%；Prefill 不低于 llama.cpp 的 90%。这是后续异构对比的 **GPU 单单元基线**。
+- **P2.0 前置**：论文 / 实现笔记（FlashAttention-2 + Flash-Decoding、llama.cpp Metal 内核、MLX Metal 内核、arXiv:2610.31479）；对照环境（llama.cpp 按固定 release 源码构建到 `$SYDRIX_HOME/tools/`，mlx-lm 进 `tools/` 环境）；补 Qwen3-1.7B 的 q4_k_m（不上 8B dense，见 ADR-006）。
+- **P2.1 B**：按 [ADR-005](../kb/decisions/adr-005-structure-consolidation.md) 把 `GpuForward::run()` 拆成 `MetalOps` 算子层 + 按 kind 创建的 `MixerBlock` / `FfnBlock`，`run()` 只剩层循环；建最小 ChipProfile（线程组大小等不再写死）；数值逐位不变。
+- **P2.2 A′**：测试侧 dtype codec 表、Rust 侧单表、删除 `q8g128` / `q4g64`、跨语言端到端加载测试。
+- **P2.3 基准**：`sydrix bench`（pp128–pp2048、tg128，上下文深度 0 / 1K / 4K，有效带宽）与 `scripts/dev bench`（同机对照 llama-bench、mlx-lm）；先在 P1 代码上测基线。
+- **P2.M 防卡死**（先于 P2.4，见 [ADR-007](../kb/decisions/adr-007-memory-ledger-and-awareness.md)）：统一内存记账与按系统余量 + 保底线准入、默认上下文改小、250 ms 压力看门狗（L1 拒绝增长 → L2 节流 → L3 释放 KV）、命令缓冲时长上限（前向按层切分、prefill 块自适应）、全机 GPU 重任务排队；`tools/bench/stress` 验收：运行期间 swap 不增长、交互探针 p99 < 50 ms。
+- **P2.4 性能**（按预期收益）：decode GEMV 重写 → Flash-Decoding 式 split-K decode attention → GPU 采样 + 多 token 的 `sdx_session_generate` → 融合（目标每层 dispatch 从约 14 降到 6–7）→ simdgroup_matrix GEMM 与 FlashAttention-2 式 prefill attention。前缀缓存维持 P1 的单会话最长公共前缀复用。
+- **P2.5 验收**：Qwen3-0.6B/1.7B/4B 对照 llama.cpp、mlx-lm，基准报告、基线、交接。
+- **为 MoE / MTP 留的接缝**（P5 才实现，P2 验收时逐条核对，详见 ADR-006 第 7 条）：① Block 同时声明状态和 scratch；② GEMV / GEMM 的反量化内循环写成按 dtype 共享的函数，稠密 matmul 只是外壳；③ 保留 M = 2–8 的小 M 路径，切换阈值查 ChipProfile；④ `sdx_session_generate` 给投机解码留位置；⑤ 有效带宽按实际读取字节算；⑥ decode attention 预留滑动窗口起点。
+- **退出标准**：q4 Decode **≥ 1.1× llama.cpp**（tg128、深度 0，所有尺寸）；Decode 有效带宽 ≥ 75%（按 4B q4_k_m 判，即 ≥ 144 GB/s）；Prefill 不低于 llama.cpp 的 90%（pp512）。口径细节见 ADR-006。这是后续异构对比的 **GPU 单单元基线**。
 
 ### P3 异构执行 v1：ANE + Planner（稠密模型）
 
 - `backends/ane/`：Core ML 子图执行；`tools/ane/`：静态形状桶子图生成和编译。
 - `backends/cpu/`：Accelerate/NEON 算子。
 - `hetero/`：代价表采集（`sydrix calibrate`）、RooflineModel、DP Planner、PlacementPlan；Scheduler 跨单元依赖和 Prefill 因果流水。
-- **退出标准**：Qwen3（0.6B–8B）Prefill **比 P2 的 GPU 基线快 ≥ 1.3×**（目标值在 roofline 实测后修正写入 ADR），Decode 不退化；数值对拍仍然通过。
+- **退出标准**：Qwen3（0.6B–4B）Prefill **比 P2 的 GPU 基线快 ≥ 1.3×**（目标值在 roofline 实测后修正写入 ADR），Decode 不退化；数值对拍仍然通过。
 
 ### P4 资源档位与调控器
 
@@ -325,6 +330,8 @@ const char* sdx_last_error(void);
 | ADR-003 | 正确性验证分档（全局标准）：每个模型只做固定问题冒烟测试；新量化类型、新架构第一次出现时用小模型（或截断层数的模型）与 HF 对拍一次 |
 | ADR-004 | 只接入量化模型：转换器只接受量化 GGUF，不再有 safetensors / f16 模型的转换、对拍和测试 |
 | ADR-005 | 结构收敛：每份知识只放一处（sydrix-format、测试夹具、引擎 dtype 表）；P2 开头把前向拆成算子层 + Block |
+| ADR-006 | P2 的范围与决定：llama.cpp 固定 tag 源码构建 + mlx-lm 作对照；带宽门槛按 4B 判（不上 8B dense）；新增多 token 的 `sdx_session_generate`；删除 `q8g128` / `q4g64`；跨语言 dtype 一致性靠端到端加载测试；为 MoE / MTP 留 6 个接缝 |
+| ADR-007 | 不让整机卡死：统一内存记账、按系统余量与保底线准入、压力看门狗分级降级到释放 KV、命令缓冲时长上限、全机 GPU 重任务排队；P2.4 之前完成 |
 
 ---
 

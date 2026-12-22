@@ -1,10 +1,12 @@
 #include "runtime/execution_plan.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 
+#include "blocks/registry.hpp"
 #include "core/log.hpp"
 
 namespace sydrix::runtime {
@@ -34,7 +36,13 @@ Status check_dtype(const format::SdxTensor& t) {
   return Status::ok();
 }
 
-class Binder {
+// A tensor the plan needs: canonical name (arch-descriptor.md §5) and logical shape [out, in].
+struct TensorRequirement {
+  std::string name;
+  std::vector<uint64_t> shape;
+};
+
+class Binder final : public blocks::WeightBinder {
  public:
   explicit Binder(const format::SdxHeader& header) : header_(header) {
     for (const auto& t : header.tensors) {
@@ -43,7 +51,7 @@ class Binder {
   }
 
   // 1-D tensors must be f32; matrices one of the dtypes with matmul / embedding kernels.
-  Status bind(const blocks::TensorRequirement& req, WeightRef& out) {
+  Status bind(const TensorRequirement& req, WeightRef& out) {
     const auto it = by_name_.find(req.name);
     if (it == by_name_.end()) {
       return {Code::kFormat, "missing tensor \"" + req.name + "\""};
@@ -63,7 +71,7 @@ class Binder {
 
   // A matrix stored whole as `name`, or as row parts `name.part0`, `name.part1`, ... whose
   // rows add up to the required shape (arch-descriptor.md §5).
-  Status bind_matrix(const blocks::TensorRequirement& req, MatrixRef& out) {
+  Status bind_matrix(const TensorRequirement& req, MatrixRef& out) {
     out.parts.clear();
     if (by_name_.count(req.name) != 0) {
       if (by_name_.count(req.name + ".part0") != 0) {
@@ -105,6 +113,13 @@ class Binder {
     return Status::ok();
   }
 
+  Status vector(const std::string& name, uint64_t length, WeightRef& out) override {
+    return bind({name, {length}}, out);
+  }
+  Status matrix(const std::string& name, uint64_t rows, uint64_t cols, MatrixRef& out) override {
+    return bind_matrix({name, {rows, cols}}, out);
+  }
+
   void warn_unused() const {
     for (const auto& t : header_.tensors) {
       if (used_.count(t.name) == 0) {
@@ -118,6 +133,41 @@ class Binder {
   std::unordered_map<std::string, const format::SdxTensor*> by_name_;
   std::unordered_set<std::string> used_;
 };
+
+// Pre-norms bound here, mixer and FFN created by the registry and binding their own weights.
+Result<LayerPlan> build_layer(const core::ArchDescriptor& a, uint32_t i, Binder& binder) {
+  const auto& desc = a.layers[i];
+  if (desc.post_mixer_norm || desc.post_ffn_norm) {
+    return Status(Code::kUnsupported, "post_mixer_norm / post_ffn_norm are not implemented yet");
+  }
+  LayerPlan L;
+  const std::string prefix = "layers." + std::to_string(i) + ".";
+  auto mixer = blocks::make_mixer(desc.mixer, a);
+  if (!mixer.is_ok()) {
+    return mixer.status();
+  }
+  L.mixer = std::move(mixer.value());
+  auto ffn = blocks::make_ffn(desc.ffn, a);
+  if (!ffn.is_ok()) {
+    return ffn.status();
+  }
+  L.ffn = std::move(ffn.value());
+  if (auto st = binder.vector(prefix + "attn_norm", a.hidden, L.attn_norm); !st.is_ok()) {
+    return st;
+  }
+  if (auto st = L.mixer->bind(binder, i); !st.is_ok()) {
+    return st;
+  }
+  if (auto st = binder.vector(prefix + "ffn_norm", a.hidden, L.ffn_norm); !st.is_ok()) {
+    return st;
+  }
+  if (auto st = L.ffn->bind(binder, i); !st.is_ok()) {
+    return st;
+  }
+  L.state_bytes_per_position =
+      L.mixer->footprint().state_bytes_per_position + L.ffn->footprint().state_bytes_per_position;
+  return L;
+}
 
 }  // namespace
 
@@ -162,57 +212,38 @@ Result<ExecutionPlan> build_execution_plan(const format::SdxHeader& header) {
 
   plan.layers.reserve(a.n_layers);
   for (uint32_t i = 0; i < a.n_layers; ++i) {
-    auto blocks = blocks::resolve_layer(a.layers[i], a);
-    if (!blocks.is_ok()) {
-      return Status(blocks.status().code(),
-                    "layer " + std::to_string(i) + ": " + blocks.status().message());
+    auto layer = build_layer(a, i, binder);
+    if (!layer.is_ok()) {
+      return Status(layer.status().code(),
+                    "layer " + std::to_string(i) + ": " + layer.status().message());
     }
-    LayerPlan layer;
-    layer.blocks = blocks.value();
-    std::vector<blocks::TensorRequirement> reqs;
-    blocks::layer_tensors(layer.blocks, a.hidden, i, reqs);
-
-    const std::string prefix = "layers." + std::to_string(i) + ".";
-    const std::unordered_map<std::string, WeightRef*> vectors = {
-        {prefix + "attn_norm", &layer.attn_norm},
-        {prefix + "attn.qkv_bias", &layer.qkv_bias},
-        {prefix + "attn.q_norm", &layer.q_norm},
-        {prefix + "attn.k_norm", &layer.k_norm},
-        {prefix + "ffn_norm", &layer.ffn_norm}};
-    const std::unordered_map<std::string, MatrixRef*> matrices = {
-        {prefix + "attn.qkv", &layer.qkv},
-        {prefix + "attn.o", &layer.o},
-        {prefix + "ffn.gate_up", &layer.gate_up},
-        {prefix + "ffn.down", &layer.down}};
-    for (const auto& req : reqs) {
-      Status st = Status::ok();
-      if (const auto v = vectors.find(req.name); v != vectors.end()) {
-        st = binder.bind(req, *v->second);
-      } else if (const auto m = matrices.find(req.name); m != matrices.end()) {
-        st = binder.bind_matrix(req, *m->second);
-      } else {
-        return Status(Code::kInternal, "no weight slot for " + req.name);
-      }
-      if (!st.is_ok()) {
-        return st;
+    LayerPlan& L = plan.layers.emplace_back(std::move(layer.value()));
+    plan.state_bytes_per_position += L.state_bytes_per_position;
+    for (const auto* b : {L.mixer.get(), L.ffn.get()}) {
+      const auto fp = b->footprint();
+      plan.scratch_bytes_per_row = std::max(plan.scratch_bytes_per_row, fp.scratch_bytes_per_row);
+      if (fp.rotary_dim != 0) {
+        if (plan.rotary_dim != 0 && fp.rotary_dim != plan.rotary_dim) {
+          return Status(Code::kUnsupported,
+                        "per-layer rotary_dim differences are not supported yet");
+        }
+        plan.rotary_dim = fp.rotary_dim;
       }
     }
-
-    const auto& g = layer.blocks.gqa;
-    const auto inter = layer.blocks.swiglu.intermediate;
-    if (g.q_width() % 4 != 0 || inter % 4 != 0) {
-      return Status(Code::kUnsupported, "layer " + std::to_string(i) +
-                                            ": matmul inner dimensions must be multiples of 4");
-    }
-    plan.max_qkv_width = std::max(plan.max_qkv_width, g.qkv_width());
-    plan.max_q_width = std::max(plan.max_q_width, g.q_width());
-    plan.max_head_dim = std::max(plan.max_head_dim, g.head_dim);
-    plan.max_intermediate = std::max(plan.max_intermediate, inter);
-    plan.kv_bytes_per_token += 2ULL * g.kv_width() * sizeof(uint16_t);
-    plan.layers.push_back(layer);
   }
   binder.warn_unused();
   return plan;
+}
+
+std::vector<float> rope_inv_freq(const ExecutionPlan& plan) {
+  const uint32_t rd = plan.rotary_dim;
+  std::vector<float> inv(rd / 2);
+  const auto theta = static_cast<float>(plan.arch.rope.theta);
+  for (uint32_t i = 0; i < inv.size(); ++i) {
+    const float e = static_cast<float>(2 * i) / static_cast<float>(rd);
+    inv[i] = 1.0F / std::pow(theta, e);
+  }
+  return inv;
 }
 
 }  // namespace sydrix::runtime

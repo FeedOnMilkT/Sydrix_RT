@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <new>
 
 #include "test_harness.hpp"
@@ -89,9 +90,17 @@ void operator delete[](void* p, std::align_val_t) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
 void operator delete[](void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
 
-int main() {
+int main(int argc, char** argv) {
+  // Engine tests default to waiting up to 600 s for the GPU heavy-task slot (ADR-007 ⑥).
+  setenv("SYDRIX_MEMORY_WAIT", "600", 0);
+  const char* filter = argc > 1 ? argv[1] : nullptr;
+  int ran = 0;
   int failed_cases = 0;
   for (const auto& tc : sydrix::test::registry()) {
+    if (filter != nullptr && std::strstr(tc.name, filter) == nullptr) {
+      continue;
+    }
+    ++ran;
     const int before = sydrix::test::failures();
     std::fprintf(stderr, "[ RUN  ] %s\n", tc.name);
     tc.fn();
@@ -99,7 +108,6 @@ int main() {
     failed_cases += ok ? 0 : 1;
     std::fprintf(stderr, "[ %s ] %s\n", ok ? " OK " : "FAIL", tc.name);
   }
-  std::fprintf(stderr, "%zu test case(s), %d failed\n", sydrix::test::registry().size(),
-               failed_cases);
+  std::fprintf(stderr, "%d test case(s), %d failed\n", ran, failed_cases);
   return failed_cases == 0 ? 0 : 1;
 }

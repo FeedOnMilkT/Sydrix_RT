@@ -1,9 +1,9 @@
 #pragma once
 
 #include <cstdint>
-#include <vector>
+#include <memory>
 
-#include "blocks/block_types.hpp"
+#include "blocks/block.hpp"
 #include "core/arch_descriptor.hpp"
 #include "core/status.hpp"
 
@@ -14,9 +14,33 @@ struct DenseSwigluParams {
   uint32_t intermediate = 0;
 };
 
+struct DenseSwigluWeights {
+  runtime::MatrixRef gate_up;  // [2 * intermediate, hidden], rows gate | up
+  runtime::MatrixRef down;     // [hidden, intermediate]
+};
+
 Result<DenseSwigluParams> parse_dense_swiglu(const core::SubBlockDesc& ffn);
 
-void dense_swiglu_tensors(const DenseSwigluParams& p, uint32_t hidden, uint32_t layer,
-                          std::vector<TensorRequirement>& out);
+class DenseSwigluBlock final : public Block {
+ public:
+  static constexpr BlockKind kKind = BlockKind::kDenseSwiglu;
+  static Result<std::unique_ptr<Block>> create(const core::SubBlockDesc& desc,
+                                               const core::ArchDescriptor& arch);
+
+  [[nodiscard]] BlockKind kind() const override { return kKind; }
+  [[nodiscard]] BlockFootprint footprint() const override;
+  Status bind(WeightBinder& binder, uint32_t layer) override;
+  void encode(backends::metal::MetalOps& ops, const BlockIo& io) const override;
+
+  [[nodiscard]] const DenseSwigluParams& params() const { return p_; }
+  [[nodiscard]] const DenseSwigluWeights& weights() const { return w_; }
+
+ private:
+  DenseSwigluBlock(const DenseSwigluParams& p, uint32_t hidden) : p_(p), hidden_(hidden) {}
+
+  DenseSwigluParams p_;
+  DenseSwigluWeights w_;
+  uint32_t hidden_;
+};
 
 }  // namespace sydrix::blocks

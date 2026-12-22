@@ -1,16 +1,16 @@
 #pragma once
 
 #include <cstdint>
-#include <vector>
+#include <memory>
 
-#include "blocks/block_types.hpp"
+#include "blocks/block.hpp"
 #include "core/arch_descriptor.hpp"
 #include "core/status.hpp"
 
 namespace sydrix::blocks {
 
 // mixer kind "gqa" (arch-descriptor.md §4): grouped-query attention with optional per-head
-// QK RMSNorm and QKV bias, rotary embedding from ArchDescriptor::rope, KV cache in StatePool.
+// QK RMSNorm and QKV bias, rotary embedding from ArchDescriptor::rope, f16 KV cache as state.
 struct GqaParams {
   uint32_t n_heads = 0;
   uint32_t n_kv_heads = 0;
@@ -19,9 +19,14 @@ struct GqaParams {
   bool qk_norm = false;
   bool bias = false;
 
-  [[nodiscard]] uint32_t q_width() const { return n_heads * head_dim; }
-  [[nodiscard]] uint32_t kv_width() const { return n_kv_heads * head_dim; }
-  [[nodiscard]] uint32_t qkv_width() const { return q_width() + 2 * kv_width(); }
+  [[nodiscard]] backends::metal::HeadShape heads() const { return {n_heads, n_kv_heads, head_dim}; }
+};
+
+struct GqaWeights {
+  runtime::MatrixRef qkv;             // [qkv_width, hidden], rows Q | K | V
+  runtime::WeightRef bias;            // [qkv_width], when params.bias
+  runtime::WeightRef q_norm, k_norm;  // [head_dim], when params.qk_norm
+  runtime::MatrixRef o;               // [hidden, q_width]
 };
 
 // Largest head_dim the attention kernel handles (8 values per SIMD lane).
@@ -31,7 +36,28 @@ inline constexpr uint32_t kMaxHeadDim = 256;
 // (kUnsupported) — Block::validate() in development-plan.md §4.
 Result<GqaParams> parse_gqa(const core::SubBlockDesc& mixer, const core::ArchDescriptor& arch);
 
-void gqa_tensors(const GqaParams& p, uint32_t hidden, uint32_t layer,
-                 std::vector<TensorRequirement>& out);
+class GqaBlock final : public Block {
+ public:
+  static constexpr BlockKind kKind = BlockKind::kGqa;
+  static Result<std::unique_ptr<Block>> create(const core::SubBlockDesc& desc,
+                                               const core::ArchDescriptor& arch);
+
+  [[nodiscard]] BlockKind kind() const override { return kKind; }
+  [[nodiscard]] BlockFootprint footprint() const override;
+  Status bind(WeightBinder& binder, uint32_t layer) override;
+  void encode(backends::metal::MetalOps& ops, const BlockIo& io) const override;
+
+  [[nodiscard]] const GqaParams& params() const { return p_; }
+  [[nodiscard]] const GqaWeights& weights() const { return w_; }
+
+ private:
+  GqaBlock(const GqaParams& p, const core::ArchDescriptor& arch);
+
+  GqaParams p_;
+  GqaWeights w_;
+  uint32_t hidden_;
+  backends::metal::NormSpec norm_;  // QK-norm
+  bool neox_;
+};
 
 }  // namespace sydrix::blocks

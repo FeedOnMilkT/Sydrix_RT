@@ -17,7 +17,14 @@ fn converted_models_answer_the_smoke_questions() -> anyhow::Result<()> {
         for quant in quants {
             let model = card::resolve(id, Some(&quant))?;
             let name = model.name.clone();
-            let worker = Worker::start(model, &WorkerOptions { max_context: 256 })?;
+            let worker = Worker::start(
+                model,
+                &WorkerOptions {
+                    max_context: 256,
+                    memory_wait_seconds: 600,
+                    ..WorkerOptions::default()
+                },
+            )?;
             for o in sydrix_server::smoke::run(&worker)? {
                 eprintln!(
                     "{name:24} {:8} {} {:?}",

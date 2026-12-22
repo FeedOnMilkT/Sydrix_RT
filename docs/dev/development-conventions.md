@@ -106,7 +106,7 @@ Sydrix_RT/
 | 构建产物 | `build/` | ❌ | ✅ | 目标文件、`.metallib`、Cargo target |
 | 临时区 | `.scratch/` | ❌ | ✅ | 见下方子目录 |
 | 论文 PDF 缓存 | `docs/kb/thesis/raw/` | ❌ | ✅ | 由同步脚本维护 |
-| 模型与转换产物 | `$SYDRIX_HOME`（默认 `~/.sydrix/`）：`models/<model-id>/<quant>.sdx`、`calib/<chip>/<model-id>/`（代价表、ANE 子图）、`hf-cache/`、`cache/` | ❌（仓库外） | 可以重新生成 | 权重、`.sdx`、校准结果、下载缓存 |
+| 模型与转换产物 | `$SYDRIX_HOME`（默认 `~/.sydrix/`）：`models/<model-id>/<quant>.sdx`、`calib/<chip>/<model-id>/`（代价表、ANE 子图）、`hf-cache/`、`cache/`、`tools/<name>/<version>/`（对照工具的源码构建，如 llama.cpp，ADR-006） | ❌（仓库外） | 可以重新生成 | 权重、`.sdx`、校准结果、下载缓存、对照工具 |
 | Python 环境 | `tools/.venv/`（`uv.lock` 要进 git） | ❌ | ✅ | `scripts/dev py-sync` 重建 |
 
 `.scratch/` 子目录约定（按需创建，不要在里面再嵌一层乱目录）：
@@ -142,10 +142,10 @@ Sydrix_RT/
 | C++ 命名空间 | `sydrix::<module>` | `sydrix::runtime` |
 | C ABI 符号 | 前缀 `sdx_`，类型 `sdx_xxx`，枚举值 `SDX_XXX` | `sdx_session_decode`, `SDX_OK` |
 | Metal 文件 | `engine/shaders/<category>/<op>.metal` | `gemv/gemv_q4.metal` |
-| Metal kernel 函数 | `k_<op>_<dtype>[_<variant>]`，变体优先用 function constants | `k_gemv_q4g64`, `k_rmsnorm_f16` |
+| Metal kernel 函数 | `k_<op>_<dtype>[_<variant>]`，变体优先用 function constants | `k_matmul_q4_k`, `k_embed_q8_0` |
 | Rust crate / 模块 | `sydrix-<name>` / `snake_case` | `sydrix-chat` |
 | 模型 ID | `<family>-<size>[-<variant>]`，全小写 | `qwen3-0.6b`, `mellum2.1-12b-a2.5b-instruct` |
-| 量化标识 | 源自 GGUF 的类型沿用 llama.cpp 名字转小写；自定义仿射格式用 `<type><bits>g<group>`（ADR-002 Q4） | `q4_k`, `q6_k`, `q8_0`；`q4g64`, `q8g128`；`f16` |
+| 量化标识 | 源自 GGUF 的类型沿用 llama.cpp 名字转小写（ADR-002 Q4）；将来若加自定义仿射格式，用 `<type><bits>g<group>` | `q4_k`, `q6_k`, `q8_0`；`f16` |
 
 ---
 

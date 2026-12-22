@@ -1,0 +1,285 @@
+#include "backends/metal/ops.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "common/sdx_shared.h"
+#include "format/sdx_file.hpp"
+
+namespace sydrix::backends::metal {
+
+namespace {
+
+constexpr uint32_t kSimdWidth = 32;
+
+uint32_t ceil_div(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
+
+void set(MTL::ComputeCommandEncoder* enc, BufView v, NS::UInteger index) {
+  enc->setBuffer(v.buf, v.offset, index);
+}
+
+template <typename P>
+void set_params(MTL::ComputeCommandEncoder* enc, const P& params, NS::UInteger index) {
+  enc->setBytes(&params, sizeof(P), index);
+}
+
+}  // namespace
+
+Result<Kernels> Kernels::load(MetalDevice& gpu) {
+  Kernels k;
+  std::vector<std::pair<std::string, MTL::ComputePipelineState**>> wanted = {
+      {"k_rmsnorm", &k.rmsnorm},   {"k_add_bias_f32", &k.bias},   {"k_rope", &k.rope},
+      {"k_kv_store", &k.kv_store}, {"k_attention", &k.attention}, {"k_add_inplace_f32", &k.add},
+      {"k_swiglu_f32", &k.swiglu}};
+  for (const auto& t : format::kDtypes) {  // matrix kernels per dtype (ADR-005 A)
+    if (t.matrix_kernels) {
+      wanted.emplace_back("k_embed_" + std::string(t.name), &k.embed[format::index_of(t.id)]);
+      wanted.emplace_back("k_matmul_" + std::string(t.name), &k.matmul[format::index_of(t.id)]);
+    }
+  }
+  for (const auto& [name, slot] : wanted) {
+    auto pso = gpu.pipeline(name);
+    if (!pso.is_ok()) {
+      return pso.status();
+    }
+    *slot = pso.value();
+  }
+  return k;
+}
+
+MetalOps::~MetalOps() {
+  if (enc_ != nullptr) {  // abandoned by an error path: end it so Metal can release it
+    enc_->endEncoding();
+  }
+}
+
+MTL::ComputeCommandEncoder* MetalOps::enc() {
+  if (enc_ == nullptr) {
+    cmd_ = queue_->commandBuffer();
+    enc_ = cmd_->computeCommandEncoder();
+  }
+  return enc_;
+}
+
+void MetalOps::commit_current() {
+  if (enc_ == nullptr) {
+    return;
+  }
+  enc_->endEncoding();
+  enc_ = nullptr;
+  cmd_->commit();
+  if (committed_count_ == kMaxCommitted) {
+    // Drain earlier CBs if a model ever exceeds 128 split CBs in one pass (avoids heap alloc).
+    (void)sync();
+  }
+  committed_[committed_count_++] = cmd_;
+  cmd_ = nullptr;
+  layers_in_cb_ = 0;
+}
+
+void MetalOps::split_point() {
+  if (layers_per_cb_ == 0 || enc_ == nullptr) {
+    return;
+  }
+  ++layers_in_cb_;
+  if (layers_in_cb_ >= layers_per_cb_) {
+    commit_current();
+  }
+}
+
+Status MetalOps::sync() {
+  if (enc_ != nullptr) {
+    commit_current();
+  }
+  if (committed_count_ == 0) {
+    return Status::ok();
+  }
+  // Command buffers in a single MTLCommandQueue execute in FIFO order: waiting on the last one
+  // guarantees all prior split CBs have finished.
+  committed_[committed_count_ - 1]->waitUntilCompleted();
+
+  Status err_status = Status::ok();
+  double prev_end = 0.0;
+  for (uint32_t i = 0; i < committed_count_; ++i) {
+    auto* cb = committed_[i];
+    ++cb_count_;
+    if (cb->status() != MTL::CommandBufferStatusCompleted) {
+      std::string detail = "forward command buffer failed";
+      if (auto* err = cb->error(); err != nullptr) {
+        if (err->code() == MTL::CommandBufferErrorTimeout) {
+          impacting_interactivity_ = true;
+        }
+        if (auto* desc = err->localizedDescription(); desc != nullptr && desc->utf8String()) {
+          const char* text = desc->utf8String();
+          if (std::strstr(text, "Impacting Interactivity") != nullptr ||
+              std::strstr(text, "ImpactingInteractivity") != nullptr) {
+            impacting_interactivity_ = true;
+          }
+          detail += ": ";
+          detail += text;
+        }
+      }
+      if (err_status.is_ok()) {
+        err_status = Status(Code::kDevice, std::move(detail));
+      }
+      continue;
+    }
+    const double start = cb->GPUStartTime();
+    const double end = cb->GPUEndTime();
+    const double dur = end >= start ? (end - start) : 0.0;
+    gpu_seconds_ += dur;
+    max_cb_gpu_seconds_ = std::max(max_cb_gpu_seconds_, dur);
+    if (i > 0 && prev_end > 0.0 && start > prev_end) {
+      cb_gap_seconds_ += (start - prev_end);
+    }
+    prev_end = end;
+  }
+  committed_count_ = 0;
+  layers_in_cb_ = 0;
+  return err_status;
+}
+
+MTL::Size MetalOps::line(uint32_t width) const {
+  return {std::min(width, profile_.elementwise_threads), 1, 1};
+}
+
+// Plane 0 (or the f16 data) at buffer(1), further planes of a quantized dtype at buffer(4), (5),
+// (6) — the convention of every embed / matmul kernel.
+void MetalOps::bind_weight(const runtime::WeightRef& w, uint64_t elements) {
+  auto* e = enc();
+  e->setBuffer(weights_, w.offset, 1);
+  const auto planes = format::planes_of(w.dtype);
+  for (uint32_t i = 1; i < planes.count; ++i) {
+    e->setBuffer(weights_, w.offset + format::plane_offset(w.dtype, elements, i), 3 + i);
+  }
+}
+
+void MetalOps::embed(BufView tokens, const runtime::WeightRef& table, uint32_t vocab, BufView y,
+                     uint32_t rows, uint32_t width) {
+  auto* e = enc();
+  set(e, tokens, 0);
+  bind_weight(table, static_cast<uint64_t>(vocab) * width);
+  set(e, y, 2);
+  set_params(e, SdxEmbedParams{rows, width}, 3);
+  e->setComputePipelineState(k_.embed[format::index_of(table.dtype)]);
+  e->dispatchThreads(MTL::Size(width, rows, 1), line(width));
+}
+
+// One dispatch per row part of W, each writing its own output columns.
+void MetalOps::matmul(BufView x, const runtime::MatrixRef& w, BufView y, uint32_t rows, uint32_t n,
+                      uint32_t k) {
+  auto* e = enc();
+  set(e, x, 0);
+  for (const auto& part : w.parts) {
+    bind_weight(part.w, static_cast<uint64_t>(part.rows) * k);
+    set(e, y.f32_at(part.row0), 2);
+    set_params(e, SdxMatmulParams{rows, part.rows, k, k, n}, 3);
+    e->setComputePipelineState(k_.matmul[format::index_of(part.w.dtype)]);
+    e->dispatchThreadgroups(MTL::Size(ceil_div(part.rows, SDX_MATMUL_ROWS_PER_TG),
+                                      ceil_div(rows, SDX_MATMUL_TOKENS), 1),
+                            MTL::Size(SDX_MATMUL_ROWS_PER_TG * kSimdWidth, 1, 1));
+  }
+}
+
+void MetalOps::rmsnorm(BufView x, BufView y, const runtime::WeightRef& w, NormSpec norm,
+                       uint32_t rows, uint32_t width) {
+  auto* e = enc();
+  set(e, x, 0);
+  e->setBuffer(weights_, w.offset, 1);
+  set(e, y, 2);
+  // Contiguous rows: a single group holding every row.
+  set_params(e, SdxRmsNormParams{rows, width, 1, width, 0, norm.eps, norm.offset}, 3);
+  e->setComputePipelineState(k_.rmsnorm);
+  e->dispatchThreadgroups(MTL::Size(rows, 1, 1), MTL::Size(SDX_NORM_THREADS, 1, 1));
+}
+
+void MetalOps::head_rmsnorm(BufView heads, const runtime::WeightRef& w, NormSpec norm,
+                            uint32_t rows, uint32_t n_heads, uint32_t head_dim,
+                            uint32_t row_stride) {
+  auto* e = enc();
+  set(e, heads, 0);
+  e->setBuffer(weights_, w.offset, 1);
+  set(e, heads, 2);
+  // Each token row is a group of n_heads normed rows, head_dim apart.
+  const SdxRmsNormParams p{rows * n_heads, head_dim, n_heads,    row_stride,
+                           head_dim,       norm.eps, norm.offset};
+  set_params(e, p, 3);
+  e->setComputePipelineState(k_.rmsnorm);
+  e->dispatchThreadgroups(MTL::Size(rows * n_heads, 1, 1), MTL::Size(SDX_NORM_THREADS, 1, 1));
+}
+
+void MetalOps::add_bias(BufView x, const runtime::WeightRef& b, uint32_t rows, uint32_t width) {
+  auto* e = enc();
+  set(e, x, 0);
+  e->setBuffer(weights_, b.offset, 1);
+  set_params(e, SdxBiasParams{rows, width, width}, 2);
+  e->setComputePipelineState(k_.bias);
+  e->dispatchThreads(MTL::Size(width, rows, 1), line(width));
+}
+
+void MetalOps::rope(BufView qkv, BufView inv_freq, const HeadShape& h, uint32_t rotary_dim,
+                    bool neox, uint32_t rows, uint32_t pos0) {
+  auto* e = enc();
+  set(e, qkv, 0);
+  set(e, inv_freq, 1);
+  const uint32_t heads = h.n_heads + h.n_kv_heads;  // Q and K heads are contiguous
+  set_params(
+      e, SdxRopeParams{rows, pos0, heads, h.head_dim, rotary_dim, h.qkv_width(), neox ? 1U : 0U},
+      2);
+  e->setComputePipelineState(k_.rope);
+  e->dispatchThreads(MTL::Size(rotary_dim / 2, heads, rows), line(rotary_dim / 2));
+}
+
+void MetalOps::kv_store(BufView qkv, const HeadShape& h, const KvView& kv, uint32_t rows,
+                        uint32_t pos0) {
+  auto* e = enc();
+  set(e, qkv, 0);
+  set(e, kv.k, 1);
+  set(e, kv.v, 2);
+  const SdxKvStoreParams p{rows,       pos0,          h.n_kv_heads, h.head_dim,
+                           kv.max_ctx, h.qkv_width(), h.q_width(),  h.q_width() + h.kv_width()};
+  set_params(e, p, 3);
+  e->setComputePipelineState(k_.kv_store);
+  e->dispatchThreads(MTL::Size(h.head_dim, h.n_kv_heads, rows), line(h.head_dim));
+}
+
+void MetalOps::attention(BufView qkv, const HeadShape& h, const KvView& kv, BufView out,
+                         uint32_t rows, uint32_t pos0) {
+  auto* e = enc();
+  set(e, qkv, 0);
+  set(e, kv.k, 1);
+  set(e, kv.v, 2);
+  set(e, out, 3);
+  const SdxAttentionParams p{
+      rows,          pos0,        h.n_heads,
+      h.n_kv_heads,  h.head_dim,  kv.max_ctx,
+      h.qkv_width(), h.q_width(), 1.0F / std::sqrt(static_cast<float>(h.head_dim))};
+  set_params(e, p, 4);
+  e->setComputePipelineState(k_.attention);
+  // One simdgroup per (head, query token).
+  e->dispatchThreadgroups(MTL::Size(h.n_heads, rows, 1), MTL::Size(kSimdWidth, 1, 1));
+}
+
+void MetalOps::swiglu(BufView gate_up, BufView out, uint32_t rows, uint32_t width) {
+  auto* e = enc();
+  set(e, gate_up, 0);
+  set(e, out, 1);
+  set_params(e, SdxSwigluParams{rows, width, 2 * width, width}, 2);
+  e->setComputePipelineState(k_.swiglu);
+  e->dispatchThreads(MTL::Size(width, rows, 1), line(width));
+}
+
+void MetalOps::add(BufView x, BufView y, uint32_t n) {
+  auto* e = enc();
+  set(e, x, 0);
+  set(e, y, 1);
+  set_params(e, SdxAddParams{n}, 2);
+  e->setComputePipelineState(k_.add);
+  e->dispatchThreads(MTL::Size(n, 1, 1), line(n));
+}
+
+}  // namespace sydrix::backends::metal

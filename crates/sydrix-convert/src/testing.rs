@@ -130,18 +130,6 @@ pub fn k_blocks(t: GgmlType, n_weights: u64, seed: u64) -> Vec<u8> {
     out
 }
 
-pub const fn id(t: GgmlType) -> u32 {
-    match t {
-        GgmlType::F32 => 0,
-        GgmlType::F16 => 1,
-        GgmlType::Q8_0 => 8,
-        GgmlType::Q4K => 12,
-        GgmlType::Q6K => 14,
-        GgmlType::BF16 => 30,
-        _ => u32::MAX,
-    }
-}
-
 /// Deterministic pseudo-random values in [center - scale, center + scale] (xorshift).
 pub fn values(n: u64, seed: u64, scale: f32, center: f32) -> Vec<f32> {
     let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
@@ -162,20 +150,20 @@ pub fn values(n: u64, seed: u64, scale: f32, center: f32) -> Vec<f32> {
 pub fn tensor_data(ggml_type: u32, n: u64, seed: u64, is_norm: bool) -> Vec<u8> {
     let (scale, center) = if is_norm { (0.2, 1.0) } else { (0.25, 0.0) };
     let v = values(n, seed + 1, scale, center);
-    match ggml_type {
-        0 => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
-        1 => v
+    // The numeric ids are mapped once, in GgmlType::from_id.
+    match GgmlType::from_id(ggml_type) {
+        GgmlType::F32 => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        GgmlType::F16 => v
             .iter()
             .flat_map(|x| half::f16::from_f32(*x).to_bits().to_le_bytes())
             .collect(),
-        30 => v
+        GgmlType::BF16 => v
             .iter()
             .flat_map(|x| half::bf16::from_f32(*x).to_bits().to_le_bytes())
             .collect(),
-        8 => q8_0(&v),
-        12 => k_blocks(GgmlType::Q4K, n, seed),
-        14 => k_blocks(GgmlType::Q6K, n, seed),
-        6 => vec![0; (n / 32 * 22) as usize], // Q5_0
+        GgmlType::Q8_0 => q8_0(&v),
+        t @ (GgmlType::Q4K | GgmlType::Q6K) => k_blocks(t, n, seed),
+        GgmlType::Q5_0 => vec![0; (n / 32 * 22) as usize],
         _ => vec![0; n as usize],
     }
 }

@@ -1,5 +1,6 @@
-//! `sydrix` CLI. Commands: `info`, `selftest`, `inspect`, `convert`, `run`, `smoke`, `serve`.
-//! Later: bench, calibrate, profile (development-plan.md §3).
+//! `sydrix` CLI. Commands: `info`, `selftest`, `inspect`, `convert`, `run`, `smoke`, `serve`,
+//! `bench`. Later: calibrate, profile (development-plan.md §3).
+mod bench;
 mod chat;
 
 use std::path::PathBuf;
@@ -40,6 +41,17 @@ struct ModelOpt {
 enum Command {
     /// Show compute units detected on this machine.
     Info,
+    /// Show system memory budget, or estimate memory needed to load a model without allocating it.
+    Mem {
+        /// Optional model id (e.g. qwen3-4b) or .sdx path.
+        model: Option<String>,
+        /// Quant file under the model directory (default: the model card's default_quant).
+        #[arg(long)]
+        quant: Option<String>,
+        /// Context length in tokens (0 = fit to profile card default or available memory).
+        #[arg(long, default_value_t = 0)]
+        ctx: u32,
+    },
     /// Chat with a model in the terminal (or answer one --prompt and exit).
     Run {
         #[command(flatten)]
@@ -78,6 +90,8 @@ enum Command {
     },
     /// Run the GPU smoke kernel.
     Selftest,
+    /// Prefill (pp) and decode (tg) throughput, llama-bench style; see bench.rs.
+    Bench(bench::BenchArgs),
     /// Validate the preamble of a .sdx file.
     Inspect { path: PathBuf },
     /// Convert a quantized GGUF file from a Hugging Face repo to .sdx, keeping its quantization
@@ -169,23 +183,20 @@ fn gib(bytes: u64) -> f64 {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let options = sydrix::RuntimeOptions {
-        profile: match cli.profile {
-            ProfileArg::Dedicated => sydrix::Profile::Dedicated,
-            ProfileArg::Companion => sydrix::Profile::Companion,
-        },
-        ..Default::default()
-    };
-
     let profile = match cli.profile {
-        ProfileArg::Dedicated => chat::Profile::Dedicated,
-        ProfileArg::Companion => chat::Profile::Companion,
+        ProfileArg::Dedicated => sydrix::Profile::Dedicated,
+        ProfileArg::Companion => sydrix::Profile::Companion,
+    };
+    let options = sydrix::RuntimeOptions {
+        profile,
+        ..Default::default()
     };
     let model_args = |m: ModelOpt| chat::ModelArgs {
         model: m.model,
         quant: m.quant,
         ctx: m.ctx,
         profile,
+        memory_wait_seconds: 0,
     };
     match cli.command {
         Command::Run {
@@ -211,6 +222,7 @@ fn main() -> anyhow::Result<()> {
                     quant,
                     ctx: 512,
                     profile,
+                    memory_wait_seconds: 600,
                 }],
                 (None, false) => anyhow::bail!("give a model or --all"),
             };
@@ -240,6 +252,79 @@ fn main() -> anyhow::Result<()> {
                 units.contains(sydrix::Units::ANE)
             );
         }
+        Command::Mem { model, quant, ctx } => {
+            let rt = sydrix::Runtime::new(&options).context("creating runtime")?;
+            let stats = rt.stats(false)?;
+            let profile_name = match profile {
+                sydrix::Profile::Dedicated => "dedicated",
+                sydrix::Profile::Companion => "companion",
+            };
+            println!("profile            {profile_name}");
+            println!(
+                "profile budget     {:.2} GiB",
+                gib(stats.memory_budget_bytes)
+            );
+            println!(
+                "system reclaimable {:.2} GiB",
+                gib(stats.system_reclaimable_bytes)
+            );
+            println!("headroom floor     {:.2} GiB", gib(stats.headroom_bytes));
+            println!("available now      {:.2} GiB", gib(stats.available_bytes));
+            println!("swap used          {:.2} GiB", gib(stats.swap_used_bytes));
+            println!("pressure           {}", stats.pressure.as_str());
+            if let Some(model_spec) = model {
+                let resolved = sydrix_server::card::resolve(&model_spec, quant.as_deref())?;
+                let (req_ctx, allow_clamp) = if ctx > 0 {
+                    (ctx, false)
+                } else {
+                    (resolved.card.profiles.get(profile).max_context, true)
+                };
+                let plan = rt.estimate_memory(
+                    &resolved.sdx,
+                    &sydrix::SessionOptions {
+                        max_context: req_ctx,
+                        allow_clamp_context: allow_clamp,
+                        ..Default::default()
+                    },
+                )?;
+                println!();
+                println!(
+                    "model              {} ({})",
+                    resolved.name,
+                    resolved.sdx.display()
+                );
+                println!("weights            {:.2} GiB", gib(plan.weight_bytes));
+                println!(
+                    "activations        {:.1} MiB",
+                    plan.activations_bytes as f64 / (1u64 << 20) as f64
+                );
+                println!(
+                    "state (KV)         {:.2} GiB ({} ctx, {:.1} KiB/tok)",
+                    gib(plan.state_bytes),
+                    plan.max_context,
+                    plan.state_bytes_per_token as f64 / 1024.0
+                );
+                println!("total needed       {:.2} GiB", gib(plan.total_bytes));
+                println!(
+                    "max fitting ctx    {} / {} tokens",
+                    plan.fit_context, plan.model_context_length
+                );
+                println!(
+                    "verdict            {}",
+                    if plan.fits { "FITS" } else { "DOES NOT FIT" }
+                );
+                if !plan.fits {
+                    anyhow::bail!(
+                        "model {} at ctx {} does not fit (needs {:.2} GiB, available {:.2} GiB, at most {} tokens fit)",
+                        resolved.name,
+                        req_ctx,
+                        gib(plan.total_bytes),
+                        gib(plan.available_bytes),
+                        plan.fit_context
+                    );
+                }
+            }
+        }
         Command::Selftest => {
             let mut rt = sydrix::Runtime::new(&options).context("creating runtime")?;
             rt.selftest().context("GPU selftest")?;
@@ -251,6 +336,11 @@ fn main() -> anyhow::Result<()> {
             println!("{info:#?}");
         }
         Command::Convert(args) => convert(args)?,
+        Command::Bench(args) => {
+            let mut bench_opts = options;
+            bench_opts.memory_wait_seconds = 600;
+            bench::run(&args, &bench_opts)?;
+        }
     }
     Ok(())
 }

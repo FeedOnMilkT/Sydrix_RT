@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define SDX_ABI_VERSION 1u
+#define SDX_ABI_VERSION 2u
 
 typedef enum sdx_status {
   SDX_OK = 0,
@@ -28,6 +28,7 @@ typedef enum sdx_status {
   SDX_ERR_INTERNAL = 6,
   SDX_ERR_OUT_OF_MEMORY = 7, /* over the profile's memory budget, or the system is out of memory */
   SDX_ERR_CONTEXT_FULL = 8,  /* prefill/decode would exceed max_context; session unchanged */
+  SDX_ERR_MEMORY_PRESSURE = 9, /* paused or aborted by the memory pressure watchdog (ADR-007 ④) */
 } sdx_status;
 
 /* Resource profile, see docs/dev/development-plan.md §6. Fixed at runtime creation. */
@@ -47,8 +48,9 @@ typedef struct sdx_runtime sdx_runtime;
 typedef struct sdx_runtime_config {
   uint32_t struct_size;
   sdx_profile profile;
-  uint32_t allowed_units;    /* SDX_UNIT_* mask; units not present on the machine are ignored */
-  const char* metallib_path; /* NULL = built-in default path */
+  uint32_t allowed_units;       /* SDX_UNIT_* mask; units not present on the machine are ignored */
+  const char* metallib_path;    /* NULL = built-in default path */
+  uint32_t memory_wait_seconds; /* 0 = use $SYDRIX_MEMORY_WAIT or fail immediately (ADR-007 ⑥) */
 } sdx_runtime_config;
 
 typedef struct sdx_device_info {
@@ -137,10 +139,13 @@ typedef struct sdx_session sdx_session;
 
 typedef enum sdx_kv_dtype { SDX_KV_DEFAULT = 0, SDX_KV_F16 = 1, SDX_KV_Q8 = 2 } sdx_kv_dtype;
 
+#define SDX_SESSION_CLAMP_CONTEXT (1u << 0) /* clamp max_context to fit with a warning */
+
 typedef struct sdx_session_options {
   uint32_t struct_size;
-  uint32_t max_context;  /* 0 = min(model context_length, profile budget) */
+  uint32_t max_context;  /* 0 = min(model context_length, what fits) */
   sdx_kv_dtype kv_dtype; /* DEFAULT = profile decides */
+  uint32_t flags;        /* SDX_SESSION_* */
 } sdx_session_options;
 
 /* ---- Sampling (c-abi.md §4.4) ------------------------------------------------------------ */
@@ -175,12 +180,51 @@ sdx_status sdx_session_decode(sdx_session* session, const sdx_sampling* sampling
 /* Prefix KV reuse: keep the first keep_tokens tokens, drop the rest (keep_tokens <= n_tokens). */
 sdx_status sdx_session_truncate(sdx_session* session, size_t keep_tokens);
 size_t sdx_session_n_tokens(const sdx_session* session);
+size_t sdx_session_max_context(const sdx_session* session);
 
-/* ---- Resource control and statistics (c-abi.md §4.5) ------------------------------------- */
+/* ---- Resource control, memory awareness and statistics (c-abi.md §4.5, ADR-007) ---------- */
+
+typedef enum sdx_memory_pressure {
+  SDX_PRESSURE_NORMAL = 0,
+  SDX_PRESSURE_WARN = 1,
+  SDX_PRESSURE_CRITICAL = 2,
+} sdx_memory_pressure;
+
+typedef enum sdx_watchdog_level {
+  SDX_WATCHDOG_L0_NORMAL = 0,
+  SDX_WATCHDOG_L1_TIGHTEN = 1,
+  SDX_WATCHDOG_L2_THROTTLE = 2,
+  SDX_WATCHDOG_L3_RELEASE = 3,
+} sdx_watchdog_level;
+
+typedef struct sdx_memory_plan {
+  uint32_t struct_size;
+  uint32_t max_context;          /* effective context (requested, clamped, or auto-fitted) */
+  uint32_t fit_context;          /* max positions that fit right now */
+  uint32_t model_context_length; /* trained maximum from the ArchDescriptor */
+  uint64_t weight_bytes;
+  uint64_t state_bytes; /* KV/state for max_context */
+  uint64_t state_bytes_per_token;
+  uint64_t activations_bytes; /* fixed activations, scratch, logits, RoPE table */
+  uint64_t total_bytes;       /* weights + state + activations */
+  uint64_t available_bytes;   /* min(profile remaining, system reclaimable - peers - headroom) */
+  uint64_t profile_budget_bytes;
+  uint64_t system_reclaimable_bytes;
+  uint64_t headroom_bytes;
+  uint32_t fits;           /* 1 if it fits right now, 0 otherwise */
+  uint32_t pressure_level; /* sdx_memory_pressure */
+} sdx_memory_plan;
+
+void sdx_memory_plan_init(sdx_memory_plan* plan);
+/* Reads only the .sdx header (no mmap, no GPU allocation) and checks against the runtime's
+ * current profile budget and live system memory (ADR-007 ③). */
+sdx_status sdx_memory_estimate(const sdx_runtime* runtime, const char* sdx_path,
+                               const sdx_session_options* options /* NULL ok */,
+                               sdx_memory_plan* out_plan);
 
 typedef struct sdx_pacing {
   uint32_t struct_size;
-  uint32_t max_command_buffer_us; /* 0 = profile default (companion 4000) */
+  uint32_t max_command_buffer_us; /* 0 = profile default (dedicated 50000, companion 4000) */
   uint32_t gpu_duty_cycle_pct;    /* 100 = no throttling */
   uint64_t memory_budget_bytes;   /* 0 = profile default */
 } sdx_pacing;
@@ -191,11 +235,35 @@ typedef struct sdx_stats {
   double prefill_seconds, decode_seconds;
   uint64_t resident_bytes;      /* weights + KV/state + scratch currently resident */
   double unit_busy_fraction[3]; /* [cpu, gpu, ane], since the last stats reset */
+  /* Added in ABI v2 (ADR-007 M2/M3): */
+  uint64_t weights_bytes;
+  uint64_t state_bytes;
+  uint64_t activations_bytes;
+  uint64_t staging_bytes;
+  uint64_t peak_resident_bytes;
+  uint64_t memory_budget_bytes;
+  uint64_t available_bytes;
+  uint64_t system_reclaimable_bytes;
+  uint64_t headroom_bytes;
+  uint64_t swap_used_bytes;
+  uint32_t pressure_level; /* sdx_memory_pressure */
+  uint32_t watchdog_level; /* sdx_watchdog_level */
+  char watchdog_reason[64];
+  /* Command buffer timing (ADR-007 ⑤): */
+  uint64_t max_cb_gpu_us;        /* peak single command buffer GPU time since last reset */
+  uint64_t command_buffer_count; /* command buffers committed since last reset */
+  double cb_gap_seconds;         /* sum of GPU gaps between split command buffers */
 } sdx_stats;
 
 void sdx_pacing_init(sdx_pacing* pacing);
 sdx_status sdx_runtime_set_pacing(sdx_runtime* runtime, const sdx_pacing* pacing);
 sdx_status sdx_runtime_stats(const sdx_runtime* runtime, sdx_stats* out_stats, int reset);
+
+/* Called from the watchdog thread when the watchdog tier changes (ADR-007 ④). Must be
+ * thread-safe; NULL clears the callback. */
+typedef void (*sdx_memory_fn)(sdx_watchdog_level level, sdx_memory_pressure pressure,
+                              const char* reason, void* user);
+void sdx_set_memory_callback(sdx_runtime* runtime, sdx_memory_fn fn, void* user);
 
 #ifdef __cplusplus
 } /* extern "C" */

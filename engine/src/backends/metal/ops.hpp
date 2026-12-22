@@ -1,0 +1,154 @@
+#pragma once
+
+#include <cstdint>
+
+#include "backends/metal/metal_device.hpp"
+#include "core/status.hpp"
+#include "format/dtype.hpp"
+#include "runtime/chip_profile.hpp"
+#include "runtime/weight_ref.hpp"
+
+namespace sydrix::backends::metal {
+
+// A position inside a Metal buffer. Offsets are bytes; f32_at() steps in f32 elements, so call
+// sites never mix the two.
+struct BufView {
+  MTL::Buffer* buf = nullptr;
+  uint64_t offset = 0;
+
+  [[nodiscard]] BufView f32_at(uint64_t elements) const {
+    return {buf, offset + elements * sizeof(float)};
+  }
+  [[nodiscard]] BufView bytes_at(uint64_t bytes) const { return {buf, offset + bytes}; }
+};
+
+// y = x * rsqrt(mean(x^2) + eps) * (w + offset)
+struct NormSpec {
+  float eps = 0.0F;
+  float offset = 0.0F;
+};
+
+// Attention heads of a fused QKV row: Q heads, then K heads, then V heads.
+struct HeadShape {
+  uint32_t n_heads = 0;
+  uint32_t n_kv_heads = 0;
+  uint32_t head_dim = 0;
+
+  [[nodiscard]] uint32_t q_width() const { return n_heads * head_dim; }
+  [[nodiscard]] uint32_t kv_width() const { return n_kv_heads * head_dim; }
+  [[nodiscard]] uint32_t qkv_width() const { return q_width() + 2 * kv_width(); }
+};
+
+// One layer's f16 KV cache: K and V each [n_kv_heads, max_ctx, head_dim].
+struct KvView {
+  BufView k;
+  BufView v;
+  uint32_t max_ctx = 0;
+};
+
+// Compute pipelines of every kernel the ops dispatch, resolved once per model.
+struct Kernels {
+  // Indexed by format::index_of(dtype); set for dtypes with matrix_kernels (ADR-005 A).
+  MTL::ComputePipelineState* embed[format::kDtypeCount] = {};
+  MTL::ComputePipelineState* matmul[format::kDtypeCount] = {};
+  MTL::ComputePipelineState* rmsnorm = nullptr;
+  MTL::ComputePipelineState* bias = nullptr;
+  MTL::ComputePipelineState* rope = nullptr;
+  MTL::ComputePipelineState* kv_store = nullptr;
+  MTL::ComputePipelineState* attention = nullptr;
+  MTL::ComputePipelineState* add = nullptr;
+  MTL::ComputePipelineState* swiglu = nullptr;
+
+  static Result<Kernels> load(MetalDevice& gpu);
+};
+
+// The operator layer (ADR-005 B): encodes one op per call into the current command buffer. It
+// knows tensors, kernels and launch geometry, never models — Blocks and the layer loop compose
+// ops. One MetalOps lives for one forward pass on the stack: it owns that pass's command buffer
+// (opened lazily by the first op, ended by sync()), so a GpuForward shared by several sessions
+// stays immutable. Activations are f32, weights live in the mapped .sdx buffer.
+class MetalOps {
+ public:
+  // `layers_per_cb`: commit a command buffer after every N split_point() calls (0 = single CB).
+  MetalOps(MTL::CommandQueue* queue, const Kernels& kernels, MTL::Buffer* weights,
+           const runtime::ChipProfile& profile, uint32_t layers_per_cb = 0)
+      : queue_(queue),
+        k_(kernels),
+        weights_(weights),
+        profile_(profile),
+        layers_per_cb_(layers_per_cb) {}
+  ~MetalOps();
+  MetalOps(const MetalOps&) = delete;
+  MetalOps& operator=(const MetalOps&) = delete;
+
+  // y[rows, width] = table[tokens[r]]
+  void embed(BufView tokens, const runtime::WeightRef& table, uint32_t vocab, BufView y,
+             uint32_t rows, uint32_t width);
+  // y[rows, n] = x[rows, k] . W^T (row strides k and n)
+  void matmul(BufView x, const runtime::MatrixRef& w, BufView y, uint32_t rows, uint32_t n,
+              uint32_t k);
+  // RMSNorm of `rows` contiguous rows of `width`; x == y is allowed.
+  void rmsnorm(BufView x, BufView y, const runtime::WeightRef& w, NormSpec norm, uint32_t rows,
+               uint32_t width);
+  // In-place RMSNorm of each of the n_heads head_dim-wide heads at the start of every row
+  // (row stride row_stride), e.g. QK-norm on fused QKV rows.
+  void head_rmsnorm(BufView heads, const runtime::WeightRef& w, NormSpec norm, uint32_t rows,
+                    uint32_t n_heads, uint32_t head_dim, uint32_t row_stride);
+  // x[rows, width] += b
+  void add_bias(BufView x, const runtime::WeightRef& b, uint32_t rows, uint32_t width);
+  // Rotates the first rotary_dim dims of every Q and K head of fused QKV rows at positions pos0...
+  void rope(BufView qkv, BufView inv_freq, const HeadShape& h, uint32_t rotary_dim, bool neox,
+            uint32_t rows, uint32_t pos0);
+  // Copies K and V of fused QKV rows into the cache at positions pos0 ...
+  void kv_store(BufView qkv, const HeadShape& h, const KvView& kv, uint32_t rows, uint32_t pos0);
+  // Causal GQA attention of the Q heads of fused QKV rows over the cache; out [rows, q_width].
+  void attention(BufView qkv, const HeadShape& h, const KvView& kv, BufView out, uint32_t rows,
+                 uint32_t pos0);
+  // out[rows, width] = silu(gate) * up, with gate_up rows [gate | up] of 2 * width
+  void swiglu(BufView gate_up, BufView out, uint32_t rows, uint32_t width);
+  // x[n] += y[n]
+  void add(BufView x, BufView y, uint32_t n);
+
+  // Layer-boundary split hook (ADR-007 ⑤): commits the current command buffer without waiting
+  // once `layers_per_cb_` layers have been encoded, so the GPU can interleave WindowServer work.
+  void split_point();
+
+  // Ends the current command buffer and waits for all committed command buffers (no-op when
+  // nothing is encoded). Needed before the CPU reads results: at the end of a forward and at
+  // every ForwardTap point.
+  Status sync();
+  // Timing and watchdog stats across every command buffer synced so far.
+  [[nodiscard]] double gpu_seconds() const { return gpu_seconds_; }
+  [[nodiscard]] double max_cb_gpu_seconds() const { return max_cb_gpu_seconds_; }
+  [[nodiscard]] double cb_gap_seconds() const { return cb_gap_seconds_; }
+  [[nodiscard]] uint32_t cb_count() const { return cb_count_; }
+  [[nodiscard]] bool impacting_interactivity() const { return impacting_interactivity_; }
+
+ private:
+  static constexpr uint32_t kMaxCommitted = 128;
+
+  MTL::ComputeCommandEncoder* enc();
+  void commit_current();
+  void bind_weight(const runtime::WeightRef& w, uint64_t elements);
+  // Threadgroup for an elementwise kernel over rows of `width` threads.
+  [[nodiscard]] MTL::Size line(uint32_t width) const;
+
+  MTL::CommandQueue* queue_;
+  const Kernels& k_;
+  MTL::Buffer* weights_;
+  runtime::ChipProfile profile_;
+  uint32_t layers_per_cb_ = 0;
+  uint32_t layers_in_cb_ = 0;
+  MTL::CommandBuffer* cmd_ = nullptr;  // autoreleased; the caller holds an AutoreleaseScope
+  MTL::ComputeCommandEncoder* enc_ = nullptr;
+  // Stack-allocated pending CB list so split_point() never heap-allocates on the decode path.
+  MTL::CommandBuffer* committed_[kMaxCommitted] = {};
+  uint32_t committed_count_ = 0;
+  double gpu_seconds_ = 0.0;
+  double max_cb_gpu_seconds_ = 0.0;
+  double cb_gap_seconds_ = 0.0;
+  uint32_t cb_count_ = 0;
+  bool impacting_interactivity_ = false;
+};
+
+}  // namespace sydrix::backends::metal

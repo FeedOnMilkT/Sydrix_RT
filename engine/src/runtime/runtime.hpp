@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
 
@@ -8,6 +9,9 @@
 #include "backends/cpu/cpu_info.hpp"
 #include "backends/metal/metal_device.hpp"
 #include "core/status.hpp"
+#include "runtime/coordinator.hpp"
+#include "runtime/memory.hpp"
+#include "runtime/watchdog.hpp"
 
 namespace sydrix::runtime {
 
@@ -20,6 +24,8 @@ struct RuntimeConfig {
   Profile profile = Profile::kDedicated;
   uint32_t allowed_units = kUnitCpu | kUnitGpu | kUnitAne;
   std::string metallib_path;
+  // Seconds to wait for the machine-wide GPU heavy-task slot (0 = use $SYDRIX_MEMORY_WAIT or 0).
+  uint32_t memory_wait_seconds = 0;
 };
 
 // Runtime-wide counters behind sdx_runtime_stats (c-abi.md §4.5).
@@ -28,8 +34,11 @@ struct Stats {
   uint64_t decode_tokens = 0;
   double prefill_seconds = 0.0;
   double decode_seconds = 0.0;
-  double gpu_seconds = 0.0;  // GPU time of finished command buffers
-  double since = 0.0;        // monotonic seconds at the last reset
+  double gpu_seconds = 0.0;         // GPU time of finished command buffers
+  double max_cb_gpu_seconds = 0.0;  // peak single command buffer GPU time since last reset
+  double cb_gap_seconds = 0.0;      // sum of inter-CB gaps when split
+  uint64_t command_buffer_count = 0;
+  double since = 0.0;  // monotonic seconds at the last reset
 };
 
 // Fine-grained resource controls (c-abi.md §4.5). Stored now; enforced from P4.
@@ -51,6 +60,20 @@ struct DeviceInfo {
   uint32_t available_units = 0;
 };
 
+// Pre-load memory estimate computed from only the .sdx header (ADR-007 ③).
+struct MemoryEstimate {
+  uint32_t max_context = 0;
+  uint32_t fit_context = 0;
+  uint32_t model_context_length = 0;
+  uint64_t weight_bytes = 0;
+  uint64_t state_bytes = 0;
+  uint64_t state_bytes_per_token = 0;
+  uint64_t activations_bytes = 0;
+  uint64_t total_bytes = 0;
+  AdmissionView admission;
+  bool fits = false;
+};
+
 // Top-level engine object. P0: owns the device probes; later also the StatePool, Planner and
 // ResourceGovernor (development-plan.md §3, §5, §6).
 class Runtime {
@@ -68,24 +91,55 @@ class Runtime {
   // recommended working set, companion 7 GiB; Pacing::memory_budget_bytes overrides.
   [[nodiscard]] uint64_t memory_budget_bytes() const;
 
-  // Bytes currently held by models and sessions of this runtime (weights + state).
-  [[nodiscard]] uint64_t resident_bytes() const { return resident_bytes_; }
-  void add_resident(uint64_t bytes) { resident_bytes_ += bytes; }
-  void sub_resident(uint64_t bytes) { resident_bytes_ -= bytes; }
+  // Machine-wide registry & GPU heavy-task slot coordinator (ADR-007 ⑥).
+  [[nodiscard]] MachineCoordinator& coordinator() { return *coordinator_; }
+  [[nodiscard]] const MachineCoordinator& coordinator() const { return *coordinator_; }
+  [[nodiscard]] uint32_t memory_wait_seconds() const { return memory_wait_seconds_; }
+
+  // Every byte held by models and sessions of this runtime is reserved here (ADR-007).
+  [[nodiscard]] MemoryLedger& memory() { return ledger_; }
+  [[nodiscard]] const MemoryLedger& memory() const { return ledger_; }
+
+  // Memory pressure watchdog (ADR-007 ④). Lock-free level read for hot paths.
+  [[nodiscard]] MemoryWatchdog& watchdog() { return *watchdog_; }
+  [[nodiscard]] const MemoryWatchdog& watchdog() const { return *watchdog_; }
+  [[nodiscard]] WatchdogLevel watchdog_level() const {
+    return watchdog_ ? watchdog_->level() : WatchdogLevel::kL0Normal;
+  }
+
+  // Header-only memory estimate against the current profile budget and live system memory
+  // (ADR-007 ③). Does not mmap weights or allocate GPU buffers.
+  [[nodiscard]] Result<MemoryEstimate> estimate_memory(const std::filesystem::path& sdx_path,
+                                                       uint32_t requested_max_context,
+                                                       bool allow_clamp_context = false) const;
 
   [[nodiscard]] Stats& stats() { return stats_; }
   void reset_stats();
 
-  void set_pacing(const Pacing& pacing) { pacing_ = pacing; }
+  void set_pacing(const Pacing& pacing) {
+    pacing_ = pacing;
+    ledger_.set_budget(memory_budget_bytes());
+  }
   [[nodiscard]] const Pacing& pacing() const { return pacing_; }
+  // Effective command buffer duration limit in microseconds (ADR-007 ⑤):
+  // dedicated default 50 ms, companion default 4 ms; Pacing::max_command_buffer_us overrides.
+  [[nodiscard]] uint32_t max_command_buffer_us() const {
+    if (pacing_.max_command_buffer_us != 0) {
+      return pacing_.max_command_buffer_us;
+    }
+    return config_.profile == Profile::kCompanion ? 4000U : 50000U;
+  }
 
  private:
   Runtime() = default;
 
   RuntimeConfig config_;
+  uint32_t memory_wait_seconds_ = 0;
   DeviceInfo info_;
   std::unique_ptr<backends::metal::MetalDevice> gpu_;
-  uint64_t resident_bytes_ = 0;
+  std::unique_ptr<MachineCoordinator> coordinator_;
+  MemoryLedger ledger_{0};
+  std::unique_ptr<MemoryWatchdog> watchdog_;  // destroyed before ledger_
   Stats stats_;
   Pacing pacing_;
 };

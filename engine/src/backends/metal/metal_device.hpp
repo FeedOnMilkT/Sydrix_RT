@@ -38,6 +38,11 @@ class MetalDevice {
   [[nodiscard]] MTL::Device* device() const { return device_.get(); }
   [[nodiscard]] MTL::CommandQueue* queue() const { return queue_.get(); }
   [[nodiscard]] uint64_t max_buffer_bytes() const { return device_->maxBufferLength(); }
+  // Bytes of every Metal allocation of this process on the device (buffers, pipelines, heaps),
+  // what the MemoryLedger is checked against in tests.
+  [[nodiscard]] uint64_t current_allocated_bytes() const {
+    return device_->currentAllocatedSize();
+  }
 
   // Compute pipeline for kernel `name` from the engine metallib, created once and cached.
   // The returned pointer stays valid for the lifetime of this device.

@@ -57,11 +57,12 @@ summary: "C++ 引擎与 Rust 前端之间唯一的跨语言边界：设计规则
 结构体布局（Rust 侧有 `size_of` 断言守护）：
 
 ```c
-typedef struct sdx_runtime_config {      /* 24 bytes */
+typedef struct sdx_runtime_config {      /* 32 bytes */
   uint32_t struct_size;
   sdx_profile profile;
-  uint32_t allowed_units;     /* SDX_UNIT_* mask; units not present on the machine are ignored */
-  const char* metallib_path;  /* NULL = built-in default path */
+  uint32_t allowed_units;       /* SDX_UNIT_* mask; units not present on the machine are ignored */
+  const char* metallib_path;    /* NULL = built-in default path */
+  uint32_t memory_wait_seconds; /* 0 = use $SYDRIX_MEMORY_WAIT or fail immediately (ADR-007 ⑥) */
 } sdx_runtime_config;
 
 typedef struct sdx_device_info {         /* 104 bytes */
@@ -132,8 +133,9 @@ typedef enum sdx_kv_dtype { SDX_KV_DEFAULT = 0, SDX_KV_F16 = 1, SDX_KV_Q8 = 2 } 
 
 typedef struct sdx_session_options {
   uint32_t struct_size;
-  uint32_t max_context;    /* 0 = min(model context_length, profile budget) */
+  uint32_t max_context;    /* 0 = min(model context_length, what fits) */
   sdx_kv_dtype kv_dtype;   /* DEFAULT = profile decides (dedicated f16, companion q8) */
+  uint32_t flags;          /* SDX_SESSION_CLAMP_CONTEXT = 1u << 0 */
 } sdx_session_options;
 
 void sdx_session_options_init(sdx_session_options* options);
@@ -154,6 +156,7 @@ sdx_status sdx_session_decode(sdx_session* session, const sdx_sampling* sampling
 /* Prefix KV reuse: keep the first keep_tokens tokens, drop the rest (keep_tokens <= n_tokens). */
 sdx_status sdx_session_truncate(sdx_session* session, size_t keep_tokens);
 size_t sdx_session_n_tokens(const sdx_session* session);
+size_t sdx_session_max_context(const sdx_session* session);
 ```
 
 - 每次 `decode` 只出一个 token：约束解码的 mask 每一步都变，前端也需要逐 token 流式输出。MTP / 投机解码在 P5 追加 `sdx_session_decode_n`，不改本函数。
@@ -180,12 +183,34 @@ mask 先于温度和截断应用。处理顺序：mask → 重复惩罚（HF 式
 
 D5 原定在 GPU 上采样。P1 先在 CPU 上对共享内存中的 logits 采样（零拷贝，不分配内存）；移到 GPU 与 P2 的性能工作一起做，接口不变。
 
-### 4.5 资源调控与统计
+### 4.5 资源调控、内存感知与统计（ABI v2，ADR-007）
 
 ```c
+typedef enum sdx_memory_pressure {
+  SDX_PRESSURE_NORMAL = 0, SDX_PRESSURE_WARN = 1, SDX_PRESSURE_CRITICAL = 2
+} sdx_memory_pressure;
+
+typedef enum sdx_watchdog_level {
+  SDX_WATCHDOG_L0_NORMAL = 0, SDX_WATCHDOG_L1_TIGHTEN = 1,
+  SDX_WATCHDOG_L2_THROTTLE = 2, SDX_WATCHDOG_L3_RELEASE = 3
+} sdx_watchdog_level;
+
+typedef struct sdx_memory_plan {
+  uint32_t struct_size;
+  uint32_t max_context, fit_context, model_context_length;
+  uint64_t weight_bytes, state_bytes, state_bytes_per_token, activations_bytes, total_bytes;
+  uint64_t available_bytes, profile_budget_bytes, system_reclaimable_bytes, headroom_bytes;
+  uint32_t fits;
+  uint32_t pressure_level;
+} sdx_memory_plan;
+
+void sdx_memory_plan_init(sdx_memory_plan* plan);
+sdx_status sdx_memory_estimate(const sdx_runtime* runtime, const char* sdx_path,
+                               const sdx_session_options* options, sdx_memory_plan* out_plan);
+
 typedef struct sdx_pacing {
   uint32_t struct_size;
-  uint32_t max_command_buffer_us;  /* 0 = profile default (companion 4000) */
+  uint32_t max_command_buffer_us;  /* 0 = profile default (dedicated 50000, companion 4000) */
   uint32_t gpu_duty_cycle_pct;     /* 100 = no throttling */
   uint64_t memory_budget_bytes;    /* 0 = profile default */
 } sdx_pacing;
@@ -196,11 +221,24 @@ typedef struct sdx_stats {
   double prefill_seconds, decode_seconds;
   uint64_t resident_bytes;         /* weights + KV/state + scratch currently resident */
   double unit_busy_fraction[3];    /* [cpu, gpu, ane], since the last stats reset */
+  uint64_t weights_bytes, state_bytes, activations_bytes, staging_bytes, peak_resident_bytes;
+  uint64_t memory_budget_bytes, available_bytes, system_reclaimable_bytes, headroom_bytes;
+  uint64_t swap_used_bytes;
+  uint32_t pressure_level;         /* sdx_memory_pressure */
+  uint32_t watchdog_level;         /* sdx_watchdog_level */
+  char watchdog_reason[64];
+  uint64_t max_cb_gpu_us;          /* peak single CB GPU time since last reset */
+  uint64_t command_buffer_count;   /* CBs committed since last reset */
+  double cb_gap_seconds;           /* sum of GPU gaps between split CBs */
 } sdx_stats;
 
 void sdx_pacing_init(sdx_pacing* pacing);
 sdx_status sdx_runtime_set_pacing(sdx_runtime* runtime, const sdx_pacing* pacing);
 sdx_status sdx_runtime_stats(const sdx_runtime* runtime, sdx_stats* out_stats, int reset);
+
+typedef void (*sdx_memory_fn)(sdx_watchdog_level level, sdx_memory_pressure pressure,
+                              const char* reason, void* user);
+void sdx_set_memory_callback(sdx_runtime* runtime, sdx_memory_fn fn, void* user);
 ```
 
 ### 4.6 状态码补充
@@ -209,6 +247,7 @@ sdx_status sdx_runtime_stats(const sdx_runtime* runtime, sdx_stats* out_stats, i
 | :--- | :--- |
 | `SDX_ERR_OUT_OF_MEMORY = 7` | 超出档位内存预算或系统内存不足 |
 | `SDX_ERR_CONTEXT_FULL = 8` | `prefill`/`decode` 会超过 session 的 `max_context`；session 不变 |
+| `SDX_ERR_MEMORY_PRESSURE = 9` | 内存压力看门狗触发 L2 暂停超时或 L3 主动中止并释放 StatePool（ADR-007 ④） |
 
 ### 4.7 P1 实现现状与限制
 

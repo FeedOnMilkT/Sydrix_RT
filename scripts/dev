@@ -23,6 +23,13 @@ usage: scripts/dev <command> [args]
   ane-probe .. Core ML / Neural Engine smoke + timing (tools/ane/ane_probe.py)
   roofline ..  CPU/GPU/ANE roofline suite -> $SYDRIX_HOME/calib/<chip-id>/roofline.json
                (release build; --baseline also updates tools/bench/baselines/)
+  bench ..     sydrix vs llama.cpp (vs MLX with --mlx-model) on one model: pp/tg tables in
+               .scratch/bench/<date>-<topic>/; --baseline writes tools/bench/baselines/,
+               --check fails on a >5% tg128/pp512 regression (tools/bench/run_bench.py)
+  bench-deps   clone and build the pinned llama.cpp llama-bench under $SYDRIX_HOME/tools
+  stress ..    run ADR-007 anti-freeze acceptance suite (tools/bench/stress/run_stress.py)
+  gpu-status   list live Sydrix processes registered in $SYDRIX_HOME/run/memory.json
+  gpu-stop     send SIGTERM to all registered Sydrix GPU processes (ADR-007 ⑥)
   info         print detected compute units (sydrix info)
   clean        remove build/ (keeps .scratch/)
 USAGE
@@ -73,6 +80,17 @@ case "$cmd" in
     cmake --build --preset release --target sydrix_roofline
     uv run --project tools python tools/bench/roofline/run_roofline.py "$@"
     ;;
+  bench)
+    uv run --project tools python tools/bench/run_bench.py "$@"
+    ;;
+  bench-deps) bash tools/bench/compare/build_llama_cpp.sh "$@" ;;
+  stress)
+    cmake --preset dev >/dev/null
+    cmake --build --preset dev --target sydrix_stress_probe
+    uv run --project tools python tools/bench/stress/run_stress.py "$@"
+    ;;
+  gpu-status) python3 tools/bench/gpu_slot.py status "$@" ;;
+  gpu-stop) python3 tools/bench/gpu_slot.py stop "$@" ;;
   info) cargo run -q -p sydrix-cli -- info "$@" ;;
   clean) rm -rf build ;;
   ""|-h|--help|help) usage ;;

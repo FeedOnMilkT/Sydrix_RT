@@ -29,47 +29,74 @@ fn elem_size(dtype: SrcType) -> Result<usize, DtypeError> {
     }
 }
 
-/// Where the bytes of each `.sdx` plane sit inside one GGUF block (`ggml-common.h`), in plane
-/// order of [`Dtype::planes`], plus the offsets of the block's f16 scale fields.
-struct BlockMap {
-    bytes: usize,
-    /// (offset, length) inside the block, one entry per plane.
-    fields: &'static [(usize, usize)],
+/// GGUF-level facts of one stored dtype (ADR-005 A′ ②). The `.sdx`-level facts (name, plane
+/// sizes) live in `sydrix_format::sdx::DTYPES`; a row here adds only what the GGUF side
+/// contributes: the ggml type of the source matrices and where each plane sits in one GGUF
+/// block. Adding a dtype = one row here plus one row in sydrix-format.
+struct GgufRow {
+    dtype: Dtype,
+    /// ggml type of the source matrices (`ggml.h`); its block size comes from
+    /// `GgmlType::block`.
+    ggml: GgmlType,
+    /// Byte offset of each plane inside one GGUF block, in plane order. Plane lengths are the
+    /// `.sdx` plane sizes, so the planes cover the block exactly (a unit test checks this:
+    /// that is what makes the re-layout lossless). `None` when the source is copied as it is.
+    plane_offsets: Option<&'static [usize]>,
+    /// Byte offsets of the f16 scale fields inside a block; a non-finite one is rejected.
     f16_at: &'static [usize],
 }
 
-const fn block_map(dtype: Dtype) -> Option<BlockMap> {
-    match dtype {
-        // block_q8_0: f16 d | i8 qs[32]
-        Dtype::Q8_0 => Some(BlockMap {
-            bytes: 34,
-            fields: &[(2, 32), (0, 2)],
-            f16_at: &[0],
-        }),
-        // block_q4_K: f16 d | f16 dmin | u8 scales[12] | u8 qs[128]
-        Dtype::Q4K => Some(BlockMap {
-            bytes: 144,
-            fields: &[(16, 128), (4, 12), (0, 4)],
-            f16_at: &[0, 2],
-        }),
-        // block_q6_K: u8 ql[128] | u8 qh[64] | i8 scales[16] | f16 d
-        Dtype::Q6K => Some(BlockMap {
-            bytes: 210,
-            fields: &[(0, 128), (128, 64), (192, 16), (208, 2)],
-            f16_at: &[208],
-        }),
-        _ => None,
-    }
+const GGUF_DTYPES: &[GgufRow] = &[
+    // F16 matrices are copied byte for byte.
+    GgufRow {
+        dtype: Dtype::F16,
+        ggml: GgmlType::F16,
+        plane_offsets: None,
+        f16_at: &[],
+    },
+    // block_q8_0: f16 d | i8 qs[32]  ->  qs, scales
+    GgufRow {
+        dtype: Dtype::Q8_0,
+        ggml: GgmlType::Q8_0,
+        plane_offsets: Some(&[2, 0]),
+        f16_at: &[0],
+    },
+    // block_q4_K: f16 d | f16 dmin | u8 scales[12] | u8 qs[128]  ->  qs, scales, dm
+    GgufRow {
+        dtype: Dtype::Q4K,
+        ggml: GgmlType::Q4K,
+        plane_offsets: Some(&[16, 4, 0]),
+        f16_at: &[0, 2],
+    },
+    // block_q6_K: u8 ql[128] | u8 qh[64] | i8 scales[16] | f16 d  ->  ql, qh, scales, d
+    GgufRow {
+        dtype: Dtype::Q6K,
+        ggml: GgmlType::Q6K,
+        plane_offsets: Some(&[0, 128, 192, 208]),
+        f16_at: &[208],
+    },
+];
+
+fn row(dtype: Dtype) -> Option<&'static GgufRow> {
+    GGUF_DTYPES.iter().find(|r| r.dtype == dtype)
+}
+
+/// The GGUF source types that are stored losslessly, in table order.
+pub fn stored_sources() -> impl Iterator<Item = SrcType> {
+    GGUF_DTYPES.iter().map(|r| SrcType::from_ggml(r.ggml))
 }
 
 /// The GGUF tensor type stored losslessly as `dtype`, if any.
-pub const fn gguf_source(dtype: Dtype) -> Option<SrcType> {
-    match dtype {
-        Dtype::Q8_0 => Some(SrcType::Q8_0),
-        Dtype::Q4K => Some(SrcType::Ggml(GgmlType::Q4K)),
-        Dtype::Q6K => Some(SrcType::Ggml(GgmlType::Q6K)),
-        _ => None,
-    }
+pub fn gguf_source(dtype: Dtype) -> Option<SrcType> {
+    row(dtype).map(|r| SrcType::from_ggml(r.ggml))
+}
+
+/// The stored dtype that a GGUF source matrix of type `src` is kept as, if any.
+pub fn dtype_of_source(src: SrcType) -> Option<Dtype> {
+    GGUF_DTYPES
+        .iter()
+        .find(|r| SrcType::from_ggml(r.ggml) == src)
+        .map(|r| r.dtype)
 }
 
 /// Splits GGUF quant blocks of the type stored as `dtype` (`q8_0`, `q4_k`, `q6_k`) into the
@@ -77,30 +104,31 @@ pub const fn gguf_source(dtype: Dtype) -> Option<SrcType> {
 /// order. Bit-exact: every byte is copied unchanged, so a row-major `[out, in]` source yields
 /// planes of `[out][in / group · bytes]`. Rejects non-finite f16 scales.
 pub fn split_blocks(dtype: Dtype, bytes: &[u8], planes: &mut [Vec<u8>]) -> Result<(), DtypeError> {
-    let map = block_map(dtype).ok_or(DtypeError::NotBlocked(dtype))?;
-    assert_eq!(
-        planes.len(),
-        map.fields.len(),
-        "one Vec per {dtype:?} plane"
-    );
-    if !bytes.len().is_multiple_of(map.bytes) {
+    let not_blocked = || DtypeError::NotBlocked(dtype);
+    let r = row(dtype).ok_or_else(not_blocked)?;
+    let offsets = r.plane_offsets.ok_or_else(not_blocked)?;
+    let lens = dtype.planes().ok_or_else(not_blocked)?.bytes;
+    let (_, block) = r.ggml.block().ok_or_else(not_blocked)?;
+    let block = block as usize;
+    assert_eq!(planes.len(), offsets.len(), "one Vec per {dtype:?} plane");
+    if !bytes.len().is_multiple_of(block) {
         return Err(DtypeError::RaggedBlocks {
             len: bytes.len(),
-            block: map.bytes,
+            block,
         });
     }
-    let blocks = bytes.len() / map.bytes;
-    for (plane, &(_, len)) in planes.iter_mut().zip(map.fields) {
-        plane.reserve(blocks * len);
+    let blocks = bytes.len() / block;
+    for (plane, &len) in planes.iter_mut().zip(lens) {
+        plane.reserve(blocks * len as usize);
     }
-    for (i, b) in bytes.chunks_exact(map.bytes).enumerate() {
-        for &at in map.f16_at {
+    for (i, b) in bytes.chunks_exact(block).enumerate() {
+        for &at in r.f16_at {
             if !f16::from_bits(u16::from_le_bytes([b[at], b[at + 1]])).is_finite() {
                 return Err(DtypeError::BadScale { block: i });
             }
         }
-        for (plane, &(off, len)) in planes.iter_mut().zip(map.fields) {
-            plane.extend_from_slice(&b[off..off + len]);
+        for ((plane, &off), &len) in planes.iter_mut().zip(offsets).zip(lens) {
+            plane.extend_from_slice(&b[off..off + len as usize]);
         }
     }
     Ok(())
@@ -270,5 +298,36 @@ mod tests {
             append_f32(SrcType::BF16, &[0, 0, 0], &mut out),
             Err(DtypeError::Ragged { len: 3, elem: 2 })
         );
+    }
+
+    #[test]
+    fn gguf_rows_cover_each_block_byte_once() -> Result<(), Box<dyn std::error::Error>> {
+        for r in GGUF_DTYPES {
+            let Some(offsets) = r.plane_offsets else {
+                assert_eq!(r.dtype.planes(), None, "{:?} is copied, not split", r.dtype);
+                continue;
+            };
+            let planes = r.dtype.planes().ok_or("quantized dtype without planes")?;
+            let (elems, block) = r.ggml.block().ok_or("ggml type without block size")?;
+            assert_eq!(
+                planes.group, elems,
+                "{:?}: a plane group is one GGUF block",
+                r.dtype
+            );
+            assert_eq!(offsets.len(), planes.bytes.len(), "{:?}", r.dtype);
+            let mut covered = vec![0_u32; block as usize];
+            for (&off, &len) in offsets.iter().zip(planes.bytes) {
+                for byte in &mut covered[off..off + len as usize] {
+                    *byte += 1;
+                }
+            }
+            assert!(
+                covered.iter().all(|&n| n == 1),
+                "{:?}: every GGUF block byte belongs to exactly one plane",
+                r.dtype
+            );
+            assert!(r.f16_at.iter().all(|&at| at + 2 <= block as usize));
+        }
+        Ok(())
     }
 }

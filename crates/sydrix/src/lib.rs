@@ -28,6 +28,8 @@ pub enum ErrorKind {
     OutOfMemory,
     /// The session's `max_context` would be exceeded; the session is unchanged.
     ContextFull,
+    /// Paused or aborted by the memory pressure watchdog (ADR-007 ④).
+    MemoryPressure,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -44,6 +46,7 @@ fn check(status: sys::sdx_status) -> Result<()> {
         sys::SDX_ERR_DEVICE => ErrorKind::Device,
         sys::SDX_ERR_OUT_OF_MEMORY => ErrorKind::OutOfMemory,
         sys::SDX_ERR_CONTEXT_FULL => ErrorKind::ContextFull,
+        sys::SDX_ERR_MEMORY_PRESSURE => ErrorKind::MemoryPressure,
         _ => ErrorKind::Internal,
     };
     // SAFETY: sdx_last_error never returns NULL and points at thread-local storage that stays
@@ -90,6 +93,8 @@ pub struct RuntimeOptions {
     pub units: Units,
     /// `None` uses the metallib built alongside the engine.
     pub metallib: Option<std::path::PathBuf>,
+    /// Seconds to wait for the machine-wide GPU heavy-task slot (0 = `$SYDRIX_MEMORY_WAIT` or 0).
+    pub memory_wait_seconds: u32,
 }
 
 impl Default for RuntimeOptions {
@@ -98,6 +103,7 @@ impl Default for RuntimeOptions {
             profile: Profile::Dedicated,
             units: Units::ALL,
             metallib: None,
+            memory_wait_seconds: 0,
         }
     }
 }
@@ -113,9 +119,42 @@ pub struct DeviceInfo {
     pub available_units: Units,
 }
 
+type MemoryCbFn = dyn Fn(WatchdogLevel, MemoryPressure, &str) + Send + Sync;
+
+struct MemoryCallbackBox {
+    cb: Box<MemoryCbFn>,
+}
+
+unsafe extern "C" fn memory_cb_trampoline(
+    level: sys::sdx_watchdog_level,
+    pressure: sys::sdx_memory_pressure,
+    reason: *const std::os::raw::c_char,
+    user: *mut std::os::raw::c_void,
+) {
+    if user.is_null() {
+        return;
+    }
+    // SAFETY: `user` points to a live MemoryCallbackBox owned by the Runtime; cleared before drop.
+    let holder = unsafe { &*(user as *const MemoryCallbackBox) };
+    let msg = if reason.is_null() {
+        String::new()
+    } else {
+        // SAFETY: engine guarantees reason is a NUL-terminated C string for the call's duration.
+        unsafe { CStr::from_ptr(reason) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    (holder.cb)(
+        WatchdogLevel::from_raw(level),
+        MemoryPressure::from_raw(pressure),
+        &msg,
+    );
+}
+
 /// Owning handle to an engine runtime.
 pub struct Runtime {
     raw: NonNull<sys::sdx_runtime>,
+    memory_cb: Option<Box<MemoryCallbackBox>>,
 }
 
 impl Runtime {
@@ -148,11 +187,15 @@ impl Runtime {
         if let Some(path) = &metallib {
             config.metallib_path = path.as_ptr();
         }
+        config.memory_wait_seconds = options.memory_wait_seconds;
         let mut raw = std::ptr::null_mut();
         // SAFETY: config and metallib outlive the call; raw is a valid out-pointer.
         check(unsafe { sys::sdx_runtime_create(&config, &mut raw) })?;
         NonNull::new(raw)
-            .map(|raw| Self { raw })
+            .map(|raw| Self {
+                raw,
+                memory_cb: None,
+            })
             .ok_or_else(|| Error {
                 kind: ErrorKind::Internal,
                 message: "null runtime".into(),
@@ -207,11 +250,56 @@ impl Runtime {
             .ok_or_else(|| internal("null model"))
     }
 
+    /// Header-only memory estimate against the current profile budget and live system memory
+    /// (ADR-007 ③). Does not mmap weights or allocate GPU buffers.
+    pub fn estimate_memory(&self, path: &Path, options: &SessionOptions) -> Result<MemoryPlan> {
+        let c_path = path_to_cstring(path)?;
+        let mut opts = sys::sdx_session_options::default();
+        // SAFETY: opts is a valid, writable sdx_session_options.
+        unsafe { sys::sdx_session_options_init(&mut opts) };
+        opts.max_context = options.max_context;
+        opts.kv_dtype = match options.kv_dtype {
+            KvDtype::Default => sys::SDX_KV_DEFAULT,
+            KvDtype::F16 => sys::SDX_KV_F16,
+            KvDtype::Q8 => sys::SDX_KV_Q8,
+        };
+        if options.allow_clamp_context {
+            opts.flags |= sys::SDX_SESSION_CLAMP_CONTEXT;
+        }
+        let mut plan = sys::sdx_memory_plan::default();
+        // SAFETY: plan is a valid, writable sdx_memory_plan.
+        unsafe { sys::sdx_memory_plan_init(&mut plan) };
+        // SAFETY: live runtime handle; c_path, opts and plan outlive the call.
+        check(unsafe {
+            sys::sdx_memory_estimate(self.raw.as_ptr(), c_path.as_ptr(), &opts, &mut plan)
+        })?;
+        Ok(MemoryPlan {
+            max_context: plan.max_context,
+            fit_context: plan.fit_context,
+            model_context_length: plan.model_context_length,
+            weight_bytes: plan.weight_bytes,
+            state_bytes: plan.state_bytes,
+            state_bytes_per_token: plan.state_bytes_per_token,
+            activations_bytes: plan.activations_bytes,
+            total_bytes: plan.total_bytes,
+            available_bytes: plan.available_bytes,
+            profile_budget_bytes: plan.profile_budget_bytes,
+            system_reclaimable_bytes: plan.system_reclaimable_bytes,
+            headroom_bytes: plan.headroom_bytes,
+            fits: plan.fits != 0,
+            pressure: MemoryPressure::from_raw(plan.pressure_level),
+        })
+    }
+
     /// Engine counters since the last reset; `reset` starts a new measurement window.
     pub fn stats(&self, reset: bool) -> Result<Stats> {
         let mut s = sys::sdx_stats::default();
         // SAFETY: live runtime handle; s is writable.
         check(unsafe { sys::sdx_runtime_stats(self.raw.as_ptr(), &mut s, i32::from(reset)) })?;
+        // SAFETY: engine NUL-terminates watchdog_reason within its 64 bytes.
+        let watchdog_reason = unsafe { CStr::from_ptr(s.watchdog_reason.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
         Ok(Stats {
             prefill_tokens: s.prefill_tokens,
             decode_tokens: s.decode_tokens,
@@ -219,6 +307,22 @@ impl Runtime {
             decode_seconds: s.decode_seconds,
             resident_bytes: s.resident_bytes,
             gpu_busy_fraction: s.unit_busy_fraction[1],
+            weights_bytes: s.weights_bytes,
+            state_bytes: s.state_bytes,
+            activations_bytes: s.activations_bytes,
+            staging_bytes: s.staging_bytes,
+            peak_resident_bytes: s.peak_resident_bytes,
+            memory_budget_bytes: s.memory_budget_bytes,
+            available_bytes: s.available_bytes,
+            system_reclaimable_bytes: s.system_reclaimable_bytes,
+            headroom_bytes: s.headroom_bytes,
+            swap_used_bytes: s.swap_used_bytes,
+            pressure: MemoryPressure::from_raw(s.pressure_level),
+            watchdog_level: WatchdogLevel::from_raw(s.watchdog_level),
+            watchdog_reason,
+            max_cb_gpu_us: s.max_cb_gpu_us,
+            command_buffer_count: s.command_buffer_count,
+            cb_gap_seconds: s.cb_gap_seconds,
         })
     }
 
@@ -233,12 +337,35 @@ impl Runtime {
         // SAFETY: live runtime handle, exclusively borrowed; p outlives the call.
         check(unsafe { sys::sdx_runtime_set_pacing(self.raw.as_ptr(), &p) })
     }
+
+    /// Registers a thread-safe callback invoked from the memory watchdog thread on tier changes.
+    pub fn set_memory_callback<F>(&mut self, cb: F)
+    where
+        F: Fn(WatchdogLevel, MemoryPressure, &str) + Send + Sync + 'static,
+    {
+        let boxed = Box::new(MemoryCallbackBox { cb: Box::new(cb) });
+        let ptr = (&*boxed as *const MemoryCallbackBox) as *mut std::os::raw::c_void;
+        // SAFETY: `boxed` lives inside `self.memory_cb` until replaced or Runtime::drop clears
+        // the callback before destroying the runtime.
+        unsafe { sys::sdx_set_memory_callback(self.raw.as_ptr(), Some(memory_cb_trampoline), ptr) };
+        self.memory_cb = Some(boxed);
+    }
+
+    pub fn clear_memory_callback(&mut self) {
+        // SAFETY: clearing callback with NULL is always safe on a live runtime.
+        unsafe { sys::sdx_set_memory_callback(self.raw.as_ptr(), None, std::ptr::null_mut()) };
+        self.memory_cb = None;
+    }
 }
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        // SAFETY: raw came from sdx_runtime_create and is destroyed exactly once.
-        unsafe { sys::sdx_runtime_destroy(self.raw.as_ptr()) }
+        // SAFETY: clear callback before destroying the runtime so the watchdog thread cannot
+        // invoke it while tearing down, then destroy the runtime exactly once.
+        unsafe {
+            sys::sdx_set_memory_callback(self.raw.as_ptr(), None, std::ptr::null_mut());
+            sys::sdx_runtime_destroy(self.raw.as_ptr());
+        }
     }
 }
 
@@ -302,6 +429,9 @@ impl Model<'_> {
             KvDtype::F16 => sys::SDX_KV_F16,
             KvDtype::Q8 => sys::SDX_KV_Q8,
         };
+        if options.allow_clamp_context {
+            opts.flags |= sys::SDX_SESSION_CLAMP_CONTEXT;
+        }
         let mut raw = std::ptr::null_mut();
         // SAFETY: live model handle; opts outlives the call; raw is a valid out-pointer.
         check(unsafe { sys::sdx_session_create(self.raw.as_ptr(), &opts, &mut raw) })?;
@@ -336,6 +466,8 @@ pub struct SessionOptions {
     /// 0 = min(context_length, what the memory budget allows).
     pub max_context: u32,
     pub kv_dtype: KvDtype,
+    /// When `max_context > 0`, clamp down to fit with a warning instead of failing (ADR-007 ③).
+    pub allow_clamp_context: bool,
 }
 
 /// Sampling parameters (c-abi.md §4.4). `Default` is greedy.
@@ -404,6 +536,11 @@ impl Session<'_> {
         // SAFETY: live session handle.
         unsafe { sys::sdx_session_n_tokens(self.raw.as_ptr()) }
     }
+
+    pub fn max_context(&self) -> u32 {
+        // SAFETY: live session handle.
+        unsafe { sys::sdx_session_max_context(self.raw.as_ptr()) as u32 }
+    }
 }
 
 impl Drop for Session<'_> {
@@ -413,7 +550,83 @@ impl Drop for Session<'_> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryPressure {
+    Normal,
+    Warn,
+    Critical,
+}
+
+impl MemoryPressure {
+    fn from_raw(v: u32) -> Self {
+        match v {
+            sys::SDX_PRESSURE_WARN => Self::Warn,
+            sys::SDX_PRESSURE_CRITICAL => Self::Critical,
+            _ => Self::Normal,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Warn => "warn",
+            Self::Critical => "critical",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum WatchdogLevel {
+    Normal = 0,
+    Tighten = 1,
+    Throttle = 2,
+    Release = 3,
+}
+
+impl WatchdogLevel {
+    pub fn from_u8(v: u8) -> Self {
+        Self::from_raw(u32::from(v))
+    }
+
+    fn from_raw(v: u32) -> Self {
+        match v {
+            sys::SDX_WATCHDOG_L1_TIGHTEN => Self::Tighten,
+            sys::SDX_WATCHDOG_L2_THROTTLE => Self::Throttle,
+            sys::SDX_WATCHDOG_L3_RELEASE => Self::Release,
+            _ => Self::Normal,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "L0 (normal)",
+            Self::Tighten => "L1 (tighten)",
+            Self::Throttle => "L2 (throttle)",
+            Self::Release => "L3 (release)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryPlan {
+    pub max_context: u32,
+    pub fit_context: u32,
+    pub model_context_length: u32,
+    pub weight_bytes: u64,
+    pub state_bytes: u64,
+    pub state_bytes_per_token: u64,
+    pub activations_bytes: u64,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub profile_budget_bytes: u64,
+    pub system_reclaimable_bytes: u64,
+    pub headroom_bytes: u64,
+    pub fits: bool,
+    pub pressure: MemoryPressure,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Stats {
     pub prefill_tokens: u64,
     pub decode_tokens: u64,
@@ -421,6 +634,22 @@ pub struct Stats {
     pub decode_seconds: f64,
     pub resident_bytes: u64,
     pub gpu_busy_fraction: f64,
+    pub weights_bytes: u64,
+    pub state_bytes: u64,
+    pub activations_bytes: u64,
+    pub staging_bytes: u64,
+    pub peak_resident_bytes: u64,
+    pub memory_budget_bytes: u64,
+    pub available_bytes: u64,
+    pub system_reclaimable_bytes: u64,
+    pub headroom_bytes: u64,
+    pub swap_used_bytes: u64,
+    pub pressure: MemoryPressure,
+    pub watchdog_level: WatchdogLevel,
+    pub watchdog_reason: String,
+    pub max_cb_gpu_us: u64,
+    pub command_buffer_count: u64,
+    pub cb_gap_seconds: f64,
 }
 
 /// Resource controls; stored by the engine now, enforced from P4.

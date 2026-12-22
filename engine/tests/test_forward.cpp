@@ -21,6 +21,7 @@
 namespace {
 
 using sydrix::Code;
+using sydrix::format::SdxDtype;
 using sydrix::runtime::Model;
 using sydrix::runtime::Runtime;
 using sydrix::runtime::Session;
@@ -43,6 +44,16 @@ std::unique_ptr<Fixture> load(const TinyConfig& c, const std::string& name) {
     return nullptr;
   }
   fx->runtime = std::move(rt.value());
+  // Keep synthetic 1 MiB kernel tests independent of host desktop memory pressure.
+  constexpr uint64_t kGiB = 1ULL << 30;
+  sydrix::runtime::SystemMemorySnapshot healthy;
+  healthy.valid = true;
+  healthy.total_bytes = 16 * kGiB;
+  healthy.reclaimable_bytes = 10 * kGiB;
+  fx->runtime->watchdog().set_probe([healthy]() { return healthy; });
+  fx->runtime->watchdog().evaluate_now(healthy, sydrix::runtime::monotonic_seconds() + 10.0);
+  fx->runtime->memory().set_system_policy([healthy]() { return healthy; }, 2 * kGiB);
+  fx->runtime->memory().set_growth_veto(false);
   auto model = Model::load(*fx->runtime, path, {});
   if (!model.is_ok()) {
     // A synthetic model that does not load is a bug, not a missing GPU: fail, then skip.
@@ -183,7 +194,7 @@ TEST_CASE("forward: no rope, no qk-norm, wide heads vs CPU reference") {
 
 TEST_CASE("forward: f16 matrices (F16 tensors inside a quantized GGUF) vs CPU reference") {
   TinyConfig c;  // gptj partial rope, bias; every matrix f16 incl. tok_embd and lm_head
-  c.matrix_dtype = "f16";
+  c.matrix_dtype = SdxDtype::kF16;
   c.seed = 11;
   check_against_reference(c, "fwd_f16.sdx");
 }
@@ -213,23 +224,24 @@ TinyConfig k_quant_config() {
 
 TEST_CASE("forward: q4_k_m-like mix (q4_k, q6_k V rows / down / untied head) vs CPU reference") {
   TinyConfig c = k_quant_config();  // gptj rope, bias; qkv stored as q4_k + q6_k row parts
-  c.matrix_dtype = "q4_k";
-  c.v_dtype = "q6_k";
-  c.down_dtype = "q6_k";
-  c.head_dtype = "q6_k";
+  c.matrix_dtype = SdxDtype::kQ4K;
+  c.v_dtype = SdxDtype::kQ6K;
+  c.down_dtype = SdxDtype::kQ6K;
+  c.head_dtype = SdxDtype::kQ6K;
   c.seed = 17;
   check_against_reference(c, "fwd_q4_k_m.sdx");
 }
 
 TEST_CASE("forward: q6_k / q4_k tied embedding as output head vs CPU reference") {
-  for (const char* dtype : {"q6_k", "q4_k"}) {
+  for (const SdxDtype dtype : {SdxDtype::kQ6K, SdxDtype::kQ4K}) {
     TinyConfig c = k_quant_config();
     c.matrix_dtype = dtype;
     c.rope = "neox";
     c.bias = false;
     c.tie_embeddings = true;
     c.seed = 19;
-    check_against_reference(c, std::string("fwd_tied_") + dtype + ".sdx");
+    const std::string name(sydrix::format::traits(dtype).name);
+    check_against_reference(c, "fwd_tied_" + name + ".sdx");
   }
 }
 

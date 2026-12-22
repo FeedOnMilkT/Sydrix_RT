@@ -14,6 +14,10 @@ const CARDS: &[(&str, &str)] = &[
         include_str!("../../../configs/models/qwen3-0.6b.toml"),
     ),
     (
+        "qwen3-1.7b",
+        include_str!("../../../configs/models/qwen3-1.7b.toml"),
+    ),
+    (
         "qwen3-4b",
         include_str!("../../../configs/models/qwen3-4b.toml"),
     ),
@@ -53,6 +57,16 @@ pub struct CardProfile {
 pub struct CardProfiles {
     pub dedicated: CardProfile,
     pub companion: CardProfile,
+}
+
+impl CardProfiles {
+    /// The card's settings for a resource profile.
+    pub fn get(&self, profile: sydrix::Profile) -> &CardProfile {
+        match profile {
+            sydrix::Profile::Dedicated => &self.dedicated,
+            sydrix::Profile::Companion => &self.companion,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

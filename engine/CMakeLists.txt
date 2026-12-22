@@ -28,6 +28,7 @@ add_library(sydrix STATIC
   src/backends/metal/gpu_forward.cpp
   src/backends/metal/metal_device.cpp
   src/backends/metal/metal_impl.cpp
+  src/backends/metal/ops.cpp
   src/blocks/attention/gqa.cpp
   src/blocks/ffn/dense_swiglu.cpp
   src/blocks/registry.cpp
@@ -37,11 +38,14 @@ add_library(sydrix STATIC
   src/core/xxh64.cpp
   src/format/mapped_file.cpp
   src/format/sdx_file.cpp
+  src/runtime/coordinator.cpp
   src/runtime/execution_plan.cpp
+  src/runtime/memory.cpp
   src/runtime/model.cpp
   src/runtime/runtime.cpp
   src/runtime/session.cpp
   src/runtime/state_pool.cpp
+  src/runtime/watchdog.cpp
   src/sampling/sampler.cpp)
 add_dependencies(sydrix sydrix_metallib)
 
@@ -69,8 +73,10 @@ if(SYDRIX_BUILD_TESTS)
     tests/test_model_load.cpp
     tests/test_sampler.cpp
     tests/test_forward.cpp
+    tests/test_memory.cpp
     tests/test_golden_qwen3.cpp
     tests/reference/ref_forward.cpp
+    tests/reference/dtype_codec.cpp
     tests/support/npz.cpp
     tests/support/tiny_model.cpp)
   target_include_directories(sydrix_engine_tests PRIVATE

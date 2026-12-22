@@ -6,7 +6,7 @@
 
 use std::os::raw::{c_char, c_int, c_void};
 
-pub const SDX_ABI_VERSION: u32 = 1;
+pub const SDX_ABI_VERSION: u32 = 2;
 
 pub type sdx_status = i32;
 pub const SDX_OK: sdx_status = 0;
@@ -18,6 +18,7 @@ pub const SDX_ERR_DEVICE: sdx_status = 5;
 pub const SDX_ERR_INTERNAL: sdx_status = 6;
 pub const SDX_ERR_OUT_OF_MEMORY: sdx_status = 7;
 pub const SDX_ERR_CONTEXT_FULL: sdx_status = 8;
+pub const SDX_ERR_MEMORY_PRESSURE: sdx_status = 9;
 
 pub type sdx_profile = u32;
 pub const SDX_PROFILE_DEDICATED: sdx_profile = 0;
@@ -40,6 +41,7 @@ pub struct sdx_runtime_config {
     pub profile: sdx_profile,
     pub allowed_units: u32,
     pub metallib_path: *const c_char,
+    pub memory_wait_seconds: u32,
 }
 
 #[repr(C)]
@@ -110,12 +112,55 @@ pub const SDX_KV_DEFAULT: sdx_kv_dtype = 0;
 pub const SDX_KV_F16: sdx_kv_dtype = 1;
 pub const SDX_KV_Q8: sdx_kv_dtype = 2;
 
+pub const SDX_SESSION_CLAMP_CONTEXT: u32 = 1 << 0;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct sdx_session_options {
     pub struct_size: u32,
     pub max_context: u32,
     pub kv_dtype: sdx_kv_dtype,
+    pub flags: u32,
+}
+
+pub type sdx_memory_pressure = u32;
+pub const SDX_PRESSURE_NORMAL: sdx_memory_pressure = 0;
+pub const SDX_PRESSURE_WARN: sdx_memory_pressure = 1;
+pub const SDX_PRESSURE_CRITICAL: sdx_memory_pressure = 2;
+
+pub type sdx_watchdog_level = u32;
+pub const SDX_WATCHDOG_L0_NORMAL: sdx_watchdog_level = 0;
+pub const SDX_WATCHDOG_L1_TIGHTEN: sdx_watchdog_level = 1;
+pub const SDX_WATCHDOG_L2_THROTTLE: sdx_watchdog_level = 2;
+pub const SDX_WATCHDOG_L3_RELEASE: sdx_watchdog_level = 3;
+
+pub type sdx_memory_fn = Option<
+    unsafe extern "C" fn(
+        level: sdx_watchdog_level,
+        pressure: sdx_memory_pressure,
+        reason: *const c_char,
+        user: *mut c_void,
+    ),
+>;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct sdx_memory_plan {
+    pub struct_size: u32,
+    pub max_context: u32,
+    pub fit_context: u32,
+    pub model_context_length: u32,
+    pub weight_bytes: u64,
+    pub state_bytes: u64,
+    pub state_bytes_per_token: u64,
+    pub activations_bytes: u64,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub profile_budget_bytes: u64,
+    pub system_reclaimable_bytes: u64,
+    pub headroom_bytes: u64,
+    pub fits: u32,
+    pub pressure_level: u32,
 }
 
 #[repr(C)]
@@ -140,7 +185,7 @@ pub struct sdx_pacing {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct sdx_stats {
     pub struct_size: u32,
     pub prefill_tokens: u64,
@@ -149,6 +194,52 @@ pub struct sdx_stats {
     pub decode_seconds: f64,
     pub resident_bytes: u64,
     pub unit_busy_fraction: [f64; 3],
+    pub weights_bytes: u64,
+    pub state_bytes: u64,
+    pub activations_bytes: u64,
+    pub staging_bytes: u64,
+    pub peak_resident_bytes: u64,
+    pub memory_budget_bytes: u64,
+    pub available_bytes: u64,
+    pub system_reclaimable_bytes: u64,
+    pub headroom_bytes: u64,
+    pub swap_used_bytes: u64,
+    pub pressure_level: u32,
+    pub watchdog_level: u32,
+    pub watchdog_reason: [c_char; 64],
+    pub max_cb_gpu_us: u64,
+    pub command_buffer_count: u64,
+    pub cb_gap_seconds: f64,
+}
+
+impl Default for sdx_stats {
+    fn default() -> Self {
+        Self {
+            struct_size: 0,
+            prefill_tokens: 0,
+            decode_tokens: 0,
+            prefill_seconds: 0.0,
+            decode_seconds: 0.0,
+            resident_bytes: 0,
+            unit_busy_fraction: [0.0; 3],
+            weights_bytes: 0,
+            state_bytes: 0,
+            activations_bytes: 0,
+            staging_bytes: 0,
+            peak_resident_bytes: 0,
+            memory_budget_bytes: 0,
+            available_bytes: 0,
+            system_reclaimable_bytes: 0,
+            headroom_bytes: 0,
+            swap_used_bytes: 0,
+            pressure_level: 0,
+            watchdog_level: 0,
+            watchdog_reason: [0; 64],
+            max_cb_gpu_us: 0,
+            command_buffer_count: 0,
+            cb_gap_seconds: 0.0,
+        }
+    }
 }
 
 unsafe extern "C" {
@@ -203,6 +294,15 @@ unsafe extern "C" {
     ) -> sdx_status;
     pub fn sdx_session_truncate(session: *mut sdx_session, keep_tokens: usize) -> sdx_status;
     pub fn sdx_session_n_tokens(session: *const sdx_session) -> usize;
+    pub fn sdx_session_max_context(session: *const sdx_session) -> usize;
+
+    pub fn sdx_memory_plan_init(plan: *mut sdx_memory_plan);
+    pub fn sdx_memory_estimate(
+        runtime: *const sdx_runtime,
+        sdx_path: *const c_char,
+        options: *const sdx_session_options,
+        out_plan: *mut sdx_memory_plan,
+    ) -> sdx_status;
 
     pub fn sdx_pacing_init(pacing: *mut sdx_pacing);
     pub fn sdx_runtime_set_pacing(
@@ -214,6 +314,11 @@ unsafe extern "C" {
         out_stats: *mut sdx_stats,
         reset: c_int,
     ) -> sdx_status;
+    pub fn sdx_set_memory_callback(
+        runtime: *mut sdx_runtime,
+        fn_: sdx_memory_fn,
+        user: *mut c_void,
+    );
 }
 
 #[cfg(test)]
@@ -228,14 +333,15 @@ mod tests {
 
     #[test]
     fn struct_layouts_match_c() {
-        assert_eq!(std::mem::size_of::<sdx_runtime_config>(), 24);
+        assert_eq!(std::mem::size_of::<sdx_runtime_config>(), 32);
         assert_eq!(std::mem::size_of::<sdx_device_info>(), 104);
         assert_eq!(std::mem::size_of::<sdx_file_info>(), 32);
         assert_eq!(std::mem::size_of::<sdx_load_options>(), 16);
         assert_eq!(std::mem::size_of::<sdx_model_info>(), 160);
-        assert_eq!(std::mem::size_of::<sdx_session_options>(), 12);
+        assert_eq!(std::mem::size_of::<sdx_session_options>(), 16);
         assert_eq!(std::mem::size_of::<sdx_sampling>(), 32);
+        assert_eq!(std::mem::size_of::<sdx_memory_plan>(), 96);
         assert_eq!(std::mem::size_of::<sdx_pacing>(), 24);
-        assert_eq!(std::mem::size_of::<sdx_stats>(), 72);
+        assert_eq!(std::mem::size_of::<sdx_stats>(), 248);
     }
 }

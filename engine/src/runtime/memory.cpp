@@ -1,0 +1,301 @@
+#include "runtime/memory.hpp"
+
+#include <mach/mach.h>
+#include <mach/mach_host.h>
+#include <sys/sysctl.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <utility>
+
+namespace sydrix::runtime {
+
+std::string_view category_name(MemCategory c) {
+  switch (c) {
+    case MemCategory::kWeights:
+      return "weights";
+    case MemCategory::kState:
+      return "state";
+    case MemCategory::kActivations:
+      return "activations";
+    case MemCategory::kStaging:
+      return "staging";
+  }
+  return "?";
+}
+
+std::string_view pressure_name(PressureLevel level) {
+  switch (level) {
+    case PressureLevel::kNormal:
+      return "normal";
+    case PressureLevel::kWarn:
+      return "warn";
+    case PressureLevel::kCritical:
+      return "critical";
+  }
+  return "unknown";
+}
+
+std::string format_bytes(uint64_t bytes) {
+  char buf[32];
+  constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+  if (bytes >= (1ULL << 30)) {
+    std::snprintf(buf, sizeof(buf), "%.2f GiB", static_cast<double>(bytes) / kGiB);
+  } else {
+    std::snprintf(buf, sizeof(buf), "%llu MiB",
+                  static_cast<unsigned long long>((bytes + (1ULL << 20) - 1) >> 20));
+  }
+  return buf;
+}
+
+SystemMemorySnapshot SystemMemory::probe() {
+  SystemMemorySnapshot snap;
+
+  uint64_t memsize = 0;
+  size_t len = sizeof(memsize);
+  if (sysctlbyname("hw.memsize", &memsize, &len, nullptr, 0) == 0) {
+    snap.total_bytes = memsize;
+  }
+
+  mach_port_t host = mach_host_self();
+  vm_size_t page_size = 0;
+  if (host_page_size(host, &page_size) == KERN_SUCCESS && page_size > 0) {
+    vm_statistics64_data_t vm{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &count) ==
+        KERN_SUCCESS) {
+      // Reclaimable without paging: free (which in XNU already includes speculative_count per
+      // <mach/vm_statistics.h>) + inactive + purgeable (ADR-007 ②). macOS does not expose
+      // os_proc_available_memory.
+      const uint64_t pages = static_cast<uint64_t>(vm.free_count) +
+                             static_cast<uint64_t>(vm.inactive_count) +
+                             static_cast<uint64_t>(vm.purgeable_count);
+      const uint64_t ps = static_cast<uint64_t>(page_size);
+      snap.reclaimable_bytes = pages * ps;
+      if (snap.total_bytes != 0 && snap.reclaimable_bytes > snap.total_bytes) {
+        snap.reclaimable_bytes = snap.total_bytes;
+      }
+      snap.swapouts_bytes = static_cast<uint64_t>(vm.swapouts) * ps;
+      snap.pageouts_bytes = static_cast<uint64_t>(vm.pageouts) * ps;
+      snap.valid = true;
+    }
+  }
+
+  struct xsw_usage swap{};
+  len = sizeof(swap);
+  if (sysctlbyname("vm.swapusage", &swap, &len, nullptr, 0) == 0) {
+    snap.swap_used_bytes = static_cast<uint64_t>(swap.xsu_used);
+  }
+
+  task_vm_info_data_t task_vm{};
+  mach_msg_type_number_t task_count = TASK_VM_INFO_COUNT;
+  if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&task_vm),
+                &task_count) == KERN_SUCCESS) {
+    snap.process_footprint_bytes = static_cast<uint64_t>(task_vm.phys_footprint);
+  }
+
+  int32_t pressure_raw = 0;
+  len = sizeof(pressure_raw);
+  if (sysctlbyname("kern.memorystatus_vm_pressure_level", &pressure_raw, &len, nullptr, 0) == 0) {
+    // macOS memorystatus levels: 1 = normal, 2 = warn, 4 = critical.
+    if (pressure_raw >= 4) {
+      snap.pressure = PressureLevel::kCritical;
+    } else if (pressure_raw >= 2) {
+      snap.pressure = PressureLevel::kWarn;
+    } else {
+      snap.pressure = PressureLevel::kNormal;
+    }
+  }
+  return snap;
+}
+
+uint64_t SystemMemory::default_headroom_bytes(bool companion, uint64_t total_ram_bytes) {
+  constexpr uint64_t kGiB = 1ULL << 30;
+  if (companion) {
+    return std::max<uint64_t>(4 * kGiB, total_ram_bytes / 4);
+  }
+  return std::max<uint64_t>(2 * kGiB, total_ram_bytes * 12 / 100);
+}
+
+Reservation::Reservation(Reservation&& other) noexcept
+    : ledger_(std::exchange(other.ledger_, nullptr)),
+      category_(other.category_),
+      bytes_(std::exchange(other.bytes_, 0)) {}
+
+Reservation& Reservation::operator=(Reservation&& other) noexcept {
+  if (this != &other) {
+    release();
+    ledger_ = std::exchange(other.ledger_, nullptr);
+    category_ = other.category_;
+    bytes_ = std::exchange(other.bytes_, 0);
+  }
+  return *this;
+}
+
+void Reservation::release() {
+  if (ledger_ != nullptr) {
+    ledger_->give_back(category_, bytes_);
+    ledger_ = nullptr;
+    bytes_ = 0;
+  }
+}
+
+void MemoryLedger::set_system_policy(ProbeFn probe, uint64_t headroom_bytes) {
+  std::lock_guard lock(mu_);
+  probe_ = std::move(probe);
+  headroom_bytes_ = headroom_bytes;
+}
+
+void MemoryLedger::set_headroom(uint64_t headroom_bytes) {
+  std::lock_guard lock(mu_);
+  headroom_bytes_ = headroom_bytes;
+}
+
+void MemoryLedger::set_peer_reserved_probe(PeerReservedFn fn) {
+  std::lock_guard lock(mu_);
+  peer_reserved_ = std::move(fn);
+}
+
+void MemoryLedger::set_growth_veto(bool veto, std::string reason) {
+  std::lock_guard lock(mu_);
+  growth_veto_ = veto;
+  veto_reason_ = veto ? std::move(reason) : std::string{};
+}
+
+AdmissionView MemoryLedger::admission_view_locked() const {
+  AdmissionView v;
+  v.profile_budget = budget_;
+  v.held_total = usage_.total;
+  v.profile_remaining = budget_ > usage_.total ? budget_ - usage_.total : 0;
+  v.headroom = headroom_bytes_;
+
+  uint64_t cap = v.profile_remaining;
+  if (probe_) {
+    const SystemMemorySnapshot snap = probe_();
+    if (snap.valid) {
+      v.system_checked = true;
+      v.system_reclaimable = snap.reclaimable_bytes;
+      v.swap_used = snap.swap_used_bytes;
+      v.pressure = snap.pressure;
+      if (peer_reserved_) {
+        v.peer_uncommitted = peer_reserved_();
+      }
+      // Subtract our own ledger reservations that are not yet reflected in phys_footprint (e.g.,
+      // freshly mmap'd weights before Metal faults/wires them) so Session::create cannot
+      // double-spend the same system_reclaimable bytes right after Model::load.
+      v.self_uncommitted = usage_.total > snap.process_footprint_bytes
+                               ? usage_.total - snap.process_footprint_bytes
+                               : 0;
+      const uint64_t reserved_floor = v.headroom + v.peer_uncommitted + v.self_uncommitted;
+      v.system_remaining =
+          v.system_reclaimable > reserved_floor ? v.system_reclaimable - reserved_floor : 0;
+      cap = std::min(cap, v.system_remaining);
+      if (v.pressure != PressureLevel::kNormal) {
+        cap = 0;
+      }
+    }
+  }
+  if (growth_veto_) {
+    cap = 0;
+  }
+  v.available = cap;
+  return v;
+}
+
+Result<Reservation> MemoryLedger::reserve(MemCategory c, uint64_t bytes, std::string_view what) {
+  std::lock_guard lock(mu_);
+  const AdmissionView v = admission_view_locked();
+  if (bytes > v.available) {
+    std::string msg = std::string(what) + " needs " + format_bytes(bytes) + " but only " +
+                      format_bytes(v.available) + " is available (" + describe_locked(v) + ")";
+    if (growth_veto_ && !veto_reason_.empty()) {
+      msg += "; growth blocked: " + veto_reason_;
+    } else if (v.system_checked && v.pressure != PressureLevel::kNormal) {
+      msg += "; system memory pressure is " + std::string(pressure_name(v.pressure));
+    }
+    return Status(Code::kOutOfMemory, std::move(msg));
+  }
+  usage_.bytes[static_cast<size_t>(c)] += bytes;
+  usage_.total += bytes;
+  usage_.peak = std::max(usage_.peak, usage_.total);
+  return Reservation(this, c, bytes);
+}
+
+void MemoryLedger::give_back(MemCategory c, uint64_t bytes) {
+  std::lock_guard lock(mu_);
+  usage_.bytes[static_cast<size_t>(c)] -= bytes;
+  usage_.total -= bytes;
+}
+
+uint64_t MemoryLedger::available() const {
+  std::lock_guard lock(mu_);
+  return admission_view_locked().available;
+}
+
+AdmissionView MemoryLedger::admission_view() const {
+  std::lock_guard lock(mu_);
+  return admission_view_locked();
+}
+
+SystemMemorySnapshot MemoryLedger::probe_system() const {
+  ProbeFn fn;
+  {
+    std::lock_guard lock(mu_);
+    fn = probe_;
+  }
+  return fn ? fn() : SystemMemorySnapshot{};
+}
+
+MemoryUsage MemoryLedger::usage() const {
+  std::lock_guard lock(mu_);
+  return usage_;
+}
+
+uint64_t MemoryLedger::budget() const {
+  std::lock_guard lock(mu_);
+  return budget_;
+}
+
+uint64_t MemoryLedger::headroom_bytes() const {
+  std::lock_guard lock(mu_);
+  return headroom_bytes_;
+}
+
+void MemoryLedger::set_budget(uint64_t budget) {
+  std::lock_guard lock(mu_);
+  budget_ = budget;
+}
+
+std::string MemoryLedger::describe_locked(const AdmissionView& v) const {
+  std::string s;
+  for (size_t i = 0; i < kMemCategoryCount; ++i) {
+    if (usage_.bytes[i] != 0) {
+      s += std::string(category_name(static_cast<MemCategory>(i))) + " " +
+           format_bytes(usage_.bytes[i]) + " + ";
+    }
+  }
+  std::string out =
+      (s.empty() ? std::string("nothing held") : s.substr(0, s.size() - 3) + " held") +
+      " of budget " + format_bytes(budget_);
+  if (v.system_checked) {
+    out += "; system reclaimable " + format_bytes(v.system_reclaimable) + " - headroom " +
+           format_bytes(v.headroom);
+    if (v.self_uncommitted != 0) {
+      out += " - pending " + format_bytes(v.self_uncommitted);
+    }
+    if (v.peer_uncommitted != 0) {
+      out += " - peers " + format_bytes(v.peer_uncommitted);
+    }
+    if (v.pressure != PressureLevel::kNormal) {
+      out += " [pressure: " + std::string(pressure_name(v.pressure)) + "]";
+    }
+  }
+  return out;
+}
+
+std::string MemoryLedger::describe() const {
+  std::lock_guard lock(mu_);
+  return describe_locked(admission_view_locked());
+}
+
+}  // namespace sydrix::runtime

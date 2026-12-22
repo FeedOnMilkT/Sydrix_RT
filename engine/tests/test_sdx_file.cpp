@@ -118,11 +118,11 @@ json valid_header() {
       {"metadata", json::object()},
       {"tensors",
        {tensor_entry("norm", "f32", {64}, 0, 256), tensor_entry("w_f16", "f16", {2, 64}, 256, 256),
-        // q8g128 [2,128]: qs 256 -> scales at 256, 2*1*2 = 4 bytes => 260
-        tensor_entry("w_q8", "q8g128", {2, 128}, 512, 260),
-        // q4g64 [2,128]: qs 128 B; scales at 256 (2 rows x 2 groups x 2 B = 8);
-        // biases at 512 => 520
-        tensor_entry("w_q4", "q4g64", {2, 128}, 1024, 520)}},
+        // q8_0 [2,128]: qs 256 B, scales at 256 (8 groups x 2 B) => 272
+        tensor_entry("w_q8", "q8_0", {2, 128}, 512, 272),
+        // q4_k [2,256]: one super-block per row: qs 256 B, scales at 256 (2 x 12 B),
+        // dm at 512 (2 x 4 B) => 520
+        tensor_entry("w_q4", "q4_k", {2, 256}, 1024, 520)}},
   };
 }
 
@@ -139,10 +139,10 @@ sydrix::Code header_code(const char* file, const json& header, uint64_t blob = k
 TEST_CASE("sdx: tensor_bytes matches spec §2.4") {
   using sydrix::format::tensor_bytes;
   const std::vector<uint64_t> embd = {151936, 1024};
-  // Example from sdx-format.md §2.1.
-  CHECK(tensor_bytes(SdxDtype::kQ4G64, embd).value() == 87515136);
+  // Planes are padded once per tensor: 4 super-blocks per row, 151936 * 4 * 144 bytes.
+  CHECK(tensor_bytes(SdxDtype::kQ4K, embd).value() == 87515136);
   const std::vector<uint64_t> qkv = {4096, 1024};
-  CHECK(tensor_bytes(SdxDtype::kQ8G128, qkv).value() == 4096ULL * 1024 + 4096ULL * 8 * 2);
+  CHECK(tensor_bytes(SdxDtype::kQ8_0, qkv).value() == 4096ULL * 1024 + 4096ULL * 32 * 2);
   CHECK(tensor_bytes(SdxDtype::kF16, qkv).value() == 4096ULL * 1024 * 2);
   // q8_0: same numbers as crates/sydrix-convert/src/sdx.rs; the Qwen3-0.6B embedding is exactly
   // as large as its GGUF block_q8_0 form (34 bytes per 32 weights).
@@ -165,9 +165,9 @@ TEST_CASE("sdx: tensor_bytes matches spec §2.4") {
   CHECK(sydrix::format::parse_dtype("q6_k") == SdxDtype::kQ6K);
   const std::vector<uint64_t> vec = {1024};
   CHECK(tensor_bytes(SdxDtype::kF32, vec).value() == 4096);
-  CHECK(tensor_bytes(SdxDtype::kQ8G128, vec).status().code() == sydrix::Code::kFormat);
-  const std::vector<uint64_t> odd = {8, 96};
-  CHECK(tensor_bytes(SdxDtype::kQ4G64, odd).status().code() == sydrix::Code::kFormat);
+  CHECK(tensor_bytes(SdxDtype::kQ8_0, vec).status().code() == sydrix::Code::kFormat);
+  const std::vector<uint64_t> odd = {8, 96};  // 96 is not a multiple of the 256-wide super-block
+  CHECK(tensor_bytes(SdxDtype::kQ4K, odd).status().code() == sydrix::Code::kFormat);
   const std::vector<uint64_t> huge = {1ULL << 40, 1ULL << 40};
   CHECK(tensor_bytes(SdxDtype::kF16, huge).status().code() == sydrix::Code::kFormat);
 }
@@ -185,8 +185,8 @@ TEST_CASE("sdx: valid JSON header parses") {
   CHECK(h.model_id == "tiny-test");
   CHECK(h.arch.is_object());
   CHECK(h.tensors.size() == 4);
-  CHECK(h.tensors[2].dtype == SdxDtype::kQ8G128);
-  CHECK(h.tensors[3].dtype == SdxDtype::kQ4G64);
+  CHECK(h.tensors[2].dtype == SdxDtype::kQ8_0);
+  CHECK(h.tensors[3].dtype == SdxDtype::kQ4K);
   CHECK(h.tensors[3].bytes == 520);
   CHECK(h.tensors[1].shape == (std::vector<uint64_t>{2, 64}));
 }

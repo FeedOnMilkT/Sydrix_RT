@@ -10,34 +10,28 @@ use sydrix_server::card::{self, ModelCard, ResolvedModel};
 use sydrix_server::worker::{ChatRequest, GenEvent, GenParams, Usage, Worker, WorkerOptions};
 use tokio::sync::mpsc::unbounded_channel;
 
-/// Which resource profile's context size to use.
-#[derive(Clone, Copy)]
-pub enum Profile {
-    Dedicated,
-    Companion,
-}
-
 pub struct ModelArgs {
     pub model: String,
     pub quant: Option<String>,
     /// 0 = the card's value for the profile.
     pub ctx: u32,
-    pub profile: Profile,
+    pub profile: sydrix::Profile,
+    /// Seconds to wait for the machine-wide GPU heavy-task slot (0 = env or immediate).
+    pub memory_wait_seconds: u32,
 }
 
 pub fn start_worker(args: &ModelArgs) -> anyhow::Result<Worker> {
     let model = card::resolve(&args.model, args.quant.as_deref())?;
-    let ctx = if args.ctx > 0 {
-        args.ctx
-    } else {
-        match args.profile {
-            Profile::Dedicated => model.card.profiles.dedicated.max_context,
-            Profile::Companion => model.card.profiles.companion.max_context,
-        }
-    };
     eprintln!("loading  {} ({})", model.name, model.sdx.display());
     let started = std::time::Instant::now();
-    let worker = Worker::start(model, &WorkerOptions { max_context: ctx })?;
+    let worker = Worker::start(
+        model,
+        &WorkerOptions {
+            profile: args.profile,
+            max_context: args.ctx,
+            memory_wait_seconds: args.memory_wait_seconds,
+        },
+    )?;
     eprintln!(
         "ready    context {} tokens, {:.1} s",
         worker.max_context,
@@ -139,6 +133,8 @@ fn turn(
                 writeln!(out, "{reset}")?;
                 if finish.as_openai() == "length" {
                     eprintln!("[stopped: token limit]");
+                } else if finish.as_openai() == "memory_pressure" {
+                    eprintln!("[stopped: memory pressure]");
                 }
                 print_usage(&usage);
                 break;
@@ -221,7 +217,7 @@ pub fn smoke(models: &[ModelArgs]) -> anyhow::Result<()> {
 }
 
 /// Every converted model of every known card under `$SYDRIX_HOME/models` (for `smoke --all`).
-pub fn all_models(profile: Profile) -> anyhow::Result<Vec<ModelArgs>> {
+pub fn all_models(profile: sydrix::Profile) -> anyhow::Result<Vec<ModelArgs>> {
     let store = ModelStore::open()?;
     let out: Vec<ModelArgs> = ModelCard::ids()
         .flat_map(|id| {
@@ -230,6 +226,7 @@ pub fn all_models(profile: Profile) -> anyhow::Result<Vec<ModelArgs>> {
                 quant: Some(q),
                 ctx: 512,
                 profile,
+                memory_wait_seconds: 600,
             })
         })
         .collect();

@@ -28,6 +28,10 @@
 | :--- | :--- | :--- | :--- |
 | [`heterogeneous-papers.md`](thesis/notes/heterogeneous-papers.md) | NPUMoE (arXiv:2604.18788) + HeteroMosaic (arXiv:2607.12839, AMD) + HELIX (arXiv:2611.06513) | `heterogeneous`, `ane`, `moe`, `roofline`, `placement` | 异构放置依据：ANE 跑 MoE 的离线校准与静态容量、扩展 roofline 与 GEMM 切分、profiling + DP 算子放置（source: local，非 Drive）。 |
 | [`basert-papers.md`](thesis/notes/basert-papers.md) | BaseRT (arXiv:2607.00501) + M5 follow-up (arXiv:2607.19438) + repo | `baseRT`, `metal`, `arch-descriptor`, `weight-format`, `blueprint` | 项目蓝本：架构描述符、零分配解码、`.base` 格式、GEMV/GEMM 双路径、实测数据与局限；引擎本体闭源（source: local，非 Drive）。 |
+| [`flash-attention-and-flash-decoding.md`](thesis/notes/flash-attention-and-flash-decoding.md) | FlashAttention-2 (arXiv:2307.08691) + Flash-Decoding + FlashDecoding++ | `flash-attention`, `split-k`, `online-softmax`, `decode` | 分块 + 在线 softmax、沿 KV 的 split-K 与 LSE 归约，对照当前单 simdgroup 注意力给出 P2.4 设计（source: local，非 Drive）。 |
+| [`llama-cpp-metal-kernels.md`](thesis/notes/llama-cpp-metal-kernels.md) | llama.cpp ggml-metal @ e571a692 | `llama-cpp`, `metal`, `gemv`, `gemm`, `fusion` | decode GEMV 行并行、小 M MMA 选核、mul_mm 瓦片、FA vec/split-K、融合与编码策略（source: local，非 Drive）。 |
+| [`mlx-metal-kernels.md`](thesis/notes/mlx-metal-kernels.md) | MLX @ b38ebf45 | `mlx`, `simdgroup-matrix`, `quantized`, `sdpa` | steel GEMM tile、量化 qmv/qmv_mma/qmm 按 M 分派、decode SDPA 1-pass/2-pass 规则（source: local，非 Drive）。 |
+| [`apple-silicon-inference-optimizations.md`](thesis/notes/apple-silicon-inference-optimizations.md) | arXiv:2610.31479 | `apple-silicon`, `speculative-decoding`, `kv-cache`, `m2-pro` | M2 Pro 实测：投机解码 E2E 为负、split-KV 非免费、字节流量主导、前缀复用有效（source: local，非 Drive）。 |
 
 ---
 
@@ -41,7 +45,9 @@
 | [`adr-002-gguf-input-lossless-quant.md`](decisions/adr-002-gguf-input-lossless-quant.md) | 量化模型输入与 `.sdx` 量化格式 | `adr`, `gguf`, `quantization`, `converter` | 各目标模型官方量化版都是 GGUF：转换器以 GGUF 为输入（ADR-004 起是唯一输入），`.sdx` 无损保留源量化（只重排），首批 q8_0/q4_k/q6_k；golden 用同一份 GGUF 解量化的 HF 模型。 |
 | [`adr-003-validation-tiers.md`](decisions/adr-003-validation-tiers.md) | 正确性验证分档（全局标准） | `adr`, `validation`, `golden`, `smoke-test` | 每个模型只做固定问题冒烟测试，出问题再深查；新量化类型、新架构第一次出现时用小模型或截断层数的模型与 HF 对拍一次；同架构换尺寸 / 量化不再对拍。 |
 | [`adr-004-quantized-models-only.md`](decisions/adr-004-quantized-models-only.md) | 只接入量化模型 | `adr`, `quantization`, `converter`, `gguf` | 浮点模型不会去跑：转换器只接受量化 GGUF，删掉 safetensors 输入、bf16→f16 转换和 f16 的对拍 / 测试；引擎保留 f16 dtype 只为 GGUF 里个别 F16 矩阵。 |
-| [`adr-005-structure-consolidation.md`](decisions/adr-005-structure-consolidation.md) | P1 之后的结构收敛 | `adr`, `architecture`, `refactor`, `dtype`, `blocks` | 每份知识只放一处：sydrix-format（.sdx 读写、dtype 表、模型库）、测试夹具收进 sydrix_convert::testing、引擎 dtype 表 kDtypes；P2 完成 dtype 表其余部分与前向拆成算子层 + Block。 |
+| [`adr-005-structure-consolidation.md`](decisions/adr-005-structure-consolidation.md) | P1 之后的结构收敛 | `adr`, `architecture`, `refactor`, `dtype`, `blocks` | 每份知识只放一处：sydrix-format（.sdx 读写、dtype 表、模型库）、测试夹具收进 sydrix_convert::testing、引擎 dtype 表 kDtypes；P2.1/P2.2 已完成 A′（测试侧 codec 表、Rust 单表、跨语言端到端）与 B（MetalOps + 单一 Block 基类，数值逐位不变）。 |
+| [`adr-006-p2-scope-and-decisions.md`](decisions/adr-006-p2-scope-and-decisions.md) | P2 的范围与决定 | `adr`, `p2`, `benchmark`, `c-abi`, `moe` | llama.cpp 固定 tag 源码构建 + mlx-lm 作对照；带宽 ≥ 75% 按 4B 判（不上 8B dense）；新增多 token 的 sdx_session_generate；删除 q8g128/q4g64；跨语言 dtype 一致性靠端到端加载测试；为 MoE/MTP 留 6 个接缝；P2.0–P2.5 子阶段。 |
+| [`adr-007-memory-ledger-and-awareness.md`](decisions/adr-007-memory-ledger-and-awareness.md) | 不让整机卡死：内存记账、准入、压力看门狗与 GPU 时间片 | `adr`, `memory`, `gpu`, `resource-governor`, `companion` | 卡死机制：GPU 用到的权重 / KV 被 wire、换不出去，以及长命令缓冲独占 GPU；统一记账 + 按系统余量与保底线准入 + 250 ms 看门狗 L1–L3（直到释放 KV）+ 命令缓冲时长上限 + 全机 GPU 重任务排队；附 stress 验收与 M0–M6。 |
 | [`bench-roofline-m2pro.md`](decisions/bench-roofline-m2pro.md) | M2 Pro CPU/GPU/ANE roofline（P0） | `bench`, `roofline`, `ane`, `shared-bandwidth` | GPU 读 192 GB/s、矩阵 5.6 TF；ANE 8.7 TF（M≥256）但带宽 59 GB/s、调用 50 µs；AMX 2.65 TF；总线上限约 187 GB/s。Prefill 异构理论约 3 倍，Decode 归 GPU。 |
 
 ---
@@ -52,10 +58,12 @@
 
 | Local File | Topic | Status | Summary |
 | :--- | :--- | :--- | :--- |
-| [`../dev/development-plan.md`](../dev/development-plan.md) | 正式开发计划 | `accepted` | BaseRT 蓝本 + CPU/GPU/ANE 极致异构（roofline/profiling/DP 放置、NPUMoE 式 ANE-MoE）、dedicated/companion 档位、模型解耦、P0–P7 里程碑；P0、P1 已完成（P1：量化 GGUF 闭环 + pi 工具调用对话，§3.3 有 pi 接入步骤）。 |
+| [`../dev/development-plan.md`](../dev/development-plan.md) | 正式开发计划 | `accepted` | BaseRT 蓝本 + CPU/GPU/ANE 极致异构（roofline/profiling/DP 放置、NPUMoE 式 ANE-MoE）、dedicated/companion 档位、模型解耦、P0–P7 里程碑；P0、P1 已完成（P1：量化 GGUF 闭环 + pi 工具调用对话，§3.3 有 pi 接入步骤）；P2 进行中（子阶段与验收口径见 ADR-006）。 |
+| [`../dev/handoffs/2026-12-22-p2-memory-safety-and-baseline-complete.md`](../dev/handoffs/2026-12-22-p2-memory-safety-and-baseline-complete.md) | 交接 2026-12-22：ADR-007 M0–M6 与 P1 基线完成，准备 P2.4 | `accepted` | ADR-007 M1–M6 实现与 5/5 实机压测验收（含 3 个实测 bug 修复）、0.6B/1.7B/4B P1 基线汇总（已落盘）、57/57 C++ + 52/52 Rust 验证快照、P2.4 下一步与拆分提交建议。 |
+| [`../dev/handoffs/2026-12-10-p2-memory-safety-in-progress.md`](../dev/handoffs/2026-12-10-p2-memory-safety-in-progress.md) | 交接 2026-12-10：P2.0–P2.2 完成，ADR-007 做到 M1 中途 | `accepted` | B / A′ / bench / 1.7B 的位置索引与验证结果；整机卡死事件的证据与 ADR-007；M0 已完成，M1 代码未编译及其待办；M2–M6 顺序；全部改动未提交。 |
 | [`../dev/handoffs/2026-12-10-p1-complete.md`](../dev/handoffs/2026-12-10-p1-complete.md) | 交接 2026-12-10：P1 完成 | `accepted` | P1 位置索引、实测速度（长上下文解码掉速、prefill 慢的原因）、已知局限、P2 建议顺序（先按 ADR-005 拆前向接缝，再做性能）。 |
 | [`../dev/handoffs/2026-12-07-p0-complete.md`](../dev/handoffs/2026-12-07-p0-complete.md) | 交接 2026-12-07：P0 完成 | `accepted` | 仓库与环境状态、已完成内容索引、M2 Pro roofline 关键数据、已知局限（roofline 分析模型未实现）、下一步待决（P1 或先做 RooflineModel）。 |
 | [`../dev/development-conventions.md`](../dev/development-conventions.md) | 开发规范 | `accepted` | 目录归属、持久/临时文件生命周期、命名、C++/Rust/Metal/Python 代码规范、文档、测试与 agent 约束。 |
-| [`../specs/sdx-format.md`](../specs/sdx-format.md) | `.sdx` 权重格式 v1 | `accepted` | 16 字节前导 + JSON 头 + 64 KiB 对齐数据区；JSON 头字段、张量条目、dtype（f32/f16/q8_0/q4_k/q6_k/q8g128/q4g64）平面排布与读取校验；`source.file` 与 GGUF 来源 dtype（ADR-002）、类型不同的融合张量按行分段；C++ 读 / Rust 写已实现。 |
+| [`../specs/sdx-format.md`](../specs/sdx-format.md) | `.sdx` 权重格式 v1 | `accepted` | 16 字节前导 + JSON 头 + 64 KiB 对齐数据区；JSON 头字段、张量条目、dtype（f32/f16/q8_0/q4_k/q6_k）平面排布与读取校验；`source.file` 与 GGUF 来源 dtype（ADR-002）、类型不同的融合张量按行分段；C++ 读 / Rust 写已实现。 |
 | [`../specs/c-abi.md`](../specs/c-abi.md) | C ABI | `accepted` | 唯一跨语言边界：规则、线程与版本规则、P0 函数、P1 签名（模型/会话/采样/调控/统计，P1.3–1.5 已实现）与当前实现限制。 |
 | [`../specs/arch-descriptor.md`](../specs/arch-descriptor.md) | ArchDescriptor | `accepted` | 模型结构描述符 v1：字段、kind 登记表、规范张量名（含行分段 `.part<k>`）、校验规则（含当前内核限制）、Qwen3-0.6B 示例。 |

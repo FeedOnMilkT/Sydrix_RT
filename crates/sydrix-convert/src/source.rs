@@ -188,7 +188,8 @@ pub enum SrcType {
 }
 
 impl SrcType {
-    fn from_ggml(t: GgmlType) -> Self {
+    /// The source type of a GGUF tensor of ggml type `t` (the dtype table keys on this).
+    pub(crate) fn from_ggml(t: GgmlType) -> Self {
         match t {
             GgmlType::F32 => Self::F32,
             GgmlType::F16 => Self::F16,

@@ -1,6 +1,7 @@
 #include "blocks/attention/gqa.hpp"
 
 #include <limits>
+#include <memory>
 #include <string>
 
 namespace sydrix::blocks {
@@ -60,7 +61,8 @@ Result<GqaParams> parse_gqa(const core::SubBlockDesc& mixer, const core::ArchDes
       return bad("rope.rotary_dim must be even and <= head_dim");
     }
   }
-  // Limits of the current Metal kernels (attention: head_dim/32 values per lane).
+  // Limits of the current Metal kernels: attention keeps head_dim / 32 values per lane (this also
+  // makes every matmul inner dimension here a multiple of 4, as the matmul kernels need).
   if (p.head_dim % 32 != 0 || p.head_dim > kMaxHeadDim) {
     return unsupported("head_dim " + std::to_string(p.head_dim) +
                        " (kernels need a multiple of 32, at most " + std::to_string(kMaxHeadDim) +
@@ -69,18 +71,79 @@ Result<GqaParams> parse_gqa(const core::SubBlockDesc& mixer, const core::ArchDes
   return p;
 }
 
-void gqa_tensors(const GqaParams& p, uint32_t hidden, uint32_t layer,
-                 std::vector<TensorRequirement>& out) {
+Result<std::unique_ptr<Block>> GqaBlock::create(const core::SubBlockDesc& desc,
+                                                const core::ArchDescriptor& arch) {
+  auto p = parse_gqa(desc, arch);
+  if (!p.is_ok()) {
+    return p.status();
+  }
+  return std::unique_ptr<Block>(new GqaBlock(p.value(), arch));
+}
+
+GqaBlock::GqaBlock(const GqaParams& p, const core::ArchDescriptor& arch)
+    : p_(p),
+      hidden_(arch.hidden),
+      norm_{arch.norm.eps, arch.norm.offset},
+      neox_(arch.rope.kind == core::RopeKind::kNeox) {}
+
+BlockFootprint GqaBlock::footprint() const {
+  const auto h = p_.heads();
+  return {
+      // f16 K and V rows of every KV head.
+      .state_bytes_per_position = 2ULL * h.kv_width() * sizeof(uint16_t),
+      // Fused QKV rows, then the attention output rows.
+      .scratch_bytes_per_row = (static_cast<uint64_t>(h.qkv_width()) + h.q_width()) * sizeof(float),
+      .rotary_dim = p_.rotary_dim,
+  };
+}
+
+Status GqaBlock::bind(WeightBinder& binder, uint32_t layer) {
   const std::string prefix = "layers." + std::to_string(layer) + ".attn.";
-  out.push_back({prefix + "qkv", {p.qkv_width(), hidden}});
-  if (p.bias) {
-    out.push_back({prefix + "qkv_bias", {p.qkv_width()}});
+  const auto h = p_.heads();
+  if (auto st = binder.matrix(prefix + "qkv", h.qkv_width(), hidden_, w_.qkv); !st.is_ok()) {
+    return st;
   }
-  if (p.qk_norm) {
-    out.push_back({prefix + "q_norm", {p.head_dim}});
-    out.push_back({prefix + "k_norm", {p.head_dim}});
+  if (p_.bias) {
+    if (auto st = binder.vector(prefix + "qkv_bias", h.qkv_width(), w_.bias); !st.is_ok()) {
+      return st;
+    }
   }
-  out.push_back({prefix + "o", {hidden, p.q_width()}});
+  if (p_.qk_norm) {
+    if (auto st = binder.vector(prefix + "q_norm", p_.head_dim, w_.q_norm); !st.is_ok()) {
+      return st;
+    }
+    if (auto st = binder.vector(prefix + "k_norm", p_.head_dim, w_.k_norm); !st.is_ok()) {
+      return st;
+    }
+  }
+  return binder.matrix(prefix + "o", hidden_, h.q_width(), w_.o);
+}
+
+void GqaBlock::encode(backends::metal::MetalOps& ops, const BlockIo& io) const {
+  const auto h = p_.heads();
+  const auto qkv = io.scratch;
+  const auto attn = io.scratch.f32_at(static_cast<uint64_t>(io.rows) * h.qkv_width());
+  // State layout: the K cache, then the V cache.
+  const backends::metal::KvView kv{
+      io.state,
+      io.state.bytes_at(static_cast<uint64_t>(h.kv_width()) * io.max_ctx * sizeof(uint16_t)),
+      io.max_ctx};
+
+  ops.matmul(io.in, w_.qkv, qkv, io.rows, h.qkv_width(), hidden_);
+  if (p_.bias) {
+    ops.add_bias(qkv, w_.bias, io.rows, h.qkv_width());
+  }
+  if (p_.qk_norm) {
+    ops.head_rmsnorm(qkv, w_.q_norm, norm_, io.rows, h.n_heads, h.head_dim, h.qkv_width());
+    ops.head_rmsnorm(qkv.f32_at(h.q_width()), w_.k_norm, norm_, io.rows, h.n_kv_heads, h.head_dim,
+                     h.qkv_width());
+  }
+  if (p_.rotary_dim != 0) {
+    ops.rope(qkv, io.rope_inv_freq, h, p_.rotary_dim, neox_, io.rows, io.pos0);
+  }
+  ops.kv_store(qkv, h, kv, io.rows, io.pos0);
+  ops.attention(qkv, h, kv, attn, io.rows, io.pos0);
+  ops.matmul(attn, w_.o, io.out, io.rows, hidden_, h.q_width());
 }
 
 }  // namespace sydrix::blocks

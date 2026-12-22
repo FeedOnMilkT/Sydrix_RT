@@ -112,7 +112,8 @@ TEST_CASE("plan: kinds, parameters and tensors are validated at load") {
 
 TEST_CASE("plan: matrices stored as row parts (arch-descriptor.md §5)") {
   TinyConfig c;
-  c.v_dtype = "f16";  // q8_0 Q+K rows, f16 V rows: attn.qkv.part0 / .part1 in every layer
+  c.v_dtype = sydrix::format::SdxDtype::kF16;  // q8_0 Q+K rows, f16 V rows: attn.qkv.part0 / .part1
+                                               // in every layer
   const auto arch = sydrix::test::tiny_arch(c);
   const auto tensors = sydrix::test::tiny_tensors(c);
   CHECK(plan_code(arch, tensors, "parts_ok.sdx") == Code::kOk);

@@ -17,6 +17,7 @@ enum class Code : int {
   kInternal = 6,
   kOutOfMemory = 7,
   kContextFull = 8,
+  kMemoryPressure = 9,
 };
 
 class Status {
