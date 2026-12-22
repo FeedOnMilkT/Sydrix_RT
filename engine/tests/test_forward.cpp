@@ -3,105 +3,28 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <fstream>
-#include <map>
-#include <memory>
-#include <numeric>
+#include <span>
 #include <string>
 #include <vector>
 
 #include "reference/ref_forward.hpp"
-#include "runtime/model.hpp"
-#include "runtime/runtime.hpp"
-#include "runtime/session.hpp"
-#include "support/tiny_model.hpp"
-#include "sydrix/sydrix.h"
+#include "support/engine_fixture.hpp"
 #include "test_harness.hpp"
 
 namespace {
 
 using sydrix::Code;
 using sydrix::format::SdxDtype;
-using sydrix::runtime::Model;
-using sydrix::runtime::Runtime;
-using sydrix::runtime::Session;
-using sydrix::runtime::SessionOptions;
+using sydrix::test::argmax;
+using sydrix::test::CollectTap;
+using sydrix::test::load_tiny;
+using sydrix::test::make_session;
 using sydrix::test::TinyConfig;
-
-struct Fixture {
-  std::unique_ptr<Runtime> runtime;
-  std::unique_ptr<Model> model;
-  std::vector<uint8_t> file;  // raw bytes for the CPU reference
-};
-
-std::unique_ptr<Fixture> load(const TinyConfig& c, const std::string& name,
-                              const sydrix::backends::metal::ChipProfile& chip = {}) {
-  const auto path = sydrix::test::write_tiny_model(c, name);
-  auto fx = std::make_unique<Fixture>();
-  sydrix::runtime::RuntimeConfig cfg;
-  cfg.metallib_path = SYDRIX_TEST_METALLIB;
-  cfg.chip = chip;
-  auto rt = Runtime::create(cfg);
-  if (!rt.is_ok()) {
-    return nullptr;
-  }
-  fx->runtime = std::move(rt.value());
-  // Keep synthetic 1 MiB kernel tests independent of host desktop memory pressure.
-  constexpr uint64_t kGiB = 1ULL << 30;
-  sydrix::runtime::SystemMemorySnapshot healthy;
-  healthy.valid = true;
-  healthy.total_bytes = 16 * kGiB;
-  healthy.reclaimable_bytes = 10 * kGiB;
-  fx->runtime->watchdog().set_probe([healthy]() { return healthy; });
-  fx->runtime->watchdog().evaluate_now(healthy, sydrix::runtime::monotonic_seconds() + 10.0);
-  fx->runtime->memory().set_system_policy([healthy]() { return healthy; }, 2 * kGiB);
-  fx->runtime->memory().set_growth_veto(false);
-  auto model = Model::load(*fx->runtime, path, {});
-  if (!model.is_ok()) {
-    // A synthetic model that does not load is a bug, not a missing GPU: fail, then skip.
-    std::fprintf(stderr, "  load failed: %s\n", model.status().message().c_str());
-    CHECK(false);
-    return nullptr;
-  }
-  fx->model = std::move(model.value());
-  std::ifstream in(path, std::ios::binary);
-  fx->file.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-  return fx;
-}
-
-std::vector<int32_t> token_seq(size_t n, uint32_t vocab, uint32_t seed) {
-  std::vector<int32_t> t(n);
-  for (size_t i = 0; i < n; ++i) {
-    t[i] = static_cast<int32_t>((i * 37 + seed * 11 + (i * i) % 7) % vocab);
-  }
-  return t;
-}
-
-class Collect : public sydrix::runtime::ForwardTap {
- public:
-  void on_tensor(std::string_view name, const float* data, uint32_t rows, uint32_t width) override {
-    taps[std::string(name)].assign(data, data + static_cast<size_t>(rows) * width);
-  }
-  std::map<std::string, std::vector<float>> taps;
-};
-
-int argmax(std::span<const float> v) {
-  return static_cast<int>(std::max_element(v.begin(), v.end()) - v.begin());
-}
-
-std::unique_ptr<Session> session(Model& m, uint32_t max_ctx, uint32_t chunk = 512,
-                                 uint32_t logit_rows = 1) {
-  SessionOptions o;
-  o.max_context = max_ctx;
-  o.max_chunk = chunk;
-  o.max_logit_rows = logit_rows;
-  auto s = Session::create(m, o);
-  return s.is_ok() ? std::move(s.value()) : nullptr;
-}
+using sydrix::test::token_seq;
 
 // Taps (single chunk) and all-row logits (several chunks) against the CPU reference.
 void check_against_reference(const TinyConfig& c, const std::string& name) {
-  auto fx = load(c, name);
+  auto fx = load_tiny(c, name);
   if (!fx) {
     SKIP("GPU runtime / metallib unavailable");
   }
@@ -110,9 +33,9 @@ void check_against_reference(const TinyConfig& c, const std::string& name) {
   const auto ref = sydrix::test::ref_forward(plan, fx->file.data(), tokens, true);
 
   // 1. One chunk with taps: every intermediate activation.
-  auto s = session(*fx->model, 128);
+  auto s = make_session(*fx->model, 128);
   CHECK(s != nullptr);
-  Collect tap;
+  CollectTap tap;
   s->set_tap(&tap);
   CHECK(s->prefill(tokens).is_ok());
   double worst = 1.0;
@@ -142,7 +65,7 @@ void check_against_reference(const TinyConfig& c, const std::string& name) {
   CHECK(argmax(last) == argmax(ref_last));
 
   // 2. Teacher-forced logits over several chunks (8 rows each, 37 tokens).
-  auto tf = session(*fx->model, 128, 512, 8);
+  auto tf = make_session(*fx->model, 128, 512, 8);
   CHECK(tf != nullptr);
   double worst_logits = 1.0;
   size_t agree = 0;
@@ -250,15 +173,16 @@ TEST_CASE("forward: q6_k / q4_k tied embedding as output head vs CPU reference")
 TEST_CASE("forward: prefill logits match the last row of all-row evaluation") {
   // prefill() runs the last FFN on the last row only.
   TinyConfig c;
-  auto fx = load(c, "last_row.sdx");
+  auto fx = load_tiny(c, "last_row.sdx");
   if (!fx) {
     SKIP("GPU runtime / metallib unavailable");
   }
   const auto tokens = token_seq(60, c.vocab, 23);
   const std::span<const int32_t> all(tokens);
   for (const size_t n : {2, 9, 40, 60}) {
-    auto last = session(*fx->model, 64);
-    auto every = session(*fx->model, 64, 512, 64);  // one chunk: same kernels up to the last FFN
+    auto last = make_session(*fx->model, 64);
+    auto every =
+        make_session(*fx->model, 64, 512, 64);  // one chunk: same kernels up to the last FFN
     CHECK(last != nullptr && every != nullptr);
     CHECK(last->prefill(all.first(n)).is_ok());
     std::vector<float> want;
@@ -298,11 +222,11 @@ TEST_CASE("attention: decode kernel matches the prefill kernel over long context
     for (const bool decode_kernel : {false, true}) {
       sydrix::backends::metal::ChipProfile chip;
       chip.attention_decode_max_rows = decode_kernel ? 8 : 0;
-      auto fx = load(c, "attn_decode.sdx", chip);
+      auto fx = load_tiny(c, "attn_decode.sdx", chip);
       if (!fx) {
         SKIP("GPU runtime / metallib unavailable");
       }
-      auto s = session(*fx->model, 1024);
+      auto s = make_session(*fx->model, 1024);
       CHECK(s != nullptr);
       const auto tokens = token_seq(900, c.vocab, 5);
       const std::span<const int32_t> all(tokens);
@@ -350,11 +274,11 @@ TEST_CASE("attention: matrix prefill kernel matches the per-token kernel") {
     for (const bool matrix : {false, true}) {
       sydrix::backends::metal::ChipProfile chip;
       chip.attention_prefill_min_rows = matrix ? 9 : 100000;
-      auto fx = load(c, "attn_prefill.sdx", chip);
+      auto fx = load_tiny(c, "attn_prefill.sdx", chip);
       if (!fx) {
         SKIP("GPU runtime / metallib unavailable");
       }
-      auto s = session(*fx->model, 1021, 512, 300);
+      auto s = make_session(*fx->model, 1021, 512, 300);
       CHECK(s != nullptr);
       const auto tokens = token_seq(1021, c.vocab, 9);
       const std::span<const int32_t> all(tokens);
@@ -391,17 +315,17 @@ TEST_CASE("session: incremental KV cache matches one-shot prefill") {
   // drown the cache errors this test looks for.
   sydrix::backends::metal::ChipProfile chip;
   chip.gemm_min_rows.fill(100000);
-  auto fx = load(c, "kv_tiny.sdx", chip);
+  auto fx = load_tiny(c, "kv_tiny.sdx", chip);
   if (!fx) {
     SKIP("GPU runtime / metallib unavailable");
   }
   const auto tokens = token_seq(70, c.vocab, 5);
-  auto whole = session(*fx->model, 128);
+  auto whole = make_session(*fx->model, 128);
   CHECK(whole->prefill(tokens).is_ok());
   const std::vector<float> want(whole->pending_logits().begin(), whole->pending_logits().end());
 
   // Chunk size 16 with a ragged split, then one token at a time (decode-shaped forwards).
-  auto parts = session(*fx->model, 128, 16);
+  auto parts = make_session(*fx->model, 128, 16);
   const std::span<const int32_t> all(tokens);
   CHECK(parts->prefill(all.first(45)).is_ok());
   for (size_t i = 45; i < tokens.size(); ++i) {
@@ -418,13 +342,13 @@ TEST_CASE("session: incremental KV cache matches one-shot prefill") {
 
 TEST_CASE("session: truncate, context limit and argument errors") {
   TinyConfig c;
-  auto fx = load(c, "sess_tiny.sdx");
+  auto fx = load_tiny(c, "sess_tiny.sdx");
   if (!fx) {
     SKIP("GPU runtime / metallib unavailable");
   }
   const auto tokens = token_seq(12, c.vocab, 9);
   const auto ref = sydrix::test::ref_forward(fx->model->plan(), fx->file.data(), tokens, false);
-  auto s = session(*fx->model, 16);
+  auto s = make_session(*fx->model, 16);
   const sydrix::sampling::SamplingParams greedy;
 
   CHECK(s->decode(greedy, {}).status().code() == Code::kInvalidArgument);  // nothing prefilled
@@ -487,11 +411,11 @@ TEST_CASE("session: one request seed draws a different random number per positio
 
 TEST_CASE("session: decode loop performs no heap allocation") {
   TinyConfig c;
-  auto fx = load(c, "alloc_tiny.sdx");
+  auto fx = load_tiny(c, "alloc_tiny.sdx");
   if (!fx) {
     SKIP("GPU runtime / metallib unavailable");
   }
-  auto s = session(*fx->model, 128);
+  auto s = make_session(*fx->model, 128);
   const auto tokens = token_seq(8, c.vocab, 2);
   CHECK(s->prefill(tokens).is_ok());
   sydrix::sampling::SamplingParams sampled;
@@ -562,70 +486,4 @@ TEST_CASE("session: decode loop performs no heap allocation") {
   sydrix::test::classify_allocations(false);
   CHECK(probe_count >= 1);
   CHECK(s->state_pool().buffer_count() == buffers);
-}
-
-TEST_CASE("capi: session lifecycle, greedy decode and stats") {
-  TinyConfig c;
-  const auto path = sydrix::test::write_tiny_model(c, "capi_tiny.sdx");
-  sdx_runtime_config cfg;
-  sdx_runtime_config_init(&cfg);
-  sdx_runtime* rt = nullptr;
-  CHECK(sdx_runtime_create(&cfg, &rt) == SDX_OK);
-  sdx_model* model = nullptr;
-  if (sdx_model_load(rt, path.c_str(), nullptr, &model) != SDX_OK) {
-    sdx_runtime_destroy(rt);
-    SKIP("model load failed (metallib?)");
-  }
-  sdx_session_options so;
-  sdx_session_options_init(&so);
-  so.max_context = 64;
-  sdx_session* s = nullptr;
-  CHECK(sdx_session_create(model, &so, &s) == SDX_OK);
-  so.kv_dtype = SDX_KV_Q8;
-  sdx_session* q8 = nullptr;
-  CHECK(sdx_session_create(model, &so, &q8) == SDX_ERR_UNSUPPORTED);
-  so.kv_dtype = SDX_KV_F16;
-  so.max_context = c.context_length + 1;
-  CHECK(sdx_session_create(model, &so, &q8) == SDX_ERR_INVALID_ARGUMENT);
-
-  const auto tokens = token_seq(10, c.vocab, 4);
-  CHECK(sdx_session_prefill(s, tokens.data(), tokens.size()) == SDX_OK);
-  sdx_sampling greedy;
-  sdx_sampling_init(&greedy);
-  int32_t a = -1;
-  int32_t b = -1;
-  CHECK(sdx_session_decode(s, &greedy, nullptr, 0, &a) == SDX_OK);
-  CHECK(sdx_session_n_tokens(s) == 11);
-  // Same prefix again via truncate -> same greedy token.
-  CHECK(sdx_session_truncate(s, 10) == SDX_OK);
-  CHECK(sdx_session_decode(s, nullptr, nullptr, 0, &b) == SDX_OK);
-  CHECK(a == b);
-
-  // Seeded sampling is reproducible.
-  sdx_sampling hot;
-  sdx_sampling_init(&hot);
-  hot.temperature = 1.5F;
-  hot.seed = 1234;
-  CHECK(sdx_session_truncate(s, 10) == SDX_OK);
-  CHECK(sdx_session_decode(s, &hot, nullptr, 0, &a) == SDX_OK);
-  CHECK(sdx_session_truncate(s, 10) == SDX_OK);
-  CHECK(sdx_session_decode(s, &hot, nullptr, 0, &b) == SDX_OK);
-  CHECK(a == b);
-  hot.top_p = 0.0F;
-  CHECK(sdx_session_decode(s, &hot, nullptr, 0, &b) == SDX_ERR_INVALID_ARGUMENT);
-
-  sdx_stats stats;
-  CHECK(sdx_runtime_stats(rt, &stats, 1) == SDX_OK);
-  CHECK(stats.prefill_tokens == 10);
-  CHECK(stats.decode_tokens == 4);
-  CHECK(stats.resident_bytes > 0);
-  CHECK(stats.unit_busy_fraction[1] > 0.0);
-  CHECK(sdx_runtime_stats(rt, &stats, 0) == SDX_OK);
-  CHECK(stats.decode_tokens == 0);
-
-  sdx_session_destroy(s);
-  sdx_model_destroy(model);
-  CHECK(sdx_runtime_stats(rt, &stats, 0) == SDX_OK);
-  CHECK(stats.resident_bytes == 0);
-  sdx_runtime_destroy(rt);
 }

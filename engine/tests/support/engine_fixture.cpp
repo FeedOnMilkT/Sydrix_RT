@@ -1,0 +1,88 @@
+#include "support/engine_fixture.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <fstream>
+#include <iterator>
+#include <utility>
+
+#include "test_harness.hpp"
+
+namespace sydrix::test {
+
+runtime::SystemMemorySnapshot healthy_memory() {
+  runtime::SystemMemorySnapshot s;
+  s.valid = true;
+  s.total_bytes = 16 * kGiB;
+  s.reclaimable_bytes = 10 * kGiB;
+  return s;
+}
+
+std::unique_ptr<runtime::Runtime> make_runtime(const backends::metal::ChipProfile& chip) {
+  runtime::RuntimeConfig cfg;
+  cfg.metallib_path = SYDRIX_TEST_METALLIB;
+  cfg.chip = chip;
+  auto created = runtime::Runtime::create(cfg);
+  if (!created.is_ok()) {
+    return nullptr;
+  }
+  auto rt = std::move(created.value());
+  rt->watchdog().set_probe(healthy_memory);
+  rt->watchdog().evaluate_now(healthy_memory(), runtime::monotonic_seconds() + 10.0);
+  rt->memory().set_system_policy(healthy_memory, 2 * kGiB);
+  rt->memory().set_growth_veto(false);
+  return rt;
+}
+
+std::unique_ptr<EngineFixture> load_tiny(const TinyConfig& c, const std::string& file_name,
+                                         const backends::metal::ChipProfile& chip) {
+  const auto path = write_tiny_model(c, file_name);
+  auto fx = std::make_unique<EngineFixture>();
+  fx->runtime = make_runtime(chip);
+  if (!fx->runtime) {
+    return nullptr;
+  }
+  auto model = runtime::Model::load(*fx->runtime, path, {});
+  if (!model.is_ok()) {
+    std::fprintf(stderr, "  load failed: %s\n", model.status().message().c_str());
+    CHECK(false);
+    return nullptr;
+  }
+  fx->model = std::move(model.value());
+  std::ifstream in(path, std::ios::binary);
+  fx->file.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  return fx;
+}
+
+std::unique_ptr<runtime::Session> make_session(runtime::Model& model, uint32_t max_context,
+                                               uint32_t max_chunk, uint32_t max_logit_rows) {
+  runtime::SessionOptions o;
+  o.max_context = max_context;
+  o.max_chunk = max_chunk;
+  o.max_logit_rows = max_logit_rows;
+  auto s = runtime::Session::create(model, o);
+  if (!s.is_ok()) {
+    std::fprintf(stderr, "  session: %s\n", s.status().message().c_str());
+    return nullptr;
+  }
+  return std::move(s.value());
+}
+
+std::vector<int32_t> token_seq(size_t n, uint32_t vocab, uint32_t seed) {
+  std::vector<int32_t> t(n);
+  for (size_t i = 0; i < n; ++i) {
+    t[i] = static_cast<int32_t>((i * 37 + seed * 11 + (i * i) % 7) % vocab);
+  }
+  return t;
+}
+
+int32_t argmax(std::span<const float> v) {
+  return static_cast<int32_t>(std::max_element(v.begin(), v.end()) - v.begin());
+}
+
+void CollectTap::on_tensor(std::string_view name, const float* data, uint32_t rows,
+                           uint32_t width) {
+  taps[std::string(name)].assign(data, data + static_cast<size_t>(rows) * width);
+}
+
+}  // namespace sydrix::test

@@ -1,0 +1,158 @@
+// MemoryWatchdog levels and what they do to a session (ADR-007 ④).
+
+#include "runtime/watchdog.hpp"
+#include "support/engine_fixture.hpp"
+#include "test_harness.hpp"
+
+namespace {
+
+using sydrix::Code;
+using sydrix::runtime::MemCategory;
+using sydrix::runtime::Model;
+using sydrix::runtime::Session;
+using sydrix::runtime::SessionOptions;
+using sydrix::test::healthy_memory;
+using sydrix::test::kGiB;
+using sydrix::test::kMiB;
+using sydrix::test::make_runtime;
+using sydrix::test::TinyConfig;
+using sydrix::test::write_tiny_model;
+
+}  // namespace
+
+TEST_CASE("watchdog: L1/L2/L3 escalation triggers and 5s step-down hysteresis") {
+  using sydrix::runtime::PressureLevel;
+  using sydrix::runtime::SystemMemorySnapshot;
+  using sydrix::runtime::WatchdogConfig;
+  using sydrix::runtime::WatchdogEvaluator;
+  using sydrix::runtime::WatchdogLevel;
+
+  WatchdogConfig cfg;
+  cfg.headroom_bytes = 2 * kGiB;
+  cfg.hysteresis_seconds = 5.0;
+  WatchdogEvaluator ev(cfg);
+
+  auto base = [&]() {
+    SystemMemorySnapshot s;
+    s.valid = true;
+    s.total_bytes = 16 * kGiB;
+    s.reclaimable_bytes = 6 * kGiB;
+    s.swap_used_bytes = 1 * kGiB;
+    s.swapouts_bytes = 0;
+    s.pressure = PressureLevel::kNormal;
+    return s;
+  };
+
+  // Baseline at t=0: L0 normal.
+  auto s = base();
+  CHECK(!ev.step(s, 0.0));
+  CHECK(ev.state().level == WatchdogLevel::kL0Normal);
+
+  // Reclaimable < headroom -> immediate L1.
+  s.reclaimable_bytes = 1500 * kMiB;
+  CHECK(ev.step(s, 0.25));
+  CHECK(ev.state().level == WatchdogLevel::kL1Tighten);
+
+  // Reclaimable < headroom / 2 -> immediate L2.
+  s.reclaimable_bytes = 900 * kMiB;
+  CHECK(ev.step(s, 0.50));
+  CHECK(ev.state().level == WatchdogLevel::kL2Throttle);
+
+  // Swap growth > 1 GiB -> immediate L3.
+  s = base();
+  s.swap_used_bytes = 2 * kGiB + 100 * kMiB;
+  CHECK(ev.step(s, 1.0));
+  CHECK(ev.state().level == WatchdogLevel::kL3Release);
+
+  // Normal samples step down one level per 5 s of sustained clearance.
+  s = base();
+  CHECK(!ev.step(s, 2.0));  // starts cooldown timer at t=2.0
+  CHECK(!ev.step(s, 6.9));
+  CHECK(ev.state().level == WatchdogLevel::kL3Release);
+  CHECK(ev.step(s, 7.0));
+  CHECK(ev.state().level == WatchdogLevel::kL2Throttle);
+  CHECK(!ev.step(s, 11.9));
+  CHECK(ev.step(s, 12.0));
+  CHECK(ev.state().level == WatchdogLevel::kL1Tighten);
+  CHECK(ev.step(s, 17.0));
+  CHECK(ev.state().level == WatchdogLevel::kL0Normal);
+
+  // Swapout averaging more than 64 MiB/s over the last second triggers L2, also when it comes in
+  // bursts with idle samples in between (what macOS does under pressure).
+  WatchdogEvaluator bursty(cfg);
+  s = base();
+  bursty.step(s, 20.0);
+  const uint64_t burst_mib[] = {40, 40, 80, 80};  // cumulative, at 20.25 .. 21.0
+  for (int i = 0; i < 4; ++i) {
+    CHECK(bursty.state().level == WatchdogLevel::kL0Normal);
+    s.swapouts_bytes = burst_mib[i] * kMiB;
+    bursty.step(s, 20.25 + 0.25 * i);
+  }
+  CHECK(bursty.state().level == WatchdogLevel::kL2Throttle);
+
+  // One 30 MiB burst per second stays below the threshold even when two fall into one window, also
+  // with extra event wakeups.
+  WatchdogEvaluator slow(cfg);
+  s = base();
+  for (int i = 0; i <= 400; ++i) {  // 4 s at 10 ms
+    s.swapouts_bytes = static_cast<uint64_t>(i / 100) * 30 * kMiB;
+    slow.step(s, 30.0 + 0.01 * i);
+    CHECK(slow.state().level == WatchdogLevel::kL0Normal);
+  }
+}
+
+TEST_CASE("watchdog: L3 aborts decode, releases StatePool back to ledger, and fires callback") {
+  using sydrix::runtime::PressureLevel;
+  using sydrix::runtime::SystemMemorySnapshot;
+  using sydrix::runtime::WatchdogLevel;
+
+  TinyConfig c;
+  const auto path = write_tiny_model(c, "watchdog_l3_tiny.sdx");
+  auto rt = make_runtime();
+  if (!rt) {
+    SKIP("GPU runtime / metallib unavailable");
+  }
+  const auto healthy = healthy_memory();
+
+  WatchdogLevel seen_level = WatchdogLevel::kL0Normal;
+  int cb_calls = 0;
+  rt->watchdog().set_callback([&](WatchdogLevel lvl, PressureLevel, const char*) {
+    seen_level = lvl;
+    ++cb_calls;
+  });
+
+  auto model = Model::load(*rt, path, {});
+  CHECK(model.is_ok());
+  if (!model.is_ok()) {
+    return;
+  }
+  SessionOptions o;
+  o.max_context = 128;
+  auto session = Session::create(*model.value(), o);
+  CHECK(session.is_ok());
+  if (!session.is_ok()) {
+    return;
+  }
+  const int32_t prompt[2] = {1, 2};
+  CHECK(session.value()->prefill(prompt).is_ok());
+  CHECK(rt->memory().usage().of(MemCategory::kState) > 0);
+  CHECK(rt->memory().usage().of(MemCategory::kActivations) > 0);
+
+  // Inject critical pressure -> L3 immediately.
+  SystemMemorySnapshot crit = healthy;
+  crit.pressure = PressureLevel::kCritical;
+  rt->watchdog().evaluate_now(crit, sydrix::runtime::monotonic_seconds() + 1.0);
+  CHECK(rt->watchdog_level() == WatchdogLevel::kL3Release);
+  CHECK(cb_calls >= 1);
+  CHECK(seen_level == WatchdogLevel::kL3Release);
+  CHECK(rt->memory().available() == 0);  // growth veto active
+
+  // Next decode aborts with kMemoryPressure and frees the session's StatePool.
+  sydrix::sampling::SamplingParams greedy;
+  auto dec = session.value()->decode(greedy, {});
+  CHECK(!dec.is_ok());
+  CHECK(dec.status().code() == Code::kMemoryPressure);
+  CHECK(session.value()->state_released());
+  CHECK(rt->memory().usage().of(MemCategory::kState) == 0);
+  CHECK(rt->memory().usage().of(MemCategory::kActivations) == 0);
+}

@@ -23,9 +23,7 @@
 #include <vector>
 
 #include "reference/ref_forward.hpp"
-#include "runtime/model.hpp"
-#include "runtime/runtime.hpp"
-#include "runtime/session.hpp"
+#include "support/engine_fixture.hpp"
 #include "support/npz.hpp"
 #include "sydrix/sydrix.h"
 #include "test_harness.hpp"
@@ -35,7 +33,9 @@ namespace {
 namespace fs = std::filesystem;
 using sydrix::runtime::Model;
 using sydrix::runtime::Runtime;
-using sydrix::runtime::Session;
+using sydrix::test::argmax;
+using sydrix::test::CollectTap;
+using sydrix::test::make_session;
 using sydrix::test::Npz;
 
 constexpr double kLayerCosineMin = 0.999;  // f16_layer_cosine_min
@@ -108,30 +108,6 @@ Shared* shared(const Variant& v) {
   return s.get();
 }
 
-class Collect : public sydrix::runtime::ForwardTap {
- public:
-  void on_tensor(std::string_view name, const float* data, uint32_t rows, uint32_t width) override {
-    taps[std::string(name)].assign(data, data + static_cast<size_t>(rows) * width);
-  }
-  std::map<std::string, std::vector<float>> taps;
-};
-
-int32_t argmax(const float* v, size_t n) {
-  return static_cast<int32_t>(std::max_element(v, v + n) - v);
-}
-
-std::unique_ptr<Session> new_session(Model& m, uint32_t ctx, uint32_t logit_rows = 1) {
-  sydrix::runtime::SessionOptions o;
-  o.max_context = ctx;
-  o.max_logit_rows = logit_rows;
-  auto s = Session::create(m, o);
-  if (!s.is_ok()) {
-    std::fprintf(stderr, "  session: %s\n", s.status().message().c_str());
-    return nullptr;
-  }
-  return std::move(s.value());
-}
-
 #define SHARED_OR_SKIP(fx, v)                                   \
   auto* fx = shared(v);                                         \
   if ((fx) == nullptr) {                                        \
@@ -149,12 +125,12 @@ void check_prefill_case(const Variant& v, const char* name) {
   const auto H = fx->model->plan().arch.hidden;
   const auto V = fx->model->plan().arch.vocab_size;
 
-  auto s = new_session(*fx->model, 256, static_cast<uint32_t>(tokens.size()));
+  auto s = make_session(*fx->model, 256, 512, static_cast<uint32_t>(tokens.size()));
   CHECK(s != nullptr);
   if (!s) {
     return;
   }
-  Collect tap;
+  CollectTap tap;
   s->set_tap(&tap);
   std::vector<float> logits;
   CHECK(s->prefill_all_logits(tokens, [&](size_t, uint32_t rows, const float* l) {
@@ -178,7 +154,7 @@ void check_prefill_case(const Variant& v, const char* name) {
   const double logit_cos = sydrix::test::min_row_cosine(logits, want_logits, V);
   size_t agree = 0;
   for (size_t t = 0; t < tokens.size(); ++t) {
-    agree += argmax(logits.data() + t * V, V) == argmax(want_logits.data() + t * V, V) ? 1 : 0;
+    agree += argmax({logits.data() + t * V, V}) == argmax({want_logits.data() + t * V, V}) ? 1 : 0;
   }
   std::fprintf(stderr,
                "  [%s %s] %zu tokens: worst layer cosine %.6f (%s), logits cosine %.6f, top-1 "
@@ -189,8 +165,8 @@ void check_prefill_case(const Variant& v, const char* name) {
   CHECK(worst >= kLayerCosineMin);
   CHECK(logit_cos >= kLayerCosineMin);
   // The last position decides the next token: it must agree.
-  CHECK(argmax(logits.data() + (tokens.size() - 1) * V, V) ==
-        argmax(want_logits.data() + (tokens.size() - 1) * V, V));
+  CHECK(argmax({logits.data() + (tokens.size() - 1) * V, V}) ==
+        argmax({want_logits.data() + (tokens.size() - 1) * V, V}));
 }
 
 // The CPU reference forward on the .sdx weights must reproduce the HF dump: this validates the
@@ -221,14 +197,14 @@ void check_teacher_forced(const Variant& v) {
   const auto want = npz->at("argmax").i32();
   const auto lse_want = npz->at("logsumexp").f32();
   const auto V = fx->model->plan().arch.vocab_size;
-  auto s = new_session(*fx->model, 2048, 64);
+  auto s = make_session(*fx->model, 2048, 512, 64);
   CHECK(s != nullptr);
   size_t agree = 0;
   double max_lse = 0.0;
   CHECK(s->prefill_all_logits(tokens, [&](size_t first, uint32_t rows, const float* l) {
            for (uint32_t r = 0; r < rows; ++r) {
              const float* row = l + static_cast<size_t>(r) * V;
-             agree += argmax(row, V) == want[first + r] ? 1 : 0;
+             agree += argmax({row, V}) == want[first + r] ? 1 : 0;
              const float mx = *std::max_element(row, row + V);
              double sum = 0.0;
              for (size_t i = 0; i < V; ++i) {
@@ -253,12 +229,12 @@ void check_greedy(const Variant& v) {
   const auto V = fx->model->plan().arch.vocab_size;
 
   // 1. Teacher-forced through single-token forwards (the decode shape, KV cache reused).
-  auto s = new_session(*fx->model, 512);
+  auto s = make_session(*fx->model, 512);
   CHECK(s->prefill(prompt).is_ok());
   size_t agree = 0;
   for (size_t i = 0; i < generated.size(); ++i) {
     const auto l = s->pending_logits();
-    agree += argmax(l.data(), V) == step_argmax[i] ? 1 : 0;
+    agree += argmax({l.data(), V}) == step_argmax[i] ? 1 : 0;
     CHECK(s->prefill(std::span<const int32_t>(&generated[i], 1)).is_ok());
   }
   std::fprintf(stderr, "  [%s] greedy-chat teacher-forced decode top-1 %zu/%zu\n", tag(v).c_str(),

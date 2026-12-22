@@ -18,16 +18,12 @@
 #include "format/sdx_file.hpp"
 #include "reference/dtype_codec.hpp"
 #include "reference/ref_forward.hpp"
-#include "runtime/model.hpp"
-#include "runtime/runtime.hpp"
-#include "runtime/session.hpp"
-#include "support/tiny_model.hpp"
+#include "support/engine_fixture.hpp"
 #include "test_harness.hpp"
 
 namespace {
 
 using sydrix::backends::metal::AutoreleaseScope;
-using sydrix::backends::metal::BufView;
 using sydrix::backends::metal::ChipProfile;
 using sydrix::backends::metal::CommandStream;
 using sydrix::backends::metal::Kernels;
@@ -37,7 +33,9 @@ using sydrix::runtime::Model;
 using sydrix::runtime::Runtime;
 using sydrix::runtime::Session;
 using sydrix::runtime::SessionOptions;
+using sydrix::test::make_runtime;
 using sydrix::test::TinyConfig;
+using sydrix::test::token_seq;
 
 constexpr uint32_t kNever = std::numeric_limits<uint32_t>::max();
 
@@ -45,27 +43,6 @@ ChipProfile gemm_chip(uint32_t min_rows) {
   ChipProfile chip;
   chip.gemm_min_rows.fill(min_rows);
   return chip;
-}
-
-std::unique_ptr<Runtime> make_runtime(const ChipProfile& chip) {
-  sydrix::runtime::RuntimeConfig cfg;
-  cfg.metallib_path = SYDRIX_TEST_METALLIB;
-  cfg.chip = chip;
-  auto rt = Runtime::create(cfg);
-  if (!rt.is_ok()) {
-    return nullptr;
-  }
-  // Keep synthetic kernel tests independent of host desktop memory pressure (as test_forward).
-  constexpr uint64_t kGiB = 1ULL << 30;
-  sydrix::runtime::SystemMemorySnapshot healthy;
-  healthy.valid = true;
-  healthy.total_bytes = 16 * kGiB;
-  healthy.reclaimable_bytes = 10 * kGiB;
-  rt.value()->watchdog().set_probe([healthy]() { return healthy; });
-  rt.value()->watchdog().evaluate_now(healthy, sydrix::runtime::monotonic_seconds() + 10.0);
-  rt.value()->memory().set_system_policy([healthy]() { return healthy; }, 2 * kGiB);
-  rt.value()->memory().set_growth_veto(false);
-  return std::move(rt.value());
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -270,14 +247,6 @@ TEST_CASE("gemm: generic and specialized kernels vs CPU, edge tiles, K tails, st
 // ---------------------------------------------------------------------------------------------
 // Model level: prefill logits, k_gemm path vs CPU reference and vs the k_gemv path
 // ---------------------------------------------------------------------------------------------
-
-std::vector<int32_t> token_seq(size_t n, uint32_t vocab, uint32_t seed) {
-  std::vector<int32_t> t(n);
-  for (size_t i = 0; i < n; ++i) {
-    t[i] = static_cast<int32_t>((i * 37 + seed * 11 + (i * i) % 7) % vocab);
-  }
-  return t;
-}
 
 // Teacher-forced logits of every token of one chunk (rows = tokens.size()).
 std::vector<float> all_logits(Model& model, std::span<const int32_t> tokens, uint32_t vocab) {

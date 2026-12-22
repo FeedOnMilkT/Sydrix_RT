@@ -73,18 +73,22 @@ target_link_libraries(sydrix PRIVATE sydrix_nlohmann_json)
 if(SYDRIX_BUILD_TESTS)
   add_executable(sydrix_engine_tests
     tests/test_main.cpp
-    tests/test_sdx_file.cpp
     tests/test_capi.cpp
-    tests/test_model_load.cpp
-    tests/test_sampler.cpp
+    tests/test_coordinator.cpp
     tests/test_forward.cpp
     tests/test_gemm.cpp
     tests/test_generate.cpp
+    tests/test_golden_qwen3.cpp
     tests/test_gpu_pacer.cpp
     tests/test_memory.cpp
-    tests/test_golden_qwen3.cpp
-    tests/reference/ref_forward.cpp
+    tests/test_model_load.cpp
+    tests/test_sampler.cpp
+    tests/test_sampler_gpu.cpp
+    tests/test_sdx_file.cpp
+    tests/test_watchdog.cpp
     tests/reference/dtype_codec.cpp
+    tests/reference/ref_forward.cpp
+    tests/support/engine_fixture.cpp
     tests/support/npz.cpp
     tests/support/tiny_model.cpp)
   target_include_directories(sydrix_engine_tests PRIVATE

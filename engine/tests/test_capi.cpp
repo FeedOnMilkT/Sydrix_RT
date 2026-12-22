@@ -1,7 +1,20 @@
+// The C ABI: argument checks, runtime info, session lifecycle and generation (c-abi.md).
+#include <algorithm>
 #include <cstring>
+#include <string>
+#include <vector>
 
+#include "support/engine_fixture.hpp"
 #include "sydrix/sydrix.h"
 #include "test_harness.hpp"
+
+namespace {
+
+using sydrix::test::argmax;
+using sydrix::test::TinyConfig;
+using sydrix::test::token_seq;
+
+}  // namespace
 
 TEST_CASE("capi: abi version and null-argument handling") {
   CHECK(sdx_abi_version() == SDX_ABI_VERSION);
@@ -55,5 +68,210 @@ TEST_CASE("capi: GPU selftest kernel") {
     SKIP("metallib not built (Metal toolchain missing?)");
   }
   CHECK(st == SDX_OK);
+  sdx_runtime_destroy(rt);
+}
+
+TEST_CASE("capi: session lifecycle, greedy decode and stats") {
+  TinyConfig c;
+  const auto path = sydrix::test::write_tiny_model(c, "capi_tiny.sdx");
+  sdx_runtime_config cfg;
+  sdx_runtime_config_init(&cfg);
+  sdx_runtime* rt = nullptr;
+  CHECK(sdx_runtime_create(&cfg, &rt) == SDX_OK);
+  sdx_model* model = nullptr;
+  if (sdx_model_load(rt, path.c_str(), nullptr, &model) != SDX_OK) {
+    sdx_runtime_destroy(rt);
+    SKIP("model load failed (metallib?)");
+  }
+  sdx_session_options so;
+  sdx_session_options_init(&so);
+  so.max_context = 64;
+  sdx_session* s = nullptr;
+  CHECK(sdx_session_create(model, &so, &s) == SDX_OK);
+  so.kv_dtype = SDX_KV_Q8;
+  sdx_session* q8 = nullptr;
+  CHECK(sdx_session_create(model, &so, &q8) == SDX_ERR_UNSUPPORTED);
+  so.kv_dtype = SDX_KV_F16;
+  so.max_context = c.context_length + 1;
+  CHECK(sdx_session_create(model, &so, &q8) == SDX_ERR_INVALID_ARGUMENT);
+
+  const auto tokens = token_seq(10, c.vocab, 4);
+  CHECK(sdx_session_prefill(s, tokens.data(), tokens.size()) == SDX_OK);
+  sdx_sampling greedy;
+  sdx_sampling_init(&greedy);
+  int32_t a = -1;
+  int32_t b = -1;
+  CHECK(sdx_session_decode(s, &greedy, nullptr, 0, &a) == SDX_OK);
+  CHECK(sdx_session_n_tokens(s) == 11);
+  // Same prefix again via truncate -> same greedy token.
+  CHECK(sdx_session_truncate(s, 10) == SDX_OK);
+  CHECK(sdx_session_decode(s, nullptr, nullptr, 0, &b) == SDX_OK);
+  CHECK(a == b);
+
+  // Seeded sampling is reproducible.
+  sdx_sampling hot;
+  sdx_sampling_init(&hot);
+  hot.temperature = 1.5F;
+  hot.seed = 1234;
+  CHECK(sdx_session_truncate(s, 10) == SDX_OK);
+  CHECK(sdx_session_decode(s, &hot, nullptr, 0, &a) == SDX_OK);
+  CHECK(sdx_session_truncate(s, 10) == SDX_OK);
+  CHECK(sdx_session_decode(s, &hot, nullptr, 0, &b) == SDX_OK);
+  CHECK(a == b);
+  hot.top_p = 0.0F;
+  CHECK(sdx_session_decode(s, &hot, nullptr, 0, &b) == SDX_ERR_INVALID_ARGUMENT);
+
+  sdx_stats stats;
+  CHECK(sdx_runtime_stats(rt, &stats, 1) == SDX_OK);
+  CHECK(stats.prefill_tokens == 10);
+  CHECK(stats.decode_tokens == 4);
+  CHECK(stats.resident_bytes > 0);
+  CHECK(stats.unit_busy_fraction[1] > 0.0);
+  CHECK(sdx_runtime_stats(rt, &stats, 0) == SDX_OK);
+  CHECK(stats.decode_tokens == 0);
+
+  sdx_session_destroy(s);
+  sdx_model_destroy(model);
+  CHECK(sdx_runtime_stats(rt, &stats, 0) == SDX_OK);
+  CHECK(stats.resident_bytes == 0);
+  sdx_runtime_destroy(rt);
+}
+
+namespace {
+
+struct Collected {
+  std::vector<int32_t> tokens;
+  size_t stop_at = 0;  // 0 = never ask to stop
+};
+
+int collect_token(int32_t token, void* user) {
+  auto* c = static_cast<Collected*>(user);
+  c->tokens.push_back(token);
+  return c->stop_at != 0 && c->tokens.size() >= c->stop_at ? 1 : 0;
+}
+
+}  // namespace
+
+TEST_CASE("generate: C ABI sdx_session_generate") {
+  CHECK(SDX_ABI_VERSION == 3);
+  TinyConfig c;
+  const auto path = sydrix::test::write_tiny_model(c, "gen_capi.sdx");
+  sdx_runtime_config cfg;
+  sdx_runtime_config_init(&cfg);
+  sdx_runtime* rt = nullptr;
+  CHECK(sdx_runtime_create(&cfg, &rt) == SDX_OK);
+  sdx_model* model = nullptr;
+  if (sdx_model_load(rt, path.c_str(), nullptr, &model) != SDX_OK) {
+    sdx_runtime_destroy(rt);
+    SKIP("model load failed (metallib?)");
+  }
+  sdx_session_options so;
+  sdx_session_options_init(&so);
+  so.max_context = 40;
+  sdx_session* a = nullptr;
+  sdx_session* b = nullptr;
+  CHECK(sdx_session_create(model, &so, &a) == SDX_OK);
+  CHECK(sdx_session_create(model, &so, &b) == SDX_OK);
+  const auto prompt = token_seq(10, c.vocab, 4);
+  CHECK(sdx_session_prefill(a, prompt.data(), prompt.size()) == SDX_OK);
+  CHECK(sdx_session_prefill(b, prompt.data(), prompt.size()) == SDX_OK);
+
+  sdx_generate_options opts;
+  sdx_generate_options_init(&opts);
+  CHECK(opts.struct_size == sizeof(sdx_generate_options));
+  CHECK(opts.max_tokens == UINT32_MAX);
+  Collected got;
+  opts.max_tokens = 8;
+  opts.on_token = collect_token;
+  opts.user = &got;
+  uint32_t n = 99;
+  sdx_finish_reason why = SDX_FINISH_CALLBACK;
+  CHECK(sdx_session_generate(a, &opts, &n, &why) == SDX_OK);
+  CHECK(n == 8);
+  CHECK(why == SDX_FINISH_MAX_TOKENS);
+  CHECK(got.tokens.size() == 8);
+  CHECK(sdx_session_n_tokens(a) == prompt.size() + 8);
+  std::vector<int32_t> want;
+  for (int i = 0; i < 8; ++i) {
+    int32_t t = -1;
+    CHECK(sdx_session_decode(b, nullptr, nullptr, 0, &t) == SDX_OK);
+    want.push_back(t);
+  }
+  CHECK(got.tokens == want);
+
+  // Stop token (the third of the next tokens), no callback.
+  CHECK(sdx_session_truncate(a, prompt.size()) == SDX_OK);
+  CHECK(sdx_session_truncate(b, prompt.size()) == SDX_OK);
+  const int32_t stop[1] = {want[2]};
+  const bool first_occurrence = want[0] != want[2] && want[1] != want[2];
+  opts.on_token = nullptr;
+  opts.stop_tokens = stop;
+  opts.n_stop_tokens = 1;
+  CHECK(sdx_session_generate(a, &opts, &n, &why) == SDX_OK);
+  if (first_occurrence) {
+    CHECK(n == 3);
+  }
+  CHECK(why == SDX_FINISH_STOP_TOKEN);
+  CHECK(sdx_session_n_tokens(a) == prompt.size() + n);
+
+  // Callback stop, a sampling struct, and max_tokens 0.
+  CHECK(sdx_session_truncate(a, prompt.size()) == SDX_OK);
+  sdx_sampling hot;
+  sdx_sampling_init(&hot);
+  hot.temperature = 0.8F;
+  hot.top_k = 20;
+  hot.seed = 5;
+  Collected hot_tokens;
+  hot_tokens.stop_at = 3;
+  opts.sampling = &hot;
+  opts.stop_tokens = nullptr;
+  opts.n_stop_tokens = 0;
+  opts.on_token = collect_token;
+  opts.user = &hot_tokens;
+  CHECK(sdx_session_generate(a, &opts, &n, &why) == SDX_OK);
+  CHECK(n == 3 && why == SDX_FINISH_CALLBACK && hot_tokens.tokens.size() == 3);
+  CHECK(sdx_session_truncate(b, prompt.size()) == SDX_OK);
+  for (int i = 0; i < 3; ++i) {
+    int32_t t = -1;
+    CHECK(sdx_session_decode(b, &hot, nullptr, 0, &t) == SDX_OK);
+    CHECK(t == hot_tokens.tokens[static_cast<size_t>(i)]);
+  }
+  opts.max_tokens = 0;
+  CHECK(sdx_session_generate(a, &opts, &n, &why) == SDX_OK);
+  CHECK(n == 0 && why == SDX_FINISH_MAX_TOKENS);
+
+  // Context full: 40 positions, 13 used.
+  opts.max_tokens = 1000;
+  opts.sampling = nullptr;
+  opts.on_token = nullptr;
+  CHECK(sdx_session_generate(a, &opts, &n, &why) == SDX_OK);
+  CHECK(why == SDX_FINISH_CONTEXT_FULL);
+  CHECK(sdx_session_n_tokens(a) == 40);
+
+  // Argument errors; out parameters are optional; errors leave the counts at zero.
+  CHECK(sdx_session_generate(nullptr, &opts, &n, &why) == SDX_ERR_INVALID_ARGUMENT);
+  CHECK(sdx_session_generate(a, nullptr, &n, &why) == SDX_ERR_INVALID_ARGUMENT);
+  CHECK(sdx_session_generate(a, &opts, nullptr, nullptr) == SDX_OK);
+  sdx_generate_options old = opts;
+  old.struct_size = 4;
+  CHECK(sdx_session_generate(a, &old, &n, &why) == SDX_ERR_INVALID_ARGUMENT);
+  sdx_generate_options bad_stop = opts;
+  bad_stop.stop_tokens = nullptr;
+  bad_stop.n_stop_tokens = 2;
+  CHECK(sdx_session_generate(a, &bad_stop, &n, &why) == SDX_ERR_INVALID_ARGUMENT);
+  CHECK(sdx_session_truncate(a, prompt.size()) == SDX_OK);
+  sdx_sampling invalid = hot;
+  invalid.top_p = 0.0F;
+  opts.sampling = &invalid;
+  n = 5;
+  CHECK(sdx_session_generate(a, &opts, &n, &why) == SDX_ERR_INVALID_ARGUMENT);
+  CHECK(n == 0);
+
+  sdx_stats stats;
+  CHECK(sdx_runtime_stats(rt, &stats, 0) == SDX_OK);
+  CHECK(stats.decode_tokens > 0);
+  sdx_session_destroy(a);
+  sdx_session_destroy(b);
+  sdx_model_destroy(model);
   sdx_runtime_destroy(rt);
 }
