@@ -234,6 +234,8 @@ std::unique_ptr<SplitFixture> load_split(const TinyConfig& c, const std::string&
   }
   fx->plain = std::move(plain.value());
   fx->split = std::move(split.value());
+  CHECK(fx->split->offload() == nullptr);  // loaded with the first session
+  CHECK(make_session(*fx->split, kTokens) != nullptr);
   std::ifstream in(path, std::ios::binary);
   fx->file.assign(std::istreambuf_iterator<char>(in), {});
   return fx;
@@ -346,6 +348,35 @@ TEST_CASE("ffn offload: gives its memory back when a session needs it") {
   CHECK(ledger.usage().of(MemCategory::kNeuralEngine) == 0);
 }
 
+TEST_CASE("ffn offload: takes only the memory a session leaves") {
+  TinyConfig c = split_config(SdxDtype::kQ8_0, SdxDtype::kQ8_0);
+  c.context_length = 1U << 16;
+  constexpr uint64_t kCopy = 64ULL << 20;
+  auto runtime = sydrix::test::make_runtime();
+  if (!runtime || (runtime->device_info().available_units & sydrix::runtime::kUnitAne) == 0) {
+    SKIP("GPU runtime / metallib / Neural Engine unavailable");
+  }
+  const auto path = sydrix::test::write_tiny_model(c, "split_rest.sdx");
+  const auto calib = sydrix::test::test_tmp_dir() / "split_rest_calib";
+  write_graphs(path, c, calib, kCopy);
+  auto model = sydrix::runtime::Model::load(*runtime, path, split_options(calib));
+  REQUIRE(model.is_ok());
+  auto& ledger = runtime->memory();
+  // Room for this context, but not for the copy next to it.
+  constexpr uint32_t kContext = 32768;
+  ledger.set_budget(ledger.usage().total + kCopy / 2 +
+                    kContext * model.value()->plan().state_bytes_per_position);
+  {
+    auto large = make_session(*model.value(), kContext);
+    REQUIRE(large != nullptr);
+    CHECK(large->max_context() == kContext);
+    CHECK(model.value()->offload() == nullptr);
+  }
+  auto small = make_session(*model.value(), 512);  // leaves enough
+  CHECK(small != nullptr);
+  CHECK(model.value()->offload() != nullptr);
+}
+
 TEST_CASE("ffn offload: releasing a session under pressure releases the copy too") {
   auto fx = load_split(split_config(SdxDtype::kQ8_0, SdxDtype::kQ8_0), "split_release");
   if (!fx) {
@@ -369,7 +400,8 @@ TEST_CASE("ffn offload: unusable graphs are ignored, the model still loads") {
   const auto offloads = [&](sydrix::runtime::LoadOptions o) {
     auto m = sydrix::runtime::Model::load(*runtime, path, o);
     CHECK(m.is_ok());
-    return m.is_ok() && m.value()->offload() != nullptr;
+    return m.is_ok() && make_session(*m.value(), kTokens) != nullptr &&
+           m.value()->offload() != nullptr;
   };
   const auto with = [&](const char* key, const json& value) {
     write_graphs(path, c, calib);

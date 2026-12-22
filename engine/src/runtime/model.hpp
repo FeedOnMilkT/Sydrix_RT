@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -50,12 +51,16 @@ class Model {
   }
   [[nodiscard]] const runtime::GpuForward& forward() const { return *forward_; }
 
-  // The Neural Engine's share of prefill; null when the model runs on the GPU alone. It is an
-  // extra: dropped when it fails and when its memory is needed elsewhere, never brought back.
+  // The Neural Engine's share of prefill; null while the model runs on the GPU alone. It is an
+  // extra that takes only memory nobody else asked for: loaded once a session has its state,
+  // dropped when it fails or its memory is needed elsewhere, and then never brought back.
   [[nodiscard]] std::shared_ptr<FfnOffload> offload() const {
     std::lock_guard lock(offload_mutex_);
     return offload_;
   }
+  // Loads the graphs found by load() if there are any and they fit now; else a later call tries
+  // again.
+  void load_offload();
   void drop_offload(std::string_view reason);
 
   // Sessions register themselves so destroying a model under a live session can be reported.
@@ -75,6 +80,7 @@ class Model {
   NS::SharedPtr<MTL::Buffer> weights_;
   std::unique_ptr<runtime::GpuForward> forward_;
   mutable std::mutex offload_mutex_;
+  std::optional<OffloadArtifact> split_;  // graphs that are not loaded yet
   std::shared_ptr<FfnOffload> offload_;
   int live_sessions_ = 0;
 };

@@ -296,7 +296,7 @@ void sdx_set_memory_callback(sdx_runtime* runtime, sdx_memory_fn fn, void* user)
 
 | 项 | 现状 |
 | :--- | :--- |
-| 放置 | Decode 只用 GPU。`calib_dir` 里有所选位数的 ANE 图（[ane-artifacts.md](ane-artifacts.md)）时，prefill 的 256 token 整块由 GPU + ANE 分担 FFN，`placed_units` 含 `SDX_UNIT_ANE`；没有图、图不匹配、ANE 出错、内存不够放下所要的上下文、或 L3 释放之后，都退回纯 GPU，`placed_units` 随之改变。用哪个框架驱动 ANE 不经过 ABI |
+| 放置 | Decode 只用 GPU。`calib_dir` 里有所选位数的 ANE 图（[ane-artifacts.md](ane-artifacts.md)）且第一个会话的状态分配完后还放得下时，prefill 的 256 token 整块由 GPU + ANE 分担 FFN，`placed_units` 从那时起含 `SDX_UNIT_ANE`；没有图、图不匹配、ANE 出错、内存不够放下所要的上下文、或 L3 释放之后，都退回纯 GPU，`placed_units` 随之改变。用哪个框架驱动 ANE 不经过 ABI |
 | 权重 | 2-D 张量支持 `f16`、`q8_0`、`q4_k`、`q6_k`（后三种来自 GGUF，P1.6），其他 dtype 返回 `UNSUPPORTED`；同一模型里各张量可以不同，融合矩阵可以按行分段（[arch-descriptor.md](arch-descriptor.md) §5）；整个 `.sdx` 文件 mmap 后零拷贝包成一个 Metal buffer |
 | 激活 / KV | 激活 f32，KV cache f16；`SDX_KV_Q8` 返回 `UNSUPPORTED`，`SDX_KV_DEFAULT` 在两个档位都是 f16 |
 | 内存预算 | dedicated 为 GPU 推荐工作集的 90%，companion 为物理内存的 7/16（16 GB 机器上是 7 GiB），`sdx_pacing.memory_budget_bytes` 可覆盖；模型或 KV 超预算返回 `OUT_OF_MEMORY` |

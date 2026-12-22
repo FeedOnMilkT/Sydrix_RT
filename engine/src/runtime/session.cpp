@@ -58,7 +58,7 @@ Result<std::unique_ptr<Session>> Session::create(Model& model, const SessionOpti
   if (!sized.is_ok()) {
     return sized.status();
   }
-  const auto& [shape, fit, fits] = sized.value();
+  auto [shape, fit, fits] = sized.value();
   if (!fits && options.max_context == 0) {
     return Status(Code::kOutOfMemory, "no memory left for a session (" + ledger.describe() + ")");
   }
@@ -79,12 +79,25 @@ Result<std::unique_ptr<Session>> Session::create(Model& model, const SessionOpti
 
   const auto inv_freq = rope_inv_freq(plan);
   auto pool = StatePool::create(*rt.gpu(), ledger, plan, shape, inv_freq);
+  // The system's free memory moves between sizing and reserving, and a context as long as fits
+  // leaves no slack for that.
+  const bool flexible = options.allow_clamp_context || options.max_context == 0;
+  for (int retry = 0; retry < 3 && flexible && pool.status().code() == Code::kOutOfMemory;
+       ++retry) {
+    sized = StatePool::size(plan, wanted, options.allow_clamp_context, ledger.available());
+    if (!sized.is_ok() || !sized.value().fits) {
+      break;
+    }
+    shape = sized.value().shape;
+    pool = StatePool::create(*rt.gpu(), ledger, plan, shape, inv_freq);
+  }
   if (!pool.is_ok()) {
     return pool.status();
   }
   std::unique_ptr<Session> s(new Session(model, std::move(pool.value()), shape));
   model.attach_session();
   rt.coordinator().update_usage(ledger.usage().total, 0);
+  model.load_offload();
   return s;
 }
 

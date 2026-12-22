@@ -273,6 +273,7 @@ void check_split(const Variant& v, uint32_t weight_bits) {
   auto loaded = Model::load(*fx->runtime, model_path(v), {.ane_weight_bits = weight_bits});
   REQUIRE(loaded.is_ok());
   Model& split = *loaded.value();
+  REQUIRE(make_session(split, 512) != nullptr);  // loads the graphs
   if (split.offload() == nullptr) {
     SKIP_ASSET("no Neural Engine graphs for variant (scripts/dev ane-calibrate)");
   }

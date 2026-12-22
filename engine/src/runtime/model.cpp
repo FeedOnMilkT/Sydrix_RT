@@ -123,24 +123,38 @@ Result<std::unique_ptr<Model>> Model::load(Runtime& runtime, const std::filesyst
     return forward.status();
   }
   model->forward_ = std::move(forward.value());
-  if (split) {
-    auto offload = FfnOffload::create(*gpu, runtime.memory(), *split);
-    if (offload.is_ok()) {
-      model->offload_ = std::move(offload.value());
-      runtime.coordinator().update_usage(runtime.memory().usage().total, model->weight_bytes_);
-      log::info("prefill shares its FFNs with the Neural Engine (" + split->manifest.framework +
-                ", " + std::to_string(split->manifest.weight_bits) + "-bit weights, " +
-                resource::format_bytes(model->offload_->bytes()) + ")");
-    } else {
-      log::warn("prefill runs on the GPU alone: " + offload.status().message());
-    }
-  }
+  model->split_ = std::move(split);
   log::info("loaded " + model->model_id_ + " (" + std::to_string(model->plan_.layers.size()) +
             " layers, " + std::to_string(model->weight_bytes_ >> 20) + " MiB)");
   return model;
 }
 
+void Model::load_offload() {
+  if (!split_) {
+    return;
+  }
+  auto offload = FfnOffload::create(*runtime_.gpu(), runtime_.memory(), *split_);
+  if (!offload.is_ok()) {
+    log::warn("prefill runs on the GPU alone: " + offload.status().message());
+    if (offload.status().code() != Code::kOutOfMemory) {
+      split_.reset();
+    }
+    return;
+  }
+  const auto& m = split_->manifest;
+  log::info("prefill shares its FFNs with the Neural Engine (" + m.framework + ", " +
+            std::to_string(m.weight_bits) + "-bit weights, " +
+            resource::format_bytes(offload.value()->bytes()) + ")");
+  split_.reset();
+  {
+    std::lock_guard lock(offload_mutex_);
+    offload_ = std::move(offload.value());
+  }
+  runtime_.coordinator().update_usage(runtime_.memory().usage().total, 0);
+}
+
 void Model::drop_offload(std::string_view reason) {
+  split_.reset();
   std::shared_ptr<FfnOffload> dropped;  // freed outside the lock, or by the pass that still uses it
   {
     std::lock_guard lock(offload_mutex_);
