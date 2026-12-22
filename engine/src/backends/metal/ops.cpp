@@ -27,6 +27,12 @@ void set_params(MTL::ComputeCommandEncoder* enc, const P& params, NS::UInteger i
   enc->setBytes(&params, sizeof(P), index);
 }
 
+// Threadgroup of k_rmsnorm: one thread per float4 of the row, in whole simdgroups.
+MTL::Size norm_group(uint32_t width) {
+  const uint32_t threads = ceil_div(width / 4, kSimdWidth) * kSimdWidth;
+  return {std::min<uint32_t>(threads, SDX_NORM_THREADS), 1, 1};
+}
+
 }  // namespace
 
 Result<Kernels> Kernels::load(MetalDevice& gpu, const runtime::ChipProfile& profile) {
@@ -236,7 +242,7 @@ void MetalOps::rmsnorm(BufView x, BufView y, const runtime::WeightRef& w, NormSp
   // Contiguous rows: a single group holding every row.
   set_params(e, SdxRmsNormParams{rows, width, 1, width, 0, norm.eps, norm.offset}, 3);
   e->setComputePipelineState(k_.rmsnorm);
-  e->dispatchThreadgroups(MTL::Size(rows, 1, 1), MTL::Size(SDX_NORM_THREADS, 1, 1));
+  e->dispatchThreadgroups(MTL::Size(rows, 1, 1), norm_group(width));
 }
 
 void MetalOps::head_rmsnorm(BufView heads, const runtime::WeightRef& w, NormSpec norm,
@@ -251,7 +257,7 @@ void MetalOps::head_rmsnorm(BufView heads, const runtime::WeightRef& w, NormSpec
                            head_dim,       norm.eps, norm.offset};
   set_params(e, p, 3);
   e->setComputePipelineState(k_.rmsnorm);
-  e->dispatchThreadgroups(MTL::Size(rows * n_heads, 1, 1), MTL::Size(SDX_NORM_THREADS, 1, 1));
+  e->dispatchThreadgroups(MTL::Size(rows * n_heads, 1, 1), norm_group(head_dim));
 }
 
 void MetalOps::add_bias(BufView x, const runtime::WeightRef& b, uint32_t rows, uint32_t width) {

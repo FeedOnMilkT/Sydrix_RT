@@ -13,7 +13,7 @@
 #define SDX_MATMUL_ROWS_PER_TG 4    // output rows per threadgroup (one simdgroup each)
 #define SDX_MATMUL_TOKENS 8         // tokens per simdgroup pass: weights are read once per 8 tokens
 #define SDX_GEMV_MAX_ROWS 8         // upper bound of ChipProfile::gemv rows_per_sg
-#define SDX_NORM_THREADS 128        // threads per row in k_rmsnorm
+#define SDX_NORM_THREADS 256        // upper bound of threads per row in k_rmsnorm
 #define SDX_ATTN_MERGE_FLOATS 4096  // threadgroup floats k_attention_decode merges through
 #define SDX_MAX_HEAD_DIM 256        // k_attention keeps head_dim / 32 values per lane
 

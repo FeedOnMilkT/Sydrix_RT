@@ -129,8 +129,8 @@ kernel void k_gemv_q4_k(device const float* x [[buffer(0)]], device const ushort
     device const ushort* s = s0 + 6 * b;
     device const half* d = d0 + 2 * b;
     for (uint r = 0; r < kRows; ++r) {
-      const ushort4 lo = *(device const packed_ushort4*)q;
-      const ushort4 hi = *(device const packed_ushort4*)(q + 32);
+      const ushort4 lo = *(device const ushort4*)q;
+      const ushort4 hi = *(device const ushort4*)(q + 32);
       const float4 acc =
           float4(dot(ae, float4(lo & 0x000F)) + dot(ao, float4(lo & 0x0F00)) * (1.0f / 256.0f),
                  (dot(be, float4(lo & 0x00F0)) + dot(bo, float4(lo & 0xF000)) * (1.0f / 256.0f)) *

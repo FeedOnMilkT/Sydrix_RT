@@ -517,9 +517,9 @@ TEST_CASE("gpu_pacing: split_point splits CBs bit-identically and adapts prefill
   CHECK(cbs_big >= 2);
   s1.value().reset();
 
-  // Pass 2: tiny budget (50 us) forces 1-layer split_point() CBs and GPU watchdog chunk halving.
+  // Pass 2: tiny budget (1 us) forces 1-layer split_point() CBs and GPU watchdog chunk halving.
   sydrix::runtime::Pacing tiny;
-  tiny.max_command_buffer_us = 50;  // 50 us -> forces split every layer
+  tiny.max_command_buffer_us = 1;  // below any layer time -> forces a split every layer
   rt->set_pacing(tiny);
   rt->reset_stats();
   auto s2 = Session::create(*model.value(), o);
