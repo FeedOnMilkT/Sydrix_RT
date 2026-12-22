@@ -146,6 +146,8 @@ class Session {
   void record_timing(uint32_t rows, const backends::metal::GpuTiming& timing);
   // One forward chunk (rows <= max_rows; <= max_logit_rows when all_logits).
   Status forward(std::span<const int32_t> tokens, bool all_logits);
+  // Tokens of the next prefill chunk when `remaining` are left.
+  [[nodiscard]] size_t next_chunk(size_t remaining) const;
   Status ensure_logits();
   // Applied between two steps (ADR-007 ④): pauses at L1 and L2 as long as the resource policy
   // says; true at L3, when the caller must release the state.

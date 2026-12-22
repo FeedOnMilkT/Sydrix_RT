@@ -1,6 +1,7 @@
 #include "runtime/gpu_forward.hpp"
 
 #include <algorithm>
+#include <optional>
 #include <string>
 
 namespace sydrix::runtime {
@@ -54,10 +55,21 @@ Status GpuForward::run(const GpuState& s, uint32_t rows, uint32_t pos0, const Ru
   CommandStream stream(gpu_.queue(), options.tap == nullptr ? options.layers_per_cb : 0,
                        options.profiler);
   MetalOps ops(stream, kernels_, weights_, profile_);
-  Status st =
-      encode(stream, ops, s, rows, pos0, options.all_logits, options.tap, {s.tokens}, {s.logits});
-  if (st.is_ok()) {
-    st = stream.sync();
+  std::optional<FfnOffload::Pass> split;
+  if (options.offload != nullptr) {
+    if (rows != options.offload->tokens()) {
+      return {Code::kInternal, "GpuForward::run: wrong row count for the Neural Engine"};
+    }
+    split.emplace(*options.offload, /*stepwise=*/options.tap != nullptr);
+  }
+  Status st = encode(stream, ops, s, rows, pos0, options.all_logits, options.tap,
+                     split ? &*split : nullptr, {s.tokens}, {s.logits});
+  if (st.is_ok() && split) {
+    stream.commit();
+    st = split->run();
+  }
+  if (const Status gpu = stream.sync(); st.is_ok()) {
+    st = gpu;
   }
   timing.add(stream.timing());
   return st;
@@ -73,14 +85,14 @@ Status GpuForward::submit_sampled(const GpuState& s, const SampledStep& step, ui
   MetalOps ops(stream, kernels_, weights_, profile_);
   ops.sample(step.logits_in, {s.sample_scratch}, step.token_slot, step.sample);
   const Status st =
-      encode(stream, ops, s, 1, pos0, false, nullptr, step.token_slot, step.logits_out);
+      encode(stream, ops, s, 1, pos0, false, nullptr, nullptr, step.token_slot, step.logits_out);
   stream.submit(out);
   return st;
 }
 
 Status GpuForward::encode(CommandStream& stream, MetalOps& ops, const GpuState& s, uint32_t rows,
-                          uint32_t pos0, bool all_logits, ForwardTap* tap, BufView tokens,
-                          BufView logits) const {
+                          uint32_t pos0, bool all_logits, ForwardTap* tap, FfnOffload::Pass* split,
+                          BufView tokens, BufView logits) const {
   const auto& a = plan_.arch;
   const uint32_t H = a.hidden;
   const NormSpec norm{a.norm.eps, a.norm.offset};
@@ -140,7 +152,15 @@ Status GpuForward::encode(CommandStream& stream, MetalOps& ops, const GpuState& 
     } else {
       ops.add_rmsnorm(x, mix_out, xn, L.ffn_norm, norm, rows, H);
     }
-    L.ffn->encode(ops, io);
+    if (split != nullptr && L.ffn_gpu_share != nullptr && split->covers(li) && !trims_rows(L)) {
+      split->begin(stream, ops, xn, li);
+      L.ffn_gpu_share->encode(ops, io);
+      if (auto st = split->end(stream, ops, ffn_out); !st.is_ok()) {
+        return st;
+      }
+    } else {
+      L.ffn->encode(ops, io);
+    }
 
     if (tap == nullptr) {
       ffn_pending = true;

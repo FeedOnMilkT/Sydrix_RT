@@ -17,6 +17,7 @@
 #include <thread>
 #include <utility>
 
+#include "core/home.hpp"
 #include "core/log.hpp"
 
 namespace sydrix::resource {
@@ -82,13 +83,8 @@ void MachineCoordinator::LockedState::unlock() {
 }
 
 std::filesystem::path MachineCoordinator::default_run_dir() {
-  if (const char* home = std::getenv("SYDRIX_HOME"); home != nullptr && home[0] != '\0') {
-    return std::filesystem::path(home) / "run";
-  }
-  if (const char* user_home = std::getenv("HOME"); user_home != nullptr && user_home[0] != '\0') {
-    return std::filesystem::path(user_home) / ".sydrix" / "run";
-  }
-  return std::filesystem::temp_directory_path() / "sydrix-run";
+  const auto home = core::sydrix_home();
+  return home.empty() ? std::filesystem::temp_directory_path() / "sydrix-run" : home / "run";
 }
 
 uint32_t MachineCoordinator::resolve_wait_seconds(uint32_t configured_seconds) {

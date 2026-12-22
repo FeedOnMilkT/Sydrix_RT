@@ -37,7 +37,7 @@ struct sdx_session {
 static_assert(sizeof(sdx_runtime_config) == 32);
 static_assert(sizeof(sdx_device_info) == 104);
 static_assert(sizeof(sdx_file_info) == 32);
-static_assert(sizeof(sdx_load_options) == 16);
+static_assert(sizeof(sdx_load_options) == 24);
 static_assert(sizeof(sdx_model_info) == 160);
 static_assert(sizeof(sdx_session_options) == 16);
 static_assert(sizeof(sdx_sampling) == 32);
@@ -256,6 +256,20 @@ sdx_status sdx_model_load(sdx_runtime* runtime, const char* sdx_path,
     lo.verify_checksums = (opts.flags & SDX_LOAD_VERIFY_CHECKSUMS) != 0;
     if (opts.calib_dir != nullptr) {
       lo.calib_dir = opts.calib_dir;
+    }
+    switch (opts.ane_weights) {
+      case SDX_ANE_DEFAULT:
+      case SDX_ANE_INT8:
+        lo.ane_weight_bits = 8;
+        break;
+      case SDX_ANE_INT4:
+        lo.ane_weight_bits = 4;
+        break;
+      case SDX_ANE_OFF:
+        lo.ane_weight_bits = 0;
+        break;
+      default:
+        return invalid("sdx_model_load: unknown ane_weights");
     }
     auto model = sydrix::runtime::Model::load(*runtime->impl, sdx_path, lo);
     if (!model.is_ok()) {
@@ -538,7 +552,9 @@ sdx_status sdx_runtime_stats(const sdx_runtime* runtime, sdx_stats* out_stats, i
     out_stats->decode_seconds = st.decode_seconds;
     out_stats->resident_bytes = usage.total;
     const double wall = sydrix::core::monotonic_seconds() - st.since;
-    out_stats->unit_busy_fraction[1] = wall > 0.0 ? std::min(1.0, st.gpu_seconds / wall) : 0.0;
+    const auto busy = [&](double s) { return wall > 0.0 ? std::min(1.0, s / wall) : 0.0; };
+    out_stats->unit_busy_fraction[1] = busy(st.gpu_seconds);
+    out_stats->unit_busy_fraction[2] = busy(st.ane_seconds);
     out_stats->weights_bytes = usage.of(sydrix::resource::MemCategory::kWeights);
     out_stats->state_bytes = usage.of(sydrix::resource::MemCategory::kState);
     out_stats->activations_bytes = usage.of(sydrix::resource::MemCategory::kActivations);

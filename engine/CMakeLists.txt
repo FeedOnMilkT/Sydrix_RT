@@ -24,6 +24,8 @@ target_compile_definitions(sydrix_nlohmann_json INTERFACE JSON_USE_IMPLICIT_CONV
 # ---------------------------------------------------------------------------
 add_library(sydrix STATIC
   src/backends/ane/ane_probe.mm
+  src/backends/ane/coreml_graph_set.mm
+  src/backends/ane/frameworks.cpp
   src/backends/cpu/cpu_info.cpp
   src/backends/metal/command_stream.cpp
   src/backends/metal/kernels.cpp
@@ -40,6 +42,7 @@ add_library(sydrix STATIC
   src/core/arch_descriptor.cpp
   src/core/log.cpp
   src/core/xxh64.cpp
+  src/format/ane_manifest.cpp
   src/format/mapped_file.cpp
   src/format/sdx_file.cpp
   src/resource/coordinator.cpp
@@ -47,6 +50,7 @@ add_library(sydrix STATIC
   src/resource/resource_policy.cpp
   src/resource/watchdog.cpp
   src/runtime/execution_plan.cpp
+  src/runtime/ffn_offload.cpp
   src/runtime/gpu_forward.cpp
   src/runtime/gpu_pacer.cpp
   src/runtime/memory_estimate.cpp
@@ -66,10 +70,11 @@ target_compile_definitions(sydrix PRIVATE
   SYDRIX_DEFAULT_METALLIB="${SYDRIX_METALLIB}"
   SYDRIX_VERSION_STRING="${PROJECT_VERSION}")
 target_compile_options(sydrix PRIVATE -Wall -Wextra -Wpedantic $<$<BOOL:${SYDRIX_WERROR}>:-Werror>)
-set_source_files_properties(src/backends/ane/ane_probe.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+set_source_files_properties(src/backends/ane/ane_probe.mm src/backends/ane/coreml_graph_set.mm
+  PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 target_link_libraries(sydrix PUBLIC
   "-framework Foundation" "-framework Metal" "-framework CoreML" "-framework IOKit"
-  "-framework CoreFoundation" objc)
+  "-framework CoreFoundation" "-framework CoreVideo" "-framework IOSurface" objc)
 target_link_libraries(sydrix PRIVATE sydrix_nlohmann_json)
 
 # ---------------------------------------------------------------------------
@@ -81,6 +86,7 @@ if(SYDRIX_BUILD_TESTS)
     tests/test_capi.cpp
     tests/test_compare.cpp
     tests/test_coordinator.cpp
+    tests/test_ffn_offload.cpp
     tests/test_forward.cpp
     tests/test_gemm.cpp
     tests/test_generate.cpp

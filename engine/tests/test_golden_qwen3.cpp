@@ -42,6 +42,8 @@ using sydrix::test::Npz;
 
 constexpr double kLayerCosineMin = 0.999;  // f16_layer_cosine_min
 constexpr double kTop1Min = 0.99;          // top1_agreement_min
+constexpr double kCloseTokensMin =
+    0.99;  // with the Neural Engine: share of tokens at kLayerCosineMin
 
 struct Variant {
   const char* model;      // $SYDRIX_HOME/models/<model>/
@@ -263,6 +265,105 @@ void check_greedy(const Variant& v) {
   CHECK(prefix == generated.size());
 }
 
+// Prefill shared with the Neural Engine (ADR-010), with the graphs installed on this machine. Its
+// layer outputs are compared with the GPU's, which the cases above hold against HF. int4 is an
+// option the user picks knowing that it is less accurate: reported, not judged.
+void check_split(const Variant& v, uint32_t weight_bits) {
+  SHARED_OR_SKIP(fx, v);
+  auto loaded = Model::load(*fx->runtime, model_path(v), {.ane_weight_bits = weight_bits});
+  REQUIRE(loaded.is_ok());
+  Model& split = *loaded.value();
+  if (split.offload() == nullptr) {
+    SKIP_ASSET("no Neural Engine graphs for variant (scripts/dev ane-calibrate)");
+  }
+  const auto npz = Npz::open(golden_dir(v) / "tf-devplan.npz");
+  REQUIRE(npz.has_value());
+  const auto tokens = npz->at("tokens").i32();
+  const auto want = npz->at("argmax").i32();
+  const auto H = split.plan().arch.hidden;
+  const auto V = split.plan().arch.vocab_size;
+  const uint32_t chunk = split.offload()->tokens();
+  REQUIRE(tokens.size() % chunk == 0);  // every chunk is split
+
+  const auto top1 = [&](Model& model, double& mean_nll) {
+    std::vector<int32_t> out;
+    double nll = 0.0;
+    auto s = make_session(model, 2048, 512, chunk);
+    CHECK(s != nullptr &&
+          s->prefill_all_logits(tokens, [&](size_t first, uint32_t rows, const float* l) {
+             for (uint32_t i = 0; i < rows; ++i) {
+               const std::span<const float> row(l + size_t{i} * V, V);
+               out.push_back(argmax(row));
+               if (first + i + 1 < tokens.size()) {
+                 const float mx = *std::max_element(row.begin(), row.end());
+                 double sum = 0.0;
+                 for (const float x : row) {
+                   sum += std::exp(static_cast<double>(x - mx));
+                 }
+                 nll += mx + std::log(sum) - row[tokens[first + i + 1]];
+               }
+             }
+           }).is_ok());
+    mean_nll = nll / static_cast<double>(tokens.size() - 1);
+    return out;
+  };
+  double nll_gpu = 0.0;
+  double nll_split = 0.0;
+  const auto got_gpu = top1(*fx->model, nll_gpu);
+  const auto got = top1(split, nll_split);
+  REQUIRE(got.size() == tokens.size() && got_gpu.size() == tokens.size());
+  CHECK(split.offload() != nullptr);  // no graph failed on the way
+  size_t agree = 0;
+  size_t agree_gpu = 0;
+  for (size_t i = 0; i < tokens.size(); ++i) {
+    agree += got[i] == want[i] ? 1 : 0;
+    agree_gpu += got_gpu[i] == want[i] ? 1 : 0;
+  }
+
+  const auto taps = [&](Model& model) {
+    CollectTap tap;
+    auto s = make_session(model, 2048, 512, chunk);
+    CHECK(s != nullptr);
+    if (s != nullptr) {
+      s->set_tap(&tap);
+      CHECK(
+          s->prefill_all_logits(std::span(tokens).first(chunk), [](size_t, uint32_t, const float*) {
+           }).is_ok());
+    }
+    return std::move(tap.taps);
+  };
+  const auto a = taps(*fx->model);
+  const auto b = taps(split);
+  // Judged per token: the small errors of the Neural Engine grow a lot in the odd token that sits
+  // between two attention patterns (0.97 for one of 256 here, the others stay above 0.999).
+  std::vector<double> worst(chunk, 1.0);
+  size_t outputs = 0;
+  for (const auto& [name, x] : a) {
+    if (!name.ends_with(".out") || !b.contains(name)) {
+      continue;
+    }
+    ++outputs;
+    const std::span<const float> y = b.at(name);
+    for (size_t i = 0; i < chunk; ++i) {
+      worst[i] = std::min(worst[i], sydrix::test::min_row_cosine(
+                                        y.subspan(i * H, H), std::span(x).subspan(i * H, H), H));
+    }
+  }
+  CHECK(outputs == split.plan().layers.size());
+  const auto close = static_cast<size_t>(
+      std::ranges::count_if(worst, [](double c) { return c >= kLayerCosineMin; }));
+  const double rate = static_cast<double>(agree) / static_cast<double>(tokens.size());
+  std::fprintf(stderr,
+               "  [%s] int%u split: top-1 vs HF %zu/%zu = %.4f (GPU alone %zu), mean NLL %.4f (GPU "
+               "alone %.4f); layer outputs vs GPU: %zu/%u tokens >= %.3f, worst %.6f\n",
+               tag(v).c_str(), weight_bits, agree, tokens.size(), rate, agree_gpu, nll_split,
+               nll_gpu, close, chunk, kLayerCosineMin, *std::ranges::min_element(worst));
+  if (weight_bits == 8) {
+    CHECK(static_cast<double>(close) >= kCloseTokensMin * chunk);
+    CHECK(rate >= kTop1Min);
+  }
+}
+
 // TEST_CASE names functions by __LINE__, so the per-variant cases are registered here.
 const bool kRegistered = [] {
   static std::deque<std::string> names;  // registry() keeps const char*
@@ -278,6 +379,8 @@ const bool kRegistered = [] {
     }
     add("tf-devplan top-1 over 1024 tokens", [p] { check_teacher_forced(*p); });
     add("greedy-chat via the decode path", [p] { check_greedy(*p); });
+    add("int8 split with the Neural Engine", [p] { check_split(*p, 8); });
+    add("int4 split with the Neural Engine", [p] { check_split(*p, 4); });
   }
   return true;
 }();

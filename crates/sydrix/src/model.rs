@@ -1,6 +1,7 @@
 //! A loaded model.
 
 use std::marker::PhantomData;
+use std::path::PathBuf;
 use std::ptr::NonNull;
 
 use sydrix_sys as sys;
@@ -14,6 +15,31 @@ use crate::session::{Session, SessionOptions};
 pub struct LoadOptions {
     /// Hash every tensor (xxh64) against the header; slow.
     pub verify_checksums: bool,
+    /// Sharing prefill with the Neural Engine.
+    pub ane: AneWeights,
+    /// Calibration of this model (default: `$SYDRIX_HOME/calib/<chip>/<model-id>`).
+    pub calib_dir: Option<PathBuf>,
+}
+
+/// Weights of the Neural Engine's copy of FFN shares (ADR-010). Without graphs of that width for
+/// the model (`scripts/dev ane-calibrate`) prefill runs on the GPU alone, as with `Off`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AneWeights {
+    #[default]
+    Int8,
+    /// Half the extra memory of `Int8`, less accurate, not faster.
+    Int4,
+    Off,
+}
+
+impl AneWeights {
+    pub(crate) fn to_sys(self) -> u32 {
+        match self {
+            Self::Int8 => sys::SDX_ANE_INT8,
+            Self::Int4 => sys::SDX_ANE_INT4,
+            Self::Off => sys::SDX_ANE_OFF,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

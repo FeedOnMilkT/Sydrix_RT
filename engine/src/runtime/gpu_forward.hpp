@@ -12,6 +12,7 @@
 #include "backends/metal/ops.hpp"
 #include "core/status.hpp"
 #include "runtime/execution_plan.hpp"
+#include "runtime/ffn_offload.hpp"
 
 namespace sydrix::runtime {
 
@@ -51,12 +52,15 @@ struct GpuState {
   uint32_t max_logit_rows = 0;
 };
 
-// How one GpuForward::run() call executes; none of it changes the results.
+// How one GpuForward::run() call executes; only `offload` changes the results.
 struct RunOptions {
   bool all_logits = false;     // logits of every token instead of the last one
   ForwardTap* tap = nullptr;   // disables command buffer splitting
   uint32_t layers_per_cb = 0;  // commit every N layers (0 = one command buffer)
   backends::metal::OpProfiler* profiler = nullptr;
+  // Shares the FFNs with the Neural Engine; the pass must then have offload->tokens() rows. The
+  // results differ slightly (f16 and re-quantized weights).
+  FfnOffload* offload = nullptr;
 };
 
 // One step of generate(): draw a token from `logits_in` on the GPU, then run that token.
@@ -99,7 +103,8 @@ class GpuForward {
   // caller ends the stream; only a tap syncs it in between.
   Status encode(backends::metal::CommandStream& stream, backends::metal::MetalOps& ops,
                 const GpuState& s, uint32_t rows, uint32_t pos0, bool all_logits, ForwardTap* tap,
-                backends::metal::BufView tokens, backends::metal::BufView logits) const;
+                FfnOffload::Pass* split, backends::metal::BufView tokens,
+                backends::metal::BufView logits) const;
 
   backends::metal::MetalDevice& gpu_;
   const ExecutionPlan& plan_;

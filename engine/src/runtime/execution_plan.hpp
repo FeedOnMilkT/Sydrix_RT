@@ -7,6 +7,7 @@
 #include "blocks/block.hpp"
 #include "core/arch_descriptor.hpp"
 #include "core/status.hpp"
+#include "format/ane_manifest.hpp"
 #include "format/sdx_file.hpp"
 #include "format/weight_ref.hpp"
 
@@ -16,12 +17,15 @@ struct LayerPlan {
   format::WeightRef attn_norm, ffn_norm;  // pre-norms, applied by the layer loop
   std::unique_ptr<blocks::Block> mixer;
   std::unique_ptr<blocks::Block> ffn;
+  // The GPU's share of `ffn` in a pass split with the Neural Engine; null = never split.
+  std::unique_ptr<blocks::Block> ffn_gpu_share;
   uint64_t state_bytes_per_position = 0;  // mixer state, then ffn state
 };
 
 // Fixed at load time (development-plan.md §4): Blocks created from the ArchDescriptor, every
 // weight bound to its place in the file, and the sizes StatePool needs (summed / maxed over the
-// Blocks' footprints). P2 runs it on the GPU only.
+// Blocks' footprints). The GPU runs all of
+// it; prefill may share FFNs with the Neural Engine (ADR-010).
 struct ExecutionPlan {
   core::ArchDescriptor arch;
   format::WeightRef tok_embd;
@@ -40,7 +44,9 @@ struct ExecutionPlan {
 
 // arch-descriptor.md §6 rules 2–4 plus the limits of the current kernels. kUnsupported for
 // features not implemented yet, kFormat for a missing or mis-shaped tensor.
-Result<ExecutionPlan> build_execution_plan(const format::SdxHeader& header);
+// `split`: the Neural Engine graphs to share FFNs with; an error if they do not fit the model.
+Result<ExecutionPlan> build_execution_plan(const format::SdxHeader& header,
+                                           const format::AneManifest* split = nullptr);
 
 // f32 inverse frequencies of the plan's rotary table (HF semantics); empty without RoPE.
 std::vector<float> rope_inv_freq(const ExecutionPlan& plan);

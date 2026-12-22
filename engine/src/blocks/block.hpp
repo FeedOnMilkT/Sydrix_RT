@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 
 #include "backends/metal/ops.hpp"
@@ -33,6 +34,8 @@ class WeightBinder {
   virtual Status vector(const std::string& name, uint64_t length, format::WeightRef& out) = 0;
   virtual Status matrix(const std::string& name, uint64_t rows, uint64_t cols,
                         format::MatrixRef& out) = 0;
+  // Files the shapes of the parts of `m`, a [rows, cols] window of matrices bound before.
+  virtual void window(uint64_t rows, uint64_t cols, format::MatrixRef& m) = 0;
   // Files an attention head geometry under its index, so that kernels are compiled for it.
   virtual void heads(format::HeadShape& h) = 0;
 
@@ -63,6 +66,13 @@ class Block {
   // Binds the Block's weights for layer `layer` (called once at load).
   virtual Status bind(WeightBinder& binder, uint32_t layer) = 0;
   virtual void encode(backends::metal::MetalOps& ops, const BlockIo& io) const = 0;
+  // For an FFN whose output is a sum over intermediate units: a Block over all but the last
+  // `units` of them, on the same weights (called after bind()). Another compute unit adds the rest
+  // (ADR-010). Its footprint is at most this Block's.
+  virtual Result<std::unique_ptr<Block>> without_last_units(uint32_t /*units*/,
+                                                            WeightBinder& /*binder*/) const {
+    return Status(Code::kUnsupported, "this Block cannot be split by units");
+  }
 };
 
 }  // namespace sydrix::blocks

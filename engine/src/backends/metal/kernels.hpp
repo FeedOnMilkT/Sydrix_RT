@@ -47,6 +47,8 @@ struct Kernels {
   MTL::ComputePipelineState* attention_prefill = nullptr;
   MTL::ComputePipelineState* add = nullptr;
   MTL::ComputePipelineState* swiglu = nullptr;
+  MTL::ComputePipelineState* to_channel_rows = nullptr;
+  MTL::ComputePipelineState* add_channel_rows = nullptr;
   MTL::ComputePipelineState* sample_topk = nullptr;
   MTL::ComputePipelineState* sample_merge = nullptr;
 

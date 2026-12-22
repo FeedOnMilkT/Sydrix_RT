@@ -87,12 +87,20 @@ pub struct sdx_session {
 
 pub const SDX_LOAD_VERIFY_CHECKSUMS: u32 = 1 << 0;
 
+/// `sdx_ane_weights`.
+pub const SDX_ANE_DEFAULT: u32 = 0;
+pub const SDX_ANE_INT8: u32 = 1;
+pub const SDX_ANE_INT4: u32 = 2;
+pub const SDX_ANE_OFF: u32 = 3;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct sdx_load_options {
     pub struct_size: u32,
     pub flags: u32,
     pub calib_dir: *const c_char,
+    pub ane_weights: u32,
+    pub reserved: u32,
 }
 
 #[repr(C)]
@@ -366,7 +374,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<sdx_runtime_config>(), 32);
         assert_eq!(std::mem::size_of::<sdx_device_info>(), 104);
         assert_eq!(std::mem::size_of::<sdx_file_info>(), 32);
-        assert_eq!(std::mem::size_of::<sdx_load_options>(), 16);
+        assert_eq!(std::mem::size_of::<sdx_load_options>(), 24);
         assert_eq!(std::mem::size_of::<sdx_model_info>(), 160);
         assert_eq!(std::mem::size_of::<sdx_session_options>(), 16);
         assert_eq!(std::mem::size_of::<sdx_sampling>(), 32);

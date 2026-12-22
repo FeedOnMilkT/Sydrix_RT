@@ -12,6 +12,28 @@
 
 namespace sydrix::runtime {
 
+namespace {
+
+// StatePool::size() once memory given back a moment ago is available again; the system takes a
+// while to unwire it.
+Result<StatePool::Sizing> size_after_release(const ExecutionPlan& plan,
+                                             const SessionOptions& options,
+                                             const resource::MemoryLedger& ledger) {
+  constexpr double kSettleSeconds = 2.0;
+  const double deadline = core::monotonic_seconds() + kSettleSeconds;
+  while (true) {
+    auto sized = StatePool::size(plan, options.pool_shape(), options.allow_clamp_context,
+                                 ledger.available());
+    if (!sized.is_ok() || sized.value().fit_context >= std::max(1U, options.max_context) ||
+        core::monotonic_seconds() >= deadline) {
+      return sized;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  }
+}
+
+}  // namespace
+
 Result<std::unique_ptr<Session>> Session::create(Model& model, const SessionOptions& options) {
   const auto& plan = model.plan();
   auto& rt = model.runtime();
@@ -24,8 +46,15 @@ Result<std::unique_ptr<Session>> Session::create(Model& model, const SessionOpti
 
   const StatePool::Shape wanted = options.pool_shape();
   auto& ledger = rt.memory();
-  const uint64_t available = ledger.available();
-  const auto sized = StatePool::size(plan, wanted, options.allow_clamp_context, available);
+  uint64_t available = ledger.available();
+  auto sized = StatePool::size(plan, wanted, options.allow_clamp_context, available);
+  // The Neural Engine's weight copy never costs a session the context it asked for.
+  if (sized.is_ok() && sized.value().fit_context < std::max(1U, options.max_context) &&
+      model.offload() != nullptr) {
+    model.drop_offload("its memory is needed for the context");
+    sized = size_after_release(plan, options, ledger);
+    available = ledger.available();
+  }
   if (!sized.is_ok()) {
     return sized.status();
   }
@@ -129,13 +158,26 @@ Status Session::forward(std::span<const int32_t> tokens, bool all_logits) {
   std::memcpy(st.tokens->contents(), tokens.data(), tokens.size_bytes());
   logits_valid_ = false;
   const auto pos0 = static_cast<uint32_t>(history_.size());
+  RunOptions options{.all_logits = all_logits,
+                     .tap = tap_,
+                     .layers_per_cb = layers_per_cb(rows),
+                     .profiler = profiler_};
+  const auto offload = rows > 1 ? model_.offload() : nullptr;
+  if (offload != nullptr && offload->tokens() == rows) {
+    options.offload = offload.get();
+  }
   backends::metal::GpuTiming timing;
-  const Status s = model_.forward().run(st, rows, pos0,
-                                        {.all_logits = all_logits,
-                                         .tap = tap_,
-                                         .layers_per_cb = layers_per_cb(rows),
-                                         .profiler = profiler_},
-                                        timing);
+  Status s = model_.forward().run(st, rows, pos0, options, timing);
+  if (!s.is_ok() && options.offload != nullptr && offload->failed()) {
+    // Nothing of the failed pass is kept: the same tokens overwrite the same positions.
+    model_.drop_offload(s.message());
+    options.offload = nullptr;
+    timing = {};
+    s = model_.forward().run(st, rows, pos0, options, timing);
+  }
+  if (offload != nullptr) {
+    model_.runtime().stats().ane_seconds += offload->take_busy_seconds();
+  }
   record_timing(rows, timing);
   if (!s.is_ok()) {
     return s;
@@ -167,6 +209,13 @@ Status Session::wait_out_pressure() {
   return Status::ok();
 }
 
+size_t Session::next_chunk(size_t remaining) const {
+  const size_t allowed = std::min<size_t>(pacer_.prefill_chunk(), remaining);
+  const auto offload = model_.offload();
+  // The Neural Engine takes one chunk size only; smaller chunks run on the GPU alone.
+  return offload != nullptr && offload->tokens() <= allowed ? offload->tokens() : allowed;
+}
+
 Status Session::prefill(std::span<const int32_t> tokens) {
   if (auto s = check_state(); !s.is_ok()) {
     return s;
@@ -180,7 +229,7 @@ Status Session::prefill(std::span<const int32_t> tokens) {
     if (auto s = wait_out_pressure(); !s.is_ok()) {
       return s;
     }
-    const size_t step = std::min<size_t>(pacer_.prefill_chunk(), tokens.size() - i);
+    const size_t step = next_chunk(tokens.size() - i);
     if (auto s = forward(tokens.subspan(i, step), false); !s.is_ok()) {
       return s;
     }
@@ -331,6 +380,7 @@ void Session::release_state() {
   history_.clear();
   logits_valid_ = false;
   logits_in_alt_ = false;
+  model_.drop_offload("memory pressure");
   auto& rt = model_.runtime();
   rt.coordinator().update_usage(rt.memory().usage().total, 0);
 }

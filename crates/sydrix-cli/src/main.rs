@@ -24,6 +24,33 @@ enum ProfileArg {
     Companion,
 }
 
+/// Sharing prefill with the Neural Engine.
+#[derive(clap::Args, Clone, Copy)]
+pub struct AneOpt {
+    /// Weights of the Neural Engine's share of prefill; needs graphs from `scripts/dev ane-calibrate`,
+    /// without them the GPU does everything.
+    #[arg(long, value_enum, default_value_t = AneArg::Int8)]
+    pub ane: AneArg,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum AneArg {
+    Int8,
+    /// Half the extra memory of int8, less accurate, not faster.
+    Int4,
+    Off,
+}
+
+impl From<AneOpt> for sydrix::AneWeights {
+    fn from(opt: AneOpt) -> Self {
+        match opt.ane {
+            AneArg::Int8 => Self::Int8,
+            AneArg::Int4 => Self::Int4,
+            AneArg::Off => Self::Off,
+        }
+    }
+}
+
 /// Which model to load.
 #[derive(clap::Args, Clone)]
 struct ModelOpt {
@@ -35,6 +62,8 @@ struct ModelOpt {
     /// Context length in tokens (default: the model card's value for --profile).
     #[arg(long, default_value_t = 0)]
     ctx: u32,
+    #[command(flatten)]
+    ane: AneOpt,
 }
 
 #[derive(Subcommand)]
@@ -197,6 +226,7 @@ fn main() -> anyhow::Result<()> {
         ctx: m.ctx,
         profile,
         memory_wait_seconds: 0,
+        ane: m.ane.into(),
     };
     match cli.command {
         Command::Run {
@@ -223,6 +253,7 @@ fn main() -> anyhow::Result<()> {
                     ctx: 512,
                     profile,
                     memory_wait_seconds: 600,
+                    ane: sydrix::AneWeights::default(),
                 }],
                 (None, false) => anyhow::bail!("give a model or --all"),
             };

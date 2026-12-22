@@ -206,6 +206,7 @@ fn run_variant(v: &Variant) -> TestResult {
         &sdx,
         &LoadOptions {
             verify_checksums: true,
+            ..LoadOptions::default()
         },
     )?;
     let info = model.info()?;
@@ -239,6 +240,7 @@ fn q8_0_model_runs_through_the_engine() -> TestResult {
         &sdx,
         &LoadOptions {
             verify_checksums: true,
+            ..LoadOptions::default()
         },
     )?;
     let info = model.info()?;

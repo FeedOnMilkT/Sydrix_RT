@@ -26,6 +26,7 @@ summary: "每种扩展只改一处表 + 一份实现；换 Apple Silicon Mac 的
 | Block（注意力、FFN、MoE…） | `kMixers` / `kFfns`，`engine/src/blocks/registry.cpp` | `blocks/<类别>/`，实现 `Block` 接口 | 加载时报 `no Block implements …` |
 | 模型家族 | `FAMILIES`，`crates/sydrix-convert/src/arch/mod.rs` | `arch/<family>.rs` | 转换时报 `unsupported model_type` |
 | 对话格式 | `ChatFormat::ALL`，`crates/sydrix-chat/src/formats/mod.rs` | `formats/<family>.rs` | 模型卡测试 |
+| 驱动 ANE 的框架 | `kFrameworks`，`engine/src/backends/ane/frameworks.cpp` | `backends/ane/`，实现 `GraphSet`；`tools/ane/build_ffn.py` 出对应的图 | 日志里没有 `gpu+ane`；`ffn offload` 测试约束接口行为 |
 | 引擎模块 | `ALLOWED`，`scripts/check_layers.py` | `engine/src/<模块>/` | `scripts/dev lint` |
 
 ## 3. 换一台 Mac
@@ -40,7 +41,8 @@ summary: "每种扩展只改一处表 + 一份实现；换 Apple Silicon Mac 的
 
    约 2 分钟。期间不要运行其他占 GPU 的程序。选内存放得下的最大模型，小模型看不出矩阵内核的差别。
 4. 把输出填进 `kTunedChips` 的新一行。没列出的字段沿用默认值。
-5. `scripts/dev bench <model> --quant <quant> --baseline` 存一份这台机器的回归基线（文件名带芯片 id，不会覆盖别的机器）。
+5. `scripts/dev roofline`，再对每个模型跑 `scripts/dev ane-calibrate <model-id>`，得到这台机器的 GPU + ANE 切分。
+6. `scripts/dev bench <model> --quant <quant> --baseline` 存一份这台机器的回归基线（文件名带芯片 id，不会覆盖别的机器）。
 
 内存预算、保底线按本机内存计算，不需要改。
 
@@ -59,4 +61,4 @@ summary: "每种扩展只改一处表 + 一份实现；换 Apple Silicon Mac 的
 - 只在 M2 Pro（16 核 GPU，16 GB）上测过。其他芯片的选择与回退逻辑有单元测试，但**没有实机验证**。
 - 最低要求：M1（`MTLGPUFamilyApple7`），Metal 3.1（macOS 14）。
 - 不支持 iPhone / iPad：着色器按 macOS SDK 编译，防卡死机制依赖跨进程文件锁和 macOS 的内存压力接口。
-- 从 `roofline.json` 推导参数、异构放置随芯片变化，属于 P3 及以后，见[开发计划 §10.1](development-plan.md)。
+- GPU + ANE 的切分已由 `roofline.json` 推导；内核参数还不是，属于 P3 之后，见[开发计划 §10.1](development-plan.md)。

@@ -62,6 +62,11 @@ pub struct BenchArgs {
     /// Write the full result as JSON here (the markdown table is always printed).
     #[arg(long)]
     pub out: Option<PathBuf>,
+    #[command(flatten)]
+    pub ane: crate::AneOpt,
+    /// Use the calibration in this directory; how `scripts/dev ane-calibrate` tries candidates.
+    #[arg(long)]
+    pub calib_dir: Option<PathBuf>,
 }
 
 /// Bytes one decode step reads, split into the part that does not depend on the context and the
@@ -121,6 +126,7 @@ struct TestResult {
     bytes_per_token: Option<f64>,
     gb_s: Vec<f64>,
     gpu_busy_fraction: f64,
+    ane_busy_fraction: f64,
     max_cb_gpu_us: u64,
     command_buffer_count: u64,
     cb_gap_seconds: f64,
@@ -192,6 +198,7 @@ fn bench_prefill(
         bytes_per_token: None,
         gb_s: Vec::new(),
         gpu_busy_fraction: st.gpu_busy_fraction,
+        ane_busy_fraction: st.ane_busy_fraction,
         max_cb_gpu_us: st.max_cb_gpu_us,
         command_buffer_count: st.command_buffer_count,
         cb_gap_seconds: st.cb_gap_seconds,
@@ -251,6 +258,7 @@ fn bench_decode(
         bytes_per_token: Some(per_token),
         gb_s,
         gpu_busy_fraction: st.gpu_busy_fraction,
+        ane_busy_fraction: st.ane_busy_fraction,
         max_cb_gpu_us: st.max_cb_gpu_us,
         command_buffer_count: st.command_buffer_count,
         cb_gap_seconds: st.cb_gap_seconds,
@@ -305,6 +313,7 @@ fn result_json(t: &TestResult) -> Value {
         "tokens_per_second": {"mean": mean, "stddev": sd, "samples": t.tok_s},
         "bandwidth_gb_s": bandwidth,
         "gpu_busy_fraction": t.gpu_busy_fraction,
+        "ane_busy_fraction": t.ane_busy_fraction,
         "max_cb_gpu_us": t.max_cb_gpu_us,
         "command_buffer_count": t.command_buffer_count,
         "cb_gap_seconds": t.cb_gap_seconds,
@@ -345,7 +354,14 @@ pub fn run(args: &BenchArgs, options: &sydrix::RuntimeOptions) -> anyhow::Result
     };
     let device = rt.device_info()?;
     let model = rt
-        .load_model(&sdx_path, &LoadOptions::default())
+        .load_model(
+            &sdx_path,
+            &LoadOptions {
+                ane: args.ane.into(),
+                calib_dir: args.calib_dir.clone(),
+                ..LoadOptions::default()
+            },
+        )
         .with_context(|| format!("loading {}", sdx_path.display()))?;
     let info = model.info()?;
     ensure!(
@@ -393,6 +409,13 @@ pub fn run(args: &BenchArgs, options: &sydrix::RuntimeOptions) -> anyhow::Result
     }
 
     print_table(&model_id, &quant, &results);
+    // Read after the tests: the engine drops the Neural Engine when it fails or memory runs short.
+    let prefill_units = if model.info()?.placed_units.contains(sydrix::Units::ANE) {
+        "gpu+ane"
+    } else {
+        "gpu"
+    };
+    println!("prefill units: {prefill_units}");
 
     if let Some(out) = &args.out {
         let profile = match options.profile {
@@ -413,6 +436,7 @@ pub fn run(args: &BenchArgs, options: &sydrix::RuntimeOptions) -> anyhow::Result
             "file_bytes": file_bytes,
             "profile": profile,
             "kv_dtype": "f16",
+            "prefill_units": prefill_units,
             "arch": {
                 "n_layers": info.n_layers,
                 "vocab_size": info.vocab_size,
@@ -458,8 +482,8 @@ fn report_progress(t: &TestResult) {
 
 /// llama-bench-style markdown table: one row per test.
 fn print_table(model_id: &str, quant: &str, results: &[TestResult]) {
-    println!("| model | quant | test | t/s | GB/s | GPU busy |");
-    println!("| --- | --- | --- | ---: | ---: | ---: |");
+    println!("| model | quant | test | t/s | GB/s | GPU busy | ANE busy |");
+    println!("| --- | --- | --- | ---: | ---: | ---: | ---: |");
     for t in results {
         let (mean, sd) = mean_stddev(&t.tok_s);
         let bandwidth = match t.bytes_per_token {
@@ -470,9 +494,10 @@ fn print_table(model_id: &str, quant: &str, results: &[TestResult]) {
             None => "-".into(),
         };
         println!(
-            "| {model_id} | {quant} | {} | {mean:.2} ± {sd:.2} | {bandwidth} | {:.1}% |",
+            "| {model_id} | {quant} | {} | {mean:.2} ± {sd:.2} | {bandwidth} | {:.1}% | {:.1}% |",
             t.name,
-            t.gpu_busy_fraction * 100.0
+            t.gpu_busy_fraction * 100.0,
+            t.ane_busy_fraction * 100.0
         );
     }
 }

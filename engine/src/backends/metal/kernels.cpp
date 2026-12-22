@@ -11,6 +11,7 @@ namespace sydrix::backends::metal {
 namespace {
 
 constexpr uint32_t kSimdWidth = 32;
+constexpr uint32_t kChannelRowsThreads = SDX_CHANNEL_ROWS_SIDE * SDX_CHANNEL_ROWS_SIDE;
 
 // The kernels are written for 32-wide simdgroups and fixed or ChipProfile threadgroups; a GPU that
 // cannot run them that way must be refused at load, not compute garbage.
@@ -88,6 +89,8 @@ Result<Kernels> Kernels::load(MetalDevice& gpu, const backends::metal::ChipProfi
                                 {"k_attention_prefill", &k.attention_prefill, SDX_ATTN_MMA_THREADS},
                                 {"k_add_inplace_f32", &k.add, line},
                                 {"k_swiglu_f32", &k.swiglu, line},
+                                {"k_to_channel_rows", &k.to_channel_rows, kChannelRowsThreads},
+                                {"k_add_channel_rows", &k.add_channel_rows, kChannelRowsThreads},
                                 {"k_sample_topk", &k.sample_topk, SDX_SAMPLE_THREADS},
                                 {"k_sample_merge", &k.sample_merge, SDX_SAMPLE_THREADS}};
   for (const auto& t : format::kDtypes) {  // matrix kernels per dtype (ADR-005 A)

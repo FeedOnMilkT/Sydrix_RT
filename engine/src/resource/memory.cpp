@@ -22,6 +22,8 @@ std::string_view category_name(MemCategory c) {
       return "activations";
     case MemCategory::kStaging:
       return "staging";
+    case MemCategory::kNeuralEngine:
+      return "neural engine";
   }
   return "?";
 }
@@ -177,9 +179,10 @@ AdmissionView MemoryLedger::admission_view_locked() const {
       // Subtract our own ledger reservations that are not yet reflected in phys_footprint (e.g.,
       // freshly mmap'd weights before Metal faults/wires them) so Session::create cannot
       // double-spend the same system_reclaimable bytes right after Model::load.
-      v.self_uncommitted = usage_.total > snap.process_footprint_bytes
-                               ? usage_.total - snap.process_footprint_bytes
-                               : 0;
+      // The Neural Engine's share is wired as soon as it is loaded, but outside the footprint.
+      const uint64_t in_process = usage_.total - usage_.of(MemCategory::kNeuralEngine);
+      v.self_uncommitted =
+          in_process > snap.process_footprint_bytes ? in_process - snap.process_footprint_bytes : 0;
       const uint64_t reserved_floor = v.headroom + v.peer_uncommitted + v.self_uncommitted;
       v.system_remaining =
           v.system_reclaimable > reserved_floor ? v.system_reclaimable - reserved_floor : 0;

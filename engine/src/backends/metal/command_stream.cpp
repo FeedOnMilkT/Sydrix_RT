@@ -76,12 +76,35 @@ MTL::ComputeCommandEncoder* CommandStream::begin(const char* op, uint64_t bytes)
   return enc_;
 }
 
+void CommandStream::end_encoder() {
+  if (enc_ != nullptr) {
+    enc_->endEncoding();
+    enc_ = nullptr;
+  }
+  if (cmd_ == nullptr) {
+    cmd_ = queue_->commandBuffer();
+  }
+}
+
+void CommandStream::signal(const MTL::Event* event, uint64_t value) {
+  end_encoder();
+  cmd_->encodeSignalEvent(event, value);
+  // The last slot stays free, as in split_point(); past that the pass is only slower.
+  if (committed_count_ + 1 < kMaxPassCbs) {
+    commit_current();
+  }
+}
+
+void CommandStream::wait_for(const MTL::Event* event, uint64_t value) {
+  end_encoder();
+  cmd_->encodeWait(event, value);
+}
+
 void CommandStream::commit_current() {
-  if (enc_ == nullptr) {
+  if (cmd_ == nullptr) {
     return;
   }
-  enc_->endEncoding();
-  enc_ = nullptr;
+  end_encoder();
   cmd_->commit();
   committed_[committed_count_++] = cmd_;
   cmd_ = nullptr;
@@ -90,7 +113,7 @@ void CommandStream::commit_current() {
 
 void CommandStream::split_point() {
   // The last slot stays free for the command buffer that sync() or submit() ends.
-  if (layers_per_cb_ == 0 || enc_ == nullptr || committed_count_ + 1 >= kMaxPassCbs) {
+  if (layers_per_cb_ == 0 || cmd_ == nullptr || committed_count_ + 1 >= kMaxPassCbs) {
     return;
   }
   if (++layers_in_cb_ >= layers_per_cb_) {

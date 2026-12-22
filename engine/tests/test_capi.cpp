@@ -76,6 +76,11 @@ TEST_CASE("capi: session lifecycle, greedy decode and stats") {
   sdx_runtime* rt = nullptr;
   REQUIRE(sdx_runtime_create(&cfg, &rt) == SDX_OK);
   sdx_model* model = nullptr;
+  sdx_load_options lo;
+  sdx_load_options_init(&lo);
+  CHECK(lo.ane_weights == SDX_ANE_DEFAULT);
+  lo.ane_weights = 99;
+  CHECK(sdx_model_load(rt, path.c_str(), &lo, &model) == SDX_ERR_INVALID_ARGUMENT);
   const auto load_st = sdx_model_load(rt, path.c_str(), nullptr, &model);
   if (load_st == SDX_ERR_UNSUPPORTED) {  // no metallib; any other error is a real failure
     sdx_runtime_destroy(rt);

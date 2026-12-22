@@ -100,10 +100,17 @@ void sdx_set_log_callback(sdx_log_fn fn, void* user, sdx_log_level min_level);
 ```c
 typedef struct sdx_model sdx_model;
 
+typedef enum sdx_ane_weights {   /* weights of the Neural Engine's copy of FFN shares */
+  SDX_ANE_DEFAULT = 0,          /* INT8 */
+  SDX_ANE_INT8 = 1, SDX_ANE_INT4 = 2, SDX_ANE_OFF = 3
+} sdx_ane_weights;
+
 typedef struct sdx_load_options {
   uint32_t struct_size;
   uint32_t flags;          /* SDX_LOAD_VERIFY_CHECKSUMS = 1u << 0 (xxh64 of every tensor, slow) */
   const char* calib_dir;   /* NULL = $SYDRIX_HOME/calib/<chip-id>/<model-id>/ ; missing => GPU-only plan */
+  uint32_t ane_weights;    /* sdx_ane_weights; unknown values are INVALID_ARGUMENT */
+  uint32_t reserved;       /* 0 */
 } sdx_load_options;
 
 typedef struct sdx_model_info {
@@ -289,14 +296,14 @@ void sdx_set_memory_callback(sdx_runtime* runtime, sdx_memory_fn fn, void* user)
 
 | 项 | 现状 |
 | :--- | :--- |
-| 放置 | 只用 GPU；`placed_units` 恒为 `SDX_UNIT_GPU`，`calib_dir` 暂被忽略（P3 起生效） |
+| 放置 | Decode 只用 GPU。`calib_dir` 里有所选位数的 ANE 图（[ane-artifacts.md](ane-artifacts.md)）时，prefill 的 256 token 整块由 GPU + ANE 分担 FFN，`placed_units` 含 `SDX_UNIT_ANE`；没有图、图不匹配、ANE 出错、内存不够放下所要的上下文、或 L3 释放之后，都退回纯 GPU，`placed_units` 随之改变。用哪个框架驱动 ANE 不经过 ABI |
 | 权重 | 2-D 张量支持 `f16`、`q8_0`、`q4_k`、`q6_k`（后三种来自 GGUF，P1.6），其他 dtype 返回 `UNSUPPORTED`；同一模型里各张量可以不同，融合矩阵可以按行分段（[arch-descriptor.md](arch-descriptor.md) §5）；整个 `.sdx` 文件 mmap 后零拷贝包成一个 Metal buffer |
 | 激活 / KV | 激活 f32，KV cache f16；`SDX_KV_Q8` 返回 `UNSUPPORTED`，`SDX_KV_DEFAULT` 在两个档位都是 f16 |
 | 内存预算 | dedicated 为 GPU 推荐工作集的 90%，companion 为物理内存的 7/16（16 GB 机器上是 7 GiB），`sdx_pacing.memory_budget_bytes` 可覆盖；模型或 KV 超预算返回 `OUT_OF_MEMORY` |
 | `max_context = 0` | 取 `min(context_length, 预算扣除已驻留字节和 scratch 后能放下的 token 数)`；显式值大于 `context_length` 返回 `INVALID_ARGUMENT` |
 | `truncate` | 截断后待用 logits 失效；下一次 `decode` 会先重算最后一个保留 token（KV 写入相同值） |
 | `sdx_pacing` | 校验后保存；节流与命令缓冲时长上限从 P4 起生效 |
-| `sdx_stats` | `unit_busy_fraction` 只统计 GPU（命令缓冲的 GPU 时间 / 墙钟时间）；CPU、ANE 为 0 |
+| `sdx_stats` | `unit_busy_fraction`：GPU 为命令缓冲的 GPU 时间 / 墙钟时间，ANE 为图调用时间 / 墙钟时间；CPU 为 0 |
 | `generate` | 每步一个 GPU 采样前向，两步在飞；GPU 采样内核 `engine/shaders/sampling/k_sample.metal`；`logits` 为 `generate` 多留一份交替用的缓冲，另有 token 槽和候选暂存，都由 StatePool 分配并计入 `fixed_bytes()`；在 GPU 上采样但没有挂 tap / profiler 时不逐步同步 |
 | 零分配 | 解码路径（`decode`、`generate` 的两条路径）上引擎自身不做堆分配（测试按调用方镜像区分统计）；Metal 驱动内部每个命令缓冲仍有少量分配，不在我们控制内 |
 | 结构体布局 | `sydrix_capi.cpp` 的 `static_assert` 与 `crates/sydrix-sys` 的测试检查同一组大小 |

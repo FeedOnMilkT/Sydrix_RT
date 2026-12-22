@@ -38,6 +38,7 @@ struct Stats {
   double prefill_seconds = 0.0;
   double decode_seconds = 0.0;
   double gpu_seconds = 0.0;         // GPU time of finished command buffers
+  double ane_seconds = 0.0;         // time in Neural Engine graphs
   double max_cb_gpu_seconds = 0.0;  // peak single command buffer GPU time since last reset
   double cb_gap_seconds = 0.0;      // sum of inter-CB gaps when split
   uint64_t command_buffer_count = 0;

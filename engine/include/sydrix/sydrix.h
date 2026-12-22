@@ -112,10 +112,22 @@ typedef struct sdx_model sdx_model;
 
 #define SDX_LOAD_VERIFY_CHECKSUMS (1u << 0) /* xxh64 of every tensor (slow) */
 
+/* Weights of the Neural Engine's copy of FFN shares (ADR-010). Prefill splits its FFNs between
+ * GPU and Neural Engine when graphs of that width exist for this model and chip
+ * (docs/specs/ane-artifacts.md); otherwise, and with OFF, the GPU does everything. */
+typedef enum sdx_ane_weights {
+  SDX_ANE_DEFAULT = 0, /* INT8 */
+  SDX_ANE_INT8 = 1,
+  SDX_ANE_INT4 = 2, /* half the extra memory, less accurate, not faster */
+  SDX_ANE_OFF = 3,
+} sdx_ane_weights;
+
 typedef struct sdx_load_options {
   uint32_t struct_size;
   uint32_t flags;        /* SDX_LOAD_* */
   const char* calib_dir; /* NULL = $SYDRIX_HOME/calib/<chip-id>/<model-id>/ ; missing => GPU-only */
+  uint32_t ane_weights;  /* sdx_ane_weights */
+  uint32_t reserved;     /* 0 */
 } sdx_load_options;
 
 typedef struct sdx_model_info {

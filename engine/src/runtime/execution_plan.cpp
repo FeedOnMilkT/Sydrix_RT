@@ -72,10 +72,9 @@ class Binder final : public blocks::WeightBinder {
 
   // Files the part under its shape, so that the backend selects its kernels once, at load.
   void assign_shape(format::MatrixPart& part, uint64_t cols, uint64_t out_width) {
-    const format::MatrixShape shape{part.w.dtype, part.rows, static_cast<uint32_t>(cols),
-                                    static_cast<uint32_t>(out_width),
-                                    part.stored_rows != 0 ? part.stored_cols
-                                                          : static_cast<uint32_t>(cols)};
+    const format::MatrixShape shape{
+        part.w.dtype, part.rows, static_cast<uint32_t>(cols), static_cast<uint32_t>(out_width),
+        part.stored_rows != 0 ? part.stored_cols : static_cast<uint32_t>(cols)};
     const auto it = std::find(shapes_.begin(), shapes_.end(), shape);
     part.shape = static_cast<uint32_t>(it - shapes_.begin());
     if (it == shapes_.end()) {
@@ -135,6 +134,11 @@ class Binder final : public blocks::WeightBinder {
   Status matrix(const std::string& name, uint64_t rows, uint64_t cols,
                 format::MatrixRef& out) override {
     return bind_matrix({name, {rows, cols}}, out);
+  }
+  void window(uint64_t rows, uint64_t cols, format::MatrixRef& m) override {
+    for (auto& part : m.parts) {
+      assign_shape(part, cols, rows);
+    }
   }
   void heads(format::HeadShape& h) override {
     const auto it = std::find_if(head_shapes_.begin(), head_shapes_.end(), [&](const auto& s) {
@@ -197,9 +201,25 @@ Result<LayerPlan> build_layer(const core::ArchDescriptor& a, uint32_t i, Binder&
   return L;
 }
 
+Status split_ffns(const format::AneManifest& split, ExecutionPlan& plan, Binder& binder) {
+  if (split.hidden != plan.arch.hidden || split.layers.back().layer >= plan.layers.size()) {
+    return {Code::kFormat, "the Neural Engine graphs do not match the model's shape"};
+  }
+  for (const auto& layer : split.layers) {
+    auto& L = plan.layers[layer.layer];
+    auto share = L.ffn->without_last_units(split.units, binder);
+    if (!share.is_ok()) {
+      return share.status();
+    }
+    L.ffn_gpu_share = std::move(share.value());
+  }
+  return Status::ok();
+}
+
 }  // namespace
 
-Result<ExecutionPlan> build_execution_plan(const format::SdxHeader& header) {
+Result<ExecutionPlan> build_execution_plan(const format::SdxHeader& header,
+                                           const format::AneManifest* split) {
   auto arch = core::parse_arch_descriptor(header.arch);
   if (!arch.is_ok()) {
     return arch.status();
@@ -258,6 +278,11 @@ Result<ExecutionPlan> build_execution_plan(const format::SdxHeader& header) {
         }
         plan.rotary_dim = fp.rotary_dim;
       }
+    }
+  }
+  if (split != nullptr) {
+    if (auto st = split_ffns(*split, plan, binder); !st.is_ok()) {
+      return st;
     }
   }
   binder.warn_unused();

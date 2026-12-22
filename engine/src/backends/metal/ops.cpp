@@ -239,4 +239,25 @@ void MetalOps::add(BufView x, BufView y, uint32_t n) {
   e->dispatchThreads(MTL::Size(n, 1, 1), line(n));
 }
 
+void MetalOps::channel_rows(MTL::ComputePipelineState* pso, const char* name, BufView x, BufView y,
+                            uint32_t tokens, uint32_t channels, uint32_t stride) {
+  auto* e = stream_.begin(name);
+  set(e, x, 0);
+  set(e, y, 1);
+  set_params(e, SdxChannelRowsParams{channels, stride}, 2);
+  e->setComputePipelineState(pso);
+  e->dispatchThreads(MTL::Size(tokens, channels, 1),
+                     MTL::Size(SDX_CHANNEL_ROWS_SIDE, SDX_CHANNEL_ROWS_SIDE, 1));
+}
+
+void MetalOps::to_channel_rows(BufView x, BufView y, uint32_t tokens, uint32_t channels,
+                               uint32_t stride) {
+  channel_rows(k_.to_channel_rows, "to_channel_rows", x, y, tokens, channels, stride);
+}
+
+void MetalOps::add_channel_rows(BufView x, BufView y, uint32_t tokens, uint32_t channels,
+                                uint32_t stride) {
+  channel_rows(k_.add_channel_rows, "add_channel_rows", x, y, tokens, channels, stride);
+}
+
 }  // namespace sydrix::backends::metal

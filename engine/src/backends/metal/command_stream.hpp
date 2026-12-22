@@ -58,6 +58,15 @@ class CommandStream {
   // once `layers_per_cb` layers have been encoded, so the GPU can interleave WindowServer work.
   void split_point();
 
+  // Hand-overs to the CPU inside a pass, which must commit() before it serves them. signal() sets
+  // `event` to `value` once the commands encoded before it have finished; commands encoded after
+  // wait_for() start once `event` has reached `value`. signal() also ends the command buffer: the
+  // CPU sees a signal from the middle of one only when the work after it is done too.
+  void signal(const MTL::Event* event, uint64_t value);
+  void wait_for(const MTL::Event* event, uint64_t value);
+  // Commits what is encoded without waiting; sync() still waits for it.
+  void commit() { commit_current(); }
+
   // Ends the current command buffer and waits for every committed one (no-op when nothing is
   // encoded). Needed before the CPU reads results.
   Status sync();
@@ -72,6 +81,7 @@ class CommandStream {
   [[nodiscard]] const GpuTiming& timing() const { return timing_; }
 
  private:
+  void end_encoder();
   void commit_current();
 
   MTL::CommandQueue* queue_;

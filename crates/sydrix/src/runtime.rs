@@ -83,6 +83,7 @@ pub struct Stats {
     pub decode_seconds: f64,
     pub resident_bytes: u64,
     pub gpu_busy_fraction: f64,
+    pub ane_busy_fraction: f64,
     pub weights_bytes: u64,
     pub state_bytes: u64,
     pub activations_bytes: u64,
@@ -232,8 +233,17 @@ impl Runtime {
         if options.verify_checksums {
             opts.flags |= sys::SDX_LOAD_VERIFY_CHECKSUMS;
         }
+        opts.ane_weights = options.ane.to_sys();
+        let calib_dir = options
+            .calib_dir
+            .as_deref()
+            .map(path_to_cstring)
+            .transpose()?;
+        if let Some(dir) = &calib_dir {
+            opts.calib_dir = dir.as_ptr();
+        }
         let mut raw = std::ptr::null_mut();
-        // SAFETY: the runtime handle is live; c_path and opts outlive the call. `Runtime` is not
+        // SAFETY: the runtime handle is live; c_path, calib_dir and opts outlive the call. `Runtime` is not
         // Sync, so no other thread uses this runtime concurrently (c-abi.md §1.1).
         check(unsafe { sys::sdx_model_load(self.raw.as_ptr(), c_path.as_ptr(), &opts, &mut raw) })?;
         NonNull::new(raw)
@@ -288,6 +298,7 @@ impl Runtime {
             decode_seconds: s.decode_seconds,
             resident_bytes: s.resident_bytes,
             gpu_busy_fraction: s.unit_busy_fraction[1],
+            ane_busy_fraction: s.unit_busy_fraction[2],
             weights_bytes: s.weights_bytes,
             state_bytes: s.state_bytes,
             activations_bytes: s.activations_bytes,

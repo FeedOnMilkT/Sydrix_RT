@@ -11,9 +11,10 @@
 
 namespace sydrix::resource {
 
-// What a reserved block of memory holds (ADR-007 ①).
-enum class MemCategory : uint8_t { kWeights, kState, kActivations, kStaging };
-inline constexpr size_t kMemCategoryCount = 4;
+// What a reserved block of memory holds (ADR-007 ①). kNeuralEngine: weights the system wires for
+// the Neural Engine; they never show up in this process's footprint.
+enum class MemCategory : uint8_t { kWeights, kState, kActivations, kStaging, kNeuralEngine };
+inline constexpr size_t kMemCategoryCount = 5;
 
 std::string_view category_name(MemCategory c);
 

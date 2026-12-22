@@ -16,6 +16,7 @@
 #define SDX_ATTN_MMA_HEAD_DIM 128   // the only head width of k_attention_prefill
 #define SDX_ATTN_MMA_ROWS 32        // query tokens per threadgroup of k_attention_prefill
 #define SDX_ATTN_MMA_THREADS 128    // and its threads (4 simdgroups)
+#define SDX_CHANNEL_ROWS_SIDE 32    // k_*_channel_rows: threadgroup of side x side threads
 #define SDX_MAX_HEAD_DIM 256        // k_attention keeps head_dim / 32 values per lane
 // k_gemm_*: one threadgroup (4 simdgroups) computes a 64 (n) x 32 (token) output tile, K in
 // steps of 32; threadgroup memory holds the dequantized weight tile and the f32 x tile (4 KiB),
@@ -118,6 +119,12 @@ struct SdxBiasParams {
   uint32_t stride;
 };
 
+// Activations [tokens, channels] <-> a surface of `channels` rows, `stride` elements apart.
+struct SdxChannelRowsParams {
+  uint32_t channels;
+  uint32_t stride;
+};
+
 // One token of a sampling candidate list: its logit and id. Ordered by logit descending, then id
 // ascending (the CPU sampler's order, so ties resolve to the lowest id).
 struct SdxCand {
@@ -148,6 +155,7 @@ static_assert(sizeof(SdxAttentionParams) == 40, "SdxAttentionParams layout chang
 static_assert(sizeof(SdxEmbedParams) == 8, "SdxEmbedParams layout changed");
 static_assert(sizeof(SdxSwigluParams) == 16, "SdxSwigluParams layout changed");
 static_assert(sizeof(SdxBiasParams) == 12, "SdxBiasParams layout changed");
+static_assert(sizeof(SdxChannelRowsParams) == 8, "SdxChannelRowsParams layout changed");
 static_assert(sizeof(SdxCand) == 8, "SdxCand layout changed");
 static_assert(sizeof(SdxSampleParams) == 28, "SdxSampleParams layout changed");
 #endif

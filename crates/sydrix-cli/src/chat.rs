@@ -20,6 +20,7 @@ pub struct ModelArgs {
     pub profile: sydrix::Profile,
     /// Seconds to wait for the machine-wide GPU heavy-task slot (0 = env or immediate).
     pub memory_wait_seconds: u32,
+    pub ane: sydrix::AneWeights,
 }
 
 pub fn start_worker(args: &ModelArgs) -> anyhow::Result<Worker> {
@@ -32,6 +33,7 @@ pub fn start_worker(args: &ModelArgs) -> anyhow::Result<Worker> {
             profile: args.profile,
             max_context: args.ctx,
             memory_wait_seconds: args.memory_wait_seconds,
+            ane: args.ane,
         },
     )?;
     eprintln!(
@@ -232,6 +234,7 @@ pub fn all_models(profile: sydrix::Profile) -> anyhow::Result<Vec<ModelArgs>> {
                 ctx: 512,
                 profile,
                 memory_wait_seconds: 600,
+                ane: sydrix::AneWeights::default(),
             })
         })
         .collect();

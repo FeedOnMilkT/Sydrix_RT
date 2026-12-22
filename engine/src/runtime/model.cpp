@@ -1,7 +1,10 @@
 #include "runtime/model.hpp"
 
 #include <algorithm>
+#include <optional>
+#include <utility>
 
+#include "core/home.hpp"
 #include "core/log.hpp"
 #include "core/xxh64.hpp"
 #include "format/sdx_file.hpp"
@@ -25,6 +28,26 @@ Status verify_checksums(const format::SdxHeader& header, const format::MappedFil
 // Longest wait for the system to reclaim the memory of the previous GPU slot holder.
 constexpr double kReclaimSettleSeconds = 5.0;
 
+// The Neural Engine graphs `options` asks for, if this machine has them for this very file.
+std::optional<OffloadArtifact> wanted_offload(const Runtime& runtime,
+                                              const std::filesystem::path& path,
+                                              const format::SdxHeader& header,
+                                              const LoadOptions& options) {
+  if (options.ane_weight_bits == 0 || (runtime.device_info().available_units & kUnitAne) == 0) {
+    return std::nullopt;
+  }
+  auto dir = options.calib_dir;
+  if (dir.empty()) {
+    const auto home = core::sydrix_home();
+    if (home.empty()) {
+      return std::nullopt;
+    }
+    dir = home / "calib" / chip_id() / header.model_id;
+  }
+  return find_offload(dir / "ane" / path.stem(), options.ane_weight_bits, header,
+                      options.ane_frameworks);
+}
+
 }  // namespace
 
 Result<std::unique_ptr<Model>> Model::load(Runtime& runtime, const std::filesystem::path& path,
@@ -37,7 +60,14 @@ Result<std::unique_ptr<Model>> Model::load(Runtime& runtime, const std::filesyst
   if (!header.is_ok()) {
     return header.status();
   }
-  auto plan = build_execution_plan(header.value());
+  auto split = wanted_offload(runtime, path, header.value(), options);
+  auto plan = build_execution_plan(header.value(), split ? &split->manifest : nullptr);
+  if (!plan.is_ok() && split) {
+    log::warn("not using the Neural Engine graphs in " + split->dir.string() + ": " +
+              plan.status().message());
+    split.reset();
+    plan = build_execution_plan(header.value());
+  }
   if (!plan.is_ok()) {
     return plan.status();
   }
@@ -81,9 +111,6 @@ Result<std::unique_ptr<Model>> Model::load(Runtime& runtime, const std::filesyst
       return st;
     }
   }
-  if (!options.calib_dir.empty()) {
-    log::debug("calib_dir is ignored: the P1 placement plan is GPU-only");
-  }
 
   auto weights = gpu->wrap_host_memory(model->file_->data(), model->file_->mapped_size());
   if (!weights.is_ok()) {
@@ -96,9 +123,32 @@ Result<std::unique_ptr<Model>> Model::load(Runtime& runtime, const std::filesyst
     return forward.status();
   }
   model->forward_ = std::move(forward.value());
+  if (split) {
+    auto offload = FfnOffload::create(*gpu, runtime.memory(), *split);
+    if (offload.is_ok()) {
+      model->offload_ = std::move(offload.value());
+      runtime.coordinator().update_usage(runtime.memory().usage().total, model->weight_bytes_);
+      log::info("prefill shares its FFNs with the Neural Engine (" + split->manifest.framework +
+                ", " + std::to_string(split->manifest.weight_bits) + "-bit weights, " +
+                resource::format_bytes(model->offload_->bytes()) + ")");
+    } else {
+      log::warn("prefill runs on the GPU alone: " + offload.status().message());
+    }
+  }
   log::info("loaded " + model->model_id_ + " (" + std::to_string(model->plan_.layers.size()) +
             " layers, " + std::to_string(model->weight_bytes_ >> 20) + " MiB)");
   return model;
+}
+
+void Model::drop_offload(std::string_view reason) {
+  std::shared_ptr<FfnOffload> dropped;  // freed outside the lock, or by the pass that still uses it
+  {
+    std::lock_guard lock(offload_mutex_);
+    dropped = std::move(offload_);
+  }
+  if (dropped != nullptr) {
+    log::warn("prefill runs on the GPU alone from now on: " + std::string(reason));
+  }
 }
 
 Model::~Model() {
@@ -107,6 +157,7 @@ Model::~Model() {
                " live session(s); destroy sessions first");
   }
   // Explicitly unmap and return ledger bytes before updating the coordinator and freeing the slot.
+  offload_.reset();
   forward_.reset();
   weights_.reset();
   file_.reset();

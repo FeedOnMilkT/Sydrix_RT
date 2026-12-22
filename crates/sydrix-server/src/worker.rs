@@ -169,6 +169,8 @@ pub struct WorkerOptions {
     pub max_context: u32,
     /// Seconds to wait for the machine-wide GPU heavy-task slot (0 = `$SYDRIX_MEMORY_WAIT` or 0).
     pub memory_wait_seconds: u32,
+    /// Sharing prefill with the Neural Engine.
+    pub ane: sydrix::AneWeights,
 }
 
 impl Worker {
@@ -190,6 +192,10 @@ impl Worker {
                 profile: options.profile,
                 memory_wait_seconds: options.memory_wait_seconds,
                 ..RuntimeOptions::default()
+            },
+            load: LoadOptions {
+                ane: options.ane,
+                ..LoadOptions::default()
             },
             session: SessionOptions {
                 max_context: requested_context,
@@ -250,6 +256,7 @@ struct State<'m, 'c> {
 struct EngineThread {
     model: Arc<ResolvedModel>,
     runtime: RuntimeOptions,
+    load: LoadOptions,
     session: SessionOptions,
     watchdog_level: Arc<AtomicU8>,
 }
@@ -303,7 +310,7 @@ impl EngineThread {
         // of the inner scope to hand memory back to macOS immediately (ADR-007 ④).
         loop {
             let engine_model = match rt
-                .load_model(&self.model.sdx, &LoadOptions::default())
+                .load_model(&self.model.sdx, &self.load)
                 .with_context(|| format!("loading {}", self.model.sdx.display()))
             {
                 Ok(m) => m,
