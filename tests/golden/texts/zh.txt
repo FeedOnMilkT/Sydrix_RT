@@ -1,0 +1,35 @@
+---
+title: "ADR-007：不让整机卡死——内存记账、准入、压力看门狗与 GPU 时间片"
+slug: "adr-007-memory-ledger-and-awareness"
+source: "local"
+status: "accepted"
+updated: "2026-12-22"
+tags: [adr, memory, gpu, resource-governor, companion, c-abi, p2]
+summary: "硬目标：引擎在任何档位下都不能把整机拖到卡死。两条卡死机制都要管住：内存超量（GPU 用到的权重和 KV 是 wired、换不出去，压力全落到前台应用和 WindowServer 上）和 GPU 被长命令缓冲独占（P1 的 prefill 一个命令缓冲跑数秒）。手段：统一记账 + 按系统实际余量和保底线准入 + 每 250 ms 采样的压力 / 换页看门狗、分级降级到释放内存 + 命令缓冲时长上限 + 全机 GPU 重任务排队。附带修复 companion 预算从未生效的缺陷。"
+---
+
+ ADR-007：不让整机卡死——内存记账、准入、压力看门狗与 GPU 时间片
+
+ 背景
+
+开发机是 16 GB 的 M2 Pro 笔记本。2026-12-10 做 P2 实验时整机卡死过一次。事后查到的情况如下。
+
+现场证据
+- 系统日志：16:50 前后，内核报告的可用内存降到 1431 页 × 16 KB ≈ 22 MB，基本为零。16:40–16:52 之间，内核为了腾内存杀掉近千个空闲进程（memorystatus: killing_idle_process）。全天共 1163 次，14:50 前后另有一次较小的高峰。没有发现 GPU 层面的「Impacting Interactivity」事件。
+- swap 已用 9.1 GB，总共 10 GB。机器刚经历过严重换页。
+- 平时开着的应用本来就占约 7 GB：VS Code 插件进程 2.9 GB、WindowServer 0.9 GB、飞书、Chrome、微信、Claude 等。
+- 当时同时在跑：一个 agent 的 8B 冒烟（权重 5 GB）、另一个 agent 的 llama-bench、我的引擎测试和两轮逐位对拍。
+
+两条卡死机制
+
+1. 内存超量，而且超出的部分换不出去。 实验（单进程，mmap 进来的 2.4 GB 权重包成 no-copy buffer）显示：GPU 读过的 buffer 会被成块 wire，持续使用期间一直保持 wired，空闲约 10 秒后才被系统回收；只包装不读则不会 wire。所以推理时权重和 KV 实际上是钉在内存里的。总量超过 RAM 时，换页压力全部落到前台应用和 WindowServer 上，界面就卡住了。wire 的粒度是整个 buffer 还是只有碰到的页，全系统计数噪声太大，这次没测出来。
+2. GPU 被长命令缓冲独占。 P1 的 prefill 一次前向处理 512 个 token，全部放在一个命令缓冲里。4B 的 prefill 约 65 tok/s，一个块就要约 7.9 秒。这期间 WindowServer 很难拿到 GPU，即使内存充足，屏幕也像死了一样。几个进程同时提交长命令缓冲，情况更糟。
+
+现有代码的三个缺口
+- companion 预算从未生效。 crates/sydrix-server/src/worker.rs 一律用 RuntimeOptions::default()（dedicated）创建 Runtime。实测在 companion 下，4B q8_0 开 30000 上下文能加载成功；按 7 GiB 预算算，最多只能开约 21.9K。
+- 预算是静态的。 dedicated 取 recommendedMaxWorkingSetSize 的 90%，本机约 10.6 GiB，不看机器上别的进程占了多少。加上已经开着的约 7 GB 应用，必然超出 16 GB。
+- 记账靠手写加减，也没有任何运行时反馈。 add_resident / sub_resident 只有两处调用，引擎不知道系统处于什么状态。
+
+ 目标（按优先级）
+
+1. 硬目标：不卡死。 只

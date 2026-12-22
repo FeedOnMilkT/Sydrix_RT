@@ -116,7 +116,12 @@ def git_show(commit: str, path: str) -> str:
 
 
 def run_teacher_forced(model, tokenizer, case: dict) -> tuple[dict, dict]:
-    text = git_show(case["git_commit"], case["path"])
+    if "file" in case:
+        source = f"tests/golden/{case['file']}"
+        text = (REPO_ROOT / source).read_text()
+    else:
+        source = f"{case['git_commit']}:{case['path']}"
+        text = git_show(case["git_commit"], case["path"])
     ids = tokenizer(text, return_tensors="pt").input_ids[:, : case["max_tokens"]]
     with torch.no_grad():
         logits = model(ids).logits[0]
@@ -127,7 +132,7 @@ def run_teacher_forced(model, tokenizer, case: dict) -> tuple[dict, dict]:
     data = {"tokens": ids[0].int().numpy(), **summary, "logits_last": f32(logits[-1])}
     meta = {
         "n_tokens": int(ids.shape[1]),
-        "source": f"{case['git_commit']}:{case['path']}",
+        "source": source,
         "text_sha256": hashlib.sha256(text.encode()).hexdigest(),
         "ref_next_token_accuracy": next_match,
     }

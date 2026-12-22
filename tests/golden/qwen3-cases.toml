@@ -31,6 +31,45 @@ path = "docs/dev/development-plan.md"
 max_tokens = 1024
 topk = 32
 
+# With tf-devplan, the texts on which prefill shared with the Neural Engine is judged (ADR-010).
+# `file` is relative to this directory; those texts are frozen.
+[[case]]
+name = "tf-en"
+kind = "teacher_forced"
+git_commit = "5e25cd3"
+path = "AGENTS.md"
+max_tokens = 1024
+topk = 32
+
+[[case]]
+name = "tf-zh"
+kind = "teacher_forced"
+file = "texts/zh.txt"  # ADR-007 without its Markdown marks
+max_tokens = 1024
+topk = 32
+
+[[case]]
+name = "tf-code"
+kind = "teacher_forced"
+git_commit = "5e25cd3"
+path = "engine/src/resource/watchdog.cpp"
+max_tokens = 1024
+topk = 32
+
+[[case]]
+name = "tf-chat-en"
+kind = "teacher_forced"
+file = "texts/chat-en.txt"  # two questions, answered by qwen3-4b
+max_tokens = 1024
+topk = 32
+
+[[case]]
+name = "tf-chat-zh"
+kind = "teacher_forced"
+file = "texts/chat-zh.txt"  # two questions, answered by qwen3-4b
+max_tokens = 1024
+topk = 32
+
 [[case]]
 name = "greedy-chat"
 kind = "greedy"
