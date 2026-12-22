@@ -12,9 +12,10 @@ Scenarios (ADR-007 acceptance table):
   3. prefill-2048 4B prefill 2048 tokens: peak CB < 2x budget (100 ms), probe p99 < 50 ms.
   4. two-procs    Two concurrent 4B processes with SYDRIX_MEMORY_WAIT=600: second queues, never
                   simultaneously holding GPU slot or overlapping excess memory.
-  5. moe-7gb      4B + 3 GiB synthetic peer reservation (~7 GB scale). A real `run` attempt: pass
-                  when refused cleanly with OutOfMemory or run with a clamped context, and swap
-                  delta < 100 MB. The `sydrix mem` output is kept in the result.
+  5. moe-7gb      4B + synthetic peer reservation of at least 3 GiB, large enough that the full
+                  context does not fit. A real `run` attempt: pass when refused cleanly with
+                  OutOfMemory or run with a clamped context, and swap delta < 100 MB. The
+                  `sydrix mem` output is kept in the result.
 
 Quant: q8_0 is the default (ADR-007). For single, balloon and prefill-2048, if `sydrix mem` says
 the weights cannot fit at any context, the scenario falls back to q4_k_m. The result records
@@ -565,10 +566,22 @@ def scenario_two_procs(
     }
 
 
+def moe_peer_bytes(mem_output: str) -> int:
+    """At least 3 GiB, and enough that the model misses its full context by 1 GiB: how much 3 GiB
+    leaves depends on what the machine has free."""
+    gib = {
+        key: float(m.group(1))
+        for key in ("available now", "total needed")
+        if (m := re.search(rf"^{key}\s+([\d.]+) GiB", mem_output, re.MULTILINE))
+    }
+    spare = gib["available now"] - gib["total needed"] if len(gib) == 2 else 0.0
+    return int(max(3.0, spare + 1.0) * (1 << 30))
+
+
 def scenario_moe_7gb(
     sydrix_bin: Path, probe_bin: Path, model: str, quant: str | None, out_dir: Path
 ) -> dict[str, Any]:
-    """4B + 3 GiB synthetic peer uncommitted reservation (~7 GB scale), then a real run."""
+    """4B + a synthetic peer reservation (3 GiB or more, ~7 GB scale), then a real run."""
     probe_json = out_dir / "moe7gb-probe.json"
     mem_cmd = [str(sydrix_bin), "--profile", "dedicated", "mem", model]
     run_cmd = [str(sydrix_bin), "--profile", "dedicated", "run", model]
@@ -579,7 +592,9 @@ def scenario_moe_7gb(
     # No GPU-slot wait: admission must answer immediately, not queue behind the reservation.
     env = {k: v for k, v in os.environ.items() if k != "SYDRIX_MEMORY_WAIT"}
     run_res: subprocess.CompletedProcess[str] | None = None
-    peer = reserved_memory("stress-synthetic-3gib-reservation", 3 * (1 << 30))
+    idle = subprocess.run(mem_cmd, capture_output=True, text=True, check=False)
+    peer_bytes = moe_peer_bytes(idle.stdout)
+    peer = reserved_memory("stress-synthetic-reservation", peer_bytes)
     with peer, running_probe(probe_bin, probe_json):
         mem_res = subprocess.run(mem_cmd, capture_output=True, text=True, check=False)
         with contextlib.suppress(subprocess.TimeoutExpired):
@@ -604,6 +619,7 @@ def scenario_moe_7gb(
     mem_output = (mem_res.stdout + "\n" + mem_res.stderr).strip()
     return {
         "scenario": "moe-7gb",
+        "peer_reserved_gib": round(peer_bytes / (1 << 30), 2),
         "passed": not reasons,
         "reasons": reasons,
         "units": used_units(run_out),
