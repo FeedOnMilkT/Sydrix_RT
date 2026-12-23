@@ -27,7 +27,7 @@ class AutoreleaseScope {
 // Command buffers of the queue that may be unfinished at a time; opening one more blocks. A pass
 // split with the Neural Engine is encoded completely before the same thread lets the GPU go on, so
 // it must fit as a whole, next to a pass that is still running. Metal's default is 64.
-inline constexpr uint32_t kMaxOpenCbs = 512;
+inline constexpr uint32_t kMaxOpenCbs = 1024;
 
 // Owns the GPU device, its command queue and (optionally) the engine's metallib.
 class MetalDevice {
@@ -42,6 +42,7 @@ class MetalDevice {
 
   [[nodiscard]] MTL::Device* device() const { return device_.get(); }
   [[nodiscard]] MTL::CommandQueue* queue() const { return queue_.get(); }
+  // A second one, for work that must go on while the first one waits for an event.
   [[nodiscard]] uint64_t max_buffer_bytes() const { return device_->maxBufferLength(); }
   // Bytes of every Metal allocation of this process on the device (buffers, pipelines, heaps),
   // what the MemoryLedger is checked against in tests.

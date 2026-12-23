@@ -148,15 +148,30 @@ void Reservation::mark_taken() {
   taken_ = true;
 }
 
-void MemoryLedger::set_system_policy(ProbeFn probe, uint64_t headroom_bytes) {
+void MemoryLedger::set_system_policy(ProbeFn probe, uint64_t headroom_bytes,
+                                     uint64_t min_headroom_bytes) {
   std::lock_guard lock(mu_);
   probe_ = std::move(probe);
   headroom_bytes_ = headroom_bytes;
+  full_headroom_bytes_ = headroom_bytes;
+  min_headroom_bytes_ = std::min(min_headroom_bytes, headroom_bytes);
 }
 
-void MemoryLedger::set_headroom(uint64_t headroom_bytes) {
+uint64_t MemoryLedger::make_room(uint64_t essential) {
   std::lock_guard lock(mu_);
-  headroom_bytes_ = headroom_bytes;
+  headroom_bytes_ = fitted_headroom(admission_view_locked(), essential);
+  return headroom_bytes_;
+}
+
+uint64_t MemoryLedger::fitted_headroom(const AdmissionView& v, uint64_t essential) const {
+  if (essential == 0 || !v.system_checked) {
+    return full_headroom_bytes_;
+  }
+  // The system's free memory moves between this and the reservations.
+  constexpr uint64_t kSlack = 64ULL << 20;
+  const uint64_t taken = essential + kSlack + v.peer_uncommitted + v.self_uncommitted;
+  const uint64_t spare = v.system_reclaimable > taken ? v.system_reclaimable - taken : 0;
+  return std::clamp(spare, min_headroom_bytes_, full_headroom_bytes_);
 }
 
 void MemoryLedger::set_peer_reserved_probe(PeerReservedFn fn) {
@@ -175,9 +190,6 @@ AdmissionView MemoryLedger::admission_view_locked() const {
   v.profile_budget = budget_;
   v.held_total = usage_.total;
   v.profile_remaining = budget_ > usage_.total ? budget_ - usage_.total : 0;
-  v.headroom = headroom_bytes_;
-
-  uint64_t cap = v.profile_remaining;
   if (probe_) {
     const SystemMemorySnapshot snap = probe_();
     if (snap.valid) {
@@ -192,20 +204,24 @@ AdmissionView MemoryLedger::admission_view_locked() const {
       // up in the footprint or was marked as taken.
       const uint64_t accounted = snap.process_footprint_bytes + taken_;
       v.self_uncommitted = usage_.total > accounted ? usage_.total - accounted : 0;
-      const uint64_t reserved_floor = v.headroom + v.peer_uncommitted + v.self_uncommitted;
-      v.system_remaining =
-          v.system_reclaimable > reserved_floor ? v.system_reclaimable - reserved_floor : 0;
-      cap = std::min(cap, v.system_remaining);
-      if (v.pressure != PressureLevel::kNormal) {
-        cap = 0;
-      }
     }
   }
-  if (growth_veto_) {
-    cap = 0;
-  }
-  v.available = cap;
+  set_headroom(v, headroom_bytes_);
   return v;
+}
+
+void MemoryLedger::set_headroom(AdmissionView& v, uint64_t headroom) const {
+  v.headroom = headroom;
+  v.available = v.profile_remaining;
+  if (v.system_checked) {
+    const uint64_t reserved_floor = headroom + v.peer_uncommitted + v.self_uncommitted;
+    v.system_remaining =
+        v.system_reclaimable > reserved_floor ? v.system_reclaimable - reserved_floor : 0;
+    v.available = std::min(v.available, v.system_remaining);
+  }
+  if (vetoed_locked() || v.pressure != PressureLevel::kNormal) {
+    v.available = 0;
+  }
 }
 
 Result<Reservation> MemoryLedger::reserve(MemCategory c, uint64_t bytes, std::string_view what) {
@@ -214,7 +230,7 @@ Result<Reservation> MemoryLedger::reserve(MemCategory c, uint64_t bytes, std::st
   if (bytes > v.available) {
     std::string msg = std::string(what) + " needs " + format_bytes(bytes) + " but only " +
                       format_bytes(v.available) + " is available (" + describe_locked(v) + ")";
-    if (growth_veto_ && !veto_reason_.empty()) {
+    if (vetoed_locked() && !veto_reason_.empty()) {
       msg += "; growth blocked: " + veto_reason_;
     } else if (v.system_checked && v.pressure != PressureLevel::kNormal) {
       msg += "; system memory pressure is " + std::string(pressure_name(v.pressure));
@@ -225,12 +241,6 @@ Result<Reservation> MemoryLedger::reserve(MemCategory c, uint64_t bytes, std::st
   usage_.total += bytes;
   usage_.peak = std::max(usage_.peak, usage_.total);
   return Reservation(this, c, bytes);
-}
-
-Result<Reservation> MemoryLedger::reserve_within(MemCategory c, uint64_t bytes,
-                                                 std::string_view what, double max_wait_seconds) {
-  wait_available(bytes, max_wait_seconds);
-  return reserve(c, bytes, what);
 }
 
 bool MemoryLedger::wait_available(uint64_t bytes, double max_wait_seconds) const {
@@ -263,6 +273,13 @@ uint64_t MemoryLedger::available() const {
 AdmissionView MemoryLedger::admission_view() const {
   std::lock_guard lock(mu_);
   return admission_view_locked();
+}
+
+AdmissionView MemoryLedger::admission_view(uint64_t essential) const {
+  std::lock_guard lock(mu_);
+  AdmissionView v = admission_view_locked();
+  set_headroom(v, fitted_headroom(v, essential));
+  return v;
 }
 
 MemoryUsage MemoryLedger::usage() const {

@@ -1,0 +1,453 @@
+"""Calibrates which matrix products of prefill the Neural Engine takes, for a mixture of experts on
+this Mac (ADR-014, ADR-015).
+
+  1. Candidates: graphs without weights for chunks of several sizes. Everything but the size is
+     tried out in the engine on real text: how many calls the busiest experts get, and how much of
+     the other experts the GPU computes before it turns to the second chunk.
+  2. Every candidate is timed on the prompts it is for, in turn with the GPU alone.
+  3. pass_plan.py picks the sets of graphs with which the prompts of the evaluation's conversations
+     (tools/eval/scenarios.json) take the least time within the memory.
+  4. What waking the Neural Engine up costs, and the memory that the system locks, are measured.
+  5. The verdict: whole conversations, prefill and decode, with the graphs and by the GPU alone in
+     turn. Only what makes them faster is installed; no figure above decides that.
+
+What the engine reads, products.json, holds these measurements: it plans every prefill from them.
+
+Usage: scripts/dev ane-calibrate <model-id>[:<quant>] [--memory MIB] [--sizes 256,512] [--keep DIR],
+which calls this for every mixture.
+Writes under $SYDRIX_HOME/calib/<chip-id>/<model-id>/ane/<quant>/:
+  coreml-8bit/products.json, *.mlmodelc   the chosen sets; none if the GPU alone is as fast
+  plan-products.json                      every measurement and the choice
+"""
+
+from __future__ import annotations
+
+import datetime
+import json
+import platform
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Iterable, Sequence
+from dataclasses import asdict, replace
+from pathlib import Path
+
+import weightless
+from engine import CORE_ML_CACHE, SCENARIOS, Engine, NoMemory, chip_id
+from pass_plan import Plans, Timed, Variant, around, choose, paired
+from sdx_file import Sdx
+
+for tools in ("bench", "eval"):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / tools))
+import quality  # noqa: E402
+import texts  # noqa: E402
+from common import REPO_ROOT  # noqa: E402
+
+Json = dict
+
+SIZES = (128, 192, 256, 384, 512, 640, 768)  # tokens of a chunk
+CALLS = (1, 2, 3)
+HEAD = 6  # eighths
+OTHER_HEADS = (4, 8)
+EXPERTS = 4  # in one call
+SHARES = (1.0, 1.5, 2.0)  # of a chunk: the passes that a set is timed on
+SHORT = (32, 64, 96)  # prompts that are likely none of the Neural Engine's business
+ROUNDS = 3
+# A set of graphs has to save this share of the prompts' time.
+WORTH = 0.004
+NOISE = 0.01  # of a time; a smaller gain is none
+CONVERSATION_ROUNDS = 2
+# Until it is measured: what the system locks for a graph besides its surfaces.
+GRAPH_BYTES = 20 * 2**20
+JUDGED = 3  # texts
+PAGE, ROW_ALIGN = 16384, 64
+
+
+class Shapes:
+    """Of the matrices that the graphs are for."""
+
+    def __init__(self, sdx: Sdx) -> None:
+        ffn = sdx.layer(0)["ffn"]
+        if ffn["kind"] != "moe":
+            raise SystemExit("the graphs without weights are for mixtures of experts")
+        self.hidden, self.inter = sdx.arch["hidden"], ffn["expert_intermediate"]
+        self.products = [self.shape(sdx, f"layers.0.attn.{name}") for name in ("qkv", "o")]
+
+    @staticmethod
+    def shape(sdx: Sdx, name: str) -> tuple[int, int]:
+        parts = sdx.parts(name)
+        return sum(p["shape"][0] for p in parts), parts[0]["shape"][1]
+
+
+def graphs_of(v: Variant, shapes: Shapes, graph_bytes: int = GRAPH_BYTES) -> list[Json]:
+    """The manifest's entries for a set of graphs."""
+    out: list[Json] = [
+        {"kind": "product", "rows": rows, "cols": cols, "tokens": v.tokens, "bytes": graph_bytes,
+         "file": f"product-{rows}x{cols}x{v.tokens}.mlmodelc"}
+        for rows, cols in shapes.products
+    ]  # fmt: skip
+    tokens = v.tokens // 2  # of each expert, the most of the busiest ones get about so many
+    out.append(
+        {"kind": "experts", "experts": EXPERTS, "hidden": shapes.hidden, "inter": shapes.inter,
+         "tokens": tokens, "calls": v.calls, "shrink": weightless.SHRINK, "bytes": graph_bytes,
+         "file": f"experts-{EXPERTS}x{shapes.hidden}x{shapes.inter}x{tokens}.mlmodelc"}
+    )  # fmt: skip
+    return out
+
+
+def surface(matrices: int, rows: int, cols: int, element: int) -> int:
+    row = -(-cols * element // ROW_ALIGN) * ROW_ALIGN
+    return -(-matrices * rows * row // PAGE) * PAGE
+
+
+def surfaces_of(g: Json) -> tuple[int, int]:
+    """Bytes of a graph's weights for one call, and of its other inputs and outputs."""
+    t = g["tokens"]
+    if g["kind"] == "product":
+        weights = surface(1, g["rows"], g["cols"], 1) + surface(1, g["rows"], 1, 2)
+        return weights, surface(1, g["cols"], t, 2) + surface(1, g["rows"], t, 2)
+    n, hidden, inter = g["experts"], g["hidden"], g["inter"]
+    weights = sum(
+        surface(n, rows, cols, 1) + surface(n, rows, 1, 2)
+        for rows, cols in ((2 * inter, hidden), (hidden, inter))
+    )
+    return weights, 2 * surface(n, hidden, t, 2)
+
+
+def manifest(sets: Sequence[Json], alone: dict[int, float], wake_ms: float, about: Json) -> Json:
+    return {
+        "format": "sydrix-ane-products",
+        "version": 2,
+        "framework": "coreml",
+        "about": about,
+        "alone_ms": [[n, round(ms, 3)] for n, ms in sorted(alone.items())],
+        "wake_ms": round(wake_ms, 3),
+        "sets": list(sets),
+    }
+
+
+def set_entry(v: Variant, ms: dict[int, float], graphs: list[Json]) -> Json:
+    return {
+        "tokens": v.tokens,
+        "experts_head": v.head,
+        "pass_ms": [[n, round(t, 3)] for n, t in sorted(ms.items())],
+        "graphs": graphs,
+    }
+
+
+def always(v: Variant) -> dict[int, float]:
+    """Made up times with which the engine shares every pass that the set can take."""
+    return {1: 0.001, 2 * v.tokens: 0.002}
+
+
+def prompts_of(scenarios: Json) -> list[int]:
+    return [turn[0] for s in scenarios["scenarios"].values() for turn in s["turns"]]
+
+
+def context_of(scenario: Json) -> int:
+    return sum(t[0] + t[1] for t in scenario["turns"])
+
+
+def merged_alone(runs: Iterable[dict[int, dict]]) -> dict[int, float]:
+    """The GPU's times of all runs, in ms."""
+    found: dict[int, list[float]] = {}
+    for run in runs:
+        for n, t in run.items():
+            found.setdefault(n, []).extend(t["all_s"])
+    return {n: 1e3 * statistics.median(s) for n, s in sorted(found.items())}
+
+
+def wall_s(turns: Sequence[Json], key: str = "wall_s") -> float:
+    return sum(t[key] for t in turns)
+
+
+def verdict(rounds: dict[str, list[list[list[Json]]]]) -> Json:
+    """Of whole conversations by the GPU alone and shared: rounds[name][0 or 1] = [turns, ...]."""
+    out: Json = {"conversations": {}}
+    for name, (alone, shared) in rounds.items():
+        out["conversations"][name] = {
+            key: {
+                "alone": statistics.median(wall_s(r, key) for r in alone),
+                "shared": statistics.median(wall_s(r, key) for r in shared),
+            }
+            for key in ("wall_s", "prefill_s")
+        }
+    walls = [c["wall_s"] for c in out["conversations"].values()]
+    out["saved"] = 1 - sum(w["shared"] for w in walls) / sum(w["alone"] for w in walls)
+    out["faster"] = out["saved"] > NOISE and all(
+        w["shared"] < (1 + 2 * NOISE) * w["alone"] for w in walls
+    )
+    return out
+
+
+class Calibration:
+    def __init__(self, sdx_path: Path, scratch: Path) -> None:
+        self.sdx = Sdx(sdx_path)
+        self.shapes = Shapes(self.sdx)
+        self.sdx_path, self.scratch = sdx_path, scratch
+        self.engine = Engine(sdx_path, 8, "coreml", scratch)
+        self.graphs = scratch / "graphs"
+        self.graphs.mkdir()
+        self.graph_bytes = GRAPH_BYTES
+        self.record: Json = {"model": self.sdx.header["model_id"], "timed": []}
+        self.alone_runs: list[dict[int, dict]] = []
+        self.ratios: dict[Variant, dict[int, float]] = {}  # shared / alone by tokens
+        self.started = time.monotonic()
+
+    def say(self, text: str) -> None:
+        print(f"[{time.monotonic() - self.started:4.0f} s] {text}", flush=True)
+
+    def build(self, g: Json) -> None:
+        out = self.graphs / g["file"]
+        if out.exists():
+            return
+        if g["kind"] == "product":
+            graph = weightless.product_graph(g["rows"], g["cols"], g["tokens"])
+        else:
+            graph = weightless.experts_graph(g["experts"], g["hidden"], g["inter"], g["tokens"])
+        weightless.write(graph, out)
+
+    def bytes_of(self, variants: Sequence[Variant]) -> int:
+        """What the engine reserves for them (AneProducts::bytes_of). Sets share graphs, and the
+        surfaces that hold weights."""
+        graphs = {g["file"]: g for v in variants for g in graphs_of(v, self.shapes)}
+        calls = max((v.calls for v in variants), default=0)
+        total = 0
+        weights: dict[str, int] = {}
+        for g in graphs.values():
+            own, rest = surfaces_of(g)
+            calls_here = 1
+            if g["kind"] == "experts":
+                calls_here = max(v.calls for v in variants if v.tokens // 2 == g["tokens"])
+            total += self.graph_bytes + 2 * calls_here * rest  # two chunks
+            shape = "experts" if g["kind"] == "experts" else f"{g['rows']}x{g['cols']}"
+            weights[shape] = own * (calls if g["kind"] == "experts" else 1)
+        return total + 2 * sum(weights.values())
+
+    def artifact(self, name: str, sets: Sequence[Timed] | Sequence[Variant],
+                 alone: dict[int, float] | None = None, wake_ms: float = 0.0) -> Path:  # fmt: skip
+        """A calibration directory with these sets; without `alone` they take every pass."""
+        folder = self.scratch / name
+        target = folder / "ane" / self.sdx_path.stem / "coreml-8bit"
+        shutil.rmtree(folder, ignore_errors=True)
+        target.mkdir(parents=True)
+        entries = []
+        for s in sets:
+            v, ms = (s.variant, s.ms) if isinstance(s, Timed) else (s, always(s))
+            graphs = graphs_of(v, self.shapes, self.graph_bytes)
+            for g in graphs:
+                self.build(g)
+                link = target / g["file"]
+                if not link.exists():
+                    link.symlink_to(self.graphs / g["file"])
+            entries.append(set_entry(v, ms, graphs))
+        doc = manifest(entries, alone or {1: 1e4, 2: 2e4}, wake_ms, self.about())
+        (target / "products.json").write_text(json.dumps(doc, indent=1))
+        return folder
+
+    def about(self) -> Json:
+        commit = subprocess.run(["git", "describe", "--always", "--dirty"], cwd=REPO_ROOT,
+                                capture_output=True, text=True).stdout.strip()  # fmt: skip
+        return {
+            "model": self.record["model"],
+            "chip": self.record.get("chip"),
+            "macos": platform.mac_ver()[0],
+            "engine": commit,
+            "created": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
+        }
+
+    def time(self, variants: Sequence[Variant]) -> None:
+        """Candidates for chunks of one size, in turn with the GPU alone. If there is no memory for
+        all of them in one process, in several."""
+        size = variants[0].tokens
+        prompts = [int(share * size) for share in SHARES]
+        root = self.artifact("candidates", variants)
+        try:
+            sets = [[], *([i] for i in range(len(variants)))]
+            alone, *each = self.engine.seconds(prompts, sets, root, ROUNDS)
+        except NoMemory:
+            if len(variants) == 1:
+                self.say(f"no memory for chunks of {size} tokens")
+                return
+            for v in variants:
+                self.time([v])
+            return
+        self.alone_runs.append(alone)
+        for v, shared in zip(variants, each, strict=True):
+            ratios = {n: paired(alone[n]["all_s"], shared[n]["all_s"]) for n in prompts}
+            self.ratios[v] = ratios
+            self.record["timed"].append({"variant": asdict(v), "alone": alone, "shared": shared})
+            self.say(f"{size} tokens, {v.calls} calls, head {v.head}: "
+                     + ", ".join(f"{n}: {alone[n]['s'] * 1e3:.0f} -> {alone[n]['s'] * r * 1e3:.0f}"
+                                 for n, r in ratios.items()) + " ms")  # fmt: skip
+
+    def timed(self) -> tuple[dict[int, float], list[Timed]]:
+        alone = merged_alone(self.alone_runs)
+        return alone, [
+            Timed(v, {n: r * alone[n] for n, r in ratios.items()})
+            for v, ratios in self.ratios.items()
+        ]
+
+    def choose(self, prompts: list[int], memory: int) -> list[Timed]:
+        alone, candidates = self.timed()
+        chosen = choose(alone, candidates, around(prompts), self.bytes_of, memory, WORTH)
+        plans, nothing = Plans(alone, chosen), Plans(alone, [])
+        self.say("best: " + (", ".join(f"{s.variant.tokens} tokens x{s.variant.calls} head "
+                                       f"{s.variant.head}" for s in chosen) or "the GPU alone")
+                 + f"; {self.bytes_of([s.variant for s in chosen]) / 2**20:.0f} MiB; the prompts "
+                 f"in {sum(map(plans.ms, prompts)):.0f} instead of "
+                 f"{sum(map(nothing.ms, prompts)):.0f} ms")  # fmt: skip
+        return chosen
+
+    def measure(self, sizes: Sequence[int], prompts: list[int], memory: int) -> list[Timed]:
+        long = 2 * max(sizes)
+        self.alone_runs.append(self.engine.seconds([*SHORT, long, 2 * long], [[]], None, ROUNDS)[0])
+        for size in sizes:
+            self.time([Variant(size, calls, HEAD) for calls in CALLS])
+        for s in self.choose(prompts, memory):
+            self.time([replace(s.variant, head=head) for head in OTHER_HEADS])
+        return self.choose(prompts, memory)
+
+    def lock(self, chosen: list[Timed], memory: int) -> bool:
+        """Measures what the system locks while the graphs are in use, and whether it has it."""
+        variants = [s.variant for s in chosen]
+        root = self.artifact("locks", variants)
+        locked = self.engine.locked(max(v.tokens for v in variants), len(variants), root)
+        graphs = {g["file"] for v in variants for g in graphs_of(v, self.shapes)}
+        surfaces = self.bytes_of(variants) - len(graphs) * self.graph_bytes
+        self.graph_bytes = max(2**20, (locked - surfaces) // len(graphs))
+        self.record["locked"] = {"bytes": locked, "surfaces": surfaces, "graphs": len(graphs)}
+        self.say(f"locks {locked / 2**20:.0f} MiB: surfaces of {surfaces / 2**20:.0f} MiB and "
+                 f"{self.graph_bytes / 2**20:.0f} MiB per graph")  # fmt: skip
+        fits = locked <= memory
+        self.record["locked"]["fits"] = fits
+        if not fits:
+            self.say(f"that is more than the {memory / 2**20:.0f} MiB there are: what follows only "
+                     "says what the graphs would bring")  # fmt: skip
+            self.graph_bytes = GRAPH_BYTES
+        return fits
+
+    def wake(self, chosen: list[Timed]) -> float:
+        """ms on top of the first pass after a pause. The GPU alone is slower then, too."""
+        v = max((s.variant for s in chosen), key=lambda v: v.tokens)
+        n = 2 * v.tokens
+        root = self.artifact("wake", [v])
+        found = self.engine.after_pause(n, root, [[], [0]])
+        awake = self.engine.seconds([n], [[], [0]], root, ROUNDS)
+        slower = [1e3 * (p - a[n]["s"]) for p, a in zip(found, awake, strict=True)]
+        self.record["wake"] = {"tokens": n, "paused_s": found, "slower_ms": slower}
+        ms = max(0.0, slower[1] - slower[0])
+        self.say(f"after a pause {n} tokens take {slower[1]:.0f} ms longer, on the GPU alone "
+                 f"{slower[0]:.0f}: waking up takes {ms:.0f} ms")  # fmt: skip
+        return ms
+
+    def check(self, chosen: list[Timed]) -> None:
+        """That every set computes what the GPU does, and takes the memory that was planned for."""
+        variants = [s.variant for s in chosen]
+        judged = dict(list(texts.judged(self.sdx_path).items())[:JUDGED])
+        root = self.artifact("check", variants)
+        doc = self.engine.judge(judged, root, len(variants), alone=True)
+        found = [t for of_set in doc["sets"] for t in of_set]
+        self.record["quality"] = [{k: t[k] for k in t if k != "split_top1"} for t in found]
+        worst = max(t["nll_split"] - t["nll_gpu"] for t in found)
+        same = sum(t["same_top1"] for t in found) / sum(t["tokens"] for t in found)
+        self.say(f"predicts the texts with at most {worst:+.4f} nats per token; {same:.1%} of the "
+                 "likeliest tokens are the same (for information)")  # fmt: skip
+        if worst > quality.BROKEN_NLL:  # whether answers are as good, the evaluation says
+            raise SystemExit("the graphs compute something else than the GPU: not installed")
+        planned = self.bytes_of(variants)
+        if doc["ane"]["bytes"] != planned:
+            self.say(f"warning: the engine reserves {doc['ane']['bytes']} bytes, not {planned}")
+
+    def fitting(self, scenarios: Json) -> tuple[Json, int]:
+        """The conversations that there is memory for at all, and what is left for graphs next to
+        the longest of them."""
+        fit = dict(sorted(scenarios["scenarios"].items(), key=lambda s: context_of(s[1])))
+        while fit:
+            name, longest = list(fit.items())[-1]
+            try:
+                return {"scenarios": fit}, self.engine.room(context_of(longest), headroom=True)
+            except NoMemory as e:
+                self.say(f"{name} is left out: {e}")
+                self.record.setdefault("left_out", []).append(name)
+                del fit[name]
+        raise NoMemory("no memory for any conversation")
+
+    def judge(self, scenarios: Json, root: Path, chosen: list[Timed],
+              alone: dict[int, float]) -> Json:  # fmt: skip
+        path = self.scratch / "scenarios.json"
+        path.write_text(json.dumps(scenarios))
+        both = [[], list(range(len(chosen)))]
+        rounds = self.engine.conversations(path, root, both, CONVERSATION_ROUNDS)
+        found = verdict(rounds)
+        plans = Plans(alone, chosen)
+        for name, c in found["conversations"].items():
+            wall, prefill = c["wall_s"], c["prefill_s"]
+            planned = sum(plans.ms(t["prompt"]) for t in rounds[name][1][0]) / 1e3
+            c["planned_prefill_s"] = planned
+            self.say(f"{name}: the whole conversation {wall['alone']:.2f} -> {wall['shared']:.2f} s"
+                     f" ({wall['shared'] / wall['alone'] - 1:+.1%}), prefill {prefill['alone']:.2f}"
+                     f" -> {prefill['shared']:.2f} s (planned {planned:.2f})")  # fmt: skip
+        return found
+
+
+def calibrate(sdx_path: Path, calib_dir: Path, memory: int | None, sizes: Sequence[int]) -> None:
+    """`memory`: bytes for all graphs; None: what is free next to the model."""
+    chip = chip_id()
+    scenarios = json.loads(SCENARIOS.read_text())
+    with tempfile.TemporaryDirectory(dir=calib_dir, prefix=".calibrating-") as tmp:
+        run = Calibration(sdx_path, Path(tmp))
+        run.record["chip"] = chip
+        installed = calib_dir / "ane" / sdx_path.stem / "coreml-8bit"
+        installed.parent.mkdir(parents=True, exist_ok=True)
+        found: Json = {"faster": False}
+        chosen: list[Timed] = []
+        fits = True
+        try:
+            scenarios, room = run.fitting(scenarios)
+            memory = memory or room
+            prompts = prompts_of(scenarios)
+            run.say(f"{memory / 2**20:.0f} MiB for graphs")
+            run.record["memory"] = memory
+            chosen = run.measure(sorted(sizes), prompts, memory)
+            alone, _ = run.timed()
+            run.record["alone_ms"] = alone
+            run.record["chosen"] = [{"variant": asdict(s.variant), "ms": s.ms} for s in chosen]
+            if chosen:
+                fits = run.lock(chosen, memory)
+                wake_ms = run.wake(chosen)
+                run.check(chosen)
+                root = run.artifact("whole", chosen, alone, wake_ms)
+                found = run.judge(scenarios, root, chosen, alone)
+                run.record["verdict"] = found
+        except NoMemory as e:
+            sys.exit(f"{e}: close other programs, then calibrate again")
+        finally:  # whatever was measured is worth keeping
+            run.record["seconds"] = time.monotonic() - run.started
+            plan = installed.parent / "plan-products.json"
+            plan.write_text(json.dumps(run.record | {"about": run.about()}, indent=1))
+            shutil.rmtree(CORE_ML_CACHE, ignore_errors=True)
+        if installed.exists():
+            for old in [installed / "products.json", *installed.glob("*x*.mlmodelc")]:
+                shutil.rmtree(old) if old.is_dir() else old.unlink(missing_ok=True)
+        if not fits:
+            run.say("no graphs installed: the system locks more memory for them than there is")
+            return
+        if not found["faster"]:
+            run.say("the GPU alone is as fast: no graphs installed")
+            return
+        installed.mkdir(exist_ok=True)
+        source = root / "ane" / sdx_path.stem / "coreml-8bit"
+        for link in source.glob("*.mlmodelc"):
+            shutil.move(link.resolve(), installed / link.name)
+        # By this the evaluation sees whether the measurements still hold.
+        installed_doc = json.loads((source / "products.json").read_text())
+        installed_doc["about"]["prefill_s"] = {
+            name: c["prefill_s"]["shared"] for name, c in found["conversations"].items()
+        }
+        # Last: it is what the engine looks for.
+        (installed / "products.json").write_text(json.dumps(installed_doc, indent=1))
+        run.say(f"installed in {installed}: whole conversations take {found['saved']:.1%} less")

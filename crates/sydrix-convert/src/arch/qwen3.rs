@@ -4,7 +4,10 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{ArchError, ArchPlan, OutTensor};
+use super::{
+    ArchError, ArchPlan, AttnDims, OutTensor, activation_dtype, attention_tensors, f32_decimal,
+    hf_name_with,
+};
 use crate::gguf::{GgufFile, GgufValue};
 
 #[derive(Debug, Deserialize)]
@@ -31,14 +34,6 @@ struct Config {
     hidden_act: Option<String>,
     #[serde(default)]
     torch_dtype: Option<String>,
-}
-
-fn activation_dtype(torch_dtype: Option<&str>) -> &'static str {
-    match torch_dtype {
-        Some("float16") => "f16",
-        Some("float32") => "f32",
-        _ => "bf16",
-    }
 }
 
 pub fn plan(config: &Value) -> Result<ArchPlan, ArchError> {
@@ -105,11 +100,7 @@ pub fn plan(config: &Value) -> Result<ArchPlan, ArchError> {
     let q_dim = c.num_attention_heads * head_dim;
     let kv_dim = c.num_key_value_heads * head_dim;
     let ff = c.intermediate_size;
-    let t = |name: String, shape: Vec<u64>, sources: Vec<String>| OutTensor {
-        name,
-        shape,
-        sources,
-    };
+    let t = OutTensor::new;
 
     let mut tensors = vec![t(
         "tok_embd".into(),
@@ -119,46 +110,14 @@ pub fn plan(config: &Value) -> Result<ArchPlan, ArchError> {
     for i in 0..c.num_hidden_layers {
         let src = |s: &str| format!("model.layers.{i}.{s}");
         let dst = |s: &str| format!("layers.{i}.{s}");
-        tensors.push(t(
-            dst("attn_norm"),
-            vec![h],
-            vec![src("input_layernorm.weight")],
-        ));
-        tensors.push(t(
-            dst("attn.qkv"),
-            vec![q_dim + 2 * kv_dim, h],
-            vec![
-                src("self_attn.q_proj.weight"),
-                src("self_attn.k_proj.weight"),
-                src("self_attn.v_proj.weight"),
-            ],
-        ));
-        if c.attention_bias {
-            tensors.push(t(
-                dst("attn.qkv_bias"),
-                vec![q_dim + 2 * kv_dim],
-                vec![
-                    src("self_attn.q_proj.bias"),
-                    src("self_attn.k_proj.bias"),
-                    src("self_attn.v_proj.bias"),
-                ],
-            ));
-        }
-        tensors.push(t(
-            dst("attn.q_norm"),
-            vec![head_dim],
-            vec![src("self_attn.q_norm.weight")],
-        ));
-        tensors.push(t(
-            dst("attn.k_norm"),
-            vec![head_dim],
-            vec![src("self_attn.k_norm.weight")],
-        ));
-        tensors.push(t(
-            dst("attn.o"),
-            vec![h, q_dim],
-            vec![src("self_attn.o_proj.weight")],
-        ));
+        let dims = AttnDims {
+            hidden: h,
+            head_dim,
+            q_dim,
+            kv_dim,
+            bias: c.attention_bias,
+        };
+        tensors.extend(attention_tensors(&dims, &src, &dst));
         tensors.push(t(
             dst("ffn_norm"),
             vec![h],
@@ -199,12 +158,6 @@ pub fn plan(config: &Value) -> Result<ArchPlan, ArchError> {
         tensors,
         dropped_duplicates,
     })
-}
-
-/// GGUF stores float hyperparameters as f32; the shortest decimal that round-trips through f32
-/// recovers what config.json says (1e-6, not 9.999999974752427e-7).
-fn f32_decimal(x: f64) -> f64 {
-    (x as f32).to_string().parse().unwrap_or(x)
 }
 
 /// Rebuilds the config.json fields [`plan`] reads from GGUF metadata (llama.cpp
@@ -275,40 +228,14 @@ pub fn config_from_gguf(file: &GgufFile) -> Result<Value, ArchError> {
     }))
 }
 
-/// llama.cpp tensor name -> HF name (`gguf-py` `TensorNameMap` for Qwen3). Unknown names are
-/// returned unchanged so the converter reports them as unmapped.
+/// llama.cpp tensor name -> HF name (`gguf-py` `TensorNameMap` for Qwen3).
 pub fn hf_name(gguf: &str) -> String {
-    match gguf {
-        "token_embd.weight" => return "model.embed_tokens.weight".into(),
-        "output_norm.weight" => return "model.norm.weight".into(),
-        "output.weight" => return "lm_head.weight".into(),
-        _ => {}
-    }
-    let Some((layer, rest)) = gguf
-        .strip_prefix("blk.")
-        .and_then(|r| r.split_once('.'))
-        .filter(|(l, _)| l.parse::<u64>().is_ok())
-    else {
-        return gguf.to_string();
-    };
-    let Some((part, suffix)) = rest.rsplit_once('.') else {
-        return gguf.to_string();
-    };
-    let hf = match part {
-        "attn_norm" => "input_layernorm",
-        "attn_q" => "self_attn.q_proj",
-        "attn_k" => "self_attn.k_proj",
-        "attn_v" => "self_attn.v_proj",
-        "attn_output" => "self_attn.o_proj",
-        "attn_q_norm" => "self_attn.q_norm",
-        "attn_k_norm" => "self_attn.k_norm",
-        "ffn_norm" => "post_attention_layernorm",
-        "ffn_gate" => "mlp.gate_proj",
-        "ffn_up" => "mlp.up_proj",
-        "ffn_down" => "mlp.down_proj",
-        _ => return gguf.to_string(),
-    };
-    format!("model.layers.{layer}.{hf}.{suffix}")
+    hf_name_with(gguf, |part| match part {
+        "ffn_gate" => Some("mlp.gate_proj"),
+        "ffn_up" => Some("mlp.up_proj"),
+        "ffn_down" => Some("mlp.down_proj"),
+        _ => None,
+    })
 }
 
 #[cfg(test)]

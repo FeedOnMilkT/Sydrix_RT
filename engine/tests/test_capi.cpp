@@ -69,6 +69,7 @@ TEST_CASE("capi: GPU selftest kernel") {
 }
 
 TEST_CASE("capi: session lifecycle, greedy decode and stats") {
+  size_t kept = 0;
   TinyConfig c;
   const auto path = sydrix::test::write_tiny_model(c, "capi_tiny.sdx");
   sdx_runtime_config cfg;
@@ -108,7 +109,9 @@ TEST_CASE("capi: session lifecycle, greedy decode and stats") {
   CHECK(sdx_session_decode(s, &greedy, nullptr, 0, &a) == SDX_OK);
   CHECK(sdx_session_n_tokens(s) == 11);
   // Same prefix again via truncate -> same greedy token.
-  CHECK(sdx_session_truncate(s, 10) == SDX_OK);
+  CHECK(sdx_session_truncate(s, 10, &kept) == SDX_OK);
+  CHECK(kept == 10);
+  CHECK(sdx_session_truncate(s, 10, nullptr) == SDX_ERR_INVALID_ARGUMENT);
   CHECK(sdx_session_decode(s, nullptr, nullptr, 0, &b) == SDX_OK);
   CHECK(a == b);
 
@@ -117,9 +120,9 @@ TEST_CASE("capi: session lifecycle, greedy decode and stats") {
   sdx_sampling_init(&hot);
   hot.temperature = 1.5F;
   hot.seed = 1234;
-  CHECK(sdx_session_truncate(s, 10) == SDX_OK);
+  CHECK(sdx_session_truncate(s, 10, &kept) == SDX_OK);
   CHECK(sdx_session_decode(s, &hot, nullptr, 0, &a) == SDX_OK);
-  CHECK(sdx_session_truncate(s, 10) == SDX_OK);
+  CHECK(sdx_session_truncate(s, 10, &kept) == SDX_OK);
   CHECK(sdx_session_decode(s, &hot, nullptr, 0, &b) == SDX_OK);
   CHECK(a == b);
   hot.top_p = 0.0F;
@@ -163,7 +166,8 @@ int collect_token(int32_t token, void* user) {
 }  // namespace
 
 TEST_CASE("generate: C ABI sdx_session_generate") {
-  CHECK(SDX_ABI_VERSION == 3);
+  size_t kept = 0;
+  CHECK(SDX_ABI_VERSION == 4);
   TinyConfig c;
   const auto path = sydrix::test::write_tiny_model(c, "gen_capi.sdx");
   sdx_runtime_config cfg;
@@ -212,8 +216,8 @@ TEST_CASE("generate: C ABI sdx_session_generate") {
   CHECK(got.tokens == want);
 
   // Stop token (the third of the next tokens), no callback.
-  CHECK(sdx_session_truncate(a, prompt.size()) == SDX_OK);
-  CHECK(sdx_session_truncate(b, prompt.size()) == SDX_OK);
+  CHECK(sdx_session_truncate(a, prompt.size(), &kept) == SDX_OK);
+  CHECK(sdx_session_truncate(b, prompt.size(), &kept) == SDX_OK);
   const int32_t stop[1] = {want[2]};
   const bool first_occurrence = want[0] != want[2] && want[1] != want[2];
   opts.on_token = nullptr;
@@ -227,7 +231,7 @@ TEST_CASE("generate: C ABI sdx_session_generate") {
   CHECK(sdx_session_n_tokens(a) == prompt.size() + n);
 
   // Callback stop, a sampling struct, and max_tokens 0.
-  CHECK(sdx_session_truncate(a, prompt.size()) == SDX_OK);
+  CHECK(sdx_session_truncate(a, prompt.size(), &kept) == SDX_OK);
   sdx_sampling hot;
   sdx_sampling_init(&hot);
   hot.temperature = 0.8F;
@@ -242,7 +246,7 @@ TEST_CASE("generate: C ABI sdx_session_generate") {
   opts.user = &hot_tokens;
   CHECK(sdx_session_generate(a, &opts, &n, &why) == SDX_OK);
   CHECK(n == 3 && why == SDX_FINISH_CALLBACK && hot_tokens.tokens.size() == 3);
-  CHECK(sdx_session_truncate(b, prompt.size()) == SDX_OK);
+  CHECK(sdx_session_truncate(b, prompt.size(), &kept) == SDX_OK);
   for (int i = 0; i < 3; ++i) {
     int32_t t = -1;
     CHECK(sdx_session_decode(b, &hot, nullptr, 0, &t) == SDX_OK);
@@ -271,7 +275,7 @@ TEST_CASE("generate: C ABI sdx_session_generate") {
   bad_stop.stop_tokens = nullptr;
   bad_stop.n_stop_tokens = 2;
   CHECK(sdx_session_generate(a, &bad_stop, &n, &why) == SDX_ERR_INVALID_ARGUMENT);
-  CHECK(sdx_session_truncate(a, prompt.size()) == SDX_OK);
+  CHECK(sdx_session_truncate(a, prompt.size(), &kept) == SDX_OK);
   sdx_sampling invalid = hot;
   invalid.top_p = 0.0F;
   opts.sampling = &invalid;

@@ -1,24 +1,45 @@
-// Raw observations of one model for the evaluation (ADR-011); run_eval.py drives it and
+// Raw observations of one model for the evaluation (ADR-011, ADR-013); run_eval.py drives it and
 // analyze.py interprets the output.
 //
 //   sydrix_eval_probe <model.sdx> --out <file.json> [--ane-bits 8|4|0] [--calib-dir D]
-//                     [--framework coreml|coreai] [--prefill 512] [--depths 0,1024] [--gen 64]
-//                     [--reps 5] [--scenarios scenarios.json --seconds 20]
-//                     [--profile dedicated|companion]
+//                     [--framework coreml|coreai] [--profile dedicated|companion]
+//                     --scenarios scenarios.json [--words tokens.json] [--seconds 20]
+//                     [--rounds 1] [--deep] [--graph-sets sets.json]
 //                     [--inject-delay-ms MS] [--inject-error E] [--inject-graph N]
-//   sydrix_eval_probe <model.sdx> --out <file.json> --texts tokens.json [the graphs' options]
+//   sydrix_eval_probe <model.sdx> --out <file.json> --texts tokens.json [--text-rows N]
+//   [--graph-sets sets.json]
+//                     [the graphs' options]
+//   sydrix_eval_probe <model.sdx> --out <file.json> --words tokens.json --prompts 64,512,...
+//                     [--graph-sets sets.json] [--rounds 5] [the graphs' options]
+//   sydrix_eval_probe <model.sdx> --out <file.json> --routes tokens.json [--states file.f32]
 //
-// prefill: untraced times, then traced passes with every GPU op and every Neural Engine graph.
-// decode:  untraced times and the command buffers of the real two-step pipeline, then one encoder
-//          per op for the per-kernel numbers.
 // scenarios: whole conversations, turn after turn on one growing context, repeated for a while. A
-//          turn is [prompt, answer] in tokens, or [prompt, answer, seconds to pause before]. No
-//          tracing: the engine's own counters say when both units worked and when one waited.
+//          turn is [prompt, answer] in tokens, or [prompt, answer, seconds to pause before]. The
+//          timed rounds carry nothing but the engine's own counters; the hardware counters are read
+//          before and after a round, outside the timed turns.
+// words:   {"name": [token, ...]}: what the prompts consist of, one text after another. Without it
+//          they are made up, which is as good unless the model has a mixture of experts.
+// --deep:  two more plays of every conversation, never timed for the result: one reads the
+//          hardware counters at the end of every phase and traces the decode pipeline, one has the
+//          op profiler on (a trace of the prefill, a table of kernels per phase).
 // texts:   {"name": [token, ...]}: the split prefill against the GPU alone, as in the engine test
-//          "split with the Neural Engine", and nothing else: the graphs are gone afterwards.
+//          "split with the Neural Engine", and nothing else. Next to it "decode": the
+//          same tokens one by one, as the GPU decodes them. Its rounding differs from that of the
+//          prefill too, so this is how far apart two accepted ways to compute the model are.
+// graph sets: [[graph, ...], ...]: once per entry, with only these graphs of the manifest, or with
+//          only these sets of graphs without weights. For the calibration. [] = the GPU alone.
+// prompts: "available_bytes", what a session leaves of the memory; "with_headroom_bytes", the same
+//          for those that may take headroom (graphs without weights); and the seconds that
+//          prefilling so many tokens takes, with each set of graphs in turn, over and over in one
+//          process: that is what makes small differences visible. [] = the GPU alone.
+//          With --deep also "ops": the time of every GPU op, in one more run.
+// routes:  {"layer": [share of the tokens that the router sends to expert e, ...]} over the texts,
+//          and with --states what the FFNs read, before its norm, at the start of every text:
+//          f32 [text][layer][128 tokens][hidden].
 // --inject-*: faults the evaluation must find (its acceptance test): graph N (default: every one)
 //          takes MS longer, or returns values off by a relative error E.
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -27,6 +48,8 @@
 #include <map>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <numeric>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -37,6 +60,9 @@
 #include "backends/metal/op_profiler.hpp"
 #include "core/clock.hpp"
 #include "core/trace.hpp"
+#include "format/mapped_file.hpp"
+#include "format/sdx_file.hpp"
+#include "hw_counters.hpp"
 #include "runtime/model.hpp"
 #include "runtime/runtime.hpp"
 #include "runtime/session.hpp"
@@ -53,23 +79,23 @@ using sydrix::backends::ane::Surface;
 using sydrix::backends::metal::OpProfiler;
 using sydrix::core::monotonic_seconds;
 using sydrix::core::Trace;
+using sydrix::eval::HwCounters;
+using sydrix::eval::HwSample;
 using sydrix::runtime::Model;
 using sydrix::runtime::Session;
 
 constexpr size_t kTraceEvents = 200'000;
-constexpr uint32_t kTracedPasses = 3;
 constexpr double kCloseCosine = 0.999;  // ADR-010
-constexpr uint32_t kTextChunk = 256;    // logits kept at once: a chunk of the graphs
 
 struct Args {
-  std::string model, out, calib_dir, framework, texts, scenarios;
+  std::string model, out, calib_dir, framework, texts, sets, scenarios, words, routes, states;
+  std::vector<uint32_t> prompts;
   double seconds = 20.0;
   bool companion = false;
+  bool deep = false;
   uint32_t ane_bits = 8;
-  uint32_t prefill = 512;
-  std::vector<uint32_t> depths = {0, 1024};
-  uint32_t gen = 64;
-  uint32_t reps = 5;
+  uint32_t rounds = 1;       // at least, besides --seconds
+  uint32_t text_rows = 512;  // of --texts in a pass: all their logits are kept
 };
 
 double g_delay_ms = 0.0;
@@ -101,6 +127,10 @@ Args parse(int argc, char** argv) {
       a.model = arg;
       continue;
     }
+    if (arg == "--deep") {
+      a.deep = true;
+      continue;
+    }
     if (i + 1 >= argc) {
       die("missing value for " + arg);
     }
@@ -114,23 +144,26 @@ Args parse(int argc, char** argv) {
       a.calib_dir = value;
     } else if (arg == "--framework") {
       a.framework = value;
-    } else if (arg == "--prefill") {
-      a.prefill = number;
-    } else if (arg == "--depths") {
-      a.depths.clear();
-      for (size_t at = 0; at < value.size();) {
-        const size_t comma = std::min(value.find(',', at), value.size());
-        a.depths.push_back(static_cast<uint32_t>(std::stoul(value.substr(at, comma - at))));
-        at = comma + 1;
-      }
-    } else if (arg == "--gen") {
-      a.gen = std::max(1U, number);
-    } else if (arg == "--reps") {
-      a.reps = std::max(1U, number);
     } else if (arg == "--texts") {
       a.texts = value;
+    } else if (arg == "--text-rows") {
+      a.text_rows = number;
+    } else if (arg == "--graph-sets") {
+      a.sets = value;
     } else if (arg == "--scenarios") {
       a.scenarios = value;
+    } else if (arg == "--words") {
+      a.words = value;
+    } else if (arg == "--routes") {
+      a.routes = value;
+    } else if (arg == "--states") {
+      a.states = value;
+    } else if (arg == "--prompts") {
+      for (const auto& n : json::parse("[" + value + "]")) {
+        a.prompts.push_back(n.get<uint32_t>());
+      }
+    } else if (arg == "--rounds") {
+      a.rounds = std::max(1U, number);
     } else if (arg == "--seconds") {
       a.seconds = std::strtod(value.c_str(), nullptr);
     } else if (arg == "--profile") {
@@ -155,7 +188,7 @@ Args parse(int argc, char** argv) {
 class FaultyGraphs final : public GraphSet {
  public:
   FaultyGraphs(std::unique_ptr<GraphSet> graphs, const GraphSetSpec& spec)
-      : graphs_(std::move(graphs)), channels_(spec.channels), tokens_(spec.tokens) {}
+      : graphs_(std::move(graphs)), channels_(spec.out_channels), tokens_(spec.tokens) {}
   [[nodiscard]] Surface input(uint32_t slot) const override { return graphs_->input(slot); }
   [[nodiscard]] Surface output(uint32_t slot) const override { return graphs_->output(slot); }
   Status run(uint32_t index, uint32_t slot) override {
@@ -219,14 +252,43 @@ std::vector<Framework> choose_frameworks(const std::string& name) {
   return out;
 }
 
-// The synthetic prompt of tools/bench/kernels.
-std::vector<int32_t> prompt(uint32_t n, uint32_t vocab) {
-  std::vector<int32_t> t(n);
-  for (uint32_t i = 0; i < n; ++i) {
-    t[i] = static_cast<int32_t>(1000 + (static_cast<uint64_t>(i) * 7919) % (vocab / 2));
+json read_json(const std::string& path) {
+  std::ifstream in(path);
+  if (!in) {
+    die("cannot read " + path);
   }
-  return t;
+  return json::parse(in);
 }
+
+// Where prompts come from: the texts of --words one after another, from the start again behind the
+// last one; without them the synthetic prompt of tools/bench/kernels.
+class Words {
+ public:
+  Words(const std::string& path, uint32_t vocab) : vocab_(vocab) {
+    if (!path.empty()) {
+      for (const auto& [name, ids] : read_json(path).items()) {
+        for (const auto& id : ids) {
+          tokens_.push_back(id.get<int32_t>());
+        }
+      }
+    }
+  }
+
+  // The `n` tokens from `at` on.
+  [[nodiscard]] std::vector<int32_t> take(size_t at, uint32_t n) const {
+    std::vector<int32_t> t(n);
+    for (uint32_t i = 0; i < n; ++i) {
+      t[i] = tokens_.empty()
+                 ? static_cast<int32_t>(1000 + (static_cast<uint64_t>(i) * 7919) % (vocab_ / 2))
+                 : tokens_[(at + i) % tokens_.size()];
+    }
+    return t;
+  }
+
+ private:
+  std::vector<int32_t> tokens_;
+  uint32_t vocab_;
+};
 
 json to_json(const Trace& trace, double start, double end) {
   static constexpr const char* kUnits[] = {"cpu", "gpu", "ane"};
@@ -238,84 +300,13 @@ json to_json(const Trace& trace, double start, double end) {
                       {"start_us", (e.start - start) * 1e6},
                       {"end_us", (e.end - start) * 1e6},
                       {"bytes", e.bytes},
-                      {"flops", e.flops}});
+                      {"flops", e.flops},
+                      {"padded_flops", std::max(e.flops, e.padded_flops)}});
   }
   return {{"wall_us", (end - start) * 1e6}, {"dropped", trace.dropped()}, {"events", events}};
 }
 
-json probe_prefill(const Args& a, Model& model, Session& session, OpProfiler& profiler) {
-  const auto tokens = prompt(a.prefill, model.plan().arch.vocab_size);
-  auto& rt = model.runtime();
-  const auto run = [&] {
-    check(session.truncate(0));
-    const double t0 = monotonic_seconds();
-    check(session.prefill(tokens));
-    return std::pair{t0, monotonic_seconds()};
-  };
-  for (int i = 0; i < 4; ++i) {  // the pacer finds its chunk size
-    run();
-  }
-  json plain = json::array();
-  json waits = json::array();
-  json busy = json::array();
-  for (uint32_t r = 0; r < a.reps; ++r) {
-    rt.reset_stats();
-    const auto [t0, t1] = run();
-    plain.push_back(t1 - t0);
-    waits.push_back(rt.stats().gpu_wait_seconds);
-    busy.push_back(rt.stats().gpu_seconds);
-  }
-  Trace trace(kTraceEvents);
-  profiler.set_trace(&trace);
-  session.set_profiler(&profiler);
-  json traced = json::array();
-  for (uint32_t r = 0; r < kTracedPasses; ++r) {
-    trace.clear();
-    const auto [t0, t1] = run();
-    traced.push_back(to_json(trace, t0, t1));
-  }
-  session.set_profiler(nullptr);
-  profiler.set_trace(nullptr);
-  profiler.reset();
-  return {{"tokens", a.prefill},
-          {"seconds", plain},
-          {"gpu_wait_seconds", waits},
-          {"gpu_seconds", busy},
-          {"traced", traced}};
-}
-
-json probe_decode(const Args& a, uint32_t depth, Model& model, Session& session,
-                  OpProfiler& profiler) {
-  const auto context = prompt(std::max(1U, depth), model.plan().arch.vocab_size);
-  const sydrix::runtime::GenerateOptions options{.max_tokens = a.gen};
-  check(session.truncate(0));
-  check(session.prefill(context));
-  const auto run = [&] {
-    check(session.truncate(context.size()));
-    check(session.decode({}, {}).status());  // the logits that truncate() dropped
-    sydrix::runtime::GenerateResult result;
-    const double t0 = monotonic_seconds();
-    check(session.generate(options, {}, result));
-    if (result.n_tokens != a.gen) {
-      die("generate stopped early");
-    }
-    return std::pair{t0, monotonic_seconds()};
-  };
-  run();
-  json plain = json::array();
-  for (uint32_t r = 0; r < a.reps; ++r) {
-    const auto [t0, t1] = run();
-    plain.push_back(t1 - t0);
-  }
-  Trace trace(kTraceEvents);
-  session.set_pipeline_trace(&trace);
-  const auto [t0, t1] = run();
-  session.set_pipeline_trace(nullptr);
-
-  profiler.reset();
-  session.set_profiler(&profiler);  // one step at a time from here on
-  run();
-  session.set_profiler(nullptr);
+json ops_json(const OpProfiler& profiler) {
   json ops = json::array();
   for (const auto& t : profiler.totals()) {
     ops.push_back({{"name", t.op},
@@ -324,32 +315,102 @@ json probe_decode(const Args& a, uint32_t depth, Model& model, Session& session,
                    {"flops", t.flops},
                    {"count", t.count}});
   }
-  profiler.reset();
-  return {{"depth", depth},
-          {"tokens", a.gen},
-          {"seconds", plain},
-          {"pipeline", to_json(trace, t0, t1)},
-          {"op_steps", a.gen + 1},  // with the one that recomputes the logits
-          {"ops", ops}};
+  return ops;
 }
 
-// One conversation: every turn adds a prompt to what is there and generates an answer.
-json play(const json& turns, Model& model, Session& session) {
+json hw_json(const HwCounters& hw, const HwSample& from, const HwSample& to) {
+  json out = json::object();
+  for (const auto& [key, value] : hw.delta(from, to)) {
+    out[key] = value;
+  }
+  return out;
+}
+
+// What of the Neural Engine takes part in prefill, once a session has loaded it.
+json ane_json(const Model& model) {
+  if (const auto products = model.products(); products != nullptr) {
+    return {{"route", "products"},
+            {"graphs", products->graphs()},
+            {"sets", products->sets()},
+            {"bytes", products->bytes()}};
+  }
+  if (const auto offload = model.offload(); offload != nullptr) {
+    return {{"route", "offload"},
+            {"graphs", offload->graphs()},
+            {"layers", offload->layers()},
+            {"bytes", offload->bytes()}};
+  }
+  return {{"route", "none"}, {"graphs", 0}};
+}
+
+// Only these graphs, or sets of them, from now on; none = the GPU alone.
+void share_only(Model& model, const std::vector<uint32_t>& which) {
+  if (const auto products = model.products(); products != nullptr) {
+    products->share_only(which);
+  } else if (const auto offload = model.offload(); offload != nullptr) {
+    offload->share_only(which);
+  } else if (!which.empty()) {
+    die("no graphs are loaded");
+  }
+}
+
+// What a play may attach. `hw`: counters around the whole play (timed) or around every phase
+// (counters round). `pipeline`: trace of generate(). `profiler`: every op timed, which slows the
+// play down and makes decode synchronous.
+struct Rig {
+  const HwCounters* hw = nullptr;
+  bool per_phase = false;
+  Trace* pipeline = nullptr;
+  OpProfiler* profiler = nullptr;
+  Trace* ops_trace = nullptr;  // events of the prefill, with `profiler`
+};
+
+// One conversation: every turn adds a prompt to what is there and generates an answer. The
+// numbers of a turn are taken outside [t0, t2], which is what the result times.
+json play(const json& turns, const Words& words, Model& model, Session& session,
+          const Rig& rig = {}) {
   auto& stats = model.runtime().stats();
-  check(session.truncate(0));
+  check(session.truncate(0).status());
   json out = json::array();
+  size_t said = 0;
   for (const auto& turn : turns) {
-    const auto tokens = prompt(turn[0].get<uint32_t>(), model.plan().arch.vocab_size);
+    const auto tokens = words.take(said, turn[0].get<uint32_t>());
+    said += tokens.size();
     const sydrix::runtime::GenerateOptions options{.max_tokens = turn[1].get<uint32_t>()};
     const size_t context = session.n_tokens();
-    if (turn.size() > 2) {
-      std::this_thread::sleep_for(std::chrono::duration<double>(turn[2].get<double>()));
+    const double pause = turn.size() > 2 ? turn[2].get<double>() : 0.0;
+    std::this_thread::sleep_for(std::chrono::duration<double>(pause));
+    json detail = json::object();
+    HwSample before;
+    if (rig.per_phase) {
+      before = rig.hw->snapshot();
+    }
+    if (rig.profiler != nullptr) {
+      rig.profiler->reset();
+      rig.ops_trace->clear();
     }
     model.runtime().reset_stats();
     const double t0 = monotonic_seconds();
     check(session.prefill(tokens));
     const double t1 = monotonic_seconds();
     const double prefill_gpu = stats.gpu_seconds;
+    const double prefill_cb_gap = stats.cb_gap_seconds;
+    if (rig.per_phase) {
+      const HwSample mid = rig.hw->snapshot();
+      detail["hw_prefill"] = hw_json(*rig.hw, before, mid);
+      before = rig.hw->snapshot();
+    }
+    double generate_from = monotonic_seconds();
+    if (rig.profiler != nullptr) {
+      detail["ops_prefill"] = ops_json(*rig.profiler);
+      detail["trace_prefill"] = to_json(*rig.ops_trace, t0, t1);
+      rig.profiler->reset();
+      rig.profiler->set_trace(nullptr);
+      generate_from = monotonic_seconds();
+    }
+    if (rig.pipeline != nullptr) {
+      rig.pipeline->clear();
+    }
     std::vector<double> at;
     at.reserve(options.max_tokens);
     sydrix::runtime::GenerateResult result;
@@ -364,28 +425,45 @@ json play(const json& turns, Model& model, Session& session) {
     if (result.n_tokens != options.max_tokens) {
       die("a conversation stopped early");
     }
+    if (rig.per_phase) {
+      detail["hw_decode"] = hw_json(*rig.hw, before, rig.hw->snapshot());
+    }
+    if (rig.pipeline != nullptr) {
+      detail["pipeline"] = to_json(*rig.pipeline, generate_from, t2);
+    }
+    if (rig.profiler != nullptr) {
+      detail["ops_decode"] = ops_json(*rig.profiler);
+      detail["dropped_ops"] = rig.profiler->dropped();
+      rig.profiler->set_trace(rig.ops_trace);
+    }
     json token_ms = json::array();
     for (size_t i = 1; i < at.size(); ++i) {
       token_ms.push_back((at[i] - at[i - 1]) * 1e3);
     }
-    out.push_back({{"context", context},
-                   {"prompt", tokens.size()},
-                   {"generated", result.n_tokens},
-                   {"prefill_s", t1 - t0},
-                   {"ttft_s", at.front() - t0},
-                   {"wall_s", t2 - t0},
-                   {"prefill_gpu_s", prefill_gpu},
-                   {"gpu_s", stats.gpu_seconds},
-                   {"gpu_wait_s", stats.gpu_wait_seconds},
-                   {"ane_s", stats.ane_seconds},
-                   {"token_ms", token_ms}});
+    detail.update(json{{"pause_s", pause},
+                       {"context", context},
+                       {"prompt", tokens.size()},
+                       {"generated", result.n_tokens},
+                       {"prefill_s", t1 - t0},
+                       {"ttft_s", at.front() - t0},
+                       {"wall_s", t2 - t0},
+                       {"prefill_gpu_s", prefill_gpu},
+                       {"prefill_cb_gap_s", prefill_cb_gap},
+                       {"gpu_s", stats.gpu_seconds},
+                       {"cb_gap_s", stats.cb_gap_seconds},
+                       {"gpu_wait_s", stats.gpu_wait_seconds},
+                       {"ane_s", stats.ane_seconds},
+                       {"token_ms", token_ms}});
+    out.push_back(std::move(detail));
   }
   return out;
 }
 
-json probe_scenarios(const Args& a, Model& model) {
-  std::ifstream in(a.scenarios);
-  const json doc = json::parse(in);
+// `no_memory`: the conversations that the system has no memory for right now, and the reason.
+json probe_scenarios(const Args& a, Model& model, const HwCounters* hw, OpProfiler& profiler,
+                     json& no_memory) {
+  const json doc = read_json(a.scenarios);
+  const Words words(a.words, model.plan().arch.vocab_size);
   json out = json::object();
   for (const auto& [name, scenario] : doc["scenarios"].items()) {
     const json& turns = scenario["turns"];
@@ -394,59 +472,155 @@ json probe_scenarios(const Args& a, Model& model) {
     for (const auto& turn : turns) {
       options.max_context += turn[0].get<uint32_t>() + turn[1].get<uint32_t>();
     }
-    const auto session = take(Session::create(model, options));
-    play(turns, model, *session);  // the pacer finds its chunk size
+    auto created = Session::create(model, options);
+    if (!created.is_ok() && created.status().code() == sydrix::Code::kOutOfMemory) {
+      no_memory[name] = created.status().message();
+      continue;
+    }
+    const auto session = take(std::move(created));
+    const json ane = ane_json(model);     // loaded with the session
+    play(turns, words, model, *session);  // the pacer finds its chunk size
+    const json sets = a.sets.empty() ? json::array({nullptr}) : read_json(a.sets);
     json rounds = json::array();
     const double start = monotonic_seconds();
-    do {
-      rounds.push_back(play(turns, model, *session));
-    } while (monotonic_seconds() - start < a.seconds);
-    out[name] = rounds;
+    for (uint32_t done = 0; done < a.rounds || monotonic_seconds() - start < a.seconds; ++done) {
+      for (size_t k = 0; k < sets.size(); ++k) {  // A B, B A, ...
+        const json& set = sets[done % 2 == 0 ? k : sets.size() - 1 - k];
+        if (!set.is_null()) {
+          share_only(model, set.get<std::vector<uint32_t>>());
+        }
+        const HwSample from = hw != nullptr ? hw->snapshot() : HwSample();
+        json round = {{"turns", play(turns, words, model, *session)}, {"graphs", set}};
+        if (hw != nullptr) {
+          round["hw"] = hw_json(*hw, from, hw->snapshot());
+        }
+        rounds.push_back(std::move(round));
+      }
+    }
+    json deep = json::object();
+    if (a.deep) {
+      if (hw != nullptr) {
+        Trace pipeline(kTraceEvents);
+        session->set_pipeline_trace(&pipeline);
+        deep["counters"] = play(turns, words, model, *session,
+                                {.hw = hw, .per_phase = true, .pipeline = &pipeline});
+        session->set_pipeline_trace(nullptr);
+      }
+      Trace trace(kTraceEvents);
+      profiler.reset();
+      profiler.set_trace(&trace);
+      session->set_profiler(&profiler);
+      deep["profile"] =
+          play(turns, words, model, *session, {.profiler = &profiler, .ops_trace = &trace});
+      session->set_profiler(nullptr);
+      profiler.set_trace(nullptr);
+    }
+    if (ane_json(model) != ane) {
+      die("the Neural Engine's part changed during the measurement of " + name);
+    }
+    out[name] = {{"rounds", rounds}, {"deep", deep}, {"ane", ane}};
   }
   return out;
 }
 
+// The likeliest tokens at one position and their log probabilities; `rest` is what all others have.
+struct Likely {
+  std::array<std::pair<int32_t, float>, 64> tokens;
+  double rest = 0.0;
+};
+
 struct Outputs {
   std::vector<int32_t> top1;
   double nll = 0.0;
+  double kl = 0.0;                                   // from the reference, mean per token
   std::map<std::string, std::vector<float>> layers;  // of the first chunk
+  std::vector<Likely> likely;                        // only of a reference
 };
 
 class LayerTap final : public sydrix::runtime::ForwardTap {
  public:
+  explicit LayerTap(uint32_t chunk) : chunk_(chunk) {}
   std::map<std::string, std::vector<float>> layers;
   void on_tensor(std::string_view name, const float* data, uint32_t rows, uint32_t width) override {
     if (name.ends_with(".out")) {
-      layers.emplace(std::string(name), std::vector<float>(data, data + size_t{rows} * width));
+      auto& rows_so_far = layers[std::string(name)];
+      const size_t missing =
+          size_t{chunk_} * width - std::min(rows_so_far.size(), size_t{chunk_} * width);
+      rows_so_far.insert(rows_so_far.end(), data, data + std::min(missing, size_t{rows} * width));
     }
   }
+
+ private:
+  uint32_t chunk_;
 };
 
-Outputs evaluate(Session& session, uint32_t vocab, const std::vector<int32_t>& tokens,
-                 uint32_t chunk) {
+Likely likeliest(const float* row, uint32_t vocab, double log_sum) {
+  std::vector<int32_t> ids(vocab);
+  std::iota(ids.begin(), ids.end(), 0);
+  Likely out;
+  const auto end = ids.begin() + static_cast<std::ptrdiff_t>(out.tokens.size());
+  std::nth_element(ids.begin(), end, ids.end(),
+                   [row](int32_t x, int32_t y) { return row[x] > row[y]; });
+  double covered = 0.0;
+  for (size_t i = 0; i < out.tokens.size(); ++i) {
+    const double logp = row[ids[i]] - log_sum;
+    out.tokens[i] = {ids[i], static_cast<float>(logp)};
+    covered += std::exp(logp);
+  }
+  out.rest = std::max(1.0 - covered, 1e-12);
+  return out;
+}
+
+double divergence(const Likely& want, const float* row, double log_sum) {
+  double kl = 0.0;
+  double covered = 0.0;
+  for (const auto& [id, logp] : want.tokens) {
+    const double logq = row[id] - log_sum;
+    kl += std::exp(static_cast<double>(logp)) * (logp - logq);
+    covered += std::exp(logq);
+  }
+  return kl + want.rest * std::log(want.rest / std::max(1.0 - covered, 1e-12));
+}
+
+// Runs `tokens` and keeps the layers of the first `chunk` (0: of none). Compares with `reference`,
+// or becomes one if that is null. The tap sees two chunks: graphs may be for prompts longer than
+// one.
+Outputs evaluate(Session& session, uint32_t vocab, std::span<const int32_t> tokens, uint32_t chunk,
+                 const Outputs* reference) {
   Outputs out;
-  check(session.truncate(0));
-  check(session.prefill_all_logits(tokens, [&](size_t first, uint32_t rows, const float* logits) {
-    for (uint32_t i = 0; i < rows; ++i) {
+  LayerTap tap(chunk);
+  size_t done = 0;
+  const auto on_logits = [&](size_t, uint32_t rows, const float* logits) {
+    for (uint32_t i = 0; i < rows; ++i, ++done) {
       const float* row = logits + size_t{i} * vocab;
-      const float* best = std::max_element(row, row + vocab);
-      out.top1.push_back(static_cast<int32_t>(best - row));
-      if (first + i + 1 < tokens.size()) {
-        double sum = 0.0;
-        for (uint32_t t = 0; t < vocab; ++t) {
-          sum += std::exp(static_cast<double>(row[t] - *best));
-        }
-        out.nll += *best + std::log(sum) - row[tokens[first + i + 1]];
+      const float best = *std::max_element(row, row + vocab);
+      out.top1.push_back(static_cast<int32_t>(std::find(row, row + vocab, best) - row));
+      float sum = 0.0F;
+      for (uint32_t t = 0; t < vocab; ++t) {
+        sum += std::exp(row[t] - best);
+      }
+      const double log_sum = best + std::log(static_cast<double>(sum));
+      if (done + 1 < tokens.size()) {
+        out.nll += log_sum - row[tokens[done + 1]];
+      }
+      if (reference == nullptr) {
+        out.likely.push_back(likeliest(row, vocab, log_sum));
+      } else {
+        out.kl += divergence(reference->likely[done], row, log_sum);
       }
     }
-  }));
+  };
+  if (chunk != 0) {
+    check(session.truncate(0).status());
+    session.set_tap(&tap);
+    check(session.prefill_all_logits(tokens.first(std::min<size_t>(tokens.size(), 2 * chunk)),
+                                     [](size_t, uint32_t, const float*) {}));
+    session.set_tap(nullptr);
+  }
+  check(session.truncate(0).status());  // again without the tap: that is how prompts run
+  check(session.prefill_all_logits(tokens, on_logits));
   out.nll /= static_cast<double>(tokens.size() - 1);
-  LayerTap tap;
-  check(session.truncate(0));
-  session.set_tap(&tap);
-  check(session.prefill_all_logits(std::span(tokens).first(chunk),
-                                   [](size_t, uint32_t, const float*) {}));
-  session.set_tap(nullptr);
+  out.kl /= static_cast<double>(tokens.size());
   out.layers = std::move(tap.layers);
   return out;
 }
@@ -464,71 +638,288 @@ double cosine(const float* a, const float* b, size_t n) {
   return std::isfinite(c) ? c : -1.0;
 }
 
-// Every text through the split and then, once the graphs are gone, through the GPU alone.
-// They share one session: another one could need the memory of the graphs that are being judged.
-void probe_quality(const std::string& path, Model& model, json& out) {
-  std::ifstream in(path);
-  const json texts = json::parse(in);
+json compare_outputs(const std::string& text, const Outputs& gpu, const Outputs& got) {
+  uint32_t same = 0;
+  for (size_t i = 0; i < gpu.top1.size(); ++i) {
+    same += gpu.top1[i] == got.top1[i] ? 1 : 0;
+  }
+  return {{"text", text},         {"tokens", gpu.top1.size()},
+          {"same_top1", same},    {"split_top1", got.top1},
+          {"nll_split", got.nll}, {"nll_gpu", gpu.nll},
+          {"kl", got.kl}};
+}
+
+json compare_layers(const Outputs& gpu, const Outputs& got, uint32_t chunk,
+                    const sydrix::runtime::ExecutionPlan& plan) {
+  const size_t hidden = plan.arch.hidden;
+  std::vector<double> worst(chunk, 1.0);
+  json lost = json::object();  // layer -> tokens that are no longer close from there on
+  double deviation = 0.0;      // 1 - cosine behind the last layer, mean per token
+  for (size_t li = 0; li < plan.layers.size(); ++li) {
+    const std::string layer = "layers." + std::to_string(li) + ".out";
+    const auto& want = gpu.layers.at(layer);
+    const auto& have = got.layers.at(layer);
+    deviation = 0.0;
+    for (size_t t = 0; t < chunk; ++t) {
+      const double c = cosine(have.data() + t * hidden, want.data() + t * hidden, hidden);
+      if (worst[t] >= kCloseCosine && c < kCloseCosine) {
+        lost[std::to_string(li)].push_back(t);
+      }
+      worst[t] = std::min(worst[t], c);
+      deviation += (1.0 - c) / chunk;
+    }
+  }
+  return {
+      {"deviation", deviation},
+      {"layer_tokens", chunk},
+      {"close_tokens", std::ranges::count_if(worst, [](double c) { return c >= kCloseCosine; })},
+      {"lost_at_layer", lost},
+      {"worst_cosine", *std::ranges::min_element(worst)}};
+}
+
+// Every text through the GPU alone and through the split: with all its graphs, or with each of the
+// sets of graphs in the file --graph-sets.
+void probe_quality(const Args& a, Model& model, json& out) {
+  const json texts = read_json(a.texts);
   sydrix::runtime::SessionOptions options;
   for (const auto& [name, tokens] : texts.items()) {
-    options.max_context =
-        std::max(options.max_context, static_cast<uint32_t>(tokens.size()) + 1);
+    options.max_context = std::max(options.max_context, static_cast<uint32_t>(tokens.size()) + 1);
   }
-  options.max_logit_rows = kTextChunk;
+  options.max_logit_rows = a.text_rows;
   const auto session = take(Session::create(model, options));
-  out["shared_layers"] = model.offload() != nullptr ? model.offload()->layers() : 0;
-  if (model.offload() == nullptr) {
-    return;
+  out["ane"] = ane_json(model);
+  const auto offload = model.offload();
+  if (offload == nullptr && model.products() == nullptr) {
+    die("nothing is loaded that shares prefill with the Neural Engine");
   }
-  const uint32_t chunk = model.offload()->tokens();
-  if (chunk != kTextChunk) {
+  // Layer by layer only with graphs that hold their own weights, which can be picked one by one.
+  const uint32_t chunk = offload != nullptr ? offload->tokens() : 0;
+  if (chunk > a.text_rows) {
     die("graphs for " + std::to_string(chunk) + " tokens");
   }
+  std::vector<uint32_t> all(offload != nullptr ? offload->graphs() : model.products()->sets());
+  std::iota(all.begin(), all.end(), 0U);
+  const json wanted = a.sets.empty() ? json::array({all}) : read_json(a.sets);
+  json results(wanted.size(), json::array());
+  json decode = json::array();
+  options.max_chunk = options.max_logit_rows = 1;
+  const auto one_by_one = a.sets.empty() ? take(Session::create(model, options)) : nullptr;
   const uint32_t vocab = model.plan().arch.vocab_size;
-  std::map<std::string, Outputs> split;
-  for (const auto& [name, tokens] : texts.items()) {
-    split[name] = evaluate(*session, vocab, tokens.get<std::vector<int32_t>>(), chunk);
-    if (model.offload() == nullptr) {
-      die("the split was dropped while evaluating " + name);
+  for (const auto& [name, ids] : texts.items()) {  // one at a time: the layers take much memory
+    const auto tokens = ids.get<std::vector<int32_t>>();
+    const auto run = [&](const std::vector<uint32_t>& graphs, const Outputs* reference) {
+      share_only(model, graphs);
+      const double before = model.runtime().stats().ane_seconds;
+      Outputs o = evaluate(*session, vocab, tokens, chunk, reference);
+      if ((model.runtime().stats().ane_seconds > before) == graphs.empty()) {
+        die(graphs.empty() ? "the reference was not computed by the GPU alone"
+                           : "the graphs took no part in " + name);
+      }
+      return o;
+    };
+    const Outputs gpu = run({}, nullptr);
+    if (one_by_one != nullptr) {
+      decode.push_back(compare_outputs(name, gpu, evaluate(*one_by_one, vocab, tokens, 0, &gpu)));
     }
-  }
-  model.drop_offload("now the GPU alone");
-  const size_t hidden = model.plan().arch.hidden;
-  json& results = out["quality"] = json::array();
-  for (const auto& [name, tokens] : texts.items()) {
-    const Outputs gpu =
-        evaluate(*session, vocab, tokens.get<std::vector<int32_t>>(), chunk);
-    const Outputs& got = split[name];
-    uint32_t same = 0;
-    for (size_t i = 0; i < gpu.top1.size(); ++i) {
-      same += gpu.top1[i] == got.top1[i] ? 1 : 0;
-    }
-    std::vector<double> worst(chunk, 1.0);
-    json lost = json::object();  // layer -> tokens that are no longer close from there on
-    for (size_t li = 0; li < model.plan().layers.size(); ++li) {
-      const std::string layer = "layers." + std::to_string(li) + ".out";
-      const auto& want = gpu.layers.at(layer);
-      const auto& have = got.layers.at(layer);
-      for (size_t t = 0; t < chunk; ++t) {
-        const double c = cosine(have.data() + t * hidden, want.data() + t * hidden, hidden);
-        if (worst[t] >= kCloseCosine && c < kCloseCosine) {
-          lost[std::to_string(li)].push_back(t);
-        }
-        worst[t] = std::min(worst[t], c);
+    for (size_t i = 0; i < wanted.size(); ++i) {
+      const Outputs got = run(wanted[i].get<std::vector<uint32_t>>(), &gpu);
+      results[i].push_back(compare_outputs(name, gpu, got));
+      if (chunk != 0) {
+        results[i].back().update(compare_layers(gpu, got, chunk, model.plan()));
       }
     }
-    results.push_back(
-        {{"text", name},
-         {"tokens", gpu.top1.size()},
-         {"same_top1", same},
-         {"split_top1", got.top1},
-         {"nll_split", got.nll},
-         {"nll_gpu", gpu.nll},
-         {"layer_tokens", chunk},
-         {"close_tokens", std::ranges::count_if(worst, [](double c) { return c >= kCloseCosine; })},
-         {"lost_at_layer", lost},
-         {"worst_cosine", *std::ranges::min_element(worst)}});
   }
+  if (ane_json(model) != out["ane"]) {
+    die("the Neural Engine's part changed during the evaluation");
+  }
+  out[a.sets.empty() ? "quality" : "sets"] = a.sets.empty() ? results[0] : results;
+  if (a.sets.empty()) {
+    out["decode"] = decode;
+  }
+}
+
+json probe_prompts(const Args& a, Model& model, json& about) {
+  sydrix::runtime::SessionOptions options;
+  options.max_context = *std::ranges::max_element(a.prompts) + 1;
+  const auto session = take(Session::create(model, options));
+  const json ane = ane_json(model);
+  const auto& memory = model.runtime().memory();
+  about["available_bytes"] = memory.available();  // next to model and session
+  about["with_headroom_bytes"] = memory.admission_view(memory.budget()).available;
+  const json sets = a.sets.empty() ? json::array({json::array()}) : read_json(a.sets);
+  const Words words(a.words, model.plan().arch.vocab_size);
+  json out = json::array();
+  for (const uint32_t n : a.prompts) {
+    for (const auto& set : sets) {
+      out.push_back({{"graphs", set}, {"tokens", n}, {"seconds", json::array()}});
+    }
+  }
+  // Round by round and not prompt by prompt: a disturbance then spoils one sample of several.
+  for (uint32_t round = 0; round <= a.rounds; ++round) {  // the first one is not counted
+    for (size_t i = 0; i < a.prompts.size(); ++i) {
+      const uint32_t n = a.prompts[i];
+      const auto tokens = words.take(size_t{round} * n, n);
+      for (size_t k = 0; k < sets.size(); ++k) {
+        // Forwards and backwards in turn, so that nobody always comes first.
+        auto& r = out[i * sets.size() + (round % 2 == 0 ? k : sets.size() - 1 - k)];
+        if (!a.sets.empty()) {
+          share_only(model, r["graphs"].get<std::vector<uint32_t>>());
+        }
+        check(session->truncate(0).status());
+        const auto before = model.runtime().stats();
+        const double t = monotonic_seconds();
+        check(session->prefill(tokens));
+        const double seconds = monotonic_seconds() - t;
+        if (round != 0) {
+          const auto& after = model.runtime().stats();
+          r["seconds"].push_back(seconds);
+          for (const auto& [name, spent] :
+               {std::pair{"ane_seconds", after.ane_seconds - before.ane_seconds},
+                std::pair{"gpu_seconds", after.gpu_seconds - before.gpu_seconds},
+                std::pair{"gpu_wait_seconds", after.gpu_wait_seconds - before.gpu_wait_seconds}}) {
+            r[name] = r.value(name, 0.0) + spent;
+          }
+        }
+      }
+    }
+  }
+  if (ane_json(model) != ane) {
+    die("the Neural Engine's part changed during the measurement");
+  }
+  return out;
+}
+
+constexpr uint32_t kStateTokens = 128;  // of every text, for --states
+
+// Looks at what every FFN reads, x + mixer(x). Adds up where the routers of mixtures send the
+// tokens, with the routers' own weights, and writes the first tokens' states to a file.
+class FfnTap final : public sydrix::runtime::ForwardTap {
+ public:
+  FfnTap(const std::string& path, const std::string& states, const Model& model)
+      : header_(take(sydrix::format::read_sdx_header(path))),
+        file_(take(sydrix::format::MappedFile::open(path))),
+        arch_(model.plan().arch),
+        first_(states.empty() ? 0 : arch_.layers.size()) {
+    if (!states.empty()) {
+      states_.open(states, std::ios::binary);
+    }
+  }
+  std::map<size_t, std::vector<double>> counts;  // by layer
+
+  void end_text() {
+    for (auto& layer : first_) {
+      if (layer.size() != size_t{kStateTokens} * arch_.hidden) {
+        die("--states needs longer texts");
+      }
+      states_.write(reinterpret_cast<const char*>(layer.data()),
+                    static_cast<std::streamsize>(layer.size() * sizeof(float)));
+      layer.clear();
+    }
+  }
+
+  void on_tensor(std::string_view name, const float* data, uint32_t rows, uint32_t width) override {
+    if (name == "embd" || name.ends_with(".out")) {
+      x_.assign(data, data + size_t{rows} * width);
+      layer_ = name == "embd" ? 0 : layer_ + 1;
+      return;
+    }
+    if (!name.ends_with(".attn_out")) {
+      return;
+    }
+    for (size_t i = 0; i < x_.size(); ++i) {
+      x_[i] += data[i];
+    }
+    if (!first_.empty()) {
+      auto& first = first_[layer_];
+      const size_t missing = size_t{kStateTokens} * width - first.size();
+      first.insert(first.end(), x_.begin(), x_.begin() + std::min(missing, x_.size()));
+    }
+    if (arch_.layers[layer_].ffn.kind == "moe") {
+      count_routes(rows, width);
+    }
+  }
+
+ private:
+  void count_routes(uint32_t rows, uint32_t width) {
+    const std::string prefix = "layers." + std::to_string(layer_) + ".";
+    const auto [norm, norm_size] = tensor(prefix + "ffn_norm");
+    const auto [router, router_size] = tensor(prefix + "ffn.router");
+    const size_t experts = router_size / width;
+    auto& count = counts[layer_];
+    count.resize(experts);
+    // By input, and with the norm's weights in it: every expert's sum grows in the same loop.
+    std::vector<float> weights(router_size);
+    for (size_t e = 0; e < experts; ++e) {
+      for (uint32_t i = 0; i < width; ++i) {
+        weights[i * experts + e] = router[e * width + i] * norm[i];
+      }
+    }
+    std::vector<float> scores(experts);
+    std::vector<uint32_t> order(experts);
+    const auto top = order.begin() + arch_.layers[layer_].ffn.params.at("top_k").get<uint32_t>();
+    for (uint32_t r = 0; r < rows; ++r) {
+      // Without the division by the length of the hidden state, which keeps the experts' order.
+      std::ranges::fill(scores, 0.0F);
+      for (uint32_t i = 0; i < width; ++i) {
+        const float h = x_[size_t{r} * width + i];
+        const float* w = weights.data() + i * experts;
+        for (size_t e = 0; e < experts; ++e) {
+          scores[e] += h * w[e];
+        }
+      }
+      std::iota(order.begin(), order.end(), 0U);
+      std::partial_sort(order.begin(), top, order.end(),
+                        [&](uint32_t x, uint32_t y) { return scores[x] > scores[y]; });
+      for (auto it = order.begin(); it != top; ++it) {
+        count[*it] += 1.0;
+      }
+    }
+  }
+
+  [[nodiscard]] std::pair<const float*, size_t> tensor(const std::string& name) const {
+    for (const auto& t : header_.tensors) {
+      if (t.name == name) {
+        return {reinterpret_cast<const float*>(file_->data() + header_.file.data_offset + t.offset),
+                t.bytes / sizeof(float)};
+      }
+    }
+    die("no tensor " + name);
+  }
+
+  sydrix::format::SdxHeader header_;
+  std::unique_ptr<sydrix::format::MappedFile> file_;
+  const sydrix::core::ArchDescriptor& arch_;
+  std::ofstream states_;
+  std::vector<std::vector<float>> first_;  // by layer, of the text at hand
+  std::vector<float> x_;
+  size_t layer_ = 0;
+};
+
+json probe_routes(const Args& a, Model& model) {
+  const json texts = read_json(a.routes);
+  sydrix::runtime::SessionOptions options;
+  for (const auto& [name, tokens] : texts.items()) {
+    options.max_context = std::max(options.max_context, static_cast<uint32_t>(tokens.size()) + 1);
+  }
+  const auto session = take(Session::create(model, options));
+  share_only(model, {});
+  FfnTap tap(a.model, a.states, model);
+  session->set_tap(&tap);
+  double tokens = 0.0;
+  for (const auto& [name, ids] : texts.items()) {
+    check(session->truncate(0).status());
+    check(session->prefill(ids.get<std::vector<int32_t>>()));
+    tap.end_text();
+    tokens += static_cast<double>(ids.size());
+  }
+  json out = json::object();
+  for (auto& [layer, count] : tap.counts) {
+    for (auto& c : count) {
+      c /= tokens;
+    }
+    out[std::to_string(layer)] = count;
+  }
+  return out;
 }
 
 void write(const std::string& path, const json& out) {
@@ -546,8 +937,8 @@ int main(int argc, char** argv) {
   sydrix::runtime::RuntimeConfig config;
   config.metallib_path = SYDRIX_METALLIB_PATH;
   config.memory_wait_seconds = 600;
-  config.profile = a.companion ? sydrix::resource::Profile::kCompanion
-                               : sydrix::resource::Profile::kDedicated;
+  config.profile =
+      a.companion ? sydrix::resource::Profile::kCompanion : sydrix::resource::Profile::kDedicated;
   const auto rt = take(sydrix::runtime::Runtime::create(config));
   const auto frameworks = choose_frameworks(a.framework);
   const auto model = take(Model::load(
@@ -555,32 +946,42 @@ int main(int argc, char** argv) {
       {.calib_dir = a.calib_dir, .ane_weight_bits = a.ane_bits, .ane_frameworks = frameworks}));
   json out;
   if (!a.texts.empty()) {
-    probe_quality(a.texts, *model, out);
+    probe_quality(a, *model, out);
     write(a.out, out);
     return 0;
   }
-  {
-    sydrix::runtime::SessionOptions options;
-    const uint32_t deepest = a.depths.empty() ? 0 : *std::ranges::max_element(a.depths);
-    options.max_context = std::max(std::max(1U, deepest) + a.gen + 2, a.prefill + 1);
-    const auto session = take(Session::create(*model, options));
-    const auto profiler = take(OpProfiler::create(*rt->gpu()));
-    out["split"] = model->offload() != nullptr;
-    out["shared_layers"] = model->offload() != nullptr ? model->offload()->layers() : 0;
-    if (a.prefill != 0) {
-      out["prefill"] = probe_prefill(a, *model, *session, *profiler);
+  if (!a.prompts.empty() || !a.routes.empty()) {
+    if (!a.prompts.empty()) {
+      out["prompts"] = probe_prompts(a, *model, out);
     }
-    out["decode"] = json::array();
-    for (const uint32_t depth : a.depths) {
-      out["decode"].push_back(probe_decode(a, depth, *model, *session, *profiler));
+    if (!a.routes.empty()) {
+      out["routes"] = probe_routes(a, *model);
     }
-    if (out["split"].get<bool>() && model->offload() == nullptr) {
-      die("the split was dropped during the measurement");
-    }
+    out["ane"] = ane_json(*model);
+    write(a.out, out);
+    return 0;
   }
-  if (!a.scenarios.empty()) {
-    out["scenarios"] = probe_scenarios(a, *model);
+  if (a.scenarios.empty()) {
+    die("--scenarios, --texts, --prompts or --routes is needed");
   }
+  std::string why;
+  const auto hw = HwCounters::open(&why);
+  json counters = {{"available", hw != nullptr}, {"missing", json::array()}};
+  if (hw != nullptr) {
+    for (const auto& m : hw->missing()) {
+      counters["missing"].push_back(m);
+    }
+  } else {
+    counters["missing"].push_back(why);
+  }
+  const auto profiler = take(OpProfiler::create(*rt->gpu()));
+  out["counters"] = counters;
+  out["no_memory"] = json::object();
+  out["scenarios"] = probe_scenarios(a, *model, hw.get(), *profiler, out["no_memory"]);
+  if (out["scenarios"].empty()) {
+    die("no memory for any of the conversations: " + out["no_memory"].dump());
+  }
+  out["ane"] = ane_json(*model);
   write(a.out, out);
   return 0;
 }

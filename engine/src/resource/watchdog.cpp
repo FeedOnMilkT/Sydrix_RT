@@ -52,6 +52,24 @@ double WatchdogEvaluator::swapout_rate(uint64_t swapouts, double now_s) {
   return rate;
 }
 
+void WatchdogEvaluator::set_headroom(uint64_t headroom_bytes) {
+  cfg_.headroom_bytes = headroom_bytes;
+  if (state_.level == WatchdogLevel::kL1Tighten && state_.sampled == WatchdogLevel::kL1Tighten &&
+      state_.pressure == PressureLevel::kNormal && state_.reclaimable_bytes >= headroom_bytes) {
+    state_.level = WatchdogLevel::kL0Normal;
+    state_.sampled = WatchdogLevel::kL0Normal;
+    state_.reason[0] = '\0';
+    below_since_ = -1.0;
+  }
+}
+
+void WatchdogEvaluator::start_over() {
+  state_ = {};
+  initialized_ = false;
+  swap_count_ = 0;
+  below_since_ = -1.0;
+}
+
 bool WatchdogEvaluator::step(const SystemMemorySnapshot& snap, double now_s) {
   if (!snap.valid) {
     return false;
@@ -227,6 +245,17 @@ void MemoryWatchdog::set_probe(MemoryLedger::ProbeFn probe) {
   probe_ = probe ? std::make_shared<const MemoryLedger::ProbeFn>(std::move(probe)) : nullptr;
 }
 
+void MemoryWatchdog::set_headroom(uint64_t headroom_bytes) {
+  std::lock_guard lock(mu_);
+  evaluator_.set_headroom(headroom_bytes);
+  if (ledger_.usage().peak == 0) {
+    evaluator_.start_over();
+  }
+  publish_locked();
+  const auto& st = evaluator_.state();
+  ledger_.set_growth_veto(st.level >= WatchdogLevel::kL1Tighten, st.reason);
+}
+
 WatchdogState MemoryWatchdog::state() const {
   std::lock_guard lock(mu_);
   return evaluator_.state();
@@ -236,13 +265,17 @@ void MemoryWatchdog::evaluate_now(const SystemMemorySnapshot& snap, double now_s
   handle_sample(snap, now_s);
 }
 
-// Advances the evaluator and publishes both levels for lock-free readers.
 bool MemoryWatchdog::step_locked(const SystemMemorySnapshot& snap, double now_s) {
   const bool changed = evaluator_.step(snap, now_s);
+  publish_locked();
+  return changed;
+}
+
+// Both levels, for lock-free readers.
+void MemoryWatchdog::publish_locked() {
   const auto& st = evaluator_.state();
   sampled_level_.store(st.sampled, std::memory_order_release);
   level_.store(st.level, std::memory_order_release);
-  return changed;
 }
 
 void MemoryWatchdog::handle_sample(const SystemMemorySnapshot& snap, double now_s) {

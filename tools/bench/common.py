@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import os
 import subprocess
+import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import IO
 
@@ -38,3 +42,23 @@ def git_revision() -> tuple[str, bool]:
         return res.stdout.strip()
 
     return git("rev-parse", "--short", "HEAD"), bool(git("status", "--porcelain"))
+
+
+@contextlib.contextmanager
+def gpu_lock() -> Iterator[None]:
+    """Holds $SYDRIX_GPU_LOCK (a file, `lockf` and flock interlock on it) for a GPU job, so that
+    several tools on one Mac never run models at the same time; nothing when it is unset."""
+    path = os.environ.get("SYDRIX_GPU_LOCK")
+    if not path:
+        yield
+        return
+    with open(path, "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print(f"waiting for the GPU lock {path}", file=sys.stderr, flush=True)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)

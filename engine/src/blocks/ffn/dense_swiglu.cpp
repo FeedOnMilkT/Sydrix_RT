@@ -36,8 +36,8 @@ BlockFootprint DenseSwigluBlock::footprint() const {
   return {.scratch_bytes_per_row = 3ULL * p_.intermediate * sizeof(float)};
 }
 
-Status DenseSwigluBlock::bind(WeightBinder& binder, uint32_t layer) {
-  const std::string prefix = "layers." + std::to_string(layer) + ".ffn.";
+Status DenseSwigluBlock::bind(WeightBinder& binder, const std::string& layer) {
+  const std::string prefix = layer + "ffn.";
   if (auto st = binder.matrix(prefix + "gate_up", 2ULL * p_.intermediate, hidden_, w_.gate_up);
       !st.is_ok()) {
     return st;

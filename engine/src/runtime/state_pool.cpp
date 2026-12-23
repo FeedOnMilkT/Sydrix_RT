@@ -25,7 +25,11 @@ std::vector<std::pair<uint64_t, MTL::Buffer**>> activation_buffers(const Executi
       {residual, &st.xn},
       {residual, &st.mix_out},
       {pass_residual, &st.ffn_out},
-      {rows * plan.scratch_bytes_per_row, &st.scratch},
+      {rows * plan.scratch_bytes_per_row + plan.scratch_bytes_fixed, &st.scratch},
+      {plan.side_lane ? residual : 0, &st.side_xn},
+      {plan.side_lane ? residual : 0, &st.side_mix_out},
+      {plan.side_lane ? rows * plan.scratch_bytes_per_row + plan.scratch_bytes_fixed : 0,
+       &st.side_scratch},
       {static_cast<uint64_t>(s.max_logit_rows) * plan.arch.vocab_size * sizeof(float), &st.logits},
       // generate(): a second logits row, the token slots, the GPU sampler's candidate lists
       {static_cast<uint64_t>(plan.arch.vocab_size) * sizeof(float), &st.logits_alt},
@@ -34,9 +38,13 @@ std::vector<std::pair<uint64_t, MTL::Buffer**>> activation_buffers(const Executi
        &st.sample_scratch}};
 }
 
-// The RoPE table: f32 [rotary_dim / 2].
+// The RoPE tables: f32 [rotary_dim / 2] each.
 uint64_t rope_table_bytes(const ExecutionPlan& plan) {
-  return static_cast<uint64_t>(plan.rotary_dim / 2) * sizeof(float);
+  uint64_t values = 0;
+  for (const auto& rope : plan.ropes) {
+    values += rope.rotary_dim / 2;
+  }
+  return values * sizeof(float);
 }
 
 }  // namespace
@@ -50,8 +58,34 @@ uint64_t StatePool::fixed_bytes(const ExecutionPlan& plan, const Shape& shape) {
   return total;
 }
 
-uint64_t StatePool::state_bytes(const ExecutionPlan& plan, uint32_t max_ctx) {
-  return plan.state_bytes_per_position * capacity(max_ctx);
+uint32_t StatePool::capacity(const blocks::BlockFootprint& block, const Shape& shape) {
+  const uint32_t all = capacity(shape.max_ctx);
+  if (block.state_window == 0) {
+    return all;
+  }
+  constexpr uint64_t kBlock = SDX_ATTN_MMA_KEY_BLOCK;
+  const uint64_t more = std::max(uint64_t{kPassChunks} * shape.max_rows, uint64_t{shape.rewind});
+  const uint64_t ring = (block.state_window + more + kBlock - 1) / kBlock * kBlock;
+  return static_cast<uint32_t>(std::min<uint64_t>(ring, all));
+}
+
+uint64_t StatePool::state_bytes(const ExecutionPlan& plan, const Shape& shape) {
+  uint64_t total = 0;
+  for (const auto& layer : plan.layers) {
+    for (const auto* block : {layer.mixer.get(), layer.ffn.get()}) {
+      const auto fp = block->footprint();
+      total += fp.state_bytes_per_position * capacity(fp, shape);
+    }
+  }
+  return total;
+}
+
+uint64_t StatePool::essential_bytes(const ExecutionPlan& plan, const Shape& wanted, bool clamp) {
+  const uint32_t ctx = wanted.max_ctx != 0 ? wanted.max_ctx : plan.arch.context_length;
+  const bool flexible = clamp || wanted.max_ctx == 0;
+  Shape shape = wanted;
+  shape.max_ctx = flexible ? std::min(ctx, kEssentialContext) : ctx;
+  return fixed_bytes(plan, wanted) + state_bytes(plan, shape);
 }
 
 uint32_t StatePool::fit_context(const ExecutionPlan& plan, const Shape& shape, uint64_t available) {
@@ -59,12 +93,23 @@ uint32_t StatePool::fit_context(const ExecutionPlan& plan, const Shape& shape, u
   if (fixed > available) {
     return 0;
   }
-  const uint64_t limit = plan.arch.context_length;
-  if (plan.state_bytes_per_position == 0) {
-    return static_cast<uint32_t>(limit);
+  const auto fits = [&](uint32_t max_ctx) {
+    Shape s = shape;
+    s.max_ctx = max_ctx;
+    return state_bytes(plan, s) <= available - fixed;
+  };
+  const uint32_t limit = plan.arch.context_length;
+  if (fits(limit)) {
+    return limit;
   }
-  const uint64_t positions = (available - fixed) / plan.state_bytes_per_position;
-  return static_cast<uint32_t>(std::min(limit, positions / 8 * 8));
+  // Layers stop growing one after another, so search: the most groups of 8 that fit.
+  uint32_t lo = 0;
+  uint32_t hi = limit / 8 + 1;
+  while (hi - lo > 1) {
+    const uint32_t mid = lo + (hi - lo) / 2;
+    (fits(mid * 8) ? lo : hi) = mid;
+  }
+  return lo * 8;
 }
 
 Result<StatePool::Sizing> StatePool::size(const ExecutionPlan& plan, const Shape& wanted,
@@ -118,7 +163,7 @@ Result<std::unique_ptr<StatePool>> StatePool::create(backends::metal::MetalDevic
   }
   pool->fixed_ = std::move(fixed.value());
   auto state = ledger.reserve(
-      resource::MemCategory::kState, state_bytes(plan, shape.max_ctx),
+      resource::MemCategory::kState, state_bytes(plan, shape),
       "session state (KV cache) for " + std::to_string(shape.max_ctx) + " positions");
   if (!state.is_ok()) {
     return state.status();
@@ -133,6 +178,9 @@ Result<std::unique_ptr<StatePool>> StatePool::create(backends::metal::MetalDevic
   auto wanted = activation_buffers(plan, shape, st);
   wanted.emplace_back(rope_inv_freq.size_bytes(), &st.rope_inv_freq);
   for (const auto& [bytes, slot] : wanted) {
+    if (bytes == 0 && slot != &st.rope_inv_freq) {
+      continue;  // no side lane
+    }
     auto buf = pool->add(gpu, bytes);
     if (!buf.is_ok()) {
       return buf.status();
@@ -146,15 +194,25 @@ Result<std::unique_ptr<StatePool>> StatePool::create(backends::metal::MetalDevic
   // One state buffer per layer whose Blocks keep state (the KV cache of an attention mixer).
   pool->layer_state_.reserve(plan.layers.size());
   for (const auto& layer : plan.layers) {
-    MTL::Buffer* buf = nullptr;
-    if (const uint64_t bytes = layer.state_bytes_per_position * st.max_ctx; bytes != 0) {
+    const auto mixer = layer.mixer->footprint();
+    const auto ffn = layer.ffn->footprint();
+    for (const auto& fp : {mixer, ffn}) {
+      const Window w{fp.state_window, capacity(fp, shape)};
+      if (w.window != 0 && std::ranges::find(pool->windows_, w) == pool->windows_.end()) {
+        pool->windows_.push_back(w);
+      }
+    }
+    LayerState held{.mixer_capacity = capacity(mixer, shape), .ffn_capacity = capacity(ffn, shape)};
+    held.ffn_offset = mixer.state_bytes_per_position * held.mixer_capacity;
+    const uint64_t bytes = held.ffn_offset + ffn.state_bytes_per_position * held.ffn_capacity;
+    if (bytes != 0) {
       auto added = pool->add(gpu, bytes);
       if (!added.is_ok()) {
         return added.status();
       }
-      buf = added.value();
+      held.buffer = added.value();
     }
-    pool->layer_state_.push_back(buf);
+    pool->layer_state_.push_back(held);
   }
   st.layer_state = pool->layer_state_;
   return pool;

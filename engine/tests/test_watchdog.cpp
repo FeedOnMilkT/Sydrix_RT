@@ -21,6 +21,67 @@ using sydrix::test::write_tiny_model;
 
 }  // namespace
 
+TEST_CASE("watchdog: a lower headroom ends the L1 it alone had caused, no other") {
+  using namespace sydrix::resource;
+  WatchdogConfig cfg;
+  cfg.headroom_bytes = 2 * kGiB;
+  SystemMemorySnapshot s;
+  s.valid = true;
+  s.total_bytes = 16 * kGiB;
+  s.reclaimable_bytes = 1500 * kMiB;
+
+  WatchdogEvaluator ev(cfg);
+  CHECK(ev.step(s, 0.0));
+  CHECK(ev.state().level == WatchdogLevel::kL1Tighten);
+  ev.set_headroom(1 * kGiB);  // a model that needs the memory was let in
+  CHECK(ev.state().level == WatchdogLevel::kL0Normal);
+  CHECK(!ev.step(s, 0.25));
+  s.reclaimable_bytes = 900 * kMiB;
+  CHECK(ev.step(s, 0.5) && ev.state().level == WatchdogLevel::kL1Tighten);
+  ev.set_headroom(1 * kGiB);  // still below it
+  CHECK(ev.state().level == WatchdogLevel::kL1Tighten);
+
+  WatchdogEvaluator warned(cfg);
+  s.reclaimable_bytes = 1500 * kMiB;
+  s.pressure = PressureLevel::kWarn;
+  CHECK(warned.step(s, 0.0));
+  warned.set_headroom(512 * kMiB);
+  CHECK(warned.state().level == WatchdogLevel::kL1Tighten);
+}
+
+TEST_CASE("watchdog: a first load is not held up by what it saw of earlier programs") {
+  using namespace sydrix::resource;
+  WatchdogConfig cfg;
+  cfg.headroom_bytes = 2 * kGiB;
+  SystemMemorySnapshot s;
+  s.valid = true;
+  s.total_bytes = 16 * kGiB;
+  MemoryLedger ledger(10 * kGiB);
+  ledger.set_system_policy([&] { return s; }, 2 * kGiB, 1 * kGiB);
+  MemoryWatchdog watchdog(ledger, {}, cfg);
+
+  s.reclaimable_bytes = 500 * kMiB;  // the program before is exiting
+  watchdog.evaluate_now(s, 0.0);
+  CHECK(watchdog.level() == WatchdogLevel::kL2Throttle);
+  s.reclaimable_bytes = 12 * kGiB;
+  watchdog.evaluate_now(s, 0.25);
+  CHECK(watchdog.level() == WatchdogLevel::kL2Throttle);
+  watchdog.set_headroom(2 * kGiB);  // a model is let in
+  CHECK(watchdog.level() == WatchdogLevel::kL0Normal);
+  const auto weights = ledger.reserve(MemCategory::kWeights, 8 * kGiB, "weights");
+  REQUIRE(weights.is_ok());
+  CHECK(ledger.available() == 2 * kGiB);  // and so is its session
+
+  // From here on a level is about what this process does, and stays for its time.
+  s.reclaimable_bytes = 500 * kMiB;
+  watchdog.evaluate_now(s, 1.0);
+  s.reclaimable_bytes = 12 * kGiB;
+  watchdog.evaluate_now(s, 1.25);
+  watchdog.set_headroom(2 * kGiB);
+  CHECK(watchdog.level() == WatchdogLevel::kL2Throttle);
+  CHECK(ledger.available() == 0);
+}
+
 TEST_CASE("watchdog: L1/L2/L3 escalation triggers and 5s step-down hysteresis") {
   using sydrix::resource::PressureLevel;
   using sydrix::resource::SystemMemorySnapshot;

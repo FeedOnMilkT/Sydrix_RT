@@ -30,8 +30,9 @@ void put_f16(std::vector<uint8_t>& out, float v) {
 
 float round_f16(float v) { return static_cast<float>(static_cast<__fp16>(v)); }
 
-// Dequantizers: written straight from the GGML reference (dequantize_row_q8_0 / q4_K / q6_K), so
-// the engine's kernels are checked against a second implementation, not against themselves.
+// Dequantizers: written straight from the GGML reference (dequantize_row_q8_0 / q5_0 / q4_K /
+// q6_K), so the engine's kernels are checked against a second implementation, not against
+// themselves.
 
 std::vector<float> dequant_f32(const StoredTensor& t) {
   std::vector<float> v(t.bytes / 4);
@@ -53,6 +54,25 @@ std::vector<float> dequant_q8_0(const StoredTensor& t) {
   std::vector<float> v(t.n);
   for (size_t i = 0; i < t.n; ++i) {
     v[i] = static_cast<float>(qs[i]) * f16_at(scales, i / 32);
+  }
+  return v;
+}
+
+std::vector<float> dequant_q5_0(const StoredTensor& t) {
+  const uint8_t* qh = plane(t, 1);
+  const uint8_t* scales = plane(t, 2);
+  std::vector<float> v(t.n);
+  for (size_t b = 0; b < t.n / 32; ++b) {
+    uint32_t high = 0;
+    std::memcpy(&high, qh + 4 * b, 4);
+    const float d = f16_at(scales, b);
+    for (size_t j = 0; j < 16; ++j) {
+      const uint8_t two = t.data[16 * b + j];
+      const uint32_t x0 = (two & 0x0F) | (((high >> j) & 1U) << 4);
+      const uint32_t x1 = (two >> 4) | (((high >> (j + 16)) & 1U) << 4);
+      v[32 * b + j] = (static_cast<float>(x0) - 16.0F) * d;
+      v[32 * b + j + 16] = (static_cast<float>(x1) - 16.0F) * d;
+    }
   }
   return v;
 }
@@ -127,7 +147,7 @@ std::vector<float> dequant_q6_k(const StoredTensor& t) {
   return v;
 }
 
-// Quantizers for test models. q8_0 follows llama.cpp's reference quantizer; the K-quants use a
+// Quantizers for test models. q8_0 and q5_0 follow llama.cpp's reference quantizer; K-quants use a
 // simple min/max encoding (llama.cpp searches better scales). Any valid encoding exercises the
 // kernels, because the CPU reference dequantizes the same bytes.
 
@@ -158,6 +178,32 @@ std::vector<std::vector<uint8_t>> quantize_q8_0(std::span<const float> values) {
           static_cast<uint8_t>(static_cast<int8_t>(std::lround(values[g + j] * id))));
     }
     put_f16(planes[1], d);
+  }
+  return planes;
+}
+
+std::vector<std::vector<uint8_t>> quantize_q5_0(std::span<const float> values) {
+  std::vector<std::vector<uint8_t>> planes(3);  // qs, qh, scales
+  for (size_t g = 0; g < values.size(); g += 32) {
+    float peak = 0.0F;  // the value of largest magnitude, with its sign: it maps to -16
+    for (size_t j = 0; j < 32; ++j) {
+      peak = std::fabs(values[g + j]) > std::fabs(peak) ? values[g + j] : peak;
+    }
+    const float d = peak / -16.0F;
+    const float id = d != 0.0F ? 1.0F / d : 0.0F;
+    const auto level = [&](size_t j) {
+      return static_cast<uint32_t>(std::min(31, static_cast<int>(values[g + j] * id + 16.5F)));
+    };
+    uint32_t high = 0;
+    for (size_t j = 0; j < 16; ++j) {
+      const uint32_t x0 = level(j);
+      const uint32_t x1 = level(j + 16);
+      planes[0].push_back(static_cast<uint8_t>((x0 & 0x0F) | ((x1 & 0x0F) << 4)));
+      high |= ((x0 >> 4) << j) | ((x1 >> 4) << (j + 16));
+    }
+    const auto* bytes = reinterpret_cast<const uint8_t*>(&high);
+    planes[1].insert(planes[1].end(), bytes, bytes + 4);
+    put_f16(planes[2], d);
   }
   return planes;
 }
@@ -270,6 +316,7 @@ constexpr std::array<DtypeCodec, format::kDtypeCount> kCodecs = {{
     {SdxDtype::kQ8_0, dequant_q8_0, quantize_q8_0},
     {SdxDtype::kQ4K, dequant_q4_k, quantize_q4_k},
     {SdxDtype::kQ6K, dequant_q6_k, quantize_q6_k},
+    {SdxDtype::kQ5_0, dequant_q5_0, quantize_q5_0},
 }};
 
 constexpr bool codecs_match_table() {

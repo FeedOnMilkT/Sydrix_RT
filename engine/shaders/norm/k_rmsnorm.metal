@@ -3,8 +3,10 @@
 //   k_rmsnorm      y = norm(x)
 //   k_add_rmsnorm  x += delta, y = norm(x): the residual add of a sub-block and the pre-norm of
 //                  the next one in a single dispatch (ADR-008 ⑥).
+// y is a matmul input (sdx_half_input.h).
 #include <metal_stdlib>
 
+#include "sdx_half_input.h"
 #include "sdx_shared.h"
 
 using namespace metal;
@@ -38,7 +40,7 @@ static inline void rmsnorm_row(device float4* x, device const float4* w, device 
   }
   const float inv = precise::rsqrt(total / float(p.width) + p.eps);
   for (uint i = tid; i < n; i += threads) {  // x: this thread's own writes
-    y[base + i] = x[base + i] * inv * (w[i] + p.offset);
+    store_input(y, base + i, x[base + i] * inv * (w[i] + p.offset));
   }
 }
 

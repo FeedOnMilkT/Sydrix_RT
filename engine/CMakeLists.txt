@@ -56,12 +56,14 @@ add_library(sydrix STATIC
   src/backends/metal/ops.cpp
   src/blocks/attention/gqa.cpp
   src/blocks/ffn/dense_swiglu.cpp
+  src/blocks/ffn/moe.cpp
   src/blocks/registry.cpp
   src/capi/sydrix_capi.cpp
   src/core/arch_descriptor.cpp
   src/core/log.cpp
   src/core/xxh64.cpp
   src/format/ane_manifest.cpp
+  src/format/ane_products.cpp
   src/format/mapped_file.cpp
   src/format/sdx_file.cpp
   src/resource/coordinator.cpp
@@ -69,11 +71,13 @@ add_library(sydrix STATIC
   src/resource/resource_policy.cpp
   src/resource/watchdog.cpp
   src/runtime/execution_plan.cpp
-  src/runtime/ffn_offload.cpp
+  src/runtime/ane_offload.cpp
+  src/runtime/ane_products.cpp
   src/runtime/gpu_forward.cpp
   src/runtime/gpu_pacer.cpp
   src/runtime/memory_estimate.cpp
   src/runtime/model.cpp
+  src/runtime/pass_planner.cpp
   src/runtime/runtime.cpp
   src/runtime/session.cpp
   src/runtime/session_generate.cpp
@@ -106,13 +110,16 @@ if(SYDRIX_BUILD_TESTS)
     tests/test_capi.cpp
     tests/test_compare.cpp
     tests/test_coordinator.cpp
-    tests/test_ffn_offload.cpp
+    tests/test_ane_offload.cpp
+    tests/test_ane_products.cpp
     tests/test_forward.cpp
     tests/test_gemm.cpp
+    tests/test_unpack.cpp
     tests/test_generate.cpp
-    tests/test_golden_qwen3.cpp
+    tests/test_golden.cpp
     tests/test_gpu_pacer.cpp
     tests/test_memory.cpp
+    tests/test_pass_planner.cpp
     tests/test_model_load.cpp
     tests/test_portability.cpp
     tests/test_ref_ops.cpp
@@ -133,6 +140,7 @@ if(SYDRIX_BUILD_TESTS)
   set_source_files_properties(
     tests/test_sampler_gpu.cpp
     tests/test_gemm.cpp
+    tests/test_unpack.cpp
     tests/reference/dtype_codec.cpp
     tests/reference/ref_forward.cpp
     tests/reference/ref_ops.cpp

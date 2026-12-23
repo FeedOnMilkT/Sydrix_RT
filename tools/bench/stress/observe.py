@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from typing import IO, Any
 
-from balloon import probe_swap_used_mb
+from balloon import probe_swap_used_mb, vm_stat_mb
 
 SWAP_STEP_MB = 1.0
 # The engine's swapout condition for L2 (WatchdogConfig in engine/src/resource/watchdog.hpp).
@@ -127,12 +127,7 @@ class SwapSampler:
 
 
 def probe_wired_mb() -> float:
-    vm = subprocess.check_output(["vm_stat"], text=True)
-    page = re.search(r"page size of (\d+) bytes", vm)
-    wired = re.search(r"Pages wired down:\s+(\d+)\.", vm)
-    if page is None or wired is None:
-        raise ValueError(f"unrecognised vm_stat output: {vm!r}")
-    return int(wired.group(1)) * int(page.group(1)) / 2**20
+    return vm_stat_mb("Pages wired down")
 
 
 class MemorySampler:

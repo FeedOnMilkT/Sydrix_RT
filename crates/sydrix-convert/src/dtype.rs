@@ -61,6 +61,13 @@ const GGUF_DTYPES: &[GgufRow] = &[
         plane_offsets: Some(&[2, 0]),
         f16_at: &[0],
     },
+    // block_q5_0: f16 d | u8 qh[4] | u8 qs[16]  ->  qs, qh, scales
+    GgufRow {
+        dtype: Dtype::Q5_0,
+        ggml: GgmlType::Q5_0,
+        plane_offsets: Some(&[6, 2, 0]),
+        f16_at: &[0],
+    },
     // block_q4_K: f16 d | f16 dmin | u8 scales[12] | u8 qs[128]  ->  qs, scales, dm
     GgufRow {
         dtype: Dtype::Q4K,
@@ -272,6 +279,14 @@ mod tests {
         assert_eq!(p[1], [&q6[128..192], &q6[338..402]].concat()); // qh
         assert_eq!(p[2], [&q6[192..208], &q6[402..418]].concat()); // scales
         assert_eq!(f16_values(&p[3]), vec![1.0; 2]); // d
+
+        // block_q5_0: f16 d | qh[4] | qs[16]; two blocks with distinct bytes.
+        let q5: Vec<u8> = [block(22, &[0], 0), block(22, &[0], 100)].concat();
+        let mut p = [Vec::new(), Vec::new(), Vec::new()];
+        split_blocks(Dtype::Q5_0, &q5, &mut p)?;
+        assert_eq!(p[0], [&q5[6..22], &q5[28..44]].concat()); // qs
+        assert_eq!(p[1], [&q5[2..6], &q5[24..28]].concat()); // qh
+        assert_eq!(f16_values(&p[2]), vec![1.0; 2]); // d
 
         let mut inf = q4.clone();
         inf[146..148].copy_from_slice(&f16::INFINITY.to_bits().to_le_bytes()); // dmin, block 1

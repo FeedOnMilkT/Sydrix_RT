@@ -134,3 +134,54 @@ KV 存盘补测的几项（标准见 [ADR-009](adr-009-kv-session-store.md)）�
 - **GPU + ANE 的速度容易受其他程序影响**，纯 GPU 不会。系统的照片分析服务 `mediaanalysisd` 运行时，prefill 波动 ±10%；安静时 ±0.3%。评测报告现在会列出当时占用 CPU 的程序。线程优先级（QoS）试过四档，没有差别。
 - **`sydrix bench` 的 decode 测试不再每次重算上文**：4B 从 141 秒降到 79 秒，结果不变。
 - **着色器现在按最低系统版本（14.0）编译**：之前默认按当前系统编译，与 `CMAKE_OSX_DEPLOYMENT_TARGET` 不一致，全新构建时会链接失败。速度没有变化（三轮交替，差别在波动以内）。
+
+## 10. 评测第二版的实测（[ADR-013](adr-013-evaluation-v2.md)）
+
+全部在 M2 Pro、macOS 27.3.1 上完成，一次只有一个 GPU 任务；数据在 `.scratch/eval/20261223-*` 和 `tools/bench/baselines/eval-history.jsonl`。
+
+**计数器验证**（`scripts/dev hw-check`）：GPU 读写与 blit 的字节数与已知负载相差 ≤ 1.7%，4 线程 CPU 读（预热后）相差 0.7%–4.0%，GPU 平均频率 1396–1398 MHz，符合 M2 Pro 的最高档。具体表格在 ADR-013。
+
+**故障注入（验收 a、c）**，0.6B，`--framework coreml`，`agent` 对话：
+
+| 注入的延迟（每次 ANE 图调用） | 对话时间 | 「GPU 等 ANE」 | 排名 |
+| ---: | ---: | ---: | :--- |
+| 无 | 3.75 s | 0.025 s | 第 12 |
+| 1 ms | 4.01 s | 0.190 s | 第 5 |
+| 3 ms | 4.92 s | 1.079 s | 第 1 |
+| 5 ms | 5.86 s | 1.981 s | 第 1 |
+
+1 ms 时这一项只排第 5，因为它本来就只有约 5% 的对话时间，而 prefill 的 attention 核损失有 0.35 s；到 3 ms 起才是第一位，秒数随注入的延迟近似线性增长（每毫秒约 0.4 s）。**所以「注入 1 ms 后它是第一位」没有达到**：它是第 5 位，秒数从 0.025 增加了 0.165 s，增量与预期相符。
+
+**A/B（验收 b、c）**，0.6B，每个进程 2 轮：
+
+| 比较 | 结论 |
+| :--- | :--- |
+| 同一二进制对自己，14 对 | 全部对话：没有大于 1.0% 的差别（+0.22%，−0.56% .. +1.01%） |
+| `--inject-delay-ms 0.4`，8 对 | `agent` 慢 1.3%（+0.34% .. +2.25%）；全部对话慢 1.0%（+0.27% .. +1.80%） |
+| `--inject-delay-ms 0.7`，6 对，1 对被机器干扰剔除 | `agent` 慢 2.3%（+2.01% .. +2.60%）；`chat` 不用 ANE，没有差别 |
+| 当前代码对 `620bec7`（git ref，旧 probe 走兼容路径），8 对，2 对被剔除 | 没有大于 1.3% 的差别 |
+
+注入只落在 `agent`（`chat` 不用 ANE），所以「全部对话」的变化只有 `agent` 的一部分；2% 的变化在 `agent` 上能找到，混在 `chat` 里则要更多对。
+
+**基线记录（验收 d）**，q4_k_m，完整评测（`--record`）。所有数字都是同一台机器、同一份代码（`620bec7` 加本次改动）。
+
+| 模型 | `agent` | `chat` | roofline 占比（agent / chat） | 带宽利用率（agent / chat） | 小型任务 |
+| :--- | ---: | ---: | :--- | :--- | :--- |
+| 0.6B | 3.86 s | 2.85 s | 58% / 55% | 43% / 54% | 29/37 |
+| 1.7B | 6.44 s | 5.83 s | 66% / 70% | 53% / 69% | 33/37 |
+| 4B | 15.61 s | 12.46 s | 64% / 73% | 46% / 71% | 37/37 |
+
+按秒排序的前五项损失：
+
+| 模型 | `agent` | `chat` |
+| :--- | :--- | :--- |
+| 0.6B | attention prefill 0.35；gemv q4_k decode 0.30；gemm q4_k prefill 0.23；attention decode 0.20；qk_prep decode 0.14（未登记字节） | gemv q4_k 0.49；gemv q6_k 0.39；attention decode 0.19；qk_prep 0.14（未登记字节）；gemm q4_k prefill 0.05 |
+| 1.7B | gemv q4_k decode 0.43；gemm q4_k prefill 0.40；attention prefill 0.35；attention decode 0.20；add_rmsnorm decode 0.15（未登记字节） | gemv q4_k 0.68；qk_prep 0.22（未登记字节）；add_rmsnorm 0.21（未登记字节）；gemv q6_k 0.20；attention decode 0.19 |
+| 4B | gemm q4_k prefill 1.55；gemv q4_k decode 1.01；attention decode 0.87；attention prefill 0.86；gemm q6_k prefill 0.30 | gemv q4_k 1.55；attention decode 0.38；gemv q6_k 0.35；add_rmsnorm 0.32（未登记字节）；gemm q4_k prefill 0.30 |
+
+这些排序的含义：损失最大的不是气泡，而是 decode 的 gemv 只用到带宽上限的约 64%（q4_k）与 81%（q6_k），以及 prefill 的 attention 核远低于矩阵峰值。「GPU 等 ANE」在 0.6B 的 `agent` 里只有 0.025 s。4B `agent` 的 prefill 读放大是 1.58：GPU 实际读的字节是各核登记的 1.58 倍，这是下一步最该查的地方之一。
+
+**摘要里的「1 分钟」目标**：`--quick` 单模型约 64 s（含任务集）；等 GPU 锁的时间不算。
+
+**1.7B 的第一次评测失败**：当时别的程序占着内存，`sydrix serve` 因可回收内存不足拒绝加载（OutOfMemory），重跑后正常。评测脚本报「serve did not start」，日志里有原因。
+

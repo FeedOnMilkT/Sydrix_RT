@@ -6,8 +6,11 @@
 
 #include "core/arch_descriptor.hpp"
 #include "core/xxh64.hpp"
+#include "format/mapped_file.hpp"
 #include "format/sdx_file.hpp"
 #include "runtime/execution_plan.hpp"
+#include "runtime/model.hpp"
+#include "support/engine_fixture.hpp"
 #include "support/tiny_model.hpp"
 #include "sydrix/sydrix.h"
 #include "test_harness.hpp"
@@ -193,6 +196,52 @@ TEST_CASE("capi: model load, info and checksum verification") {
 
   CHECK(sdx_model_load(rt, "/nonexistent.sdx", nullptr, &model) == SDX_ERR_IO);
   sdx_runtime_destroy(rt);
+}
+
+TEST_CASE("model: weights that the plan does not need are neither mapped nor counted") {
+  const TinyConfig c;
+  const auto arch = sydrix::test::tiny_arch(c);
+  auto tensors = sydrix::test::tiny_tensors(c);
+  const auto plain = sydrix::test::test_tmp_dir() / "head_none.sdx";
+  sydrix::test::write_sdx_file(plain, arch, tensors, "tiny");
+  const std::vector<float> values(1U << 20, 0.5F);
+  tensors.push_back({"mtp.0.eh_proj", {1U << 10, 1U << 10}, values, c.matrix_dtype});
+  const auto with_head = sydrix::test::test_tmp_dir() / "head_mtp.sdx";
+  sydrix::test::write_sdx_file(with_head, arch, tensors, "tiny");
+
+  uint64_t sizes[2] = {1, 2};
+  const auto measure = [](const std::filesystem::path& path, uint64_t& size) {
+    const auto header = sydrix::format::read_sdx_header(path);
+    REQUIRE(header.is_ok());
+    const auto plan = sydrix::runtime::build_execution_plan(header.value());
+    REQUIRE(plan.is_ok());
+    const auto end = plan.value().weights_end;
+    const auto file = sydrix::format::MappedFile::open(path, end);
+    REQUIRE(file.is_ok());
+    CHECK(file.value()->mapped_size() >= end);
+    CHECK(file.value()->mapped_size() < end + 65536);
+    CHECK(file.value()->size() == header.value().file.file_bytes);
+    size = end - header.value().file.data_offset;
+  };
+  measure(plain, sizes[0]);
+  measure(with_head, sizes[1]);
+  CHECK(sizes[0] == sizes[1]);
+
+  // A damaged head is no reason to refuse the model, not even with checksums.
+  {
+    std::fstream f(with_head, std::ios::binary | std::ios::in | std::ios::out);
+    f.seekp(-100, std::ios::end);
+    f.put('\x55');
+  }
+  const auto rt = sydrix::test::make_runtime();
+  if (rt == nullptr) {
+    SKIP("metallib not built");
+  }
+  sydrix::runtime::LoadOptions options;
+  options.verify_checksums = true;
+  const auto model = sydrix::runtime::Model::load(*rt, with_head, options);
+  REQUIRE(model.is_ok());
+  CHECK(model.value()->weight_bytes() == sizes[0]);
 }
 
 TEST_CASE("capi: model load fails cleanly over the memory budget") {

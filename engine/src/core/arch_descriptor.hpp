@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -24,11 +25,22 @@ struct NormDesc {
   float offset = 0.0F;  // rmsnorm only: y = x_hat * (w + offset)
 };
 
+// rope.scaling "yarn", semantics of Hugging Face transformers.
+struct YarnDesc {
+  double factor = 1.0;
+  uint32_t original_context = 0;
+  double beta_fast = 32.0;
+  double beta_slow = 1.0;
+  double attention_factor = 1.0;  // multiplies the rotated Q and K
+  bool operator==(const YarnDesc&) const = default;
+};
+
 struct RopeDesc {
   RopeKind kind = RopeKind::kNeox;
   double theta = 10000.0;
   uint32_t rotary_dim = 0;  // 0 = head_dim (resolved per layer)
-  nlohmann::json scaling;   // null or {"kind": ...}
+  std::optional<YarnDesc> yarn;
+  bool operator==(const RopeDesc&) const = default;
 };
 
 struct SubBlockDesc {
@@ -53,13 +65,16 @@ struct ArchDescriptor {
   bool final_norm = true;
   NormDesc norm;
   RopeDesc rope;
-  std::vector<LayerDesc> layers;  // expanded: size() == n_layers
-  bool has_mtp = false;
+  std::vector<LayerDesc> layers;      // expanded: size() == n_layers
+  std::vector<LayerDesc> mtp_layers;  // heads.mtp: one per multi-token-prediction block
   std::string activation_dtype = "bf16";
 };
 
 // kFormat for malformed or missing fields, kUnsupported for a newer arch_version or an unknown
 // norm/rope kind.
 Result<ArchDescriptor> parse_arch_descriptor(const nlohmann::json& arch);
+
+// The position encoding of a mixer: its own "rope" object, else the model's.
+Result<RopeDesc> rope_of(const SubBlockDesc& mixer, const ArchDescriptor& arch);
 
 }  // namespace sydrix::core

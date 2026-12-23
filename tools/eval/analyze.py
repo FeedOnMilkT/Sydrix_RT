@@ -1,8 +1,11 @@
-"""Turns the observations of sydrix_eval_probe and `sydrix bench` into metrics (ADR-011 ②, ③).
+"""Turns the observations of sydrix_eval_probe and `sydrix bench` into metrics (ADR-011, ADR-013).
 
 A metric is {"value", "samples", "unit", "better"}: `better` is "higher", "lower" or "info"
-(reported, never judged). Idle time is attributed by cause; busy and idle of a unit cover the whole
-pass.
+(reported, never judged). Per conversation there are three answers:
+  - seconds and how the time of the turns went (`scenario_metrics`),
+  - utilisation: a few numbers with one definition each (`utilisation`),
+  - the ranking of losses: the wall time as the roofline allows it plus the seconds that every
+    cause takes on top, adding up to the wall time (`loss_ranking`).
 """
 
 from __future__ import annotations
@@ -18,15 +21,17 @@ NOISE_FLOOR = 0.02
 # The time of a whole conversation decides whether the engine got slower, and nothing else does
 # (ADR-011 ⑥). It is also the steadiest metric: runs of one version differ by 0.3% (one sigma).
 CONVERSATION_FLOOR = 0.015
-# Idle causes are judged by their share of the pass: a cause of a few microseconds may well double.
-IDLE_FLOOR = 0.01
-# The wait for one graph, in milliseconds per pass: finds a single slow layer, which is lost in the
-# share of the pass.
-GRAPH_WAIT_FLOOR_MS = 0.3
-# A share of time or of speed that is compared by its difference: its floor by the metric's name.
-SHARE_FLOORS = {".idle.": IDLE_FLOOR, ".parallel.": IDLE_FLOOR, ".slowdown": NOISE_FLOOR}
-# Encoders of one command buffer follow each other within this; more is a bubble.
-ENCODER_GAP_US = 2.0
+# Shares of the time of a conversation are compared by their difference, in fractions of it.
+SHARE_FLOOR = 0.01
+SHARE_PARTS = (".idle.", ".busy.", ".loss.", ".slowdown")
+# Encoders and graphs of one pass: a gap between GPU events is a hand-over when the next event is
+# one of these.
+HANDOVER = ("add_channel_rows", "from_channel_rows")
+# Ops that only bring weights and activations to the Neural Engine and its results back.
+FOR_THE_NEURAL_ENGINE = ("unpack", "to_channel_rows", "from_channel_rows", "add_channel_rows",
+                         "moe_gather", "moe_add_picked", "zero_channels")  # fmt: skip
+# How much of the unexplained time may stay before the ranking is called untrustworthy.
+UNEXPLAINED_LIMIT = 0.05
 
 
 def metric(samples: list[float], unit: str, better: str) -> Json:
@@ -62,70 +67,76 @@ def spans_of(events: list[Json], unit: str) -> list[Span]:
     return [(e["start_us"], e["end_us"]) for e in events if e["unit"] == unit]
 
 
-def attribute_prefill(trace: Json) -> Json:
-    """Microseconds per unit and cause of one traced prefill."""
+def busy_by_op(events: list[Json]) -> dict[str, Json]:
+    """Per kernel of a trace: seconds, bytes, flops and count. Ops of two chunks run at the same
+    time; while n of them do, each gets 1/n of the time, so that the seconds add up to the time in
+    which the GPU ran anything."""
+    gpu = [e for e in events if e["unit"] == "gpu"]
+    out: dict[str, Json] = {}
+    for e in gpu:
+        t = out.setdefault(e["name"], dict.fromkeys(("seconds", "bytes", "flops", "count"), 0))
+        t["bytes"] += e["bytes"]
+        t["flops"] += e["flops"]
+        t["count"] += 1
+    edges = sorted(
+        [(e["start_us"], 1, i) for i, e in enumerate(gpu)]
+        + [(e["end_us"], 0, i) for i, e in enumerate(gpu)]
+    )
+    running: set[int] = set()
+    before = 0.0
+    for at, starts, i in edges:
+        for j in running:
+            out[gpu[j]["name"]]["seconds"] += (at - before) * 1e-6 / len(running)
+        before = at
+        if starts:
+            running.add(i)
+        else:
+            running.discard(i)
+    return out
+
+
+def prefill_gaps(trace: Json) -> Json:
+    """Seconds in which the GPU runs nothing in one traced prefill, by cause, and the seconds of
+    the Neural Engine's first graph that the GPU waited for (the wake-up of a sleeping engine)."""
     wall, events = trace["wall_us"], trace["events"]
     ane = union(spans_of(events, "ane"))
-    gpu = union(spans_of(events, "gpu"))
+    free = gaps(union(spans_of(events, "gpu")), wall)
     starts = {e["start_us"]: e["name"] for e in events if e["unit"] == "gpu"}
-    idle = dict.fromkeys(("wait_ane", "handover", "encoder", "cpu"), 0.0)
-    for gap in gaps(gpu, wall):
+    out = dict.fromkeys(("wait_ane", "handover", "start", "finish", "between"), 0.0)
+    for gap in free:
         waiting = overlap(gap, ane)
         rest = gap[1] - gap[0] - waiting
-        idle["wait_ane"] += waiting
-        if starts.get(gap[1]) in ("add_channel_rows", "from_channel_rows"):
-            idle["handover"] += rest
-        elif gap[0] > 0.0 and gap[1] < wall and rest <= ENCODER_GAP_US:
-            idle["encoder"] += rest
+        out["wait_ane"] += waiting
+        if gap[0] <= 0.0:
+            out["start"] += rest
+        elif gap[1] >= wall:
+            out["finish"] += rest
+        elif starts.get(gap[1]) in HANDOVER:
+            out["handover"] += rest
         else:
-            idle["cpu"] += rest
-    # Summed event by event, so overlapping or missing events show up in `covered`.
-    out = {"gpu": {"busy": sum(e - s for s, e in spans_of(events, "gpu")), "idle": idle}}
-    if ane:
-        # The graphs run in the order in which their inputs were handed over.
-        ready = sorted(e["end_us"] for e in events if e["name"] == "to_channel_rows")
-        runs = sorted(e["start_us"] for e in events if e["unit"] == "ane")
-        ready_of = dict(zip(runs, ready, strict=False))
-        idle = dict.fromkeys(("no_work", "handover"), 0.0)
-        for gap in gaps(ane, wall):
-            late = max(0.0, gap[1] - max(gap[0], ready_of.get(gap[1], gap[1])))
-            idle["handover"] += late
-            idle["no_work"] += gap[1] - gap[0] - late
-        out["ane"] = {"busy": sum(e - s for s, e in spans_of(events, "ane")), "idle": idle}
-    for unit in out.values():
-        unit["covered"] = (unit["busy"] + sum(unit["idle"].values())) / wall
-    return out
+            out["between"] += rest
+    first = min(
+        (e for e in events if e["unit"] == "ane"), key=lambda e: e["start_us"], default=None
+    )
+    out["first_graph_wait"] = (
+        overlap((first["start_us"], first["end_us"]), free) if first is not None else 0.0
+    )
+    return {k: v * 1e-6 for k, v in out.items()}
 
 
-def graph_waits(trace: Json) -> dict[str, float]:
-    """Milliseconds the GPU stood still for each graph in one traced prefill."""
-    free = gaps(union(spans_of(trace["events"], "gpu")), trace["wall_us"])
-    out: dict[str, float] = {}
-    for e in trace["events"]:
-        if e["unit"] == "ane":
-            waited = overlap((e["start_us"], e["end_us"]), free) / 1e3
-            out[e["name"]] = out.get(e["name"], 0.0) + waited
-    return out
-
-
-def parallel_states(trace: Json) -> Json | None:
-    """Microseconds of one traced prefill by which units computed; None without the ANE.
-
-    The states cover the pass whatever the schedule: one chunk at a time or several side by side.
-    """
-    ane = union(spans_of(trace["events"], "ane"))
-    if not ane:
-        return None
-    gpu = union(spans_of(trace["events"], "gpu"))
-    both = sum(overlap(span, ane) for span in gpu)
-    gpu_only = sum(e - s for s, e in gpu) - both
-    ane_only = sum(e - s for s, e in ane) - both
-    return {
-        "both": both,
-        "gpu_only": gpu_only,
-        "ane_only": ane_only,
-        "nothing": trace["wall_us"] - both - gpu_only - ane_only,
-    }
+def decode_gaps(trace: Json) -> Json:
+    """The same for the pipeline of generate(): seconds the GPU runs nothing, by cause."""
+    wall, events = trace["wall_us"], trace["events"]
+    encode = union([(e["start_us"], e["end_us"]) for e in events if e["name"] == "encode"])
+    out = dict.fromkeys(("start", "wait_encode", "between_steps", "finish"), 0.0)
+    for gap in gaps(union(spans_of(events, "gpu")), wall):
+        if gap[0] <= 0.0 or gap[1] >= wall:
+            out["start" if gap[0] <= 0.0 else "finish"] += gap[1] - gap[0]
+            continue
+        encoding = overlap(gap, encode)
+        out["wait_encode"] += encoding
+        out["between_steps"] += gap[1] - gap[0] - encoding
+    return {k: v * 1e-6 for k, v in out.items()}
 
 
 def scenario_metrics(name: str, rounds: list[list[Json]]) -> dict[str, Json]:
@@ -165,71 +176,339 @@ def scenario_metrics(name: str, rounds: list[list[Json]]) -> dict[str, Json]:
     return out
 
 
-def attribute_decode(trace: Json) -> Json:
-    """The same for the pipeline of generate(): GPU only."""
-    wall, events = trace["wall_us"], trace["events"]
-    gpu = union(spans_of(events, "gpu"))
-    encode = union([(e["start_us"], e["end_us"]) for e in events if e["name"] == "encode"])
-    idle = dict.fromkeys(("start", "wait_encode", "between_steps", "finish"), 0.0)
-    for gap in gaps(gpu, wall):
-        if gap[0] == 0.0 or gap[1] == wall:
-            idle["start" if gap[0] == 0.0 else "finish"] += gap[1] - gap[0]
-            continue
-        encoding = overlap(gap, encode)
-        idle["wait_encode"] += encoding
-        idle["between_steps"] += gap[1] - gap[0] - encoding
-    busy = sum(e - s for s, e in spans_of(events, "gpu"))
-    return {"gpu": {"busy": busy, "idle": idle, "covered": (busy + sum(idle.values())) / wall}}
+def medians(rounds: list[list[Json]]) -> Json:
+    """Totals of a round, as the median over the rounds; prefill and decode apart."""
+
+    def total(r: list[Json], key: str, phase: str = "all") -> float:
+        if phase == "decode":
+            return sum(t[key] - t[f"prefill_{key}"] for t in r)
+        return sum(t[f"prefill_{key}" if phase == "prefill" else key] for t in r)
+
+    def med(f: Any) -> float:
+        return statistics.median(f(r) for r in rounds)
+
+    return {
+        "wall": med(lambda r: total(r, "wall_s")),
+        "wall_prefill": med(lambda r: total(r, "s", "prefill")),
+        "gpu_prefill": med(lambda r: total(r, "gpu_s", "prefill")),
+        "gpu_decode": med(lambda r: total(r, "gpu_s", "decode")),
+        "wait": med(lambda r: total(r, "gpu_wait_s")),
+        "ane": med(lambda r: total(r, "ane_s")),
+        "cb_gap_prefill": med(lambda r: total(r, "cb_gap_s", "prefill")),
+        "cb_gap_decode": med(lambda r: total(r, "cb_gap_s", "decode")),
+        "prompt": sum(t["prompt"] for t in rounds[0]),
+        "generated": sum(t["generated"] for t in rounds[0]),
+    }
 
 
-def kernel_table(ops: list[Json], flops_peak: float, read_peak: float) -> list[Json]:
-    """Per kernel: share of the time, FLOPS over the roofline and bytes/s over the bandwidth."""
-    totals: dict[str, Json] = {}
-    for op in ops:
-        t = totals.setdefault(
-            op["name"], {"name": op["name"], "seconds": 0.0, "bytes": 0, "flops": 0, "count": 0}
-        )
-        for key in ("seconds", "bytes", "flops", "count"):
-            t[key] += op[key]
-    total = sum(t["seconds"] for t in totals.values())
-    for t in totals.values():
-        t["share"] = t["seconds"] / total
-        t["flops_fraction"] = t["flops"] / t["seconds"] / flops_peak
-        t["bandwidth_fraction"] = t["bytes"] / t["seconds"] / read_peak
-    return sorted(totals.values(), key=lambda t: -t["seconds"])
-
-
-def trace_ops(trace: Json) -> list[Json]:
-    return [
-        {**e, "seconds": (e["end_us"] - e["start_us"]) * 1e-6, "count": 1}
-        for e in trace["events"]
-        if e["unit"] == "gpu"
-    ]
-
-
-def idle_metrics(prefix: str, passes: list[Json], walls: list[float]) -> dict[str, Json]:
+def phase_ops(turns: list[Json], key: str) -> dict[str, Json]:
+    """Per kernel: seconds, bytes, flops and count over the turns of one phase."""
     out: dict[str, Json] = {}
-    for unit in passes[0]:
-        out[f"{prefix}.{unit}.busy"] = metric(
-            [p[unit]["busy"] / w for p, w in zip(passes, walls, strict=True)], "fraction", "info"
-        )
-        for cause in passes[0][unit]["idle"]:
-            out[f"{prefix}.{unit}.idle.{cause}"] = metric(
-                [p[unit]["idle"][cause] / w for p, w in zip(passes, walls, strict=True)],
-                "fraction",
-                # Work the planner gives to the GPU alone is a choice, not a fault.
-                "info" if cause == "no_work" else "lower",
-            )
+    for turn in turns:
+        ops = {op["name"]: op for op in turn.get(key, [])}
+        trace = turn.get(f"trace_{key.removeprefix('ops_')}")
+        if trace is not None and len(spans_of(trace["events"], "gpu")) == sum(
+            op["count"] for op in ops.values()
+        ):
+            ops = busy_by_op(trace["events"])
+        for name, op in ops.items():
+            t = out.setdefault(name, dict.fromkeys(("seconds", "bytes", "flops", "count"), 0))
+            for k in t:
+                t[k] += op[k]
     return out
 
 
-def analyze(bench: Json, probe: Json, roofline: Json) -> Json:
-    """Everything the record keeps about speed, use of the hardware and bubbles of one model."""
+def graphs_used(scenarios: Json) -> bool:
+    """Whether the installed graphs were in use to the end, and took part in some conversation. Not
+    in every one: the engine leaves short prompts to the GPU, because it is faster."""
+    convs = list(scenarios.values())
+    turns = (t for c in convs for r in c["rounds"] for t in r["turns"])
+    return all(c["ane"]["route"] != "none" for c in convs) and any(t["ane_s"] > 0 for t in turns)
+
+
+def neural_engine(conv: Json, roofline: Json) -> Json:
+    """What the Neural Engine did in the prefills of a conversation; empty if nothing.
+
+    fill         flops for tokens over the flops of the graphs, whose shapes are fixed
+    padding_s    seconds that it spent on nothing: (1 - fill) of its time
+    of_peak      flops for tokens over its busy time, over its peak
+    work_share   its share of the flops of all matrix products of the prefills
+    for_it       GPU seconds of the ops that exist only because it takes part, by kernel
+    """
+    m = medians([r["turns"] for r in conv["rounds"]])
+    profile = conv["deep"].get("profile", [])
+    events = [e for t in profile for e in t["trace_prefill"]["events"] if e["unit"] == "ane"]
+    if not m["ane"] or not events:
+        return {}
+    ops = phase_ops(profile, "ops_prefill")
+    graphs: dict[str, Json] = {}
+    for e in events:
+        g = graphs.setdefault(e["name"], {"seconds": 0.0, "flops": 0, "padded": 0, "count": 0})
+        g["seconds"] += (e["end_us"] - e["start_us"]) * 1e-6
+        g["flops"] += e["flops"]
+        g["padded"] += e.get("padded_flops", e["flops"])
+        g["count"] += 1
+    used, padded = (sum(g[k] for g in graphs.values()) for k in ("flops", "padded"))
+    by_gpu = sum(o["flops"] for o in ops.values())
+    return {
+        "seconds": m["ane"],
+        "gpu_waits_s": m["wait"],
+        "fill": used / padded,
+        "padding_s": m["ane"] * (1 - used / padded),
+        "of_peak": used / m["ane"] / roofline["units"]["ane"]["peak_flops"]["f16"],
+        "work_share": used / (used + by_gpu),
+        "for_it": {n: o["seconds"] for n, o in ops.items() if n.startswith(FOR_THE_NEURAL_ENGINE)},
+        "graphs": graphs,
+    }
+
+
+def kernel_losses(
+    ops: dict[str, Json], real_gpu: float, bandwidth: float, flops: float
+) -> list[Json]:
+    """The GPU busy time of a phase, as the profile splits it, against what each kernel's own
+    bytes and flops allow at the roofline. The profile times every op in an encoder of its own and
+    so runs longer than the real thing, by a few microseconds per op: that is taken off every op,
+    and what is left is made to add up to the real busy time."""
+    profiled = sum(o["seconds"] for o in ops.values())
+    count = sum(o["count"] for o in ops.values())
+    per_op = max(0.0, (profiled - real_gpu) / count) if count else 0.0
+    shown = {n: max(0.0, o["seconds"] - per_op * o["count"]) for n, o in ops.items()}
+    scale = real_gpu / sum(shown.values()) if sum(shown.values()) else 0.0
+    out = []
+    for name, o in ops.items():
+        real = shown[name] * scale
+        wanted = max(o["bytes"] / bandwidth, o["flops"] / flops)
+        allowed = min(real, wanted)
+        out.append(
+            {
+                "kernel": name,
+                "real": real,
+                "allowed": allowed,
+                "loss": real - allowed,
+                # More bytes or flops than the time could carry: the account of the kernel is
+                # too generous, and its loss reads as zero.
+                "above_roofline": wanted > real * 1.02,
+                # Norms, adds and the like: no byte or flop account, so all of the time is loss.
+                "unaccounted": o["bytes"] == 0 and o["flops"] == 0,
+                "count": o["count"],
+                "bytes": o["bytes"],
+                "flops": o["flops"],
+                "flops_fraction": o["flops"] / real / flops if real else 0.0,
+                "bandwidth_fraction": o["bytes"] / real / bandwidth if real else 0.0,
+                "profile_overhead_us": per_op * 1e6,
+            }
+        )
+    return sorted(out, key=lambda k: -k["loss"])
+
+
+def after_pauses(rounds: list[Json], gaps_p: list[Json]) -> float:
+    """Seconds that prompts wait for the GPU to begin when nothing ran for a while before them,
+    as the median over the rounds. The system no longer keeps the weights locked in memory then,
+    and locks them again before the first kernel runs."""
+    usual = [0.0] * len(rounds[0]["turns"])
+    for i, g in enumerate(gaps_p):  # what the same prompt spends without the GPU at other places
+        usual[i] = g["handover"] + g["finish"]
+    return statistics.median(
+        sum(
+            max(0.0, t["prefill_s"] - t["prefill_gpu_s"] - t["gpu_wait_s"]
+                - t["prefill_cb_gap_s"] - usual[i])
+            for i, t in enumerate(r["turns"]) if t.get("pause_s")
+        )
+        for r in rounds
+    )  # fmt: skip
+
+
+def loss_ranking(conv: Json, roofline: Json) -> Json:
+    """Where the wall time of a conversation goes, as the median over its rounds.
+
+    wall = roofline time of the GPU work + sum of the losses + unexplained, in seconds.
+    The GPU runs the kernels and, in split layers, waits for the Neural Engine; every other second
+    it runs nothing. Real seconds come from the engine's counters of the timed rounds; the profile
+    round only says how the GPU busy time divides over kernels and which gaps the GPU had.
+    """
     gpu = roofline["units"]["gpu"]
-    flops_peak = max(gpu["peak_flops"]["f16_matrix"], gpu["peak_flops"]["f32_matrix"])
-    read_peak = gpu["bandwidth"]["read"]
+    bandwidth = gpu["bandwidth"]["read"]
+    flops = max(gpu["peak_flops"]["f16_matrix"], gpu["peak_flops"]["f32_matrix"])
+    m = medians([r["turns"] for r in conv["rounds"]])
+    profile = conv["deep"].get("profile", [])
+    counters = conv["deep"].get("counters", [])
+    losses: list[Json] = []
+    roofline_s = 0.0
+    kernels: dict[str, list[Json]] = {}
+    for phase in ("prefill", "decode"):
+        table = kernel_losses(
+            phase_ops(profile, f"ops_{phase}"), m[f"gpu_{phase}"], bandwidth, flops
+        )
+        kernels[phase] = table
+        roofline_s += sum(k["allowed"] for k in table)
+        for k in table:
+            note = ", no bytes or flops accounted" if k["unaccounted"] else ""
+            losses.append(
+                {"cause": f"kernel {k['kernel']} ({phase}{note})", "kind": "kernel",
+                 "seconds": k["loss"], "phase": phase, "detail": k}
+            )  # fmt: skip
+    if not profile:  # no profile: the GPU busy time is one block
+        roofline_s = 0.0
+        losses.append({"cause": "GPU busy (no profile)", "kind": "kernel",
+                       "seconds": m["gpu_prefill"] + m["gpu_decode"], "phase": "all"})  # fmt: skip
+
+    gaps_p = [prefill_gaps(t["trace_prefill"]) for t in profile]
+    first_wait = sum(g["first_graph_wait"] for g in gaps_p)
+    losses.append({"cause": "GPU waits for the Neural Engine", "kind": "wait_ane",
+                   "seconds": m["wait"], "phase": "prefill",
+                   "detail": {"first_graph_of_turn_profiled": first_wait}})  # fmt: skip
+    paused = [bool(t.get("pause_s")) for t in profile]
+    idle = {
+        "pause": ("after a pause: GPU starts late", after_pauses(conv["rounds"], gaps_p)),
+        "cb_gap": ("GPU idle between command buffers", m["cb_gap_prefill"] + m["cb_gap_decode"]),
+        "start": ("start of a prompt: CPU before the first GPU work",
+                  sum(g["start"] for g, p in zip(gaps_p, paused, strict=True) if not p)),
+        "handover": ("hand-over between GPU and Neural Engine", sum(g["handover"] for g in gaps_p)),
+        "finish": ("end of a prompt: logits and sampling", sum(g["finish"] for g in gaps_p)),
+    }  # fmt: skip
+    steps = [decode_gaps(t["pipeline"]) for t in counters if "pipeline" in t]
+    if steps:
+        idle["decode_encode"] = (
+            "decode: GPU waits for encoding",
+            sum(g["wait_encode"] for g in steps),
+        )
+        idle["decode_between"] = (
+            "decode: between steps (CPU, sampling)",
+            sum(g["between_steps"] + g["start"] + g["finish"] for g in steps),
+        )
+    for key, (text, seconds) in idle.items():
+        losses.append({"cause": text, "kind": key, "seconds": seconds, "phase": "idle"})
+    explained = roofline_s + sum(item["seconds"] for item in losses)
+    losses.append({"cause": "not attributed", "kind": "unexplained",
+                   "seconds": m["wall"] - explained, "phase": "all"})  # fmt: skip
+    ranked = sorted(losses, key=lambda item: -item["seconds"])
+    for item in ranked:
+        item["share"] = item["seconds"] / m["wall"]
+        item["without"] = m["wall"] - item["seconds"]
+    # Capacity, not a loss on the wall: the Neural Engine idles while the GPU works in split layers.
+    both = max(0.0, m["ane"] - m["wait"])
+    return {
+        "wall": m["wall"],
+        "roofline": roofline_s,
+        "ranking": ranked,
+        "kernels": kernels,
+        "ane_idle_while_gpu_works": max(0.0, m["gpu_prefill"] - both) if m["ane"] else 0.0,
+        "unexplained_share": (m["wall"] - explained) / m["wall"],
+    }
+
+
+def dram(values: Json, unit: str) -> float:
+    return values.get(f"dram_read_bytes.{unit}", 0.0) + values.get(f"dram_write_bytes.{unit}", 0.0)
+
+
+def utilisation(conv: Json, roofline: Json, ranking: Json) -> Json:
+    """The numbers of the use of the hardware; each is one fraction or one rate, defined here.
+
+    bandwidth_use    DRAM bytes of the GPU and the Neural Engine, read and written, over the wall
+                     time, over the measured read bandwidth of the GPU.
+    compute_use      flops of all kernels and graphs over the wall time, over the peak of the GPU's
+                     matrix units plus the Neural Engine's.
+    prefill_compute_use  the same for the prefills alone: decode is a matter of bandwidth.
+    both_busy        share of the wall time in which the Neural Engine computed while the GPU ran.
+    gpu_idle         share in which the GPU ran nothing (waiting for the Neural Engine, or idle).
+    amplification    DRAM bytes the GPU read over the bytes its kernels account for (weights and
+                     KV): above 1 is waste or cache misses, below 1 are hits in caches.
+    gpu_*_per_*      GPU energy over tokens: the energy of the GPU alone, the counter of the rest
+                     does not move without root.
+    """
+    gpu = roofline["units"]["gpu"]
+    ceiling = gpu["bandwidth"]["read"]
+    peak = max(gpu["peak_flops"]["f16_matrix"], gpu["peak_flops"]["f32_matrix"])
+    peak += roofline["units"]["ane"]["peak_flops"]["f16"]
+    rounds = conv["rounds"]
+    m = medians([r["turns"] for r in rounds])
+    wall = m["wall"]
+    out: Json = {}
+    hw = [r["hw"] for r in rounds if "hw" in r]
+    if hw and "dram_read_bytes.gpu" in hw[0]:
+        med = {k: statistics.median(h.get(k, 0.0) for h in hw) for k in hw[0]}
+        bytes_ = dram(med, "gpu") + dram(med, "ane")
+        out["bandwidth_use"] = bytes_ / wall / ceiling
+        out["dram_gb_s"] = {u: dram(med, u) / wall / 1e9 for u in ("gpu", "ane", "cpu", "other")}
+        out["dram_gb"] = {u: dram(med, u) / 1e9 for u in ("gpu", "ane", "cpu", "other")}
+        if "gpu_mean_mhz" in med:
+            out["gpu_mean_mhz"] = med["gpu_mean_mhz"]
+            out["gpu_top_state"] = med["gpu_top_state"]
+        if "ane_powered" in med:
+            out["ane_powered"] = med["ane_powered"]
+        if "gpu_energy_j" in med:
+            out["gpu_watts"] = med["gpu_energy_j"] / med["seconds"]
+    profile = conv["deep"].get("profile", [])
+    flops = sum(o["flops"] for t in profile for k in ("ops_prefill", "ops_decode") for o in t[k])
+    ane_flops = sum(e["flops"] for t in profile for e in t["trace_prefill"]["events"]
+                    if e["unit"] == "ane")  # fmt: skip
+    if profile:
+        out["compute_use"] = (flops + ane_flops) / wall / peak
+        out["flops_gpu"], out["flops_ane"] = flops, ane_flops
+        in_prefill = sum(o["flops"] for t in profile for o in t["ops_prefill"]) + ane_flops
+        out["prefill_compute_use"] = in_prefill / m["wall_prefill"] / peak
+    both = max(0.0, m["ane"] - m["wait"])
+    out["both_busy"] = both / wall
+    out["gpu_idle"] = (wall - m["gpu_prefill"] - m["gpu_decode"]) / wall
+    counters = conv["deep"].get("counters", [])
+    if (
+        counters
+        and "hw_prefill" in counters[0]
+        and "dram_read_bytes.gpu" in counters[0]["hw_prefill"]
+    ):
+        for phase in ("prefill", "decode"):
+            read = sum(t[f"hw_{phase}"]["dram_read_bytes.gpu"] for t in counters)
+            accounted = sum(o["bytes"] for t in profile for o in t[f"ops_{phase}"])
+            if accounted:
+                out[f"amplification_{phase}"] = read / accounted
+        energy = {p: sum(t[f"hw_{p}"].get("gpu_energy_j", 0.0) for t in counters)
+                  for p in ("prefill", "decode")}  # fmt: skip
+        if all(energy.values()):
+            out["gpu_joules_per_prompt_token"] = energy["prefill"] / m["prompt"]
+            out["gpu_joules_per_generated_token"] = energy["decode"] / m["generated"]
+    out["roofline_share"] = ranking["roofline"] / wall
+    return out
+
+
+def conversation_metrics(name: str, conv: Json, roofline: Json) -> tuple[dict[str, Json], Json]:
+    """All metrics of one conversation and its report (utilisation, losses)."""
+    metrics = scenario_metrics(name, [r["turns"] for r in conv["rounds"]])
+    prefix = f"session.{name}"
+    report: Json = {}
+    if conv["deep"].get("profile"):
+        ranking = loss_ranking(conv, roofline)
+        report = {"losses": ranking, "utilisation": utilisation(conv, roofline, ranking),
+                  "neural_engine": neural_engine(conv, roofline)}  # fmt: skip
+        for key, label in (("bandwidth_use", "higher"), ("compute_use", "higher"),
+                           ("prefill_compute_use", "higher"),
+                           ("gpu_joules_per_generated_token", "lower")):  # fmt: skip
+            if key in report["utilisation"]:
+                v = report["utilisation"][key]
+                metrics[f"{prefix}.{key}"] = metric([v], "fraction" if "use" in key else "J", label)
+        for item in ranking["ranking"]:
+            if item["kind"] in (
+                "wait_ane",
+                "pause",
+                "cb_gap",
+                "handover",
+                "start",
+                "finish",
+                "unexplained",
+            ):
+                metrics[f"{prefix}.loss.{item['kind']}"] = metric(
+                    [item["share"]], "fraction", "lower"
+                )
+        kernels = sum(i["seconds"] for i in ranking["ranking"] if i["kind"] == "kernel")
+        metrics[f"{prefix}.loss.kernels"] = metric([kernels / ranking["wall"]], "fraction", "lower")
+    return metrics, report
+
+
+def analyze(bench: Json | None, probe: Json, roofline: Json) -> Json:
+    """Everything the record keeps about speed, use of the hardware and bubbles of one model.
+    `bench`: isolated prefills and decodes, a diagnostic that not every run measures."""
+    read_peak = roofline["units"]["gpu"]["bandwidth"]["read"]
     metrics: dict[str, Json] = {}
-    for test in bench["tests"]:
+    for test in bench["tests"] if bench else []:
         samples = test["tokens_per_second"]["samples"]
         metrics[f"speed.{test['name']}"] = metric(samples, "tok/s", "higher")
         if test["n_gen"] == 0:
@@ -238,48 +517,15 @@ def analyze(bench: Json, probe: Json, roofline: Json) -> Json:
         elif test["bandwidth_gb_s"]:
             used = [s * 1e9 / read_peak for s in test["bandwidth_gb_s"]["samples"]]
             metrics[f"bandwidth.{test['name']}"] = metric(used, "fraction", "higher")
-
-    prefill = probe["prefill"]
-    traced = prefill["traced"]
-    walls = [t["wall_us"] for t in traced]
-    passes = [attribute_prefill(t) for t in traced]
-    name = f"pp{prefill['tokens']}"
-    metrics |= idle_metrics(name, passes, walls)
-    states = [s for t in traced if (s := parallel_states(t)) is not None]
-    for state in states[0] if states else ():
-        metrics[f"{name}.parallel.{state}"] = metric(
-            [s[state] / w for s, w in zip(states, walls, strict=True)],
-            "fraction",
-            "lower" if state in ("ane_only", "nothing") else "info",
-        )
-    waits = [graph_waits(t) for t in traced]
-    for graph in waits[0]:
-        metrics[f"{name}.wait.{graph}"] = metric([w[graph] for w in waits], "ms", "lower")
-    kernels = {name: kernel_table([o for t in traced for o in trace_ops(t)], flops_peak, read_peak)}
-    matmul = [
-        sum(o["flops"] for o in ops) / sum(o["seconds"] for o in ops) / flops_peak
-        for ops in ([o for o in trace_ops(t) if o["flops"]] for t in traced)
-    ]
-    metrics[f"{name}.gpu.matmul_flops"] = metric(matmul, "fraction", "higher")
-
-    covered = {f"{name}.{u}": [p[u]["covered"] for p in passes] for u in passes[0]}
-    for d in probe["decode"]:
-        name = f"tg{d['tokens']}@d{d['depth']}"
-        pipeline = d["pipeline"]
-        attributed = attribute_decode(pipeline)
-        metrics |= idle_metrics(name, [attributed], [pipeline["wall_us"]])
-        covered[f"{name}.gpu"] = [attributed["gpu"]["covered"]]
-        ends = [e["end_us"] for e in pipeline["events"] if e["name"] == "callback"]
-        steps = sorted((b - a) / 1e3 for a, b in zip(ends, ends[1:], strict=False))
-        if steps:
-            metrics[f"{name}.token_ms.p50"] = metric([statistics.median(steps)], "ms", "info")
-            p95 = steps[min(len(steps) - 1, int(0.95 * len(steps)))]
-            metrics[f"{name}.token_ms.p95"] = metric([p95], "ms", "info")
-        kernels[name] = kernel_table(d["ops"], flops_peak, read_peak)
-    for scenario, rounds in probe.get("scenarios", {}).items():
-        metrics |= scenario_metrics(scenario, rounds)
-    dropped = sum(t["dropped"] for t in [*traced, *(d["pipeline"] for d in probe["decode"])])
-    return {"metrics": metrics, "kernels": kernels, "covered": covered, "dropped_events": dropped}
+    conversations: Json = {}
+    dropped = 0
+    for name, conv in probe["scenarios"].items():
+        found, report = conversation_metrics(name, conv, roofline)
+        metrics |= found
+        conversations[name] = report
+        dropped += sum(t.get("dropped_ops", 0) for t in conv["deep"].get("profile", []))
+    return {"metrics": metrics, "conversations": conversations, "dropped_ops": dropped,
+            "counters": probe["counters"]}  # fmt: skip
 
 
 def spread(m: Json) -> float:
@@ -303,12 +549,9 @@ def compare(old: dict[str, Json], new: dict[str, Json]) -> list[Json]:
         a, b = old[name], new[name]
         if a["better"] == "info":
             continue
-        if ".wait." in name:
+        if any(part in name for part in SHARE_PARTS):
             change = b["value"] - a["value"]
-            noise = max(GRAPH_WAIT_FLOOR_MS, 2 * (spread(a) * a["value"] + spread(b) * b["value"]))
-        elif floors := [f for part, f in SHARE_FLOORS.items() if part in name]:
-            change = b["value"] - a["value"]
-            noise = max(floors[0], 2 * (spread(a) * a["value"] + spread(b) * b["value"]))
+            noise = max(SHARE_FLOOR, 2 * (spread(a) * a["value"] + spread(b) * b["value"]))
         else:
             change = b["value"] / a["value"] - 1
             floor = CONVERSATION_FLOOR if decides(name) else NOISE_FLOOR
@@ -324,7 +567,6 @@ def compare(old: dict[str, Json], new: dict[str, Json]) -> list[Json]:
                     "noise": noise,
                     "worse": worse,
                     "decides": decides(name),
-                    "unit": "ms" if ".wait." in name else "fraction",
                 }
             )
     return sorted(out, key=lambda c: (not c["decides"], not c["worse"], -abs(c["change"])))
@@ -339,7 +581,7 @@ def perfetto(trace: Json, title: str) -> Json:
     ]
     events.append({"ph": "M", "name": "process_name", "pid": 1, "args": {"name": title}})
     for e in trace["events"]:
-        args = {k: e[k] for k in ("bytes", "flops") if e[k]}
+        args = {k: e[k] for k in ("bytes", "flops", "padded_flops") if e.get(k)}
         events.append(
             {
                 "ph": "X",

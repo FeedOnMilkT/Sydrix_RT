@@ -26,7 +26,7 @@ summary: "每种扩展只改一处表 + 一份实现；换 Apple Silicon Mac 的
 | Block（注意力、FFN、MoE…） | `kMixers` / `kFfns`，`engine/src/blocks/registry.cpp` | `blocks/<类别>/`，实现 `Block` 接口 | 加载时报 `no Block implements …` |
 | 模型家族 | `FAMILIES`，`crates/sydrix-convert/src/arch/mod.rs` | `arch/<family>.rs` | 转换时报 `unsupported model_type` |
 | 对话格式 | `ChatFormat::ALL`，`crates/sydrix-chat/src/formats/mod.rs` | `formats/<family>.rs` | 模型卡测试 |
-| 驱动 ANE 的框架 | `kFrameworks`，`engine/src/backends/ane/frameworks.cpp` | `backends/ane/`，实现 `GraphSet`；`tools/ane/build_ffn.py` 的 `FRAMEWORKS` 加一行，给出写图的函数 | 日志里没有 `gpu+ane`；`ffn offload` 测试约束接口行为 |
+| 驱动 ANE 的框架 | `kFrameworks`，`engine/src/backends/ane/frameworks.cpp` | `backends/ane/`，实现 `GraphSet`；`tools/ane/build_graphs.py` 的 `FRAMEWORKS` 加一行，给出写图的函数 | 日志里没有 `gpu+ane`；`ane offload` 测试约束接口行为 |
 | 引擎模块 | `ALLOWED`，`scripts/check_layers.py` | `engine/src/<模块>/` | `scripts/dev lint` |
 
 ## 3. 换一台 Mac
@@ -51,7 +51,7 @@ summary: "每种扩展只改一处表 + 一份实现；换 Apple Silicon Mac 的
 
 | | 在哪里 | 换芯片时 |
 | :--- | :--- | :--- |
-| **契约**：SIMD 组宽 32、GEMM 瓦片 64 × 32、注意力瓦片等 | `engine/shaders/common/sdx_shared.h` | 不改。加载时检查（`Kernels::load`） |
+| **契约**：SIMD 组宽 32、GEMM 瓦片的三种形状、注意力瓦片等 | `engine/shaders/common/sdx_shared.h` | 不改。加载时检查（`Kernels::load`） |
 | **可调**：GEMV 形状、GEMV / GEMM 切换行数、注意力加宽 | `ChipProfile` | `tune-gpu` |
 | **策略**：预算、命令缓冲时长、GPU 占空比、压力下的停顿、空闲释放 | `ResourcePolicy` | 按内存自动缩放 |
 

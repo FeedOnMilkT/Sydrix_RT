@@ -84,7 +84,7 @@ TEST_CASE("memory: the ledger matches what Metal actually allocates") {
         device_delta >= ledger_delta ? device_delta - ledger_delta : ledger_delta - device_delta;
     CHECK(diff <= slack);
     CHECK(ledger.usage().of(MemCategory::kState) ==
-          sydrix::runtime::StatePool::state_bytes(model.value()->plan(), 4096));
+          sydrix::runtime::StatePool::state_bytes(model.value()->plan(), {.max_ctx = 4096}));
   }
   CHECK(ledger.usage().total == 0);
 }
@@ -176,7 +176,7 @@ TEST_CASE("memory: admission obeys headroom floor, peers, and pressure veto") {
   uint64_t peer_bytes = 0;
 
   MemoryLedger ledger(10 * kGiB);
-  ledger.set_system_policy([&]() { return fake; }, 2 * kGiB);
+  ledger.set_system_policy([&]() { return fake; }, 2 * kGiB, 1 * kGiB);
   ledger.set_peer_reserved_probe([&]() { return peer_bytes; });
 
   // System caps below profile budget: 5 - 2 = 3 GiB < 10 GiB.
@@ -233,7 +233,39 @@ TEST_CASE("memory: admission obeys headroom floor, peers, and pressure veto") {
   CHECK(ledger.admission_view().self_uncommitted == 1 * kGiB);
 }
 
-TEST_CASE("memory: reserve_within waits for memory being reclaimed, not for the budget") {
+TEST_CASE("memory: a growth veto binds what has held memory, not a first load") {
+  sydrix::resource::SystemMemorySnapshot fake;
+  fake.valid = true;
+  fake.total_bytes = 16 * kGiB;
+  fake.reclaimable_bytes = 11 * kGiB;
+  fake.pressure = sydrix::resource::PressureLevel::kNormal;
+  MemoryLedger ledger(10 * kGiB);
+  ledger.set_system_policy([&]() { return fake; }, 2 * kGiB, 1 * kGiB);
+
+  // The watchdog's first sample saw the memory of a program that was just exiting.
+  ledger.set_growth_veto(true, "reclaimable 1997 MiB < headroom 2048 MiB");
+  CHECK(ledger.available() == 9 * kGiB);
+  // What the system says right now still counts.
+  fake.pressure = sydrix::resource::PressureLevel::kWarn;
+  CHECK(ledger.available() == 0);
+  fake.pressure = sydrix::resource::PressureLevel::kNormal;
+  fake.reclaimable_bytes = 2 * kGiB;
+  CHECK(ledger.available() == 0);
+  fake.reclaimable_bytes = 11 * kGiB;
+
+  auto weights = ledger.reserve(MemCategory::kWeights, 8 * kGiB, "weights");
+  REQUIRE(weights.is_ok());
+  CHECK(ledger.available() == 0);
+  // Released under pressure: not loaded again before the watchdog has calmed down.
+  weights.value() = {};
+  CHECK(ledger.available() == 0);
+  auto refused = ledger.reserve(MemCategory::kWeights, 8 * kGiB, "weights");
+  CHECK(refused.status().message().find("growth blocked") != std::string::npos);
+  ledger.set_growth_veto(false);
+  CHECK(ledger.available() == 9 * kGiB);
+}
+
+TEST_CASE("memory: wait_available waits for memory being reclaimed, not for the budget") {
   sydrix::resource::SystemMemorySnapshot fake;
   fake.valid = true;
   fake.total_bytes = 16 * kGiB;
@@ -245,8 +277,7 @@ TEST_CASE("memory: reserve_within waits for memory being reclaimed, not for the 
         fake.reclaimable_bytes = ++probes > low_probes ? 8 * kGiB : 3 * kGiB;
         return fake;
       },
-      2 * kGiB);
-  CHECK(ledger.reserve_within(MemCategory::kWeights, 4 * kGiB, "w", 5.0).is_ok());
+      2 * kGiB, 1 * kGiB);
   probes = 0;
   CHECK(!ledger.wait_available(2 * kGiB, 0.0));
   CHECK(ledger.wait_available(2 * kGiB, 5.0));
@@ -254,16 +285,45 @@ TEST_CASE("memory: reserve_within waits for memory being reclaimed, not for the 
   // No wait allowed: a single attempt, as reserve().
   low_probes = 1000000;
   const auto start = std::chrono::steady_clock::now();
-  const auto refused = ledger.reserve_within(MemCategory::kWeights, 4 * kGiB, "w", 0.0);
-  CHECK(refused.status().code() == Code::kOutOfMemory);
+  CHECK(!ledger.wait_available(4 * kGiB, 0.0));
   // Beyond the profile budget: waiting cannot help, so it does not wait either.
-  const auto over = ledger.reserve_within(MemCategory::kWeights, 11 * kGiB, "w", 60.0);
-  CHECK(over.status().code() == Code::kOutOfMemory);
+  CHECK(!ledger.wait_available(11 * kGiB, 60.0));
   const auto instant = std::chrono::steady_clock::now() - start;
   CHECK(instant < std::chrono::seconds(5));
   // Memory that never comes back: refused once the time is up.
-  const auto late = ledger.reserve_within(MemCategory::kWeights, 4 * kGiB, "w", 0.25);
-  CHECK(late.status().code() == Code::kOutOfMemory);
+  CHECK(!ledger.wait_available(4 * kGiB, 0.25));
+}
+
+TEST_CASE("memory: a large model takes the headroom down to its minimum, nothing else does") {
+  sydrix::resource::SystemMemorySnapshot fake;
+  fake.valid = true;
+  fake.total_bytes = 16 * kGiB;
+  fake.pressure = sydrix::resource::PressureLevel::kNormal;
+  MemoryLedger ledger(10 * kGiB);
+  ledger.set_system_policy([&]() { return fake; }, 2 * kGiB, 1 * kGiB);
+
+  // Plenty: the full headroom stays.
+  fake.reclaimable_bytes = 12 * kGiB;
+  CHECK(ledger.make_room(8 * kGiB) == 2 * kGiB);
+
+  // 9.5 GiB for 8 GiB: what is left over, less the slack, and just enough for the model.
+  fake.reclaimable_bytes = 9 * kGiB + 512 * kMiB;
+  CHECK(ledger.available() == 7 * kGiB + 512 * kMiB);
+  CHECK(ledger.admission_view(8 * kGiB).headroom == kGiB + 448 * kMiB);
+  CHECK(ledger.headroom_bytes() == 2 * kGiB);  // only looked
+  CHECK(ledger.make_room(8 * kGiB) == kGiB + 448 * kMiB);
+  CHECK(ledger.available() == 8 * kGiB + 64 * kMiB);
+
+  // Never below the minimum: this one does not fit the machine at the moment.
+  fake.reclaimable_bytes = 8 * kGiB + 512 * kMiB;
+  CHECK(ledger.make_room(8 * kGiB) == 1 * kGiB);
+  CHECK(!ledger.reserve(MemCategory::kWeights, 8 * kGiB, "w").is_ok());
+
+  // Memory pressure still refuses, and the full headroom comes back.
+  fake.reclaimable_bytes = 12 * kGiB;
+  fake.pressure = sydrix::resource::PressureLevel::kWarn;
+  CHECK(ledger.admission_view(1 * kGiB).available == 0);
+  CHECK(ledger.make_room(0) == 2 * kGiB);
 }
 
 TEST_CASE("memory: Session::create clamps context when allow_clamp_context is set") {
@@ -339,4 +399,37 @@ TEST_CASE("memory: sdx_memory_estimate reads header without GPU allocation") {
   CHECK(stats.headroom_bytes > 0);
 
   sdx_runtime_destroy(rt);
+}
+
+TEST_CASE("memory: layers that read a window keep no more than a ring") {
+  using sydrix::runtime::StatePool;
+  TinyConfig c;
+  c.n_layers = 3;  // two with the window, one without
+  c.window = 100;
+  c.rotary_dim = c.head_dim;
+  c.context_length = 8192;
+  auto fx = sydrix::test::load_tiny(c, "mem_ring.sdx");
+  if (!fx) {
+    SKIP("GPU runtime / metallib unavailable");
+  }
+  const auto& plan = fx->model->plan();
+  const uint64_t row = plan.layers[0].state_bytes_per_position;
+  REQUIRE(plan.state_bytes_per_position == 3 * row);
+  StatePool::Shape shape{.max_ctx = 8000, .max_rows = 512};
+  // The window, then what one goes back to or a pass of two chunks writes, in blocks of 32.
+  CHECK(StatePool::state_bytes(plan, shape) == (8000 + 2 * 1152) * row);
+  shape.max_rows = 800;
+  CHECK(StatePool::state_bytes(plan, shape) == (8000 + 2 * 1728) * row);
+  shape.max_ctx = 700;  // shorter than the ring: whole groups of 8
+  shape.max_rows = 512;
+  CHECK(StatePool::state_bytes(plan, shape) == 3 * 704 * row);
+
+  // The longest context that fits, on both sides of the point where rings stop growing.
+  const uint64_t fixed = StatePool::fixed_bytes(plan, shape);
+  CHECK(StatePool::fit_context(plan, shape, fixed + 3 * 800 * row) == 800);
+  CHECK(StatePool::fit_context(plan, shape, fixed + 3 * 800 * row - 1) == 792);
+  CHECK(StatePool::fit_context(plan, shape, fixed + (4000 + 2 * 1152) * row) == 4000);
+  CHECK(StatePool::fit_context(plan, shape, fixed + (9000 + 2 * 1152) * row) == 8192);
+  CHECK(StatePool::fit_context(plan, shape, fixed) == 0);
+  CHECK(StatePool::fit_context(plan, shape, fixed - 1) == 0);
 }

@@ -10,6 +10,8 @@ summary: "在接 MoE 之前先做一个小的评测框架：把现有的 bench�
 
 # ADR-011：评测框架
 
+> 2026-12-23：关于计数器需要 root、有效带宽、指标清单与 `sydrix.eval/1` 记录格式的部分已被 [ADR-013](adr-013-evaluation-v2.md) 取代；其余决定仍然有效。
+
 > 状态：**accepted**（用户 2026-12-22 确认顺序）。v1 已实现（`tools/eval/`，`scripts/dev eval`）；⑥ 于 2026-12-23 按用户要求补充。
 
 ## 背景

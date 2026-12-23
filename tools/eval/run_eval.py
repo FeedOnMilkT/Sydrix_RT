@@ -1,21 +1,28 @@
-"""Evaluates the engine on real models: speed, use of the hardware, bubbles, quality (ADR-011).
+"""Evaluates the engine on real models: whole conversations as calibrated, use of the hardware,
+losses, answers (ADR-011, ADR-013).
 
 Per model, one process at a time:
-  1. sydrix_eval_probe   whole conversations (scenarios.json) over some time: the first thing to
-                         look at; time lines of prefill and decode, time per kernel
-  2. sydrix_eval_probe   the split prefill against the GPU alone on the texts of the engine test
-  3. `sydrix bench`      tok/s, time to the first token, bandwidth
-  4. `sydrix serve`      load time and the task set (tasks.json)
-Quality comes first in the verdict: a model that fails it has no valid speed.
+  1. sydrix_eval_probe   whole conversations (scenarios.json) over some time, with the hardware
+                         counters, one play with counters per phase, one with every kernel timed
+  2. sydrix_eval_probe   predictions next to the GPU alone: for information
+  3. `sydrix serve`      load time and the task set (tasks.json), as calibrated and by the GPU
+                         alone; <model>-answers.md has the answers side by side, for reading
+  4. `sydrix bench`      with --isolated only: tok/s on their own say nothing about the whole
+What decides is the time of whole conversations on a calibrated engine, and what the answers say.
+The report names whatever makes a run unfit for that: no or an old calibration, no memory for all
+graphs.
 
-Outputs in .scratch/eval/<YYYYMMDD-HHMMSS>[-<topic>]/: eval.json (schema sydrix.eval/1), summary.md,
-one trace per time line for https://ui.perfetto.dev, and the raw output and logs of every tool.
+Outputs in .scratch/eval/<YYYYMMDD-HHMMSS>[-<topic>]/: eval.json (schema sydrix.eval/3), summary.md,
+answers, traces for https://ui.perfetto.dev, and the raw output and logs of every tool.
 
-Usage: scripts/dev eval [--models qwen3-0.6b,qwen3-4b/q4_k_m] [--quick] [--topic NAME]
+Usage: scripts/dev eval [--models mellum2.1-12b-instruct/q4_k_m] [--quick] [--topic NAME]
                         [--against last|<eval.json>] [--ane-bits 8|4|0] [--framework NAME]
-                        [--skip-build] [--probe-args "--inject-delay-ms 1"]
-Exit code 1 when the quality of a model fails, or when --against finds a conversation that takes
-longer or lost quality. Everything else that moved is listed as an explanation only.
+                        [--isolated] [--skip-build] [--probe-args "--inject-delay-ms 1"] [--record]
+       scripts/dev eval --history [MODEL]
+       scripts/dev eval --ab <git-ref | probe:"ARGS"> [--models MODEL] [--ab-pairs 6]
+Exit code 1 when sharing the prefill costs answers, or when --against finds a conversation that
+takes longer or lost tasks. Everything else that moved is listed as an explanation only. --ab exits
+1 when the candidate is slower.
 """
 
 from __future__ import annotations
@@ -28,6 +35,7 @@ import os
 import re
 import shlex
 import socket
+import statistics
 import subprocess
 import sys
 import threading
@@ -37,41 +45,41 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
+for tools in ("bench", "ane"):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / tools))
 
+import ab  # noqa: E402
+import history  # noqa: E402
 import quality  # noqa: E402
-from analyze import analyze, compare, perfetto  # noqa: E402
-from common import REPO_ROOT, SYDRIX_BIN, build_sydrix, git_revision, sydrix_home  # noqa: E402
-from tasks import run_tasks  # noqa: E402
+import texts  # noqa: E402
+from analyze import UNEXPLAINED_LIMIT, analyze, compare, graphs_used, perfetto  # noqa: E402
+from common import (  # noqa: E402
+    REPO_ROOT,
+    SYDRIX_BIN,
+    build_sydrix,
+    git_revision,
+    gpu_lock,
+    sydrix_home,
+)
+from pass_plan import at  # noqa: E402
+from tasks import lost_and_won, run_tasks, side_by_side  # noqa: E402
 
 Json = dict[str, Any]
 
-SCHEMA = "sydrix.eval/1"
+SCHEMA = "sydrix.eval/3"
 OUT_DIR = REPO_ROOT / ".scratch" / "eval"
-SCENARIOS = Path(__file__).resolve().parent / "scenarios.json"
-PROBE = REPO_ROOT / "build" / "release" / "tools" / "eval" / "sydrix_eval_probe"
-DEFAULT_MODELS = "qwen3-0.6b,qwen3-1.7b,qwen3-4b"
+SCENARIOS, PROBE = ab.SCENARIOS, ab.PROBE
+DEFAULT_MODELS = "mellum2.1-12b-instruct"
 # Tasks a record may lose against an older one before that counts as worse.
 TASKS_LOST = 1
-FULL = {
-    "bench": ["-p", "64,512,2048", "-n", "128", "-d", "0,1024,4096", "-r", "5"],
-    "probe": [
-        "--prefill",
-        "512",
-        "--depths",
-        "0,1024",
-        "--gen",
-        "64",
-        "--reps",
-        "3",
-        "--seconds",
-        "30",
-    ],
-}
-QUICK = {
-    "bench": ["-p", "512", "-n", "64", "-d", "0,1024", "-r", "3"],
-    "probe": ["--prefill", "512", "--depths", "0", "--gen", "32", "--reps", "1", "--seconds", "5"],
-}
+FULL = {"bench": ["-p", "64,512,2048", "-n", "128", "-d", "0,1024,4096", "-r", "5"],
+        "probe": ["--seconds", "30", "--deep"]}  # fmt: skip
+QUICK = {"bench": ["-p", "512", "-n", "64", "-d", "0,1024", "-r", "3"],
+         "probe": ["--seconds", "5", "--deep"]}  # fmt: skip
+# The prefills of a conversation take as long as when it was calibrated, give or take this much.
+CALIBRATION_DRIFT = 0.05
+# With fewer prefills on the Neural Engine, as good answers say little about it.
+SHARED_REQUESTS = 8
 ENVIRONMENT = ("chip", "macos", "xcode", "power")
 
 
@@ -142,17 +150,95 @@ def resolve(name: str) -> tuple[str, str, Path]:
 
 
 def graphs_info(chip: str, model: str, quant: str, framework: str, bits: int) -> Json | None:
-    path = (sydrix_home() / "calib" / chip / model / "ane" / quant
-            / f"{framework}-{bits}bit" / "manifest.json")  # fmt: skip
-    if not path.is_file():
+    """What the calibration has installed, of the kind that the engine takes first."""
+    folder = sydrix_home() / "calib" / chip / model / "ane" / quant / f"{framework}-{bits}bit"
+    if (path := folder / "products.json").is_file():
+        doc = json.loads(path.read_text())
+        return {
+            "route": "products",
+            "framework": doc["framework"],
+            "version": doc["version"],
+            "sets": [
+                {"tokens": s["tokens"], "experts_head": s.get("experts_head"),
+                 "calls": max((g.get("calls", 1) for g in s["graphs"]), default=1)}
+                for s in doc["sets"]
+            ],
+            "shares_from": shares_from(doc),
+            "about": doc.get("about"),
+        }  # fmt: skip
+    if not (path := folder / "manifest.json").is_file():
         return None
     doc = json.loads(path.read_text())
-    return {k: doc.get(k) for k in ("framework", "version", "weight_bits", "tokens", "units",
-                                    "hidden", "macos")}  # fmt: skip
+    keys = ("framework", "version", "weight_bits", "tokens", "hidden", "shares")
+    parts = [g["part"] for g in doc["graphs"]]
+    return (
+        {"route": "offload"}
+        | {k: doc.get(k) for k in keys}
+        | {
+            "graphs": {part: parts.count(part) for part in doc["shares"]},
+            "bytes": sum(g["bytes"] for g in doc["graphs"]),
+        }
+    )
+
+
+def shares_from(products: Json) -> int | None:
+    """The least new tokens of a prompt that a set of graphs computes faster than the GPU alone."""
+    alone = {n: ms for n, ms in products["alone_ms"]}
+    sets = [{n: ms for n, ms in s["pass_ms"]} for s in products["sets"]]
+    lengths = range(1, max((max(s) for s in sets), default=0) + 1)
+    faster = (
+        n for n in lengths if any(min(s) <= n <= max(s) and at(s, n) < at(alone, n) for s in sets)
+    )
+    return next(faster, None)
+
+
+def describe_graphs(g: Json | None, ane: Json) -> str:
+    """`g`: what is installed; `ane`: what the engine had memory for."""
+    if ane["route"] == "none" or g is None:
+        return "GPU alone"
+    if g["route"] == "products":
+        chunks = ", ".join(str(s["tokens"]) for s in g["sets"])
+        room = "" if ane["sets"] == len(g["sets"]) else (
+            f"; **memory for the first {ane['sets']} of {len(g['sets'])} sizes only**")  # fmt: skip
+        return (f"{g['framework']} on the ANE: matrix products of chunks of {chunks} tokens "
+                f"({ane['bytes'] / 2**20:.0f} MiB){room}")  # fmt: skip
+    names = {"qkv": "QKV projections", "ffn": "FFN shares", "experts": "groups of experts"}
+    parts = ", ".join(f"{n} {names[part]}" for part, n in g["graphs"].items())
+    total = sum(g["graphs"].values())
+    room = "" if ane["graphs"] == total else (
+        f"; **memory for the first {ane['graphs']} of {total} only**")  # fmt: skip
+    return f"{g['framework']} on the ANE: {parts} ({g['bytes'] / 2**20:.0f} MiB){room}"
+
+
+def calibration_problems(g: Json | None, ane: Json, macos: str, prefill_s: dict[str, float],
+                         wants_ane: bool) -> list[str]:  # fmt: skip
+    """Why the times of this run do not stand for the calibrated framework; empty if they do."""
+    if not wants_ane:
+        return ["the Neural Engine was left out on purpose"]
+    if g is None:
+        return ["never calibrated on this Mac (scripts/dev ane-calibrate)"]
+    out = []
+    wanted, loaded = (g["sets"], ane.get("sets")) if g["route"] == "products" else (
+        range(sum(g["graphs"].values())), ane.get("graphs"))  # fmt: skip
+    if loaded != len(wanted):
+        out.append(f"memory for {loaded} of {len(wanted)} sets of graphs: close other programs")
+    if g["route"] != "products":
+        return out
+    about = g["about"] or {}
+    if not about.get("prefill_s"):
+        return [*out, "the graphs were not installed by a calibration that ends with conversations"]
+    if about.get("macos") != macos:
+        out.append(f"calibrated on macOS {about.get('macos')}, this is {macos}")
+    for name, then in about["prefill_s"].items():
+        now = prefill_s.get(name)
+        if now and abs(now / then - 1) > CALIBRATION_DRIFT:
+            out.append(f"{name}: prefill takes {now:.2f} s, {then:.2f} s when it was calibrated: "
+                       "calibrate again")  # fmt: skip
+    return out
 
 
 def run(cmd: list[str], log: Path) -> None:
-    with log.open("w") as f:
+    with log.open("w") as f, gpu_lock():
         code = subprocess.run(cmd, cwd=REPO_ROOT, stdout=f, stderr=f, check=False).returncode
     if code != 0:
         tail = "\n".join(log.read_text().splitlines()[-8:])
@@ -167,7 +253,7 @@ def server(cmd: list[str], log: Path) -> Iterator[tuple[str, float]]:
         port = s.getsockname()[1]
     url = f"http://127.0.0.1:{port}"
     started = time.monotonic()
-    with log.open("w") as f:
+    with log.open("w") as f, gpu_lock():
         proc = subprocess.Popen([*cmd, "--host", "127.0.0.1", "--port", str(port)], cwd=REPO_ROOT,
                                 stdout=f, stderr=f)  # fmt: skip
         try:
@@ -184,15 +270,26 @@ def server(cmd: list[str], log: Path) -> Iterator[tuple[str, float]]:
             proc.wait(timeout=30)
 
 
-def evaluate(name: str, args: argparse.Namespace, roofline: Json, out: Path) -> Json:
+def ask_tasks(name: str, ane: str, args: argparse.Namespace, log: Path) -> tuple[Json, float]:
+    """The tasks through `sydrix serve`, and the seconds it took to load."""
+    model, quant, _ = resolve(name)
+    serve = [str(SYDRIX_BIN), "serve", model, "--quant", quant, "--ctx", "8192", "--ane", ane]
+    with server(serve, log) as (url, load_seconds):
+        found = run_tasks(url, args.quick)
+    # The engine goes on without the graphs when memory is short, and only its log says so.
+    alone = [line for line in log.read_text().splitlines() if "GPU alone" in line]
+    found["ane"] = ane != "off" and not alone
+    found["why_alone"] = alone[0].strip() if alone else None
+    return found, load_seconds
+
+
+def evaluate(name: str, args: argparse.Namespace, roofline: Json, macos: str, out: Path) -> Json:
     model, quant, path = resolve(name)
     tag = f"{model}-{quant}"
     plan = QUICK if args.quick else FULL
     started = time.monotonic()
     neighbours = Neighbours()
     neighbours.start()
-    texts = out / "texts.json"
-    have_texts = args.ane_bits != 0 and (texts.is_file() or quality.write_texts(texts))
 
     def run_probe(what: str, options: list[str]) -> Json:
         file = out / f"{tag}-{what}.json"
@@ -203,52 +300,104 @@ def evaluate(name: str, args: argparse.Namespace, roofline: Json, out: Path) -> 
         run(cmd, out / f"{tag}-{what}.log")
         return json.loads(file.read_text())
 
-    print(f"{tag}: conversations and time lines", flush=True)
-    probe = run_probe("probe", ["--scenarios", str(SCENARIOS), *plan["probe"]])
-    # No split, nothing to judge: the GPU path has its own tests (ADR-003).
-    numeric = None
-    if have_texts and probe["split"]:
-        print(f"{tag}: split quality", flush=True)
-        found = run_probe("quality", ["--texts", str(texts)])
-        if found["shared_layers"] != probe["shared_layers"]:
-            raise SystemExit(f"{tag}: {found['shared_layers']} layers judged, but "
-                             f"{probe['shared_layers']} timed: free some memory")  # fmt: skip
-        numeric = quality.judge(found["quality"], quality.hf_top1(tag))
+    print(f"{tag}: conversations", flush=True)
+    probe = run_probe("probe", ["--scenarios", str(SCENARIOS), *plan["probe"],
+                                *texts.words_option(path, out)])  # fmt: skip
+    chip = args.chip
+    graphs = graphs_info(chip, model, quant, args.framework or "coreml", args.ane_bits)
+    took_part = graphs_used(probe["scenarios"])
+    if args.ane_bits and graphs and not took_part:
+        # The engine goes on without them, only slower: that would look like a slower engine.
+        log = (out / f"{tag}-probe.log").read_text().splitlines()
+        why = next((line for line in log if "GPU alone" in line), "no reason in the log")
+        raise SystemExit(f"{tag}: the installed Neural Engine graphs were not used: {why}")
+    numeric = None  # without a split there is nothing to compare
+    if took_part:
+        print(f"{tag}: predictions next to the GPU alone", flush=True)
+        judged = texts.write(out / f"{tag}-texts.json", texts.judged(path))
+        found = run_probe("quality", ["--texts", str(judged)])
+        numeric = quality.judge(found["quality"], quality.hf_top1(tag), found.get("decode"))
 
-    print(f"{tag}: speed", flush=True)
     ane = {0: "off", 4: "int4", 8: "int8"}[args.ane_bits]
-    bench_out = out / f"{tag}-bench.json"
-    run([str(SYDRIX_BIN), "bench", str(path), "--ane", ane, *plan["bench"], "--out",
-         str(bench_out)], out / f"{tag}-bench.log")  # fmt: skip
-    bench = json.loads(bench_out.read_text())
+    bench = None
+    if args.isolated:
+        print(f"{tag}: isolated speeds", flush=True)
+        bench_out = out / f"{tag}-bench.json"
+        run([str(SYDRIX_BIN), "bench", str(path), "--ane", ane, *plan["bench"], "--out",
+             str(bench_out)], out / f"{tag}-bench.log")  # fmt: skip
+        bench = json.loads(bench_out.read_text())
 
     print(f"{tag}: tasks", flush=True)
-    serve = [str(SYDRIX_BIN), "serve", model, "--quant", quant, "--ctx", "8192", "--ane", ane]
-    with server(serve, out / f"{tag}-serve.log") as (url, load_seconds):
-        tasks = run_tasks(url, args.quick)
+    tasks, load_seconds = ask_tasks(name, ane, args, out / f"{tag}-serve.log")
+    alone = None
+    if took_part:
+        print(f"{tag}: the same tasks by the GPU alone", flush=True)
+        alone, _ = ask_tasks(name, "off", args, out / f"{tag}-serve-gpu.log")
+    (out / f"{tag}-answers.md").write_text(side_by_side(tasks, alone))
+    judgement = judge_answers(tasks, alone, numeric, (graphs or {}).get("shares_from"))
 
     record = analyze(bench, probe, roofline)
     record["metrics"]["load"] = {"value": load_seconds, "samples": [load_seconds], "unit": "s",
                                  "better": "info"}  # fmt: skip
-    traces = {f"pp{probe['prefill']['tokens']}": probe["prefill"]["traced"][-1]}
-    for d in probe["decode"]:
-        traces[f"tg{d['tokens']}@d{d['depth']}"] = d["pipeline"]
-    for label, trace in traces.items():
-        file = out / f"{tag}-{label.replace('@', '-')}.trace.json"
-        file.write_text(json.dumps(perfetto(trace, f"{tag} {label}")))
+    for scenario, conv in probe["scenarios"].items():
+        profile = conv["deep"].get("profile")
+        if profile:  # the longest prefill of the conversation, and the decode pipeline of a turn
+            big = max(profile, key=lambda t: t["trace_prefill"]["wall_us"])
+            traces = {f"{scenario}-prefill": big["trace_prefill"]}
+            counters = conv["deep"].get("counters") or []
+            traces |= {f"{scenario}-decode": t["pipeline"] for t in counters[-1:]}
+            for label, trace in traces.items():
+                file = out / f"{tag}-{label}.trace.json"
+                file.write_text(json.dumps(perfetto(trace, f"{tag} {label}")))
+    prefill_s = {
+        n: statistics.median(sum(t["prefill_s"] for t in r["turns"]) for r in c["rounds"])
+        for n, c in probe["scenarios"].items()
+    }
     return {
         "model": model,
         "quant": quant,
-        "split": probe["split"],
-        "graphs": graphs_info(bench["chip"], model, quant, args.framework or "coreml",
-                              args.ane_bits) if probe["split"] else None,
-        "chip": bench["chip"],
-        "quality": {"numeric": numeric, "tasks": tasks,
-                    "ok": numeric["ok"] if numeric is not None else None},
+        "ane": probe["ane"],
+        "graphs": graphs if took_part else None,
+        "not_representative": [
+            *calibration_problems(graphs, probe["ane"], macos, prefill_s, args.ane_bits != 0),
+            *(f"{name} was not played: {why}" for name, why in probe["no_memory"].items()),
+        ],
+        "prefill_s": prefill_s,
+        "chip": chip,
+        "quality": {"numeric": numeric, "tasks": tasks, "tasks_gpu_alone": alone, **judgement},
         "neighbours": neighbours.stop(),
         "seconds": time.monotonic() - started,
         **record,
     }  # fmt: skip
+
+
+def judge_answers(tasks: Json, alone: Json | None, numeric: Json | None,
+                  shares_from: int | None = None) -> Json:  # fmt: skip
+    """What the answers say decides: whether sharing the prefill costs more tasks than it wins, or
+    predictions that became plainly worse. How similar the numbers are does not."""
+    out: Json = {"ok": None, "problems": [], "warnings": []}
+    if alone is None:
+        return out
+    lost, won, reworded = lost_and_won(alone, tasks)
+    out |= {"lost": lost, "won": won, "reworded": reworded}
+    if len(lost) - len(won) > TASKS_LOST:
+        out["problems"].append(f"tasks that the GPU alone solves: {', '.join(lost)}")
+    if numeric is not None and not numeric["ok"]:
+        out["problems"].append(
+            f"predictions are {numeric['nll_change']:+.3f} nats per token worse than the GPU's"
+        )
+    if not tasks["ane"]:
+        out["warnings"].append(f"the tasks ran on the GPU alone: {tasks['why_alone']}")
+    if shares_from is not None:
+        prefills = [n for r in tasks["results"] for n in r["prefills"]]
+        shared = sum(n >= shares_from for n in prefills)
+        out |= {"requests": len(prefills), "shared_requests": shared}
+        if shared < SHARED_REQUESTS:
+            out["warnings"].append(f"only {shared} of {len(prefills)} requests had the "
+                                   f"{shares_from} new tokens from which the Neural Engine takes "
+                                   "part: the answers say little about it")  # fmt: skip
+    out["ok"] = not out["problems"]
+    return out
 
 
 def describe_neighbours(busy: dict[str, float]) -> str:
@@ -258,6 +407,10 @@ def describe_neighbours(busy: dict[str, float]) -> str:
 
 def compare_records(old: Json, new: Json) -> Json:
     """Per model of both records: what changed, and whether anything is worse."""
+    if old.get("schema") != new["schema"]:
+        raise SystemExit(f"the record to compare with has schema {old.get('schema')}, this "
+                         f"evaluation {new['schema']}: the numbers mean other things; run the "
+                         "evaluation again on the older revision")  # fmt: skip
     out: Json = {"environment": [], "models": {}, "worse": False}
     for key in ENVIRONMENT:
         a, b = old["environment"].get(key), new["environment"].get(key)
@@ -279,15 +432,11 @@ def compare_records(old: Json, new: Json) -> Json:
                 out["environment"].append(f"{m['model']}: {describe_neighbours(busy)} ({when})")
         a, b = ref["quality"], m["quality"]
         if a["ok"] and b["ok"] is False:
-            problems.append("the split no longer meets its limits")
+            problems.append("the shared prefill now costs answers")
         if a["tasks"]["version"] == b["tasks"]["version"]:
-            was = {r["id"]: r for r in a["tasks"]["results"]}
-            both = [(was[r["id"]], r) for r in b["tasks"]["results"] if r["id"] in was]
-            lost = [r["id"] for p, r in both if p["ok"] and not r["ok"]]
-            won = [r["id"] for p, r in both if r["ok"] and not p["ok"]]
+            lost, won, changed = lost_and_won(a["tasks"], b["tasks"])
             if len(lost) - len(won) > TASKS_LOST:
                 problems.append(f"tasks lost: {', '.join(lost)}")
-            changed = sum(p["answer"] != r["answer"] for p, r in both)
         else:
             changed = None
         worse = bool(problems) or any(c["worse"] and c["decides"] for c in changes)
@@ -299,19 +448,6 @@ def compare_records(old: Json, new: Json) -> Json:
             "worse": worse,
         }
     return out
-
-
-IDLE_NAMES = {
-    "wait_ane": "waits for the ANE",
-    "handover": "hand-over",
-    "encoder": "between encoders",
-    "cpu": "waits for the CPU",
-    "no_work": "has no work",
-    "start": "before the first step",
-    "wait_encode": "waits for encoding",
-    "between_steps": "between steps",
-    "finish": "after the last step",
-}
 
 
 def session_table(metrics: Json) -> list[str]:
@@ -341,6 +477,81 @@ def session_table(metrics: Json) -> list[str]:
     return lines
 
 
+def utilisation_lines(u: Json) -> list[str]:
+    """The utilisation of one conversation, each number with the name it is defined under."""
+    parts = []
+    if "bandwidth_use" in u:
+        gb = u["dram_gb_s"]
+        parts.append(f"DRAM bandwidth use {u['bandwidth_use']:.0%} of the measured ceiling (GPU "
+                     f"{gb['gpu']:.0f} + Neural Engine {gb['ane']:.1f} GB/s; CPU {gb['cpu']:.1f}, "
+                     f"others {gb['other']:.1f} not counted)")  # fmt: skip
+    if "compute_use" in u:
+        parts.append(f"compute use {u['compute_use']:.1%} of GPU + Neural Engine peak, "
+                     f"{u['prefill_compute_use']:.1%} in prefill")  # fmt: skip
+    parts.append(f"both units busy {u['both_busy']:.1%}, GPU runs nothing {u['gpu_idle']:.1%}")
+    amp = [f"{p} {u[f'amplification_{p}']:.2f}" for p in ("prefill", "decode")
+           if f"amplification_{p}" in u]  # fmt: skip
+    if amp:
+        parts.append("DRAM read by the GPU over what its kernels account for: " + ", ".join(amp))
+    if "gpu_joules_per_generated_token" in u:
+        prompt, generated = (u[f"gpu_joules_per_{k}_token"] * 1e3 for k in ("prompt", "generated"))
+        parts.append(
+            f"GPU energy {prompt:.1f} mJ per prompt token, {generated:.1f} mJ per "
+            f"generated token ({u['gpu_watts']:.1f} W on average)"
+        )
+    if "gpu_mean_mhz" in u:
+        parts.append(f"GPU clock {u['gpu_mean_mhz']:.0f} MHz on average, "
+                     f"{u['gpu_top_state']:.0%} of the time at the top state")  # fmt: skip
+    return [f"  - {p}" for p in parts]
+
+
+def neural_engine_lines(u: Json) -> list[str]:
+    """What sharing a conversation's prefills brings and costs."""
+    if not u:
+        return []
+    for_it = sorted(u["for_it"].items(), key=lambda x: -x[1])
+    total = sum(s for _, s in for_it)
+    return [
+        f"  - Neural Engine: {u['work_share']:.0%} of the matrix products of prefill in "
+        f"{u['seconds']:.2f} s, {u['fill']:.0%} of its work is for tokens and "
+        f"{u['padding_s']:.2f} s go into filling up its fixed shapes; {u['of_peak']:.0%} of its "
+        "peak",
+        f"  - what that costs the GPU: {total:.2f} s of "
+        + ", ".join(f"{n} {s:.2f}" for n, s in for_it[:5])
+        + f"; it waits {u['gpu_waits_s']:.2f} s",
+    ]
+
+
+def losses_lines(name: str, report: Json) -> list[str]:
+    """The wall time of one conversation as the roofline allows it plus the ranked losses."""
+    ranking = report["losses"]
+    wall = ranking["wall"]
+    lines = [
+        "",
+        f"{name}: {wall:.2f} s. The roofline allows {ranking['roofline']:.2f} s of it "
+        f"({ranking['roofline'] / wall:.0%}); the rest, ranked:",
+        "",
+        "| # | Loss | Seconds | Of the time | Without it |",
+        "| ---: | :--- | ---: | ---: | ---: |",
+    ]
+    for n, item in enumerate(ranking["ranking"][:8], 1):
+        lines.append(f"| {n} | {item['cause']} | {item['seconds']:.3f} | {item['share']:.1%} | "
+                     f"{item['without']:.2f} s ({-item['share']:+.1%}) |")  # fmt: skip
+    if ranking["ane_idle_while_gpu_works"]:
+        lines += [
+            "",
+            f"Not a loss on the wall, but unused: the Neural Engine idles "
+            f"{ranking['ane_idle_while_gpu_works']:.2f} s while the GPU works in prefill.",
+        ]
+    if abs(ranking["unexplained_share"]) > UNEXPLAINED_LIMIT:
+        lines += [
+            "",
+            "**More than "
+            f"{UNEXPLAINED_LIMIT:.0%} of the time is not attributed: read the ranking with care**",
+        ]
+    return lines
+
+
 def summarize(doc: Json) -> str:
     env = doc["environment"]
     lines = [
@@ -355,30 +566,55 @@ def summarize(doc: Json) -> str:
         metrics = m["metrics"]
         q = m["quality"]
         verdict = {True: "ok", False: "**FAILED: the speeds below are not valid**",
-                   None: "not judged (no split)"}[q["ok"]]  # fmt: skip
-        lines += ["", f"## {m['model']} {m['quant']} ({m['seconds']:.0f} s)", "",
-                  f"- Quality: {verdict}"]  # fmt: skip
-        if q["numeric"]:
-            n = q["numeric"]
-            lines.append(f"  - split: top-1 vs {n['top1_reference']} {n['top1']:.4f} "
-                         f"(>= {n['limits']['top1']}), vs the GPU alone {n['top1_gpu']:.4f}, "
-                         f"close tokens {n['close']:.4f} (>= {n['limits']['close']}), NLL "
-                         f"{n['nll_change']:+.4f}")  # fmt: skip
+                   None: "not compared (GPU alone)"}[q["ok"]]  # fmt: skip
+        lines += ["", f"## {m['model']} {m['quant']} ({m['seconds']:.0f} s)", ""]
+        if m["not_representative"]:
+            lines.append("- **These times do not stand for the calibrated framework**: "
+                         + "; ".join(m["not_representative"]))  # fmt: skip
+        lines.append(f"- Quality: {verdict}")
+        lines += [f"  - **{p}**" for p in q["problems"]] + [f"  - {w}" for w in q["warnings"]]
         failed = [r["id"] for r in q["tasks"]["results"] if not r["ok"]]
         lines.append(f"  - tasks: {q['tasks']['passed']}/{q['tasks']['total']}"
                      + (f"; failed: {', '.join(failed)}" if failed else ""))  # fmt: skip
+        if alone := q["tasks_gpu_alone"]:
+            lines.append(
+                f"  - by the GPU alone: {alone['passed']}/{alone['total']}; {q['reworded']} answers"
+                f" are worded differently, side by side in {m['model']}-{m['quant']}-answers.md: "
+                "read them. "
+                f"All requests took {q['tasks']['seconds']:.1f} s, {alone['seconds']:.1f} s by the "
+                "GPU alone"
+                + (f". The Neural Engine took part in {q['shared_requests']} of {q['requests']} "
+                   "prefills" if "requests" in q else "")
+            )  # fmt: skip
+        if q["numeric"]:
+            n = q["numeric"]
+            line = (f"  - for information, next to the GPU alone: NLL {n['nll_change']:+.4f}, "
+                    f"likeliest token the same {n['top1_gpu']:.1%}")  # fmt: skip
+            if n.get("kl_decode") is not None:
+                line += (f", KL {n['kl']:.1e} (the GPU's own decode: {n['kl_decode']:.1e}, "
+                         f"{n['top1_decode']:.1%})")  # fmt: skip
+            lines.append(line)
         if busy := m.get("neighbours"):
             lines.append(f"- **Take the times with care**, {describe_neighbours(busy)}")
         g = m["graphs"]
-        lines.append(f"- Loaded in {metrics['load']['value']:.1f} s; " + (
-            f"{g['framework']} v{g['version']} int{g['weight_bits']}, {g['units']} units on the ANE"
-            if g else "GPU alone"))  # fmt: skip
+        lines.append(
+            f"- Loaded in {metrics['load']['value']:.1f} s; {describe_graphs(g, m['ane'])}"
+        )
+        if missing := m["counters"]["missing"]:
+            lines.append("- Hardware counters not available: " + "; ".join(missing))
         lines += session_table(metrics)
-        lines += [
-            "",
-            "| Test | tok/s | Time | Bandwidth of peak |",
-            "| :--- | ---: | ---: | ---: |",
-        ]
+        for name, report in m["conversations"].items():
+            if report:
+                lines += losses_lines(name, report) + utilisation_lines(report["utilisation"])
+                lines += neural_engine_lines(report["neural_engine"])
+        if any(key.startswith("speed.") for key in metrics):
+            lines += [
+                "",
+                "Isolated prefills and decodes, for operators only (not goals):",
+                "",
+                "| Test | tok/s | Time | Bandwidth of peak |",
+                "| :--- | ---: | ---: | ---: |",
+            ]
         for key, v in metrics.items():
             if not key.startswith("speed."):
                 continue
@@ -391,34 +627,24 @@ def summarize(doc: Json) -> str:
             )
             lines.append(f"| {test} | {v['value']:.1f}{pm} | {time_} | "
                          f"{format(bw['value'], '.0%') if bw else ''} |")  # fmt: skip
-        lines += [
-            "",
-            "| Time line | Unit | Busy | Idle, by cause |",
-            "| :--- | :--- | ---: | :--- |",
-        ]
-        for key in [k for k in metrics if k.endswith(".busy")]:
-            where, unit = key.removesuffix(".busy").rsplit(".", 1)
-            prefix = f"{where}.{unit}.idle."
-            causes = sorted(((metrics[k]["value"], k.removeprefix(prefix)) for k in metrics
-                             if k.startswith(prefix)), reverse=True)  # fmt: skip
-            text = ", ".join(f"{IDLE_NAMES[c]} {v:.1%}" for v, c in causes if v >= 0.0005)
-            lines.append(f"| {where} | {unit.upper()} | {metrics[key]['value']:.1%} | {text} |")
-        for where in [k.removesuffix(".parallel.both") for k in metrics if ".parallel.both" in k]:
-            state = {s: metrics[f"{where}.parallel.{s}"]["value"]
-                     for s in ("both", "gpu_only", "ane_only", "nothing")}  # fmt: skip
-            lines += ["", f"{where}, who computes: both units {state['both']:.1%}, only the GPU "
-                      f"{state['gpu_only']:.1%}, only the ANE {state['ane_only']:.1%}, "
-                      f"nobody {state['nothing']:.1%}"]  # fmt: skip
-        for where, table in m["kernels"].items():
-            lines += ["", f"| {where} kernel | Share | FLOPS of peak | Bandwidth of peak |",
-                      "| :--- | ---: | ---: | ---: |"]  # fmt: skip
-            for k in table[:6]:
-                flops = f"{k['flops_fraction']:.0%}" if k["flops"] else ""
-                read = f"{k['bandwidth_fraction']:.0%}" if k["bytes"] else ""
-                lines.append(f"| {k['name']} | {k['share']:.1%} | {flops} | {read} |")
-        off = {k: v for k, v in m["covered"].items() if any(abs(x - 1) > 0.03 for x in v)}
-        if off or m["dropped_events"]:
-            lines += ["", f"**Time lines do not add up**: {off}, {m['dropped_events']} events lost"]
+        for name, report in m["conversations"].items():
+            for phase, table in (report.get("losses") or {}).get("kernels", {}).items():
+                lines += [
+                    "",
+                    f"| {name} {phase} kernel | Real time | Roofline time | FLOPS of peak | "
+                    "Bandwidth of peak |",
+                    "| :--- | ---: | ---: | ---: | ---: |",
+                ]
+                for k in sorted(table, key=lambda k: -k["real"])[:5]:
+                    flops = f"{k['flops_fraction']:.0%}" if k["flops"] else ""
+                    read = f"{k['bandwidth_fraction']:.0%}" if k["bytes"] else ""
+                    lines.append(f"| {k['kernel']} | {k['real']:.3f} s | {k['allowed']:.3f} s | "
+                                 f"{flops} | {read} |")  # fmt: skip
+        if m["dropped_ops"]:
+            lines += [
+                "",
+                f"**{m['dropped_ops']} timed ops were lost: the kernel tables are short**",
+            ]
     if "comparison" in doc:
         c = doc["comparison"]
         lines += ["", f"## Against {c['against']}", ""]
@@ -439,13 +665,9 @@ def summarize(doc: Json) -> str:
 
 
 def describe_change(ch: Json) -> str:
-    size, noise = (
-        f"{x:{sign}.2f} ms" if ch["unit"] == "ms" else f"{x:{sign}.1%}"
-        for x, sign in ((ch["change"], "+"), (ch["noise"], ""))
-    )
     return (
         f"{'worse' if ch['worse'] else 'better'}: {ch['name']} "
-        f"{ch['old']:.4g} -> {ch['new']:.4g} ({size}, noise {noise})"
+        f"{ch['old']:.4g} -> {ch['new']:.4g} ({ch['change']:+.1%}, noise {ch['noise']:.1%})"
     )
 
 
@@ -458,40 +680,75 @@ def last_record(skip: Path) -> Path:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    ap.add_argument("--models", default=DEFAULT_MODELS)
-    ap.add_argument("--quick", action="store_true", help="about a minute per model")
+    ap.add_argument("--models", default=None)
+    ap.add_argument("--quick", action="store_true", help="about 90 seconds per model")
     ap.add_argument("--topic", default="")
     ap.add_argument("--against", help="'last' or the eval.json to compare with")
     ap.add_argument("--ane-bits", type=int, choices=(0, 4, 8), default=8)
     ap.add_argument("--framework", default="", help="graphs of this framework only (time lines)")
     ap.add_argument("--probe-args", default="", help="more arguments for sydrix_eval_probe")
+    ap.add_argument(
+        "--isolated",
+        action="store_true",
+        help="also prefills and decodes on their own (sydrix bench); they decide nothing",
+    )
     ap.add_argument("--skip-build", action="store_true")
+    ap.add_argument(
+        "--record",
+        action="store_true",
+        help="append one line per model to tools/bench/baselines/eval-history.jsonl",
+    )
+    ap.add_argument("--history", nargs="?", const="", metavar="MODEL",
+                    help="print the trend of the recorded runs (of MODEL) and stop")  # fmt: skip
+    ap.add_argument("--ab", metavar="REF|probe:ARGS",
+                    help="compare this tree with a git revision, or the probe with and without "
+                    "ARGS, on interleaved runs of the conversations")  # fmt: skip
+    ap.add_argument("--ab-pairs", type=int, default=6, help="pairs of runs of --ab (even)")
+    ap.add_argument("--ab-rounds", type=int, default=2, help="conversation rounds per run of --ab")
     args = ap.parse_args()
 
+    if args.history is not None:
+        print(history.trend(history.load(), args.history or None))
+        return 0
+    if args.record and args.probe_args:
+        raise SystemExit("--record with --probe-args would put a run with a fault in the history")
     created = dt.datetime.now().astimezone()
     out = OUT_DIR / (created.strftime("%Y%m%d-%H%M%S") + (f"-{args.topic}" if args.topic else ""))
+    out.mkdir(parents=True)
+    if not args.skip_build:
+        with (out / "build.log").open("w") as log:
+            if not args.ab:
+                build_sydrix(log)
+            subprocess.run(["cmake", "--preset", "release"], cwd=REPO_ROOT, stdout=log, check=True)
+            build = ["cmake", "--build", "--preset", "release", "--target", PROBE.name]
+            subprocess.run(build, cwd=REPO_ROOT, stdout=log, check=True)
+    if args.ab:
+        model = (args.models or DEFAULT_MODELS).split(",")[0]
+        print(f"A/B on {model}: {args.ab_pairs} pairs", flush=True)
+        result = ab.run_ab(args.ab, model, args.ab_pairs, args.ab_rounds, out, args.probe_args)
+        text = ab.main_report(result)
+        (out / "ab.json").write_text(json.dumps(result, indent=1) + "\n")
+        (out / "summary.md").write_text(text + "\n")
+        print(f"\n{text}\nwrote {out}")
+        return int(result["result"]["all"]["verdict"] == "slower")
+
     against = None
     if args.against:
         against = last_record(out) if args.against == "last" else Path(args.against)
         old = json.loads(against.read_text())
-    out.mkdir(parents=True)
-    if not args.skip_build:
-        with (out / "build.log").open("w") as log:
-            build_sydrix(log)
-            subprocess.run(["cmake", "--preset", "release"], cwd=REPO_ROOT, stdout=log, check=True)
-            build = ["cmake", "--build", "--preset", "release", "--target", PROBE.name]
-            subprocess.run(build, cwd=REPO_ROOT, stdout=log, check=True)
 
     env = environment()
-    names = [n for n in args.models.split(",") if n]
+    names = [n for n in (args.models or DEFAULT_MODELS).split(",") if n]
     chips = list((sydrix_home() / "calib").glob("*/roofline.json"))
     if len(chips) != 1:
         raise SystemExit("run scripts/dev roofline first")
     roofline = json.loads(chips[0].read_text())
+    args.chip = chips[0].parent.name
+    macos = env["macos"].split(" ")[0]
     models, broken = [], []
     for name in names:
         try:
-            models.append(evaluate(name, args, roofline, out))
+            models.append(evaluate(name, args, roofline, macos, out))
         except SystemExit as e:  # the others still count
             broken.append(f"{name}: {e}")
             print(broken[-1], flush=True)
@@ -517,6 +774,12 @@ def main() -> int:
     text = summarize(doc)
     (out / "summary.md").write_text(text)
     print(f"\n{text}\nwrote {out}")
+    if args.record:
+        if unfit := [m["model"] for m in models if m["not_representative"]]:
+            raise SystemExit(f"not recorded, the times do not stand for the calibrated framework: "
+                             f"{', '.join(unfit)}")  # fmt: skip
+        for r in history.append(doc):
+            print(f"recorded {r['model']}/{r['quant']} in {history.HISTORY.relative_to(REPO_ROOT)}")
     return int(failed)
 
 

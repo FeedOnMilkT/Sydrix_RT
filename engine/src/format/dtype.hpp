@@ -10,11 +10,11 @@ namespace sydrix::format {
 
 // Every per-dtype fact of the engine lives in kDtypes below (ADR-005 A): the .sdx name, element
 // or plane layout (sdx-format.md §2.4) and whether GPU matrix kernels exist. Adding a dtype = one
-// table row + its kernels (k_embed_<name>, k_gemv_<name>, k_gemm_<name>) + one codec row in
-// engine/tests/reference/dtype_codec.cpp, which fails to compile until it is there (ADR-005 A′ ①).
-// The Rust twin is sydrix_format::sdx::Dtype.
-enum class SdxDtype : uint8_t { kF32, kF16, kQ8_0, kQ4K, kQ6K };
-inline constexpr size_t kDtypeCount = 5;
+// table row + its kernels (k_embed_<name>, k_gemv_<name>, k_gemm_<name>, k_moe_*_<name>) + one
+// codec row in engine/tests/reference/dtype_codec.cpp, which fails to compile until it is there
+// (ADR-005 A′ ①). The Rust twin is sydrix_format::sdx::Dtype.
+enum class SdxDtype : uint8_t { kF32, kF16, kQ8_0, kQ4K, kQ6K, kQ5_0 };
+inline constexpr size_t kDtypeCount = 6;
 
 // Plane layout of a quantized dtype: every row is cut into groups of `group` weights and each
 // group contributes `bytes[i]` bytes to plane i. Plane 0 starts at offset 0, plane i + 1 at the
@@ -39,6 +39,7 @@ inline constexpr std::array<DtypeTraits, kDtypeCount> kDtypes = {{
     {SdxDtype::kQ8_0, "q8_0", 0, {32, 2, {32, 2}}, true},           // qs, scales
     {SdxDtype::kQ4K, "q4_k", 0, {256, 3, {128, 12, 4}}, true},      // qs, scales (6-bit), dm
     {SdxDtype::kQ6K, "q6_k", 0, {256, 4, {128, 64, 16, 2}}, true},  // ql, qh, scales, d
+    {SdxDtype::kQ5_0, "q5_0", 0, {32, 3, {16, 4, 2}}, true},        // qs, qh, scales
 }};
 
 constexpr bool table_matches_enum() {

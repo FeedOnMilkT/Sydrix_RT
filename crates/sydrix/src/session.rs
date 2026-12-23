@@ -178,6 +178,9 @@ pub struct StateInfo {
     pub bytes_per_token: u64,
     /// Changes whenever the bytes mean something else; only valid for the same model file.
     pub layout_id: u64,
+    /// Layers that read a window of the context may have lost the state of older tokens. To go on
+    /// after some tokens, the state of the last `window` of them must be whole; 0: it always is.
+    pub window: u32,
 }
 
 /// One conversation's KV cache and token history.
@@ -250,10 +253,13 @@ impl Session<'_> {
         })
     }
 
-    /// Keeps the first `keep_tokens` tokens (prefix KV reuse).
-    pub fn truncate(&mut self, keep_tokens: usize) -> Result<()> {
-        // SAFETY: live session, exclusively borrowed.
-        check(unsafe { sys::sdx_session_truncate(self.raw.as_ptr(), keep_tokens) })
+    /// Goes back to the first `keep_tokens` tokens (prefix KV reuse) and returns how many are left:
+    /// none if a layer that reads a window of the context no longer has the one before that point.
+    pub fn truncate(&mut self, keep_tokens: usize) -> Result<usize> {
+        let mut kept = 0;
+        // SAFETY: live session, exclusively borrowed; the output is writable.
+        check(unsafe { sys::sdx_session_truncate(self.raw.as_ptr(), keep_tokens, &mut kept) })?;
+        Ok(kept)
     }
 
     pub fn n_tokens(&self) -> usize {
@@ -275,13 +281,16 @@ impl Session<'_> {
                 self.raw.as_ptr(),
                 &mut info.bytes_per_token,
                 &mut info.layout_id,
+                &mut info.window,
             )
         })?;
         Ok(info)
     }
 
-    /// Copies the state of tokens `first..first + n` to `dst`, `n * bytes_per_token` bytes.
-    pub fn export_state(&self, first: usize, n: usize, dst: &mut [u8]) -> Result<()> {
+    /// Copies the state of tokens `first..first + n` to `dst`, `n * bytes_per_token` bytes. False
+    /// if the session has lost some of it, see [`StateInfo::window`].
+    pub fn export_state(&self, first: usize, n: usize, dst: &mut [u8]) -> Result<bool> {
+        let mut whole = 0;
         // SAFETY: live session; dst is writable for its length.
         check(unsafe {
             sys::sdx_session_state_export(
@@ -290,13 +299,16 @@ impl Session<'_> {
                 n,
                 dst.as_mut_ptr().cast(),
                 dst.len(),
+                &mut whole,
             )
-        })
+        })?;
+        Ok(whole != 0)
     }
 
     /// Appends `tokens` with the state that `export_state` wrote for exactly these tokens after
-    /// the same context, without running them. Logits are gone afterwards, as after `truncate`.
-    pub fn import_state(&mut self, tokens: &[i32], src: &[u8]) -> Result<()> {
+    /// the same context, without running them; `whole` as it said. Logits are gone afterwards, as
+    /// after `truncate`.
+    pub fn import_state(&mut self, tokens: &[i32], src: &[u8], whole: bool) -> Result<()> {
         // SAFETY: live session, exclusively borrowed; both slices are valid for their length.
         check(unsafe {
             sys::sdx_session_state_import(
@@ -305,6 +317,7 @@ impl Session<'_> {
                 tokens.len(),
                 src.as_ptr().cast(),
                 src.len(),
+                i32::from(whole),
             )
         })
     }

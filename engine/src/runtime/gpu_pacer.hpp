@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 
 #include "backends/metal/command_stream.hpp"
@@ -11,6 +13,10 @@ namespace sydrix::runtime {
 // arithmetic, no locks and no allocation, so it costs nothing on the decode path.
 class GpuPacer {
  public:
+  // The cost of a prefill token is learned by chunk size, in powers of two: it falls with the size,
+  // steeply with experts, whose matrix tiles only fill up in large chunks.
+  static constexpr size_t kSizeClasses = 12;
+
   GpuPacer(uint32_t n_layers, uint32_t max_rows);
 
   // What a layer costs the GPU is learned for each kind by itself.
@@ -36,13 +42,14 @@ class GpuPacer {
 
  private:
   [[nodiscard]] double layer_seconds(const Pass& pass) const;
+  [[nodiscard]] double prefill_cost(uint32_t chunk) const;  // seconds per layer and token
   void pause_sharing();
 
   uint32_t n_layers_;
   uint32_t max_rows_;
-  uint32_t prefill_chunk_;  // starts conservative, adapts from GPU timing
+  uint32_t prefill_chunk_;     // starts conservative, adapts from GPU timing
   uint32_t passes_alone_ = 0;  // prefill passes to go until sharing is tried again
-  double prefill_layer_tok_s_ = 0.0;
+  std::array<double, kSizeClasses> prefill_layer_tok_s_{};  // by size_class(chunk), 0 = unknown
   double shared_layer_tok_s_ = 0.0;
   double decode_layer_s_ = 0.0;
 };

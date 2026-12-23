@@ -24,8 +24,9 @@ using sydrix::test::TinyConfig;
 using sydrix::test::token_seq;
 
 // Taps (single chunk) and all-row logits (several chunks) against the CPU reference.
-void check_against_reference(const TinyConfig& c, const std::string& name) {
-  auto fx = load_tiny(c, name);
+void check_against_reference(const TinyConfig& c, const std::string& name,
+                             const sydrix::backends::metal::ChipProfile& chip = {}) {
+  auto fx = load_tiny(c, name, chip);
   if (!fx) {
     SKIP("GPU runtime / metallib unavailable");
   }
@@ -65,24 +66,27 @@ void check_against_reference(const TinyConfig& c, const std::string& name) {
   CHECK(sydrix::test::cosine(last, ref_last) >= 0.9999);
   CHECK(argmax(last) == argmax(ref_last));
 
-  // 2. Teacher-forced logits over several chunks (8 rows each, 37 tokens).
-  auto tf = make_session(*fx->model, 128, 512, 8);
-  REQUIRE(tf != nullptr);
-  double worst_logits = 1.0;
-  size_t agree = 0;
-  CHECK(tf->prefill_all_logits(tokens, [&](size_t first, uint32_t rows, const float* logits) {
-            for (uint32_t r = 0; r < rows; ++r) {
-              const std::span<const float> got(logits + static_cast<size_t>(r) * c.vocab, c.vocab);
-              const std::span<const float> want(ref.logits.data() + (first + r) * c.vocab, c.vocab);
-              worst_logits = std::min(worst_logits, sydrix::test::cosine(got, want));
-              agree += argmax(got) == argmax(want) ? 1 : 0;
-            }
-          }).is_ok());
-  std::fprintf(stderr, "  [%s] all-logits worst cosine %.7f, top-1 %zu/%zu\n", name.c_str(),
-               worst_logits, agree, tokens.size());
-  CHECK(worst_logits >= 0.9999);
-  CHECK(agree >= tokens.size() - 1);
-  CHECK(tf->n_tokens() == tokens.size());
+  // 2. Teacher-forced logits in chunks of 8, and of 2 and 1 tokens as in decode (half inputs).
+  for (const uint32_t rows_per_chunk : {8U, 2U, 1U}) {
+    auto tf = make_session(*fx->model, 128, 512, rows_per_chunk);
+    REQUIRE(tf != nullptr);
+    double worst_logits = 1.0;
+    size_t agree = 0;
+    CHECK(tf->prefill_all_logits(tokens, [&](size_t first, uint32_t rows, const float* logits) {
+              for (uint32_t r = 0; r < rows; ++r) {
+                const size_t vocab = c.vocab;
+                const std::span<const float> got(logits + r * vocab, vocab);
+                const std::span<const float> want(ref.logits.data() + (first + r) * vocab, vocab);
+                worst_logits = std::min(worst_logits, sydrix::test::cosine(got, want));
+                agree += argmax(got) == argmax(want) ? 1 : 0;
+              }
+            }).is_ok());
+    std::fprintf(stderr, "  [%s] logits by %u tokens: worst cosine %.7f, top-1 %zu/%zu\n",
+                 name.c_str(), rows_per_chunk, worst_logits, agree, tokens.size());
+    CHECK(worst_logits >= 0.9999);
+    CHECK(agree >= tokens.size() - 1);
+    CHECK(tf->n_tokens() == tokens.size());
+  }
 }
 
 }  // namespace
@@ -171,6 +175,50 @@ TEST_CASE("forward: q6_k / q4_k tied embedding as output head vs CPU reference")
   }
 }
 
+TEST_CASE("forward: mixture of experts vs CPU reference, both expert paths, every dtype") {
+  struct Case {
+    SdxDtype matrix, down;
+    uint32_t n_experts, top_k;
+    bool norm_topk;
+    uint32_t inter = 256;  // == hidden
+  };
+  for (const auto& k : {Case{SdxDtype::kQ4K, SdxDtype::kQ5_0, 8, 2, true},
+                        Case{SdxDtype::kQ4K, SdxDtype::kQ8_0, 64, 8, true, 96},
+                        Case{SdxDtype::kQ8_0, SdxDtype::kQ8_0, 5, 3, false},
+                        Case{SdxDtype::kQ5_0, SdxDtype::kQ4K, 16, 1, true, 512},
+                        Case{SdxDtype::kQ6K, SdxDtype::kQ6K, 4, 4, true},
+                        Case{SdxDtype::kF16, SdxDtype::kF16, 8, 2, false}}) {
+    for (const bool sorted : {false, true}) {
+      TinyConfig c = k_quant_config();
+      c.intermediate = k.inter;
+      c.matrix_dtype = k.matrix;
+      c.down_dtype = k.down;
+      c.n_experts = k.n_experts;
+      c.top_k = k.top_k;
+      c.norm_topk = k.norm_topk;
+      // A seed without near ties between the last expert chosen and the next one: rounding may pick
+      // either, and in a random model that shows in the logits.
+      c.seed = 30;
+      sydrix::backends::metal::ChipProfile chip;
+      chip.gemm_min_rows.fill(sorted ? 1 : 100000);
+      check_against_reference(
+          c, "fwd_moe_" + std::to_string(k.n_experts) + (sorted ? "_gemm" : "_gemv") + ".sdx",
+          chip);
+    }
+  }
+}
+
+TEST_CASE("forward: sliding windows and a YaRN layer vs CPU reference") {
+  for (const uint32_t window : {1U, 5U, 13U, 16U, 36U, 200U}) {
+    TinyConfig c = k_quant_config();
+    c.rope = "neox";
+    c.n_layers = 3;
+    c.window = window;
+    c.seed = 31;
+    check_against_reference(c, "fwd_window" + std::to_string(window) + ".sdx");
+  }
+}
+
 TEST_CASE("forward: prefill logits match the last row of all-row evaluation") {
   // prefill() runs the last FFN on the last row only.
   TinyConfig c;
@@ -207,60 +255,79 @@ TEST_CASE("attention: decode kernel matches the prefill kernel over long context
   // Head widths on both code paths of k_attention_decode, GQA and MQA; depths around the points
   // where the simdgroup count changes and past its maximum; every query count it serves.
   struct Shape {
-    uint32_t head_dim, n_heads, n_kv_heads;
+    uint32_t head_dim, n_heads, n_kv_heads, window;
   };
-  for (const auto& shape : {Shape{32, 4, 2}, Shape{64, 4, 1}, Shape{128, 4, 2}, Shape{256, 2, 2}}) {
+  for (const auto& shape : {Shape{32, 4, 2, 0}, Shape{64, 4, 1, 0}, Shape{128, 4, 2, 0},
+                            Shape{256, 2, 2, 0}, Shape{128, 4, 2, 131}}) {
     TinyConfig c;
     c.head_dim = shape.head_dim;
     c.n_heads = shape.n_heads;
     c.n_kv_heads = shape.n_kv_heads;
     c.context_length = 1024;
-    std::vector<std::vector<float>> logits[2];
-    for (const bool decode_kernel : {false, true}) {
-      sydrix::backends::metal::ChipProfile chip;
-      chip.attention_decode_max_rows = decode_kernel ? 8 : 0;
-      auto fx = load_tiny(c, "attn_decode.sdx", chip);
-      if (!fx) {
-        SKIP("GPU runtime / metallib unavailable");
+    c.window = shape.window;
+    c.rotary_dim = shape.window != 0 ? shape.head_dim : 16;
+    const auto tokens = token_seq(900, c.vocab, 5);
+    const std::span<const int32_t> all(tokens);
+
+    // The prefill kernel, for every position. Eight tokens at a time: passes of one or two always
+    // take the decode kernel, with half inputs.
+    sydrix::backends::metal::ChipProfile chip;
+    chip.attention_decode_max_rows = 0;
+    auto reference = load_tiny(c, "attn_decode.sdx", chip);
+    if (!reference) {
+      SKIP("GPU runtime / metallib unavailable");
+    }
+    auto whole = make_session(*reference->model, 1024, 512, 8);
+    REQUIRE(whole != nullptr);
+    std::vector<float> want(tokens.size() * c.vocab);
+    CHECK(whole
+              ->prefill_all_logits(all,
+                                   [&](size_t first, uint32_t rows, const float* l) {
+                                     std::copy_n(l, size_t{rows} * c.vocab,
+                                                 want.begin() + first * c.vocab);
+                                   })
+              .is_ok());
+
+    chip.attention_decode_max_rows = 8;
+    auto fx = load_tiny(c, "attn_decode.sdx", chip);
+    REQUIRE(fx != nullptr);
+    auto s = make_session(*fx->model, 1024);
+    REQUIRE(s != nullptr);
+    float max_diff = 0.0F;
+    size_t at = 0;
+    for (const size_t depth : {0, 7, 127, 130, 511, 850}) {
+      if (depth > at) {
+        CHECK(s->prefill(all.subspan(at, depth - at)).is_ok());
+        at = depth;
       }
-      auto s = make_session(*fx->model, 1024);
-      REQUIRE(s != nullptr);
-      const auto tokens = token_seq(900, c.vocab, 5);
-      const std::span<const int32_t> all(tokens);
-      size_t at = 0;
-      for (const size_t depth : {0, 7, 127, 130, 511, 850}) {
-        if (depth > at) {
-          CHECK(s->prefill(all.subspan(at, depth - at)).is_ok());
-          at = depth;
+      for (const size_t rows : {1, 2, 5, 8}) {
+        if (depth == 0 && rows > 2) {
+          break;
         }
-        for (const size_t rows : {1, 2, 5, 8}) {
-          if (depth == 0 && rows > 2) {
-            break;
-          }
-          CHECK(s->prefill(all.subspan(at, rows)).is_ok());
-          at += rows;
-          const auto l = s->pending_logits();
-          logits[decode_kernel ? 1 : 0].emplace_back(l.begin(), l.end());
-        }
+        CHECK(s->prefill(all.subspan(at, rows)).is_ok());
+        at += rows;
+        const std::span<const float> row(want.data() + (at - 1) * c.vocab, c.vocab);
+        max_diff = std::max(max_diff, sydrix::test::max_abs_diff(s->pending_logits(), row));
       }
     }
-    float max_diff = logits[0].size() == logits[1].size() ? 0.0F : INFINITY;
-    for (size_t i = 0; i < logits[0].size() && i < logits[1].size(); ++i) {
-      max_diff = std::max(max_diff, sydrix::test::max_abs_diff(logits[0][i], logits[1][i]));
-    }
-    std::fprintf(stderr, "  head_dim %u: %zu steps, max |logit diff| %.2e\n", shape.head_dim,
-                 logits[0].size(), static_cast<double>(max_diff));
-    CHECK(logits[0].size() == logits[1].size());
-    CHECK(max_diff < 1e-3F);
+    std::fprintf(stderr, "  head_dim %u: max |logit diff| %.2e\n", shape.head_dim,
+                 static_cast<double>(max_diff));
+    // Rounding to half (weights in GEMM, inputs in decode) gives up to 4e-3; a wrong key about 1.
+    CHECK(max_diff < 5e-3F);
   }
 }
 
 TEST_CASE("attention: matrix prefill kernel matches the per-token kernel") {
   // Chunks around the 32-query and 128-key block edges, deep contexts, GQA and MQA, and a cache
   // whose end is not a multiple of 8 (where the op must fall back to k_attention).
-  for (const uint32_t n_kv_heads : {1U, 2U, 4U}) {
+  // A window below, inside and above a 128-key block; 0 = none.
+  for (const auto& [n_kv_heads, window] :
+       {std::pair{1U, 0U}, std::pair{2U, 0U}, std::pair{4U, 0U}, std::pair{2U, 45U},
+        std::pair{2U, 128U}, std::pair{4U, 333U}}) {
     TinyConfig c;
+    c.window = window;
     c.head_dim = 128;
+    c.rotary_dim = window != 0 ? 128 : 16;
     c.n_heads = 4;
     c.n_kv_heads = n_kv_heads;
     c.context_length = 1024;
@@ -292,8 +359,8 @@ TEST_CASE("attention: matrix prefill kernel matches the per-token kernel") {
     for (size_t i = 0; i < logits[0].size() && i < logits[1].size(); ++i) {
       max_diff = std::max(max_diff, sydrix::test::max_abs_diff(logits[0][i], logits[1][i]));
     }
-    std::fprintf(stderr, "  %u kv heads: max |logit diff| %.2e over 1021 rows\n", n_kv_heads,
-                 static_cast<double>(max_diff));
+    std::fprintf(stderr, "  %u kv heads, window %u: max |logit diff| %.2e over 1021 rows\n",
+                 n_kv_heads, window, static_cast<double>(max_diff));
     CHECK(max_diff < 5e-3F);
   }
 }
@@ -302,8 +369,8 @@ TEST_CASE("session: incremental KV cache matches one-shot prefill") {
   TinyConfig c;
   c.rope = "neox";
   c.rotary_dim = 32;
-  // Keep every chunk size on exact matmul kernels: k_gemm rounds weights to half, which would
-  // drown the cache errors this test looks for.
+  // Keep every chunk size on exact matmul kernels: k_gemm rounds weights to half, and passes of one
+  // or two tokens their inputs, which would drown the cache errors this test looks for.
   sydrix::backends::metal::ChipProfile chip;
   chip.gemm_min_rows.fill(100000);
   auto fx = load_tiny(c, "kv_tiny.sdx", chip);
@@ -315,12 +382,12 @@ TEST_CASE("session: incremental KV cache matches one-shot prefill") {
   CHECK(whole->prefill(tokens).is_ok());
   const std::vector<float> want(whole->pending_logits().begin(), whole->pending_logits().end());
 
-  // Chunk size 16 with a ragged split, then one token at a time (decode-shaped forwards).
+  // Chunk size 16 with a ragged split, then three tokens at a time (the decode attention kernel).
   auto parts = make_session(*fx->model, 128, 16);
   const std::span<const int32_t> all(tokens);
-  CHECK(parts->prefill(all.first(45)).is_ok());
-  for (size_t i = 45; i < tokens.size(); ++i) {
-    CHECK(parts->prefill(all.subspan(i, 1)).is_ok());
+  CHECK(parts->prefill(all.first(46)).is_ok());
+  for (size_t i = 46; i < tokens.size(); i += 3) {
+    CHECK(parts->prefill(all.subspan(i, 3)).is_ok());
   }
   const auto got = parts->pending_logits();
   const float max_diff = sydrix::test::max_abs_diff(got, want);
@@ -348,7 +415,7 @@ TEST_CASE("session: truncate, context limit and argument errors") {
   REQUIRE(t.is_ok());
   CHECK(t.value() == argmax(std::span<const float>(ref.logits.data() + 5 * c.vocab, c.vocab)));
   CHECK(s->n_tokens() == 7);
-  CHECK(s->truncate(8).code() == Code::kInvalidArgument);
+  CHECK(s->truncate(8).status().code() == Code::kInvalidArgument);
 
   // Fill to the limit: prefill 9 more -> 16 = max_context; then everything is CONTEXT_FULL.
   CHECK(s->prefill(std::span<const int32_t>(tokens).first(9)).is_ok());

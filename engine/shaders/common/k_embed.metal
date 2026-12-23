@@ -35,6 +35,16 @@ kernel void k_embed_q8_0(device const int* tokens [[buffer(0)]],
           sdx_dequant_q8_0<float>(qs + row * p.width, scales + row * (p.width / 32), gid.x * 16));
 }
 
+kernel void k_embed_q5_0(device const int* tokens [[buffer(0)]],
+                         device const uchar* qs [[buffer(1)]], device float* out [[buffer(2)]],
+                         constant SdxEmbedParams& p [[buffer(3)]],
+                         device const ushort* qh [[buffer(4)]],
+                         device const half* scales [[buffer(5)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+  const ulong g = (ulong)tokens[gid.y] * (p.width / 32);  // first group of the row
+  store16(out, p, gid, sdx_dequant_q5_0<float>(qs + g * 16, qh + g * 2, scales + g, gid.x * 16));
+}
+
 kernel void k_embed_q4_k(device const int* tokens [[buffer(0)]],
                          device const uchar* qs [[buffer(1)]], device float* out [[buffer(2)]],
                          constant SdxEmbedParams& p [[buffer(3)]],

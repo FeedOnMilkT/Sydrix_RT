@@ -9,6 +9,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <string>
 #include <vector>
@@ -86,8 +87,10 @@ constexpr uint32_t kGuardRows = 2;
 
 // `specialized` runs the pipelines compiled for exactly this shape (what a loaded model uses),
 // otherwise the generic ones that read the geometry from the parameter buffer.
+// `half`: the input format of one and two token passes (sdx_half_input.h).
 KernelResult run_matmul(KernelRig& rig, const KernelCase& c, const std::vector<uint8_t>& stored,
-                        const std::vector<float>& x, uint32_t gemm_min_rows, bool specialized) {
+                        const std::vector<float>& x, uint32_t gemm_min_rows, bool specialized,
+                        bool half = false) {
   AutoreleaseScope pool;
   auto* gpu = rig.rt->gpu();
   constexpr uint64_t kWeightOffset = 256;  // weights do not start at buffer offset 0
@@ -95,7 +98,12 @@ KernelResult run_matmul(KernelRig& rig, const KernelCase& c, const std::vector<u
   std::memcpy(static_cast<uint8_t*>(wbuf->contents()) + kWeightOffset, stored.data(),
               stored.size());
   auto xbuf = gpu->new_buffer(x.size() * sizeof(float)).value();
-  std::memcpy(xbuf->contents(), x.data(), x.size() * sizeof(float));
+  if (half) {
+    std::ranges::transform(x, static_cast<__fp16*>(xbuf->contents()),
+                           [](float v) { return static_cast<__fp16>(v / SDX_HALF_INPUT_SCALE); });
+  } else {
+    std::memcpy(xbuf->contents(), x.data(), x.size() * sizeof(float));
+  }
   const uint32_t y_stride = c.row0 + c.n + kYPad;
   const size_t y_cells = static_cast<size_t>(c.rows + kGuardRows) * y_stride;
   auto ybuf = gpu->new_buffer(y_cells * sizeof(float)).value();
@@ -123,7 +131,7 @@ KernelResult run_matmul(KernelRig& rig, const KernelCase& c, const std::vector<u
     w.parts[0].shape = 0;
   }
   CommandStream stream(gpu->queue());
-  MetalOps ops(stream, loaded.value(), wbuf.get(), chip);
+  MetalOps ops(stream, loaded.value(), wbuf.get(), chip, half);
   ops.matmul({xbuf.get(), 0}, w, {ybuf.get(), 0}, c.rows, y_stride, c.k);
   CHECK(stream.sync().is_ok());
 
@@ -181,11 +189,23 @@ void check_kernel_case(KernelRig& rig, const KernelCase& c, std::mt19937_64& rng
   for (const float v : ref) {
     ref_max = std::max(ref_max, std::fabs(v));
   }
+  // The size of a typical result. With few outputs all of them may be small by cancellation, which
+  // does not make the rounding errors any smaller.
+  const auto mean_square = [](std::span<const float> v) {
+    return std::inner_product(v.begin(), v.end(), v.begin(), 0.0) / static_cast<double>(v.size());
+  };
+  ref_max =
+      std::max(ref_max, static_cast<float>(std::sqrt(mean_square(x) * mean_square(weights) * c.k)));
 
-  // k_gemm rounds weights to half in its tile; k_gemv is exact.
-  for (const bool use_gemm : {true, false}) {
+  // k_gemm rounds weights to half in its tile; k_gemv is exact, but for half inputs.
+  enum class Path : uint8_t { kGemm, kGemv, kGemvHalf };
+  for (const Path path : {Path::kGemm, Path::kGemv, Path::kGemvHalf}) {
+    if (path == Path::kGemvHalf && c.rows > MetalOps::kHalfInputRows) {
+      continue;
+    }
     for (const bool specialized : {false, true}) {
-      const auto run = run_matmul(rig, c, stored, x, use_gemm ? 2 : kNever, specialized);
+      const auto run = run_matmul(rig, c, stored, x, path == Path::kGemm ? 2 : kNever, specialized,
+                                  path == Path::kGemvHalf);
       CHECK(run.guard_ok);  // nothing written outside the n columns / past the last row
       const uint32_t y_stride = c.row0 + c.n + kYPad;
       if (run.y.size() < static_cast<size_t>(c.rows) * y_stride) {
@@ -200,7 +220,7 @@ void check_kernel_case(KernelRig& rig, const KernelCase& c, std::mt19937_64& rng
         }
       }
       const float max_err = sydrix::test::max_abs_diff(got, ref);
-      const bool rounded = use_gemm && c.rows > 1;
+      const bool rounded = (path == Path::kGemm && c.rows > 1) || path == Path::kGemvHalf;
       const double cos = sydrix::test::cosine(got, ref);
       const double rel = max_err / std::max(ref_max, 1e-30F);
       if (rounded) {
@@ -209,10 +229,11 @@ void check_kernel_case(KernelRig& rig, const KernelCase& c, std::mt19937_64& rng
       }
       const bool ok = rounded ? cos >= 0.99999 && rel < 2e-3 : cos >= 0.999999 && rel < 1e-4;
       if (!ok) {
-        std::fprintf(
-            stderr, "  %s %s%s n=%u k=%u rows=%u row0=%u scale=%g: cos %.7f rel %.3g\n",
-            rounded ? "gemm" : "gemv", std::string(sydrix::format::traits(c.dtype).name).c_str(),
-            specialized ? " (specialized)" : "", c.n, c.k, c.rows, c.row0, c.x_scale, cos, rel);
+        std::fprintf(stderr, "  %s %s%s n=%u k=%u rows=%u row0=%u scale=%g: cos %.7f rel %.3g\n",
+                     path == Path::kGemm ? "gemm" : (path == Path::kGemv ? "gemv" : "gemv, half x"),
+                     std::string(sydrix::format::traits(c.dtype).name).c_str(),
+                     specialized ? " (specialized)" : "", c.n, c.k, c.rows, c.row0, c.x_scale, cos,
+                     rel);
       }
       CHECK(ok);
     }
@@ -226,9 +247,10 @@ TEST_CASE("gemm: a window of a stored matrix (inner rows, first columns) vs CPU"
   }
   std::mt19937_64 rng(2027);
   Worst worst;
-  for (const SdxDtype d : {SdxDtype::kF16, SdxDtype::kQ8_0, SdxDtype::kQ4K, SdxDtype::kQ6K}) {
+  for (const SdxDtype d :
+       {SdxDtype::kF16, SdxDtype::kQ8_0, SdxDtype::kQ5_0, SdxDtype::kQ4K, SdxDtype::kQ6K}) {
     for (const uint32_t n : {63U, 64U, 130U}) {
-      for (const uint32_t rows : {1U, 3U, 33U}) {
+      for (const uint32_t rows : {1U, 2U, 3U, 33U}) {
         check_kernel_case(*rig, {d, n, 256, rows, 0, 1.0F, 7, 512}, rng, worst);
         check_kernel_case(*rig, {d, n, 512, rows, 3, 1.0F, 0, 256}, rng, worst);
         check_kernel_case(*rig, {d, n, 256, rows, 0, 1.0F, 64, 0}, rng, worst);
@@ -249,14 +271,15 @@ TEST_CASE("gemm: generic and specialized kernels vs CPU, edge tiles, K tails, st
   };
   const std::vector<Dtype> dtypes = {{SdxDtype::kF16, {4, 36, 100, 256}},  // K tails: k % 32 != 0
                                      {SdxDtype::kQ8_0, {32, 96, 256}},
-                                     {SdxDtype::kQ4K, {256, 768}},
+                                     {SdxDtype::kQ5_0, {32, 96, 256}},
+                                     {SdxDtype::kQ4K, {256, 768, 1280}},
                                      {SdxDtype::kQ6K, {256, 512}}};
   for (const auto& d : dtypes) {
     Worst worst;
     uint32_t cases = 0;
     for (const uint32_t k : d.ks) {
       for (const uint32_t n : {1U, 63U, 64U, 65U, 130U}) {
-        for (const uint32_t rows : {1U, 3U, 16U, 17U, 31U, 32U, 33U, 65U}) {
+        for (const uint32_t rows : {1U, 2U, 3U, 16U, 17U, 31U, 32U, 33U, 65U}) {
           // Odd n: the matrix part starts 3 columns into Y (unaligned output, like fused rows).
           check_kernel_case(*rig, {d.id, n, k, rows, (n % 2 == 1) ? 3U : 0U}, rng, worst);
           ++cases;
@@ -265,6 +288,8 @@ TEST_CASE("gemm: generic and specialized kernels vs CPU, edge tiles, K tails, st
     }
     // Activations beyond the half range must not be narrowed in the x tile.
     check_kernel_case(*rig, {d.id, 70, d.ks.back(), 40, 0, 4.0e5F}, rng, worst);
+    // Half inputs are scaled for the same reason.
+    check_kernel_case(*rig, {d.id, 70, d.ks.back(), 2, 0, 4.0e5F}, rng, worst);
     std::fprintf(
         stderr, "  [%s] %u kernel cases + large-x case: worst cosine %.8f, max rel err %.3g\n",
         std::string(sydrix::format::traits(d.id).name).c_str(), cases, worst.cos, worst.rel);

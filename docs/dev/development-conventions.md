@@ -67,8 +67,8 @@ Sydrix_RT/
 │
 ├── tools/                      # 离线工具（不参与运行期），一个 uv 项目：pyproject.toml + uv.lock
 │   ├── golden/                 #   HF transformers 参考输出导出
-│   ├── ane/                    #   ANE 子图生成（build_ffn）、切分模型（split_model）与校准（calibrate）、ANE 探针
-│   ├── eval/                   #   评测框架（ADR-011）：对话场景、时间线归因、质量，`scripts/dev eval`
+│   ├── ane/                    #   ANE 子图（graphs、build_graphs）、切分模型（split_model）、选图（plan）与校准（calibrate）、ANE 探针
+│   ├── eval/                   #   评测框架（ADR-011、013）：对话场景、硬件计数器、按秒排序的损失、质量、历史与 A/B，`scripts/dev eval`；`hw_check` 用已知负载检查计数器
 │   └── bench/                  #   基准脚本；roofline/ 微基准；kernels/ 逐核计时与 tune_gpu；stress/ 防卡死压测；profiles/ 前台负载与档位；baselines/ 小型回归基线 JSON（持久）
 │
 ├── tests/                      # 跨语言集成 / 端到端测试
@@ -118,6 +118,7 @@ core ← resource, sampling ←────────────────�
 | :--- | :--- | :---: | :---: | :--- |
 | 源码 / 配置 / 文档 | §2 中除下面几行外的所有目录 | ✅ | ❌ | 正式产物 |
 | 小型回归基线 | `tools/bench/baselines/*.json` | ✅ | ❌ | 每个基线只保留最新一份，变更要说明理由 |
+| 评测历史 | `tools/bench/baselines/eval-history.jsonl` | ✅ | ❌ | 只追加，每行一个模型；`scripts/dev eval --record` 写入，带故障注入的数据不记 |
 | 构建产物 | `build/` | ❌ | ✅ | 目标文件、`.metallib`、Cargo target |
 | 临时区 | `.scratch/` | ❌ | ✅ | 见下方子目录 |
 | 论文 PDF 缓存 | `docs/kb/thesis/raw/` | ❌ | ✅ | 由同步脚本维护 |
@@ -237,8 +238,11 @@ core ← resource, sampling ←────────────────�
 | 模型冒烟 | 固定问题（英文事实、中文事实、代码补全、聊天问答）贪心解码，检查答案 | `crates/sydrix-server/src/smoke.rs`；`sydrix smoke --all`，`cargo test` 也会跑 | **每个**新模型 / 尺寸 / 量化文件，以及每次提交 |
 | 模型 Golden 对拍 | 逐层激活和 logits 与 HF transformers 对齐；只在新架构 / 新 Block / 新量化类型第一次出现时新增用例，用最小模型或截断层数的模型（[ADR-003](../kb/decisions/adr-003-validation-tiers.md)） | `tests/golden/`（数据在 `.scratch/golden/`） | 改 kernel / Block / 转换器时，以及阶段验收时 |
 | 端到端 | 服务端 + pi 风格多轮请求回放（含工具调用、流式、前缀复用） | `crates/*/tests/`（如 `crates/sydrix/tests/engine_e2e.rs`） | 改前端或 C ABI 时，以及阶段验收时 |
-| 性能回归 | tg128 / pp512 与 `tools/bench/baselines/` 比较，退化 > 5% 报警 | `tools/bench/` | 性能相关改动、阶段验收时 |
+| 推理效率 | 校准后的引擎跑整段真实对话（`scenarios.json`），看总时间、损失排序和回答内容 | `tools/eval/`，`scripts/dev eval` | 性能相关改动、阶段验收时 |
+| 性能回归 | tg128 / pp512 与 `tools/bench/baselines/` 比较，退化 > 5% 报警；只用来发现退化 | `tools/bench/` | 性能相关改动、阶段验收时 |
 
+- **推理效率只看校准后的真实推理结果**：除了算子的基础单元测试，框架快不快一律由校准后的引擎跑完整段对话来判断。单个 kernel、单个提示词长度或 tok/s 只用来解释原因，不作结论。评测摘要写着「These times do not stand for the calibrated framework」时，这次的时间不能引用（[ADR-013 ⑨](../kb/decisions/adr-013-evaluation-v2.md)）。
+- 质量主要看回答的意思和任务是否完成；与纯 GPU 的数值相似度只供参考，不单独作为门槛。
 - 默认容差（P1 校准后写入 ADR）：f16 逐层余弦相似度 ≥ 0.999；kernel 对拍 f16 最大相对误差 ≤ 1e-2，f32 ≤ 1e-4。
 - 测试不依赖网络。需要模型权重的测试在 `$SYDRIX_HOME` 没有对应模型时自动跳过，并给出明确提示。
 - 引擎测试的汇总行会给出跳过的数量。在有 GPU 的机器上加 `SYDRIX_REQUIRE_GPU=1`，因为缺 GPU 或 metallib 而跳过的用例会算作失败；缺模型文件仍然只算跳过。

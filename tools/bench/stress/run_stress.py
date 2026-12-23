@@ -1,37 +1,49 @@
 """ADR-007 M6 anti-freeze stress acceptance suite.
 
+The model is by default the largest installed one that this machine can load right now: the more
+memory it wires, the harder every scenario is.
+
 Scenarios (ADR-007 acceptance table):
-  1. single       Single 4B q8_0 (dedicated, default ctx): swap delta < 100 MB, normal pressure,
-                  probe p99 < 50 ms, max < 200 ms.
-  2. balloon      Single 4B generating while a balloon (--through-warn) grows until an L2
+  1. single       The model alone (dedicated, default ctx) answers questions of many kinds, so
+                  that a MoE model uses most of its experts: swap delta < 100 MB, normal
+                  pressure, probe p99 < 50 ms, max < 200 ms.
+  2. balloon      The model generating while a balloon (--through-warn) grows until an L2
                   condition holds: reclaimable below 960 MB, or swap growing faster than 64 MB/s
                   over 1 s (sampled here, independently of the engine). Pass: the watchdog
                   reaches L2 or L3 within 1 s of the first of the two, swap growth stops within
                   2 s of L3 when L3 was entered (L2 frees nothing), probe max < 500 ms. Never
                   passes when L2 was not reached.
-  3. prefill-2048 4B prefill 2048 tokens: peak CB < 2x budget (100 ms), probe p99 < 50 ms.
-  4. two-procs    Two concurrent 4B processes with SYDRIX_MEMORY_WAIT=600: second queues, never
+  3. prefill-2048 Prefill of 2048 tokens: peak CB < 2x budget (100 ms), probe p99 < 50 ms.
+  4. two-procs    Two concurrent processes with SYDRIX_MEMORY_WAIT=600: second queues, never
                   simultaneously holding GPU slot or overlapping excess memory.
-  5. moe-7gb      4B + synthetic peer reservation of at least 3 GiB, large enough that the full
-                  context does not fit. A real `run` attempt: pass when refused cleanly with
-                  OutOfMemory or run with a clamped context, and swap delta < 100 MB. The
-                  `sydrix mem` output is kept in the result.
+  5. refusal      The model next to a synthetic peer reservation of at least 3 GiB, large enough
+                  that the full context does not fit. Pass: refused cleanly with OutOfMemory or
+                  run with a clamped context, and swap delta < 100 MB. The `sydrix mem` output is
+                  kept in the result.
   6. release      Not in the default run, because it makes the system swap a little over 1 GiB. A
-                  4B `run` that stays open answers while a balloon grows until the watchdog
-                  itself reaches L3. Pass: the process has given back the KV state within 1 s
-                  of L3, the system has the KV state and the Neural Engine's copy back within
-                  1.5 s, and the process is still running.
+                  `run` that stays open answers while a balloon grows until the watchdog itself
+                  reaches L3. Pass: the process has given back the KV state within 1 s of L3, the
+                  system has the KV state and the Neural Engine's copy back within 1.5 s, and the
+                  process is still running.
+  7. floor        Not in the default run, because it measures instead of accepting: how little
+                  reclaimable memory may be left next to the model, which is what the minimum
+                  headroom of admission should be. The model generates while a balloon takes
+                  memory down to each level and holds there. Levels are shares of the headroom
+                  floor that `sydrix mem` reports, those above what the loaded model leaves being
+                  left out. A level is safe when, for as long as it holds, the model generates,
+                  swap grows by less than 32 MB, pressure stays normal and the probe stays within
+                  the limits of `single`. Pass: the highest level is safe.
 
-Quant: q8_0 is the default (ADR-007). For single, balloon and prefill-2048, if `sydrix mem` says
-the weights cannot fit at any context, the scenario falls back to q4_k_m. The result records
-quant_requested, quant_used and the reason.
+Quant: with --quant q8_0, single, balloon, prefill-2048 and release fall back to q4_k_m if
+`sydrix mem` says the weights cannot fit at any context. The result records quant_requested,
+quant_used and the reason.
 
 Results are merged into .scratch/bench/<date>-stress/report.json by (scenario, model, quant, ctx).
 Each result carries its own timestamp, quant and git revision with a dirty flag. The exit status
 reflects only the scenarios run in this invocation.
 
-Usage: scripts/dev stress [--scenarios 1,2,3,4,5,6] [--model qwen3-4b] [--quant q8_0]
-                          [--ctx N]
+Usage: scripts/dev stress [--scenarios 1,2,3,4,5,6,7] [--model <id>] [--quant <quant>] [--ctx N]
+                          [--levels 1,0.75,0.625,0.5]
 """
 
 from __future__ import annotations
@@ -52,6 +64,7 @@ from typing import Any
 STRESS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(STRESS_DIR.parent))  # tools/bench
 
+from balloon import probe_reclaimable_mb, probe_swap_used_mb  # noqa: E402
 from common import REPO_ROOT, SYDRIX_BIN, build_sydrix, git_revision, sydrix_home  # noqa: E402
 from gpu_slot import locked_registry, reserved_memory  # noqa: E402
 from observe import (  # noqa: E402
@@ -69,17 +82,26 @@ from observe import (  # noqa: E402
     swap_stop_latency,
 )
 
-ALL_SCENARIOS = ["single", "balloon", "prefill-2048", "two-procs", "moe-7gb", "release"]
+ALL_SCENARIOS = [
+    "single",
+    "balloon",
+    "prefill-2048",
+    "two-procs",
+    "refusal",
+    "release",
+    "floor",
+]
 SCENARIO_ALIASES = {
     "1": "single",
     "2": "balloon",
     "3": "prefill-2048",
     "4": "two-procs",
-    "5": "moe-7gb",
+    "5": "refusal",
     "6": "release",
+    "7": "floor",
 }
 
-DEFAULT_QUANT = "q8_0"
+DEFAULT_QUANT = "q4_k_m"
 FALLBACK_QUANT = "q4_k_m"
 QUANT_FALLBACK_SCENARIOS = frozenset({"single", "balloon", "prefill-2048", "release"})
 
@@ -103,12 +125,34 @@ RELEASE_LIMIT_S = 1.0
 # The GPU driver keeps memory wired for about 1 s after its last use (ADR-010).
 RELEASE_WIRED_LIMIT_S = 1.5
 RELEASE_WATCH_S = 3.0
+SINGLE_ANSWER_TOKENS = 300
+SINGLE_SWAP_STOP_MB = 512.0
+SINGLE_PROMPTS = (
+    "Write a Rust function that merges overlapping intervals, with tests.",
+    "用中文介绍一下长江流域的地理和历史。",
+    "Prove that there are infinitely many primes, then give a second, different proof.",
+    "Write a SQL schema and three queries for a library that lends books.",
+    "Explain how to diagnose a full disk on a Linux server, with the shell commands.",
+    "Écris une courte histoire sur un phare abandonné.",
+    "Write a Python script that parses nginx logs and prints the slowest URLs as JSON.",
+    "请用中文写一份周报，内容是修复了登录接口的超时问题。",
+    "Compare the causes of the French and the Russian revolution.",
+    "Write a C++ lock-free single-producer single-consumer queue and explain the memory order.",
+)
+# Floor: from the full headroom down to the minimum, which is half of it.
+FLOOR_LEVELS = "1,0.75,0.625,0.5"
+FLOOR_HOLD_S = 8.0
+FLOOR_CTX = 4096  # what a model is let in with when memory is tight
+FLOOR_ANSWERS = 200  # more than it gets to before the balloon is done
+FLOOR_ANSWER_TOKENS = 400
+FLOOR_PROMPT = "Explain one aspect of unified memory on Apple Silicon in several paragraphs."
+FLOOR_SWAP_LIMIT_MB = 32.0
 READY_TIMEOUT_S = 240
 MODEL_TIMEOUT_S = 300
 WATCHDOG_ENTRY_LIMIT_S = 1.0
 SWAP_STOP_LIMIT_S = 2.0
 PROBE_MAX_LIMIT_MS = 500.0
-MOE_SWAP_LIMIT_MB = 100.0
+REFUSAL_SWAP_LIMIT_MB = 100.0
 
 LEVEL_NAMES = {0: "L0 (normal)", 1: "L1 (tighten)", 2: "L2 (throttle)", 3: "L3 (release)"}
 READY_RE = re.compile(r"^ready\s+context\s+(\d+) tokens")
@@ -116,7 +160,9 @@ UNITS_RE = re.compile(r"^ready\s.* on ([a-z+]+),", re.MULTILINE)
 STATE_RE = re.compile(r"^state \(KV\)\s+([\d.]+) (GiB|MiB)", re.MULTILINE)
 L3_RE = re.compile(r"\[memory watchdog\] L3 \(")
 BALLOON_THRESHOLD_RE = re.compile(r"balloon: threshold crossed epoch=([\d.]+)")
-BALLOON_STOP_RE = re.compile(r"balloon: stopping growth \((\w+)\)")
+BALLOON_STOP_RE = re.compile(r"balloon: (?:stopping growth|releasing) \((\w+)\)")
+MEM_HEADROOM_RE = re.compile(r"^headroom floor\s+([\d.]+) GiB", re.MULTILINE)
+ANSWER_RE = re.compile(r"^\[prompt \d+ tokens")
 MEM_FIT_RE = re.compile(r"max fitting ctx\s+(\d+)\s*/\s*(\d+) tokens")
 
 
@@ -245,7 +291,7 @@ def card_default_context(model: str) -> int | None:
         return int(tomllib.load(fh)["profiles"]["dedicated"]["max_context"])
 
 
-def classify_moe_run(
+def classify_refusal(
     rc: int | None, output: str, ready_ctx: int | None, default_ctx: int | None
 ) -> tuple[str, str]:
     """(outcome, reason). Outcome is refused_oom, clamped, or a failing label."""
@@ -308,6 +354,18 @@ def choose_quant(sydrix_bin: Path, scenario: str, model: str, requested: str) ->
     return decision
 
 
+def largest_model(sydrix_bin: Path) -> tuple[str, str]:
+    """(model, quant) of the largest installed .sdx that `sydrix mem` would load right now."""
+    files = sorted(
+        (sydrix_home() / "models").glob("*/*.sdx"), key=lambda p: p.stat().st_size, reverse=True
+    )
+    for p in files:
+        fit, _ = mem_fit_context(sydrix_bin, p.parent.name, p.stem)
+        if fit:
+            return p.parent.name, p.stem
+    raise SystemExit("no installed model fits the memory that is free right now")
+
+
 def result_key(result: dict[str, Any]) -> tuple[str, str, str, int]:
     return (result["scenario"], result["model"], result["quant"], result.get("ctx", 0))
 
@@ -343,31 +401,56 @@ def scenario_single(
     cmd = [str(sydrix_bin), "--profile", "dedicated", "run", model]
     if quant:
         cmd += ["--quant", quant]
-    cmd += ["--ctx", str(ctx), "--no-think"]
-    cmd += ["--prompt", "Count from 1 to 10.", "--max-tokens", "32"]
+    cmd += ["--ctx", str(ctx), "--no-think", "--max-tokens", str(SINGLE_ANSWER_TOKENS)]
     env = {**os.environ, "SYDRIX_MEMORY_WAIT": "600"}
+    memory: list[tuple[float, float]] = []  # (reclaimable, swap) in MB, twice a second
+    stopped = ""
     with running_probe(probe_bin, probe_json):
-        res = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+        proc, _out, err = spawn_stamped(cmd, env, stdin=subprocess.PIPE)
+        try:
+            assert proc.stdin is not None
+            with contextlib.suppress(BrokenPipeError):  # it was refused, see its output
+                proc.stdin.write("".join(f"{p}\n/reset\n" for p in SINGLE_PROMPTS))
+                proc.stdin.close()
+            deadline = time.monotonic() + MODEL_TIMEOUT_S
+            while proc.poll() is None and not stopped:
+                memory.append((probe_reclaimable_mb()[0], probe_swap_used_mb()))
+                if memory[-1][1] - memory[0][1] > SINGLE_SWAP_STOP_MB:
+                    stopped = f"stopped: swap grew by more than {SINGLE_SWAP_STOP_MB:.0f} MB"
+                elif time.monotonic() > deadline:
+                    stopped = f"stopped: not done within {MODEL_TIMEOUT_S} s"
+                time.sleep(0.5)
+        finally:
+            stop_process(proc)
+            err.join()
+    (out_dir / "single-memory.json").write_text(json.dumps(memory))
     probe = read_probe(probe_json)
     gpu = probe.get("gpu_probe", {})
-    swap_delta = float(probe.get("swap_delta_mb", 0.0))
-    init_p = probe.get("initial_pressure", "normal")
-    max_p = probe.get("max_pressure", "normal")
-    ok = (
-        res.returncode == 0
-        and swap_delta < 100.0
-        and max_p == "normal"
-        and float(gpu.get("p99_ms", 9999.0)) < 50.0
-        and float(gpu.get("max_ms", 9999.0)) < 200.0
-    )
+    swap_delta = float(probe.get("swap_delta_mb", 9999.0))
+    max_p = probe.get("max_pressure", "unknown")
+    answers = sum(1 for _, line in err.snapshot() if ANSWER_RE.search(line))
+    reasons = [
+        text
+        for bad, text in (
+            (stopped != "", stopped),
+            (proc.returncode != 0, f"exit code {proc.returncode}"),
+            (answers < len(SINGLE_PROMPTS), f"{answers} of {len(SINGLE_PROMPTS)} answers"),
+            (swap_delta >= 100.0, f"swap grew {swap_delta:.0f} MB"),
+            (max_p != "normal", f"pressure {max_p}"),
+            (float(gpu.get("p99_ms", 9999.0)) >= 50.0, f"probe p99 {gpu.get('p99_ms')} ms"),
+            (float(gpu.get("max_ms", 9999.0)) >= 200.0, f"probe max {gpu.get('max_ms')} ms"),
+        )
+        if bad
+    ]
     return {
         "scenario": "single",
-        "passed": ok,
-        "units": used_units(res.stderr),
-        "exit_code": res.returncode,
-        "stderr": res.stderr.strip()[-400:],
+        "passed": not reasons,
+        "reasons": reasons,
+        "units": used_units(err.text()),
+        "exit_code": proc.returncode,
+        "stderr": err.text()[:600],
         "swap_delta_mb": round(swap_delta, 1),
-        "initial_pressure": init_p,
+        "lowest_reclaimable_mb": round(min((r for r, _ in memory), default=0.0)),
         "max_pressure": max_p,
         "gpu_probe": gpu,
         "timer_probe": probe.get("timer_probe", {}),
@@ -702,7 +785,7 @@ def scenario_two_procs(
     }
 
 
-def moe_peer_bytes(mem_output: str) -> int:
+def refusal_peer_bytes(mem_output: str) -> int:
     """At least 3 GiB, and enough that the model misses its full context by 1 GiB: how much 3 GiB
     leaves depends on what the machine has free."""
     gib = {
@@ -714,11 +797,11 @@ def moe_peer_bytes(mem_output: str) -> int:
     return int(max(3.0, spare + 1.0) * (1 << 30))
 
 
-def scenario_moe_7gb(
+def scenario_refusal(
     sydrix_bin: Path, probe_bin: Path, model: str, quant: str | None, out_dir: Path
 ) -> dict[str, Any]:
-    """4B + a synthetic peer reservation (3 GiB or more, ~7 GB scale), then a real run."""
-    probe_json = out_dir / "moe7gb-probe.json"
+    """A real run next to a synthetic peer reservation of 3 GiB or more."""
+    probe_json = out_dir / "refusal-probe.json"
     mem_cmd = [str(sydrix_bin), "--profile", "dedicated", "mem", model]
     run_cmd = [str(sydrix_bin), "--profile", "dedicated", "run", model]
     if quant:
@@ -729,7 +812,7 @@ def scenario_moe_7gb(
     env = {k: v for k, v in os.environ.items() if k != "SYDRIX_MEMORY_WAIT"}
     run_res: subprocess.CompletedProcess[str] | None = None
     idle = subprocess.run(mem_cmd, capture_output=True, text=True, check=False)
-    peer_bytes = moe_peer_bytes(idle.stdout)
+    peer_bytes = refusal_peer_bytes(idle.stdout)
     peer = reserved_memory("stress-synthetic-reservation", peer_bytes)
     with peer, running_probe(probe_bin, probe_json):
         mem_res = subprocess.run(mem_cmd, capture_output=True, text=True, check=False)
@@ -741,7 +824,7 @@ def scenario_moe_7gb(
     probe = read_probe(probe_json)
     swap_delta = float(probe.get("swap_delta_mb", 0.0))
     run_out = "" if run_res is None else run_res.stdout + "\n" + run_res.stderr
-    outcome, why = classify_moe_run(
+    outcome, why = classify_refusal(
         None if run_res is None else run_res.returncode,
         run_out,
         parse_ready_context(run_out),
@@ -750,11 +833,11 @@ def scenario_moe_7gb(
     reasons: list[str] = []
     if outcome not in ("refused_oom", "clamped"):
         reasons.append(why)
-    if swap_delta >= MOE_SWAP_LIMIT_MB:
-        reasons.append(f"swap grew {swap_delta:.1f} MB (limit {MOE_SWAP_LIMIT_MB:.0f} MB)")
+    if swap_delta >= REFUSAL_SWAP_LIMIT_MB:
+        reasons.append(f"swap grew {swap_delta:.1f} MB (limit {REFUSAL_SWAP_LIMIT_MB:.0f} MB)")
     mem_output = (mem_res.stdout + "\n" + mem_res.stderr).strip()
     return {
-        "scenario": "moe-7gb",
+        "scenario": "refusal",
         "peer_reserved_gib": round(peer_bytes / (1 << 30), 2),
         "passed": not reasons,
         "reasons": reasons,
@@ -770,12 +853,137 @@ def scenario_moe_7gb(
     }
 
 
+def safe_floor(levels: list[dict[str, Any]]) -> float | None:
+    """The lowest level that is safe, as is every level above it. None: the first is not."""
+    lowest = None
+    for r in levels:
+        gpu = r["gpu_probe"]
+        r["reasons"] = [
+            text
+            for bad, text in (
+                (r["cut_short"], "the balloon had to let go"),
+                (r["model_idle"], "the model was not generating"),
+                (r["swap_delta_mb"] >= FLOOR_SWAP_LIMIT_MB, f"swap grew {r['swap_delta_mb']} MB"),
+                (r["max_pressure"] != "normal", f"pressure {r['max_pressure']}"),
+                (float(gpu.get("p99_ms", 9999.0)) >= 50.0, f"probe p99 {gpu.get('p99_ms')} ms"),
+                (float(gpu.get("max_ms", 9999.0)) >= 200.0, f"probe max {gpu.get('max_ms')} ms"),
+            )
+            if bad
+        ]
+    for r in levels:
+        if r["reasons"]:
+            break
+        lowest = r["level_mb"]
+    return lowest
+
+
+def scenario_floor(
+    sydrix_bin: Path,
+    probe_bin: Path,
+    model: str,
+    quant: str | None,
+    out_dir: Path,
+    ctx: int = 0,
+    levels: tuple[float, ...] = (),
+) -> dict[str, Any]:
+    cmd = [str(sydrix_bin), "--profile", "dedicated", "run", model]
+    if quant:
+        cmd += ["--quant", quant]
+    cmd += ["--ctx", str(ctx or FLOOR_CTX), "--no-think"]
+    cmd += ["--max-tokens", str(FLOOR_ANSWER_TOKENS)]
+    _, mem_output = mem_fit_context(sydrix_bin, model, quant or DEFAULT_QUANT)
+    headroom = MEM_HEADROOM_RE.search(mem_output)
+    if headroom is None:
+        raise SystemExit(f"sydrix mem printed no headroom line:\n{mem_output}")
+    levels_mb = [round(share * float(headroom.group(1)) * 1024) for share in levels]
+    # Longer than a probe runs, so that the balloon still holds when the probe ends.
+    balloon_cmd = [sys.executable, str(STRESS_DIR / "balloon.py"), "--through-warn"]
+    balloon_cmd += ["--interval-ms", "100", "--hold-sec", str(FLOOR_HOLD_S + 2.0)]
+    balloon_cmd += ["--max-mb", str(RELEASE_MAX_MB), "--max-seconds", "150"]
+    model_proc: subprocess.Popen | None = None
+    balloon_proc: subprocess.Popen | None = None
+    m_err: StampedLines | None = None
+    b_err: StampedLines | None = None
+    measured: list[dict[str, Any]] = []
+    left_mb: float | None = None
+    try:
+        model_proc, _m_out, m_err = spawn_stamped(
+            cmd, {**os.environ, "SYDRIX_MEMORY_WAIT": "600"}, stdin=subprocess.PIPE
+        )
+        if m_err.wait_for(READY_RE, READY_TIMEOUT_S) is not None:
+            assert model_proc.stdin is not None
+            # /reset: every answer starts from an empty context, so it never fills up.
+            model_proc.stdin.write(f"{FLOOR_PROMPT}\n/reset\n" * FLOOR_ANSWERS)
+            model_proc.stdin.flush()
+            m_err.wait_for(ANSWER_RE, READY_TIMEOUT_S)  # by now the GPU has wired the weights
+            left_mb = probe_reclaimable_mb()[0]
+            levels_mb = [mb for mb in levels_mb if mb < left_mb]
+            balloon_cmd += ["--stop-below-mb", *(str(mb) for mb in levels_mb)]
+            if levels_mb:
+                balloon_proc, _b_out, b_err = spawn_stamped(balloon_cmd, dict(os.environ))
+            for level in levels_mb:
+                at = re.compile(rf"threshold crossed epoch=[\d.]+ level={level:.0f}$")
+                if b_err.wait_for(at, BALLOON_MAX_SECONDS) is None:
+                    break  # it let go, or ran into its cap, before it got there
+                probe_json = out_dir / f"floor-{level:.0f}-probe.json"
+                started = time.time()
+                with running_probe(probe_bin, probe_json):
+                    time.sleep(FLOOR_HOLD_S)
+                probe = read_probe(probe_json)
+                events = parse_watchdog_events(m_err.snapshot())
+                answers = sum(1 for _, line in m_err.snapshot() if ANSWER_RE.search(line))
+                measured.append(
+                    {
+                        "level_mb": level,
+                        "cut_short": "balloon: releasing" in b_err.text(),
+                        "model_idle": model_proc.poll() is not None or answers >= FLOOR_ANSWERS,
+                        "swap_delta_mb": round(float(probe.get("swap_delta_mb", 9999.0)), 1),
+                        "max_pressure": probe.get("max_pressure", "unknown"),
+                        "watchdog_level": LEVEL_NAMES[
+                            max(
+                                (lvl for t, lvl in events if t >= started),
+                                default=events[-1][1] if events else 0,
+                            )
+                        ],
+                        "gpu_probe": probe.get("gpu_probe", {}),
+                        "timer_probe": probe.get("timer_probe", {}),
+                    }
+                )
+    finally:
+        for proc in (balloon_proc, model_proc):  # the balloon first: it frees memory at once
+            if proc is not None:
+                stop_process(proc)
+        for lines in (m_err, b_err):
+            if lines is not None:
+                lines.join()
+    lowest = safe_floor(measured)
+    reasons = [f"{r['level_mb']:.0f} MB: {why}" for r in measured for why in r["reasons"]]
+    if not levels_mb:
+        reasons.append("the loaded model leaves less than the lowest level")
+    elif len(measured) < len(levels_mb):
+        stop = re.search(r"balloon: (?!threshold).*\(\w+\).*", b_err.text() if b_err else "")
+        reasons.append(
+            f"reached {len(measured)} of {len(levels_mb)} levels; {stop.group(0) if stop else ''}"
+        )
+    return {
+        "scenario": "floor",
+        "passed": lowest is not None,
+        "units": used_units(m_err.text()),
+        "left_by_model_mb": None if left_mb is None else round(left_mb),
+        "lowest_safe_mb": lowest,
+        "levels": measured,
+        "reasons": reasons,
+        "model_output": m_err.text()[-400:],
+        "balloon_output": b_err.text()[-1200:] if b_err is not None else "",
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="ADR-007 M6 anti-freeze stress suite")
-    parser.add_argument("--model", default="qwen3-4b", help="model id or .sdx path")
     parser.add_argument(
-        "--quant", default=DEFAULT_QUANT, help=f"quant variant (default: {DEFAULT_QUANT})"
+        "--model", help="model id or .sdx path (default: the largest installed one that fits)"
     )
+    parser.add_argument("--quant", help=f"quant variant of --model (default: {DEFAULT_QUANT})")
     parser.add_argument(
         "--scenarios",
         default="1,2,3,4,5",
@@ -788,8 +996,14 @@ def main() -> int:
         help="context of single and balloon (default: the model card's); a short one leaves room "
         "for the Neural Engine's copy of a 4B model",
     )
+    parser.add_argument(
+        "--levels",
+        default=FLOOR_LEVELS,
+        help=f"for floor, shares of the full headroom (default: {FLOOR_LEVELS})",
+    )
     parser.add_argument("--skip-build", action="store_true", help="reuse existing sydrix binary")
     args = parser.parse_args()
+    levels = tuple(sorted((float(share) for share in args.levels.split(",")), reverse=True))
 
     selected: list[str] = []
     for tok in args.scenarios.split(","):
@@ -804,6 +1018,10 @@ def main() -> int:
     ensure_no_other_models()
     probe_bin = find_probe_binary()
     sydrix_bin = find_sydrix_binary(args.skip_build)
+    if args.model is None:
+        args.model, args.quant = largest_model(sydrix_bin)
+    args.quant = args.quant or DEFAULT_QUANT
+    print(f"model: {args.model} {args.quant}")
 
     today = dt.datetime.now().strftime("%Y%m%d")
     out_dir = REPO_ROOT / ".scratch" / "bench" / f"{today}-stress"
@@ -818,8 +1036,9 @@ def main() -> int:
         "balloon": scenario_balloon,
         "prefill-2048": scenario_prefill_2048,
         "two-procs": scenario_two_procs,
-        "moe-7gb": scenario_moe_7gb,
+        "refusal": scenario_refusal,
         "release": scenario_release,
+        "floor": scenario_floor,
     }
 
     results: list[dict[str, Any]] = []
@@ -829,13 +1048,16 @@ def main() -> int:
             time.sleep(2.0)
         print(f"=== stress scenario: {name} ===", flush=True)
         choice = choose_quant(sydrix_bin, name, args.model, args.quant)
-        takes_ctx = name in ("single", "balloon")
-        extra = {"ctx": args.ctx} if takes_ctx else {}
+        extra: dict[str, Any] = {}
+        if name in ("single", "balloon", "floor"):
+            extra["ctx"] = args.ctx
+        if name == "floor":
+            extra["levels"] = levels
         r = handlers[name](
             sydrix_bin, probe_bin, args.model, choice["quant_used"], out_dir, **extra
         )
         r.update(choice)
-        r.update(extra)
+        r["ctx"] = args.ctx if "ctx" in extra else 0
         r["model"] = args.model
         r["quant"] = choice["quant_used"]
         r["timestamp"] = utc_now()

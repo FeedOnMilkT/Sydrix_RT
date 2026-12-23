@@ -29,7 +29,7 @@ class DenseSwigluBlock final : public Block {
 
   [[nodiscard]] BlockKind kind() const override { return kKind; }
   [[nodiscard]] BlockFootprint footprint() const override;
-  Status bind(WeightBinder& binder, uint32_t layer) override;
+  Status bind(WeightBinder& binder, const std::string& layer) override;
   void encode(backends::metal::MetalOps& ops, const BlockIo& io) const override;
   Result<std::unique_ptr<Block>> without_last_units(uint32_t units,
                                                     WeightBinder& binder) const override;

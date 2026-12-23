@@ -39,12 +39,14 @@ struct ChipProfile {
   // for head widths it does not support. Under 48 tokens k_attention is 2-3% faster on an empty
   // context, but its cost per key is several times higher, so short turns on a long one lose.
   uint32_t attention_prefill_min_rows = 9;
-  // Indexed by format::index_of(dtype): f32 (no matrix kernels), f16 (not tuned), q8_0, q4_k, q6_k.
-  std::array<GemvShape, format::kDtypeCount> gemv = {{{4, 2}, {4, 2}, {4, 2}, {2, 2}, {2, 2}}};
+  // Indexed by format::index_of(dtype): f32 (no matrix kernels), f16 (not tuned), q8_0, q4_k, q6_k,
+  // q5_0.
+  std::array<GemvShape, format::kDtypeCount> gemv = {
+      {{4, 2}, {4, 2}, {4, 2}, {2, 2}, {2, 2}, {4, 2}}};
   // From this many token rows on, matmul uses the simdgroup_matrix GEMM (k_gemm_<dtype>), whose
   // cost hardly depends on the row count up to 32; below, one GEMV per row is faster. Indexed like
   // `gemv`.
-  std::array<uint32_t, format::kDtypeCount> gemm_min_rows = {3, 3, 4, 7, 7};
+  std::array<uint32_t, format::kDtypeCount> gemm_min_rows = {3, 3, 4, 7, 7, 4};
 };
 
 // Ranges the kernels are written for.

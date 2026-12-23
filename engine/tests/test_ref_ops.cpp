@@ -110,14 +110,14 @@ TEST_CASE("ref_ops: rope pairs neox halves and gptj neighbours") {
   const auto f = [](double v) { return static_cast<float>(v); };
 
   auto neox = in;
-  ref::rope(neox, 2, 4, 1, 4, 4, 10000.0F, ref::RopePairing::kNeox);
+  ref::rope(neox, 2, 4, 1, 4, ref::rope_freqs(4, 10000.0F), ref::RopePairing::kNeox);
   // Neox pairs (0,2) with the fast angle and (1,3) with the slow one.
   CHECK(near({neox[0], neox[1], neox[2], neox[3]}, {1, 2, 3, 4}));
   CHECK(near({neox[4], neox[5], neox[6], neox[7]},
              {f(1 * c1 - 3 * s1), f(2 * c2 - 4 * s2), f(3 * c1 + 1 * s1), f(4 * c2 + 2 * s2)}));
 
   auto gptj = in;
-  ref::rope(gptj, 2, 4, 1, 4, 4, 10000.0F, ref::RopePairing::kGptj);
+  ref::rope(gptj, 2, 4, 1, 4, ref::rope_freqs(4, 10000.0F), ref::RopePairing::kGptj);
   // GPT-J pairs (0,1) with the fast angle and (2,3) with the slow one.
   CHECK(near({gptj[0], gptj[1], gptj[2], gptj[3]}, {1, 2, 3, 4}));
   CHECK(near({gptj[4], gptj[5], gptj[6], gptj[7]},
@@ -128,7 +128,7 @@ TEST_CASE("ref_ops: partial rope rotates only the head prefix and only the first
   // Two heads of 4 per row (width 8), rotary_dim 2: only elements 0 and 1 (neox pair (0,1)) of the
   // first head turn; the tail of the head and the whole second head (a V head here) stay.
   std::vector<float> x = {1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8};
-  ref::rope(x, 2, 8, 1, 4, 2, 10000.0F, ref::RopePairing::kNeox);
+  ref::rope(x, 2, 8, 1, 4, ref::rope_freqs(2, 10000.0F), ref::RopePairing::kNeox);
   const auto f = [](double v) { return static_cast<float>(v); };
   CHECK(near({x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]}, {1, 2, 3, 4, 5, 6, 7, 8}));
   CHECK(near({x[8], x[9]},
@@ -143,19 +143,49 @@ TEST_CASE("ref_ops: attention is causal and softmax weighted") {
   const std::vector<float> zero_q = {0, 0};
   const std::vector<float> k = {0, 0};
   const std::vector<float> v = {2, 6};
-  CHECK(near(ref::causal_attention(zero_q, 1, k, v, 1, 2, 1, 1, 1), {2, 4}));
+  CHECK(near(ref::causal_attention(zero_q, 1, k, v, 1, 2, 1, 1, 1, 1.0F), {2, 4}));
+  // A window of one row sees only itself.
+  CHECK(near(ref::causal_attention(zero_q, 1, k, v, 1, 2, 1, 1, 1, 1.0F, 1), {2, 6}));
 
   // q = (1, 1), k = (0, ln 3): row 1 scores (0, ln 3) -> weights (1/4, 3/4) -> 0.25 * 4 + 0.75 * 8.
   const std::vector<float> q = {1, 1};
   const std::vector<float> k2 = {0, std::log(3.0F)};
   const std::vector<float> v2 = {4, 8};
-  CHECK(near(ref::causal_attention(q, 1, k2, v2, 1, 2, 1, 1, 1), {4, 7}, 1e-5F));
+  CHECK(near(ref::causal_attention(q, 1, k2, v2, 1, 2, 1, 1, 1, 1.0F), {4, 7}, 1e-5F));
 
   // GQA: two query heads share one KV head, so equal queries give equal outputs; head h of row t
   // sits at t * q_width + h * head_dim of the result.
   const std::vector<float> q2 = {1, 1, 1, 1};  // [T=2, 2 heads * hd 1]
-  const auto out = ref::causal_attention(q2, 2, k2, v2, 1, 2, 2, 1, 1);
+  const auto out = ref::causal_attention(q2, 2, k2, v2, 1, 2, 2, 1, 1, 1.0F);
   CHECK(near(out, {4, 4, 7, 7}, 1e-5F));
+}
+
+TEST_CASE("ref_ops: yarn keeps the fast frequencies and divides the slow ones") {
+  // What transformers computes for Mellum2's full-attention layers: theta 500000, factor 16,
+  // original context 8192, betas 32 / 1, head_dim 128. By hand: dim(32) = 128 ln(8192 / 64 pi) /
+  // (2 ln 500000) = 18.08 -> low 18, dim(1) = 34.98 -> high 35.
+  const auto plain = ref::rope_freqs(128, 500000.0F);
+  const auto yarn = ref::yarn_freqs(128, 500000.0, 16.0, 8192.0, 32.0, 1.0);
+  for (const size_t i : {0U, 10U, 18U}) {
+    CHECK(near({yarn[i] / plain[i]}, {1.0F}, 1e-5F));
+  }
+  for (const size_t i : {35U, 50U, 63U}) {
+    CHECK(near({yarn[i] / plain[i]}, {1.0F / 16.0F}, 1e-5F));
+  }
+  const float ramp = 9.0F / 17.0F;  // i = 27
+  CHECK(near({yarn[27] / plain[27]}, {1.0F - ramp + ramp / 16.0F}, 1e-5F));
+}
+
+TEST_CASE("ref_ops: moe mixes the most likely experts by their probability") {
+  // H = 1, I = 1, three experts with router weights ln 1, ln 3, ln 4 at x = 1: p = 1/8, 3/8, 4/8.
+  // gate = 0 for expert 0; silu(1) * up * down = s, 2 s for experts 1 and 2.
+  const std::vector<float> router = {0.0F, std::log(3.0F), std::log(4.0F)};
+  const std::vector<float> gate_up = {0, 1, 1, 1, 1, 2};
+  const std::vector<float> down = {1, 1, 1};
+  const std::vector<float> x = {1.0F};
+  const float s = 1.0F / (1.0F + std::exp(-1.0F));
+  CHECK(near(ref::moe(x, router, gate_up, down, 1, 1, 1, 3, 2, false), {s * (3 + 8) / 8}));
+  CHECK(near(ref::moe(x, router, gate_up, down, 1, 1, 1, 3, 2, true), {s * (3 + 8) / 7}));
 }
 
 TEST_CASE("ref_ops: swiglu takes gate from the first half and up from the second") {

@@ -1,0 +1,617 @@
+// Matrix products of a prefill on the Neural Engine with weights that the GPU unpacks at run time
+// (ADR-015). Driven by a stand-in framework that computes the products on the CPU, from the same
+// int8 rows and scales: everything above backends/ane is tested without Core ML.
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <nlohmann/json.hpp>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "backends/ane/product_graph.hpp"
+#include "backends/metal/command_stream.hpp"
+#include "backends/metal/op_profiler.hpp"
+#include "core/clock.hpp"
+#include "core/trace.hpp"
+#include "format/ane_products.hpp"
+#include "runtime/ane_products.hpp"
+#include "support/compare.hpp"
+#include "support/engine_fixture.hpp"
+#include "test_harness.hpp"
+
+namespace {
+
+using nlohmann::json;
+using sydrix::Code;
+using sydrix::Result;
+using sydrix::Status;
+using sydrix::backends::ane::Element;
+using sydrix::backends::ane::Framework;
+using sydrix::backends::ane::GraphSet;
+using sydrix::backends::ane::GraphSetSpec;
+using sydrix::backends::ane::Port;
+using sydrix::backends::ane::ProductGraph;
+using sydrix::backends::ane::ProductGraphSpec;
+using sydrix::backends::ane::Surface;
+using sydrix::format::SdxDtype;
+using sydrix::test::make_session;
+using sydrix::test::TinyConfig;
+using sydrix::test::token_seq;
+
+constexpr size_t kPage = 16384;
+constexpr uint32_t kTokens = 64;  // of the largest graphs
+constexpr uint32_t kMinTokens = 40;
+
+int g_runs = 0;
+int g_loads = 0;
+int g_fail_at = -1;                 // the run that fails; -1 = none
+int g_overflow_at = -1;             // the run with a result that is not finite; -1 = none
+std::map<uint32_t, int> g_runs_of;  // by tokens of the graph
+
+using Bytes = std::shared_ptr<void>;
+
+class FakeProductGraph final : public ProductGraph {
+ public:
+  explicit FakeProductGraph(const ProductGraphSpec& spec) : spec_(spec) {
+    const auto* like = static_cast<const FakeProductGraph*>(spec.like);
+    for (uint32_t i = 0; i < spec.instances; ++i) {
+      auto& in = in_.emplace_back();
+      for (size_t p = 0; p < spec.inputs.size(); ++p) {
+        const Port& port = spec.inputs[p];
+        if (port.shared && i != 0) {
+          in.push_back(in_[0][p]);
+        } else if (port.weights && like != nullptr) {
+          in.push_back(like->in_.at(i)[p]);
+        } else {
+          in.push_back(allocate(port));
+        }
+      }
+      out_.push_back(allocate(spec.output));
+    }
+  }
+
+  [[nodiscard]] Surface input(uint32_t i, uint32_t port) const override {
+    const Port& p = spec_.inputs[port];
+    return {in_[i][port].get(), bytes(p), stride(p)};
+  }
+  [[nodiscard]] Surface output(uint32_t i) const override {
+    return {out_[i].get(), bytes(spec_.output), stride(spec_.output)};
+  }
+
+  Status run(uint32_t i) override {
+    if (g_runs++ == g_fail_at) {
+      return {Code::kDevice, "injected failure"};
+    }
+    const uint32_t tokens = spec_.output.cols;
+    ++g_runs_of[tokens];
+    auto* y = static_cast<__fp16*>(out_[i].get());
+    for (uint32_t e = 0; e < spec_.output.matrices; ++e) {
+      std::vector<float> x = matrix(i, 0, e);
+      std::vector<float> r;
+      if (spec_.inputs.size() == 3) {
+        r = times(i, 1, e, x, tokens);
+      } else {
+        const std::vector<float> wide = times(i, 1, e, x, tokens);
+        const size_t half = wide.size() / 2;
+        std::vector<float> act(half);
+        for (size_t k = 0; k < half; ++k) {
+          act[k] = wide[k] / (1.0F + std::exp(-wide[k])) * wide[half + k] / kShrink;
+        }
+        r = times(i, 3, e, act, tokens);
+      }
+      const uint32_t rows = spec_.output.rows;
+      for (uint32_t row = 0; row < rows; ++row) {
+        for (uint32_t t = 0; t < tokens; ++t) {
+          y[(size_t{e} * rows + row) * stride(spec_.output) + t] =
+              static_cast<__fp16>(r[size_t{row} * tokens + t]);
+        }
+      }
+    }
+    if (g_runs - 1 == g_overflow_at) {
+      y[0] = INFINITY;
+    }
+    return Status::ok();
+  }
+
+  static constexpr float kShrink = 16.0F;
+
+ private:
+  // Rows are wider than what they hold, as those of surfaces are.
+  static uint32_t stride(const Port& p) { return (p.cols + 63) / 64 * 64 + 64; }
+  static size_t bytes(const Port& p) {
+    const size_t n =
+        size_t{stride(p)} * p.matrices * p.rows * (p.element == Element::kInt8 ? 1 : 2);
+    return (n + kPage - 1) / kPage * kPage;
+  }
+  static Bytes allocate(const Port& p) {
+    return {std::aligned_alloc(kPage, bytes(p)), [](void* data) { std::free(data); }};
+  }
+
+  // Matrix e of a port, as f32 [rows, cols].
+  [[nodiscard]] std::vector<float> matrix(uint32_t i, uint32_t port, uint32_t e) const {
+    const Port& p = spec_.inputs[port];
+    std::vector<float> m(size_t{p.rows} * p.cols);
+    for (size_t r = 0; r < p.rows; ++r) {
+      const size_t from = (size_t{e} * p.rows + r) * stride(p);
+      for (size_t c = 0; c < p.cols; ++c) {
+        m[r * p.cols + c] =
+            p.element == Element::kInt8
+                ? static_cast<float>(static_cast<const int8_t*>(in_[i][port].get())[from + c])
+                : static_cast<float>(static_cast<const __fp16*>(in_[i][port].get())[from + c]);
+      }
+    }
+    return m;
+  }
+
+  // w / 256 * scale . x, w at `port` and its scales at the next one.
+  [[nodiscard]] std::vector<float> times(uint32_t i, uint32_t port, uint32_t e,
+                                         const std::vector<float>& x, uint32_t tokens) const {
+    const std::vector<float> w = matrix(i, port, e);
+    const std::vector<float> scale = matrix(i, port + 1, e);
+    const size_t rows = spec_.inputs[port].rows;
+    const size_t cols = spec_.inputs[port].cols;
+    std::vector<float> y(rows * tokens);
+    for (size_t r = 0; r < rows; ++r) {
+      for (size_t c = 0; c < cols; ++c) {
+        const float v = w[r * cols + c] / 256.0F * scale[r];
+        for (size_t t = 0; t < tokens; ++t) {
+          y[r * tokens + t] += v * x[c * tokens + t];
+        }
+      }
+    }
+    return y;
+  }
+
+  ProductGraphSpec spec_;
+  std::vector<std::vector<Bytes>> in_;
+  std::vector<Bytes> out_;
+};
+
+Result<std::unique_ptr<GraphSet>> load_nothing(const GraphSetSpec& /*spec*/) {
+  return Status(Code::kUnsupported, "no constant weights here");
+}
+Result<std::unique_ptr<ProductGraph>> load_fake(const ProductGraphSpec& spec) {
+  ++g_loads;
+  return std::unique_ptr<ProductGraph>(std::make_unique<FakeProductGraph>(spec));
+}
+constexpr Framework kFake[] = {{"fake", [] { return true; }, &load_nothing, &load_fake}};
+
+TinyConfig mixture(SdxDtype matrices, SdxDtype down) {
+  TinyConfig c;
+  c.hidden = 256;
+  c.n_heads = 4;
+  c.n_kv_heads = 2;
+  c.head_dim = 64;
+  c.intermediate = 256;
+  c.rotary_dim = 64;
+  c.n_layers = 4;
+  c.context_length = 512;
+  c.matrix_dtype = matrices;
+  c.down_dtype = down;
+  c.n_experts = 8;
+  c.top_k = 4;
+  c.seed = 31;
+  return c;
+}
+
+// For passes of `min_tokens` and more, which are fast whatever they hold: the plan takes as few of
+// them as possible, with the smallest graphs that will do.
+json product_set(const TinyConfig& c, uint32_t tokens, uint32_t graph_tokens, uint32_t min_tokens,
+                 uint32_t calls) {
+  const uint32_t qkv = (c.n_heads + 2 * c.n_kv_heads) * c.head_dim;
+  const std::string t = std::to_string(graph_tokens);
+  json graphs = {{{"kind", "product"},
+                  {"rows", qkv},
+                  {"cols", c.hidden},
+                  {"tokens", graph_tokens},
+                  {"file", "qkv" + t}},
+                 {{"kind", "product"},
+                  {"rows", c.hidden},
+                  {"cols", c.n_heads * c.head_dim},
+                  {"tokens", graph_tokens},
+                  {"file", "o" + t}}};
+  if (calls != 0) {
+    graphs.push_back({{"kind", "experts"},
+                      {"experts", 2},
+                      {"hidden", c.hidden},
+                      {"inter", c.intermediate},
+                      {"tokens", graph_tokens / 2},
+                      {"calls", calls},
+                      {"shrink", static_cast<uint32_t>(FakeProductGraph::kShrink)},
+                      {"file", "experts" + t}});
+  }
+  return {{"tokens", tokens},
+          {"pass_ms", {{min_tokens, 1.0 + tokens / 128.0}, {2 * tokens, 1.0 + tokens / 128.0}}},
+          {"experts_head", 6},
+          {"graphs", graphs}};
+}
+
+json manifest(json sets) {
+  return {{"format", "sydrix-ane-products"},
+          {"version", 2},
+          {"framework", "fake"},
+          {"alone_ms", {{10, 100.0}, {1000, 10000.0}}},
+          {"wake_ms", 500.0},
+          {"sets", std::move(sets)}};
+}
+
+struct Pair {
+  std::unique_ptr<sydrix::runtime::Runtime> runtime;
+  std::unique_ptr<sydrix::runtime::Model> plain, shared;
+};
+
+// The same model on the GPU alone and with the graphs; nullptr without GPU or metallib.
+std::unique_ptr<Pair> load_pair(const TinyConfig& c, const std::string& stem, const json& m) {
+  g_runs = g_loads = 0;
+  g_fail_at = g_overflow_at = -1;
+  auto fx = std::make_unique<Pair>();
+  fx->runtime = sydrix::test::make_runtime();
+  if (!fx->runtime ||
+      (fx->runtime->device_info().available_units & sydrix::runtime::kUnitAne) == 0) {
+    return nullptr;
+  }
+  const auto path = sydrix::test::write_tiny_model(c, stem + ".sdx");
+  const auto calib = sydrix::test::test_tmp_dir() / (stem + "_calib");
+  const auto dir = calib / "ane" / stem / "fake-8bit";
+  std::filesystem::remove_all(calib);
+  std::filesystem::create_directories(dir);
+  std::ofstream(dir / "products.json") << m.dump();
+  sydrix::runtime::LoadOptions with;
+  with.calib_dir = calib;
+  with.ane_weight_bits = 8;
+  with.ane_frameworks = kFake;
+  auto plain = sydrix::runtime::Model::load(*fx->runtime, path, {});
+  auto shared = sydrix::runtime::Model::load(*fx->runtime, path, with);
+  if (!plain.is_ok() || !shared.is_ok()) {
+    std::fprintf(stderr, "  load failed: %s %s\n", plain.status().message().c_str(),
+                 shared.status().message().c_str());
+    CHECK(false);
+    return nullptr;
+  }
+  fx->plain = std::move(plain.value());
+  fx->shared = std::move(shared.value());
+  CHECK(make_session(*fx->shared, 512) != nullptr);  // loads the graphs
+  return fx;
+}
+
+std::vector<float> prefill(sydrix::runtime::Model& model, std::span<const int32_t> tokens,
+                           size_t first = 0) {
+  auto s = make_session(model, 512);
+  CHECK(s != nullptr);
+  if (s == nullptr) {
+    return {};
+  }
+  if (first != 0) {
+    CHECK(s->prefill(tokens.first(first)).is_ok());
+  }
+  CHECK(s->prefill(tokens.subspan(first)).is_ok());
+  const auto l = s->pending_logits();
+  return {l.begin(), l.end()};
+}
+
+}  // namespace
+
+TEST_CASE("ane products: a shared prefill matches the GPU alone") {
+  for (const auto& [matrices, down] :
+       {std::pair{SdxDtype::kQ4K, SdxDtype::kQ5_0}, std::pair{SdxDtype::kQ4K, SdxDtype::kQ8_0},
+        std::pair{SdxDtype::kQ6K, SdxDtype::kQ8_0}}) {
+    TinyConfig c = mixture(matrices, down);
+    // All experts, so that a rounding error cannot make a token go to another one.
+    c.top_k = c.n_experts;
+    const std::string stem = "products_" + std::string(sydrix::format::traits(matrices).name) +
+                             "_" + std::string(sydrix::format::traits(down).name);
+    auto fx = load_pair(c, stem, manifest({product_set(c, kTokens, kTokens, kMinTokens, 2)}));
+    if (!fx) {
+      SKIP("GPU runtime / metallib / Neural Engine unavailable");
+    }
+    REQUIRE(fx->shared->products() != nullptr);
+    const auto tokens = token_seq(2 * kTokens + 9, c.vocab, 5);
+    for (const uint32_t n : {kMinTokens, kTokens, kTokens + 1, 2 * kTokens, 2 * kTokens + 9}) {
+      const auto part = std::span(tokens).first(n);
+      const auto want = prefill(*fx->plain, part);
+      g_runs = 0;
+      const double cos = sydrix::test::cosine(prefill(*fx->shared, part), want);
+      std::fprintf(stderr, "  [%s] %u tokens: cosine %.6f, %d calls\n", stem.c_str(), n, cos,
+                   g_runs);
+      CHECK(cos >= 0.99);  // random weights let int8's rounding grow from layer to layer
+      CHECK(g_runs > 0);
+    }
+
+    // Before it has grown: the first layer, stopping between layers.
+    std::map<std::string, std::vector<float>> taps[2];
+    for (int i = 0; i < 2; ++i) {
+      auto s = make_session(i == 0 ? *fx->plain : *fx->shared, 512);
+      REQUIRE(s != nullptr);
+      sydrix::test::CollectTap tap;
+      s->set_tap(&tap);
+      g_runs = 0;
+      CHECK(s->prefill(std::span(tokens).first(kTokens)).is_ok());
+      CHECK((g_runs > 0) == (i == 1));
+      taps[i] = std::move(tap.taps);
+    }
+    for (const char* name : {"layers.0.attn_out", "layers.0.ffn_out"}) {
+      const double first = sydrix::test::cosine(taps[1][name], taps[0][name]);
+      std::fprintf(stderr, "  %s: cosine %.6f\n", name, first);
+      CHECK(first >= 0.9998);
+    }
+  }
+}
+
+TEST_CASE("ane products: two chunks at once compute what they compute one after the other") {
+  const TinyConfig c = mixture(SdxDtype::kQ4K, SdxDtype::kQ8_0);
+  auto fx = load_pair(c, "products_pair", manifest({product_set(c, kTokens, kTokens, 1, 2)}));
+  if (!fx) {
+    SKIP("GPU runtime / metallib / Neural Engine unavailable");
+  }
+  for (const uint32_t second : {1U, 7U, 31U, 32U}) {
+    const auto tokens = token_seq(32 + second, c.vocab, 7);
+    CHECK(prefill(*fx->shared, tokens) == prefill(*fx->shared, tokens, 32));
+  }
+}
+
+TEST_CASE("ane products: a pass takes the smallest graphs that hold its chunks") {
+  const TinyConfig c = mixture(SdxDtype::kQ8_0, SdxDtype::kQ8_0);
+  // The first two sets have their graphs in common, and all of them the surfaces of the weights.
+  auto fx = load_pair(c, "products_sets",
+                      manifest({product_set(c, 32, 64, 16, 1), product_set(c, 64, 64, 65, 2),
+                                product_set(c, 128, 128, 129, 2)}));
+  if (!fx) {
+    SKIP("GPU runtime / metallib / Neural Engine unavailable");
+  }
+  CHECK(g_loads == 6);
+  const auto products = fx->shared->products();
+  REQUIRE(products != nullptr);
+  const double now = sydrix::core::monotonic_seconds();
+  CHECK(products->tokens() == 128);
+  CHECK(!products->next_pass(15, now).set);
+  CHECK(products->next_pass(16, now).set == 0U);
+  CHECK(products->next_pass(256, now).set == 2U);
+  CHECK(!products->next_pass(40, now + 60.0).set);  // asleep by then
+  CHECK(products->next_pass(60, now + 60.0).set == 0U);
+  const auto tokens = token_seq(256, c.vocab, 5);
+  // Calls of whole products and of experts per graph size: 4 layers, 2 chunks, 2 products each.
+  for (const auto& [n, graph, calls] : {std::tuple{48U, 64U, 1}, std::tuple{128U, 64U, 2},
+                                        std::tuple{160U, 128U, 2}, std::tuple{256U, 128U, 2}}) {
+    const auto part = std::span(tokens).first(n);
+    const auto want = prefill(*fx->plain, part);
+    g_runs_of.clear();
+    CHECK(sydrix::test::cosine(prefill(*fx->shared, part), want) >= 0.999);
+    CHECK(g_runs_of[graph] == 16);
+    const int experts = g_runs_of[graph / 2];
+    CHECK(experts > 0 && experts <= 8 * calls);
+    CHECK(g_runs_of.size() == 2);
+  }
+  products->share_only({});
+  g_runs = 0;
+  CHECK(prefill(*fx->shared, tokens) == prefill(*fx->plain, tokens));
+  CHECK(g_runs == 0);
+}
+
+TEST_CASE("ane products: a trace has every op of both chunks and what the graphs are filled with") {
+  using sydrix::core::TraceUnit;
+  const TinyConfig c = mixture(SdxDtype::kQ4K, SdxDtype::kQ8_0);
+  auto fx = load_pair(c, "products_trace", manifest({product_set(c, kTokens, kTokens, 1, 2)}));
+  if (!fx) {
+    SKIP("GPU runtime / metallib / Neural Engine unavailable");
+  }
+  auto profiler = sydrix::backends::metal::OpProfiler::create(*fx->runtime->gpu());
+  if (!profiler.is_ok()) {
+    SKIP("this GPU cannot time ops");
+  }
+  const auto tokens = token_seq(2 * kTokens, c.vocab, 3);
+  // Embeds once per chunk; whole products use as much of their graphs as the chunk has tokens.
+  for (const uint32_t n : {2 * kTokens, kTokens}) {
+    auto s = make_session(*fx->shared, 512);
+    REQUIRE(s != nullptr);
+    sydrix::core::Trace trace(100'000);
+    profiler.value()->reset();
+    profiler.value()->set_trace(&trace);
+    s->set_profiler(profiler.value().get());
+    CHECK(s->prefill(std::span(tokens).first(n)).is_ok());
+    CHECK(profiler.value()->dropped() == 0);
+    uint64_t chunks = 0;
+    for (const auto& op : profiler.value()->totals()) {
+      chunks += op.op == "embed" ? op.count : 0;
+    }
+    CHECK(chunks == 2);
+    double used = 0.0;
+    double padded = 0.0;
+    for (const auto& e : trace.events()) {
+      if (e.unit == TraceUnit::kAne) {
+        CHECK(e.flops <= e.padded_flops);
+        const bool whole = e.name != "experts";
+        used += whole ? static_cast<double>(e.flops) : 0.0;
+        padded += whole ? static_cast<double>(e.padded_flops) : 0.0;
+      }
+    }
+    CHECK(std::abs(used / padded - n / (2.0 * kTokens)) < 1e-9);
+  }
+}
+
+TEST_CASE("ane products: a failing call and a result that is not finite leave it to the GPU") {
+  const TinyConfig c = mixture(SdxDtype::kQ4K, SdxDtype::kQ8_0);
+  const auto tokens = token_seq(2 * kTokens, c.vocab, 9);
+  for (const bool overflow : {false, true}) {
+    for (const int at : {0, 1, 5, 11}) {
+      auto fx = load_pair(c, "products_fail",
+                          manifest({product_set(c, kTokens, kTokens, kMinTokens, 2)}));
+      if (!fx) {
+        SKIP("GPU runtime / metallib / Neural Engine unavailable");
+      }
+      const auto want = prefill(*fx->plain, tokens);
+      g_runs = 0;
+      (overflow ? g_overflow_at : g_fail_at) = at;
+      CHECK(prefill(*fx->shared, tokens) == want);
+      g_fail_at = g_overflow_at = -1;
+      if (!overflow) {
+        CHECK(g_runs == at + 1);  // nothing runs after the failure
+        CHECK(fx->shared->products() == nullptr);
+        CHECK(fx->runtime->memory().usage().of(sydrix::resource::MemCategory::kNeuralEngine) == 0);
+        CHECK(prefill(*fx->shared, tokens) == want);
+      }
+    }
+  }
+}
+
+TEST_CASE("ane products: they may take the headroom down to its minimum") {
+  constexpr uint64_t kMiB = 1ULL << 20;
+  const TinyConfig c = mixture(SdxDtype::kQ8_0, SdxDtype::kQ8_0);
+  json set = product_set(c, kTokens, kTokens, kMinTokens, 2);
+  set["graphs"][0]["bytes"] = 300 * kMiB;  // what is said to be locked for it
+  auto fx = load_pair(c, "products_headroom", manifest({set}));
+  if (!fx) {
+    SKIP("GPU runtime / metallib / Neural Engine unavailable");
+  }
+  auto& rt = *fx->runtime;
+  const auto path = sydrix::test::test_tmp_dir() / "products_headroom.sdx";
+  sydrix::runtime::LoadOptions with;
+  with.calib_dir = sydrix::test::test_tmp_dir() / "products_headroom_calib";
+  with.ane_weight_bits = 8;
+  with.ane_frameworks = kFake;
+  fx->shared.reset();
+  fx->plain.reset();
+  for (const uint64_t spare : {900 * kMiB, 200 * kMiB}) {  // beyond the minimum
+    sydrix::resource::SystemMemorySnapshot fake;
+    fake.valid = true;
+    fake.total_bytes = 16 * 1024 * kMiB;
+    fake.pressure = sydrix::resource::PressureLevel::kNormal;
+    fake.reclaimable_bytes = 1024 * kMiB + spare;  // the full headroom is out of reach
+    rt.memory().set_system_policy([fake]() { return fake; }, 2048 * kMiB, 1024 * kMiB);
+    auto model = sydrix::runtime::Model::load(rt, path, with);
+    REQUIRE(model.is_ok());
+    const auto session = make_session(*model.value(), 512);
+    CHECK(session != nullptr);  // with or without them
+    CHECK((model.value()->products() != nullptr) == (spare > 300 * kMiB));
+    CHECK(rt.memory().headroom_bytes() >= 1024 * kMiB);
+    CHECK(rt.memory().headroom_bytes() < 2048 * kMiB);
+  }
+}
+
+TEST_CASE("ane products: products.json is checked") {
+  const TinyConfig c = mixture(SdxDtype::kQ8_0, SdxDtype::kQ8_0);
+  const auto path = sydrix::test::test_tmp_dir() / "products_check.json";
+  const auto reads = [&](const char* key, const json& value) {
+    json m = manifest({product_set(c, 32, 64, 16, 1), product_set(c, 64, 64, 65, 2)});
+    if (key != nullptr) {
+      m[json::json_pointer(key)] = value;
+    }
+    std::ofstream(path) << m.dump();
+    return sydrix::format::read_ane_products(path).is_ok();
+  };
+  CHECK(reads(nullptr, nullptr));
+  CHECK(!reads("/version", 1));
+  CHECK(!reads("/alone_ms", json::array()));
+  CHECK(!reads("/alone_ms/1/0", 10));  // not increasing
+  CHECK(!reads("/alone_ms/1/1", -1.0));
+  CHECK(!reads("/wake_ms", "long"));
+  CHECK(!reads("/sets/0/pass_ms/1/0", 65));  // more than two chunks
+  CHECK(!reads("/sets/0/pass_ms/0", 3));
+  CHECK(!reads("/sets/0/experts_head", 9));
+  CHECK(!reads("/framework", 3));
+  CHECK(!reads("/sets", json::array()));
+  CHECK(!reads("/sets/1/tokens", 31));  // decreasing
+  CHECK(!reads("/sets/1/tokens", 65));  // more than its graphs hold
+  CHECK(!reads("/sets/0/graphs", json::array()));
+  CHECK(!reads("/sets/0/graphs/0/kind", "sum"));
+  CHECK(!reads("/sets/0/graphs/0/rows", 0));
+  CHECK(!reads("/sets/0/graphs/2/calls", 0));
+  CHECK(!reads("/sets/0/graphs/2/shrink", 0));
+  CHECK(!reads("/sets/0/graphs/0/file", "../x"));  // nothing outside the directory
+  CHECK(!reads("/sets/0/graphs/0/file", ".."));
+}
+
+TEST_CASE("command stream: two streams take turns on one queue") {
+  using sydrix::backends::metal::Interleaver;
+  auto runtime = sydrix::test::make_runtime();
+  if (!runtime) {
+    SKIP("GPU runtime / metallib unavailable");
+  }
+  auto queue = NS::TransferPtr(runtime->gpu()->device()->newCommandQueue());
+  auto cell =
+      NS::TransferPtr(runtime->gpu()->device()->newBuffer(16, MTL::ResourceStorageModeShared));
+  const auto write = [&](MTL::CommandBuffer* cb, uint8_t value) {
+    auto* e = cb->blitCommandEncoder();
+    e->fillBuffer(cell.get(), NS::Range(0, 16), value);
+    e->endEncoding();
+  };
+  Interleaver order(queue.get(), /*lead=*/2);
+  // Committed in the opposite order: 0, 0, 1, 0, 1 is the order on the queue.
+  MTL::CommandBuffer* a = order.next(0);
+  const uint32_t first = order.place(0);
+  order.end_turn(0);
+  MTL::CommandBuffer* b = order.next(0);
+  const uint32_t second = order.place(0);
+  order.end_turn(0);
+  MTL::CommandBuffer* other = order.next(1);
+  CHECK(first < second);
+  CHECK(second < order.place(1));
+  write(a, 1);
+  write(b, 2);
+  write(other, 3);
+  other->commit();
+  b->commit();
+  CHECK(other->status() < MTL::CommandBufferStatusCompleted);
+  a->commit();
+  order.close(0);
+  order.close(1);
+  other->waitUntilCompleted();
+  CHECK(static_cast<const uint8_t*>(cell->contents())[0] == 3);
+}
+
+TEST_CASE("command stream: the driver does not join the ops of a shared queue") {
+  using sydrix::backends::metal::CommandStream;
+  using sydrix::backends::metal::Interleaver;
+  auto runtime = sydrix::test::make_runtime();
+  if (!runtime) {
+    SKIP("GPU runtime / metallib unavailable");
+  }
+  auto samples = runtime->gpu()->new_timestamp_buffer(8);
+  if (!samples.is_ok()) {
+    SKIP("the GPU cannot time encoders");
+  }
+  auto queue = NS::TransferPtr(runtime->gpu()->device()->newCommandQueue());
+  sydrix::backends::metal::AutoreleaseScope pool;
+  // Metal hands out the same encoder again, label and all, when it joins two.
+  const auto* name = NS::String::string("first", NS::UTF8StringEncoding);
+  Interleaver order(queue.get(), /*lead=*/2);
+  CommandStream shared(queue.get(), &order, 0, nullptr);
+  shared.time_waits(samples.value().get());
+  shared.begin("a")->setLabel(name);
+  CHECK(shared.begin("b")->label() == nullptr);
+  shared.commit();
+  order.close(0);
+  order.close(1);
+  CHECK(shared.sync().is_ok());
+}
+
+TEST_CASE("command stream: ops that are kept apart outlast the room for their times") {
+  using sydrix::backends::metal::CommandStream;
+  auto runtime = sydrix::test::make_runtime();
+  if (!runtime) {
+    SKIP("GPU runtime / metallib unavailable");
+  }
+  auto samples = runtime->gpu()->new_timestamp_buffer(4);
+  if (!samples.is_ok()) {
+    SKIP("the GPU cannot time encoders");
+  }
+  auto queue = NS::TransferPtr(runtime->gpu()->device()->newCommandQueue());
+  sydrix::backends::metal::AutoreleaseScope pool;
+  const auto* name = NS::String::string("before", NS::UTF8StringEncoding);
+  for (const bool apart : {false, true}) {
+    CommandStream stream(queue.get(), 0, nullptr);
+    if (apart) {
+      stream.keep_apart(samples.value().get());
+    }
+    for (int op = 0; op < 9; ++op) {  // more than there is room for
+      auto* encoder = stream.begin("op");
+      CHECK((encoder->label() == nullptr) == (apart || op == 0));
+      encoder->setLabel(name);
+    }
+    CHECK(stream.sync().is_ok());
+  }
+}

@@ -9,14 +9,17 @@ of an FFN's `inter` units on the Neural Engine takes as long as the busier unit:
         unsplit + layers * max(ane(n), bytes(n) / shared bandwidth))
 
 where a unit's time is overhead + max(flops / (efficiency * peak), bytes / bandwidth), `fixed` is
-the rest of the GPU's work and `unsplit` the part of it in the layers that are not split. Peaks,
-bandwidths and overheads come from the machine's roofline.json; the two efficiencies and `fixed` are
-fitted to chunks timed in the engine. Nothing here touches hardware or names a chip.
+the rest of the GPU's work and `unsplit` the part of it in the layers that are not split. What does
+not fill two chunks is cut into two halves: the GPU then has less to do, but the graphs always
+compute whole chunks. What counts is the time of all prompts of a conversation.
+
+Peaks, bandwidths and overheads come from the machine's roofline.json; the two efficiencies and
+`fixed` are fitted to chunks timed in the engine. Nothing here touches hardware or names a chip.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 
 # Efficiencies to start from, before anything is measured (HeteroMosaic's iGPU and NPU).
@@ -70,10 +73,11 @@ class Ffn:
 
 @dataclass(frozen=True)
 class Sample:
-    """One chunk timed in the engine with `units` on the Neural Engine."""
+    """The engine with `units` on the Neural Engine."""
 
     units: int
-    chunk_s: float
+    chunk_s: float  # one of two chunks that take turns
+    total_s: float  # all prompts of the conversation
     ane_call_s: float = 0.0  # mean time of one layer's call; 0 when units == 0
 
 
@@ -124,8 +128,28 @@ class SplitModel:
             return self.gpu_total_s(0)
         return max(self.gpu_total_s(units), self.ane_total_s(units))
 
-    def best_units(self, candidates: list[int]) -> int:
-        return min(candidates, key=self.chunk_s)
+    def pass_s(self, units: int, tokens: int) -> float:
+        """Up to two chunks, in two halves."""
+        part = tokens / self.ffn.tokens
+        if units == 0:
+            return part * self.gpu_total_s(0)
+        handovers = 2 * self.ffn.layers * self.handover_s()
+        gpu = part * (self.gpu_total_s(units) - handovers / 2) + handovers
+        return max(gpu, 2 * self.ane_total_s(units))
+
+    def prompt_s(self, units: int, tokens: int) -> float:
+        """The engine leaves to the GPU what sharing slows down."""
+        pairs, rest = divmod(tokens, 2 * self.ffn.tokens)
+        return sum(
+            count * min(self.pass_s(0, n), self.pass_s(units, n))
+            for count, n in ((pairs, 2 * self.ffn.tokens), (1, rest))
+        )
+
+    def total_s(self, units: int, prompts: Sequence[int]) -> float:
+        return sum(self.prompt_s(units, n) for n in prompts)
+
+    def best_units(self, candidates: list[int], prompts: Sequence[int]) -> int:
+        return min(candidates, key=lambda units: self.total_s(units, prompts))
 
 
 def fit(machine: Machine, ffn: Ffn, samples: list[Sample]) -> SplitModel:
@@ -184,26 +208,23 @@ def choose(
     machine: Machine,
     ffn: Ffn,
     candidates: list[int],
+    prompts: Sequence[int],
     measure: Callable[[int], Sample],
-    accurate: Callable[[int], bool],
     max_builds: int = 6,
 ) -> Choice:
     """Measures where the model predicts the optimum, refits, and repeats until it has nothing
     better to offer; then steps from the fastest share to its neighbours until neither is faster,
     because the Neural Engine's efficiency is not quite the same for every shape. Only
     measured speeds decide: the result is the smallest share (least memory)
-    within 2% of the fastest, and 0 unless that beats the GPU alone by 3%.
-
-    A share that is not `accurate` (asked after it was measured) gives way to the next smaller one:
-    the error grows with the share, so the first one that passes is the fastest that does."""
+    within 2% of the fastest, and 0 unless that beats the GPU alone by 3%."""
     samples = [measure(0)]
     model = fit(machine, ffn, samples)
     while len(samples) <= max_builds:
-        fastest = min(samples, key=lambda s: s.chunk_s)
+        fastest = min(samples, key=lambda s: s.total_s)
         measured = {s.units for s in samples}
-        units = model.best_units(candidates)
+        units = model.best_units(candidates, prompts)
         if units in measured or (
-            len(samples) > 1 and model.chunk_s(units) > 0.99 * fastest.chunk_s
+            len(samples) > 1 and model.total_s(units, prompts) > 0.99 * fastest.total_s
         ):
             untried = [u for u in next_to(fastest, model, candidates) if u not in measured]
             if not untried:
@@ -211,15 +232,7 @@ def choose(
             units = untried[0]
         samples.append(measure(units))
         model = fit(machine, ffn, samples)
-    fastest = min(s.chunk_s for s in samples)
-    good = min((s for s in samples if s.chunk_s <= 1.02 * fastest), key=lambda s: s.units)
-    pays = 0.97 * samples[0].chunk_s
-    while good.chunk_s < pays and not accurate(good.units):
-        smaller = candidates.index(good.units) - neighbour_step(candidates)
-        if smaller < 0:
-            return Choice(0, model, samples)
-        known = {s.units: s for s in samples}
-        good = known.get(candidates[smaller]) or measure(candidates[smaller])
-        if good.units not in known:
-            samples.append(good)
-    return Choice(good.units if good.chunk_s < pays else 0, model, samples)
+    fastest = min(s.total_s for s in samples)
+    good = min((s for s in samples if s.total_s <= 1.02 * fastest), key=lambda s: s.units)
+    pays = good.total_s < 0.97 * samples[0].total_s
+    return Choice(good.units if pays else 0, model, samples)

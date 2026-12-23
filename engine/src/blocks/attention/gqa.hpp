@@ -9,17 +9,21 @@
 
 namespace sydrix::blocks {
 
-// mixer kind "gqa" (arch-descriptor.md §4): grouped-query attention with optional per-head
-// QK RMSNorm and QKV bias, rotary embedding from ArchDescriptor::rope, f16 KV cache as state.
+// mixer kinds "gqa" and "swa" (arch-descriptor.md §4): grouped-query attention over everything
+// before, or over a sliding window, with optional per-head QK RMSNorm and QKV bias, rotary
+// embedding (core::rope_of) and an f16 KV cache as state.
 struct GqaParams {
   uint32_t n_heads = 0;
   uint32_t n_kv_heads = 0;
   uint32_t head_dim = 0;
-  uint32_t rotary_dim = 0;  // resolved: rope.rotary_dim or head_dim; 0 when rope.kind == none
+  uint32_t window = SDX_ATTN_NO_WINDOW;  // positions attended, the query's own included
+  core::RopeDesc rope;                   // rotary_dim resolved: 0 when kind == none, else never 0
   bool qk_norm = false;
   bool bias = false;
 
   [[nodiscard]] format::HeadShape heads() const { return {n_heads, n_kv_heads, head_dim}; }
+  // Multiplies the scores. YaRN's factor applies to Q and K, that is to their product twice.
+  [[nodiscard]] float scale() const;
 };
 
 struct GqaWeights {
@@ -32,7 +36,7 @@ struct GqaWeights {
 // Largest head_dim the attention kernel handles (8 values per SIMD lane).
 inline constexpr uint32_t kMaxHeadDim = 256;
 
-// Parses and validates the "gqa" parameters, including the limits of the current kernels
+// Parses and validates the "gqa" / "swa" parameters, including the limits of the current kernels
 // (kUnsupported) — Block::validate() in development-plan.md §4.
 Result<GqaParams> parse_gqa(const core::SubBlockDesc& mixer, const core::ArchDescriptor& arch);
 
@@ -44,8 +48,9 @@ class GqaBlock final : public Block {
 
   [[nodiscard]] BlockKind kind() const override { return kKind; }
   [[nodiscard]] BlockFootprint footprint() const override;
-  Status bind(WeightBinder& binder, uint32_t layer) override;
+  Status bind(WeightBinder& binder, const std::string& layer) override;
   void encode(backends::metal::MetalOps& ops, const BlockIo& io) const override;
+  [[nodiscard]] uint32_t input_projection() const override { return heads_.qkv_width(); }
 
   [[nodiscard]] const GqaParams& params() const { return p_; }
   [[nodiscard]] const GqaWeights& weights() const { return w_; }
@@ -58,7 +63,6 @@ class GqaBlock final : public Block {
   format::HeadShape heads_;
   uint32_t hidden_;
   backends::metal::NormSpec norm_;  // QK-norm
-  bool neox_;
 };
 
 }  // namespace sydrix::blocks

@@ -4,17 +4,17 @@ Allocates and touches memory in small steps, checking macOS reclaimable memory a
 every step. By default it stops growing as soon as reclaimable memory falls below
 `--stop-below-mb` (half the headroom floor) or OS pressure reaches warn. `--through-warn` keeps
 growing through warn so the watchdog's L2 (reclaimable below half the headroom floor) is actually
-reached; it still stops at `--stop-below-mb`.
+reached; it still stops at `--stop-below-mb`. With several values, highest first, it holds for
+`--hold-sec` at each before it grows to the next.
 
-Always in force:
+Always in force, also while holding:
 - critical pressure (level 4): stop and release all memory immediately, no hold;
 - swap used more than `--swap-limit-mb` (512; at most 1536) above its value at start: stop and
   release immediately, no hold;
 - `--max-mb` is a hard cap on allocation, and `--max-seconds` a wall-clock limit.
 Near the threshold the step shrinks to 32 MB so the stop point is not overshot.
 
-The balloon holds for `--hold-sec` (or until SIGTERM) and then exits cleanly, so it can never
-freeze the machine.
+The balloon then exits cleanly, as it does on SIGTERM, so it can never freeze the machine.
 """
 
 from __future__ import annotations
@@ -37,8 +37,8 @@ NEAR_THRESHOLD_MB = 512.0
 FINE_STEP_MB = 32
 FILL_BLOCK_BYTES = 1024 * 1024
 
-# Reasons that release memory without holding. Everything else holds for --hold-sec first.
-IMMEDIATE_RELEASE_REASONS = frozenset({"critical", "swap"})
+# Reasons that release all memory at once. Everything else holds for --hold-sec first.
+RELEASE_REASONS = frozenset({"critical", "swap", "signal"})
 
 
 def _on_signal(_sig: int, _frame: object) -> None:
@@ -46,20 +46,21 @@ def _on_signal(_sig: int, _frame: object) -> None:
     _STOP = True
 
 
+def vm_stat_mb(*labels: str) -> float:
+    """The sum of these vm_stat rows, in MB."""
+    vm = subprocess.check_output(["vm_stat"], text=True)
+    page = re.search(r"page size of (\d+) bytes", vm)
+    rows = [re.search(rf"{re.escape(label)}:\s+(\d+)\.", vm) for label in labels]
+    if page is None or None in rows:
+        raise ValueError(f"unrecognised vm_stat output: {vm!r}")
+    return sum(int(r.group(1)) for r in rows if r) * int(page.group(1)) / 2**20
+
+
 def probe_reclaimable_mb() -> tuple[float, int]:
     """Returns (reclaimable_mb, pressure_level) via vm_stat and sysctl."""
-    vm = subprocess.check_output(["vm_stat"], text=True)
-    ps_match = re.search(r"page size of (\d+) bytes", vm)
-    page_size = int(ps_match.group(1)) if ps_match else 16384
-
-    def pages(label: str) -> int:
-        m = re.search(rf"{re.escape(label)}:\s+(\d+)\.", vm)
-        return int(m.group(1)) if m else 0
-
     # As reclaimable_pages() in engine/src/resource/memory.cpp; vm_stat's "free" already leaves out
     # the speculative pages, which are file-backed.
-    reclaim_pages = pages("Pages free") + pages("File-backed pages") + pages("Pages purgeable")
-    reclaim_mb = reclaim_pages * page_size / (1024.0 * 1024.0)
+    reclaim_mb = vm_stat_mb("Pages free", "File-backed pages", "Pages purgeable")
     pressure_out = subprocess.check_output(
         ["sysctl", "-n", "kern.memorystatus_vm_pressure_level"], text=True
     ).strip()
@@ -123,6 +124,10 @@ def decide_stop(
     return ""
 
 
+def say(line: str) -> None:
+    print(line, file=sys.stderr, flush=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Safe memory-pressure balloon for ADR-007 M6")
     parser.add_argument("--step-mb", type=int, default=64, help="MB per step")
@@ -130,7 +135,8 @@ def main() -> int:
     parser.add_argument(
         "--stop-below-mb",
         type=float,
-        default=1024.0,
+        nargs="+",
+        default=[1024.0],
         help="stop growing when reclaimable RAM drops below this MB (half headroom floor)",
     )
     parser.add_argument(
@@ -156,12 +162,9 @@ def main() -> int:
     allocated_mb = 0
     swap_start_mb = probe_swap_used_mb()
     started = time.monotonic()
-    reason = ""
 
-    while True:
-        if _STOP:
-            reason = "signal"
-            break
+    def check(level: float) -> tuple[str, float]:
+        """(reason to stop growing towards `level` or "", reclaimable MB)"""
         reclaim_mb, pressure = probe_reclaimable_mb()
         swap_growth_mb = probe_swap_used_mb() - swap_start_mb
         reason = decide_stop(
@@ -170,45 +173,46 @@ def main() -> int:
             swap_growth_mb=swap_growth_mb,
             allocated_mb=allocated_mb,
             elapsed_s=time.monotonic() - started,
-            stop_below_mb=args.stop_below_mb,
+            stop_below_mb=level,
             max_mb=args.max_mb,
             max_seconds=args.max_seconds,
             through_warn=args.through_warn,
             swap_limit_mb=args.swap_limit_mb,
         )
+        reason = "signal" if _STOP else reason
         if reason:
-            if reason == "threshold":
-                # Wall-clock stamp so the runner can compare it with watchdog log arrival times.
-                print(
-                    f"balloon: threshold crossed epoch={time.time():.3f} "
-                    f"reclaimable={reclaim_mb:.0f} MiB allocated={allocated_mb} MiB",
-                    file=sys.stderr,
-                    flush=True,
-                )
-            print(
-                f"balloon: stopping growth ({reason}) at {allocated_mb} MiB "
-                f"(reclaimable={reclaim_mb:.0f} MiB, pressure={pressure}, "
-                f"swap_growth={swap_growth_mb:.0f} MiB)",
-                file=sys.stderr,
-                flush=True,
+            state = (
+                f"at {allocated_mb} MiB (reclaimable={reclaim_mb:.0f} MiB, pressure={pressure}, "
+                f"swap_growth={swap_growth_mb:.0f} MiB)"
             )
+            if reason in RELEASE_REASONS:
+                say(f"balloon: releasing ({reason}) {state}")
+            elif not holding:
+                if reason == "threshold":
+                    # Wall-clock stamp: the runner compares it with watchdog log arrival times.
+                    say(f"balloon: threshold crossed epoch={time.time():.3f} level={level:.0f}")
+                say(f"balloon: stopping growth ({reason}) {state}")
+        return reason, reclaim_mb
+
+    for level in args.stop_below_mb:
+        holding = False
+        while not (found := check(level))[0]:
+            step_mb = next_step_mb(found[1], level, args.step_mb, args.max_mb - allocated_mb)
+            chunks.append(bytearray(fill * (step_mb * 1024 * 1024 // FILL_BLOCK_BYTES)))
+            allocated_mb += step_mb
+            time.sleep(args.interval_ms / 1000.0)
+        reason = found[0]
+        holding = True
+        deadline = time.monotonic() + args.hold_sec
+        while reason not in RELEASE_REASONS and time.monotonic() < deadline:
+            time.sleep(0.1)
+            if (now := check(level)[0]) in RELEASE_REASONS:
+                reason = now
+        if reason != "threshold":
             break
 
-        step_mb = next_step_mb(
-            reclaim_mb, args.stop_below_mb, args.step_mb, args.max_mb - allocated_mb
-        )
-        step_bytes = step_mb * 1024 * 1024
-        chunks.append(bytearray(fill * (step_bytes // FILL_BLOCK_BYTES)))
-        allocated_mb += step_mb
-        time.sleep(args.interval_ms / 1000.0)
-
-    if reason not in IMMEDIATE_RELEASE_REASONS and reason != "signal":
-        deadline = time.monotonic() + args.hold_sec
-        while not _STOP and time.monotonic() < deadline:
-            time.sleep(0.1)
-
     chunks.clear()
-    print(f"balloon: released {allocated_mb} MiB", file=sys.stderr, flush=True)
+    say(f"balloon: released {allocated_mb} MiB")
     return 0
 
 

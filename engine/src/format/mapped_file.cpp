@@ -5,6 +5,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <string>
@@ -17,7 +18,8 @@ std::string errno_text() { return std::strerror(errno); }
 
 }  // namespace
 
-Result<std::unique_ptr<MappedFile>> MappedFile::open(const std::filesystem::path& path) {
+Result<std::unique_ptr<MappedFile>> MappedFile::open(const std::filesystem::path& path,
+                                                     uint64_t first_bytes) {
   const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
   if (fd < 0) {
     return Status(Code::kIo, "cannot open " + path.string() + ": " + errno_text());
@@ -34,7 +36,7 @@ Result<std::unique_ptr<MappedFile>> MappedFile::open(const std::filesystem::path
   }
   const auto page = static_cast<uint64_t>(::getpagesize());
   const auto size = static_cast<uint64_t>(st.st_size);
-  const uint64_t mapped = (size + page - 1) / page * page;
+  const uint64_t mapped = (std::min(size, first_bytes) + page - 1) / page * page;
   void* addr = ::mmap(nullptr, mapped, PROT_READ, MAP_PRIVATE, fd, 0);
   const auto map_errno = errno;
   ::close(fd);

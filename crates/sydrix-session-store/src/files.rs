@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{ModelKey, SEGMENT_TOKENS, Totals, segment_bytes};
 
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 const STATE: &str = "state.bin";
 const INDEX: &str = "index.json";
 const TOTALS: &str = "stats.json";
@@ -35,6 +35,8 @@ pub struct Index {
     pub tokens: Vec<i32>,
     /// xxh64 of every segment's state, seeded by [`seed`].
     pub segments: Vec<u64>,
+    /// Whether every token of a segment had all of its state, see [`ModelKey::window`].
+    pub whole: Vec<bool>,
 }
 
 impl Index {
@@ -44,6 +46,37 @@ impl Index {
             model,
             tokens: Vec::new(),
             segments: Vec::new(),
+            whole: Vec::new(),
+        }
+    }
+
+    /// Forgets the segments from `keep` on.
+    pub fn truncate(&mut self, keep: usize) {
+        self.segments.truncate(keep);
+        self.whole.truncate(keep);
+        self.tokens.truncate(keep * SEGMENT_TOKENS);
+    }
+
+    /// Seed of the hash of segment `s`, which must exist.
+    pub fn seed(&self, s: usize) -> u64 {
+        seed(
+            s.checked_sub(1).map_or(0, |k| self.segments[k]),
+            &self.tokens[s * SEGMENT_TOKENS..(s + 1) * SEGMENT_TOKENS],
+            self.whole[s],
+        )
+    }
+
+    /// Most of the first `tokens` tokens after which a session can go on: the state of the last
+    /// [`ModelKey::window`] of them is whole.
+    pub fn usable(&self, tokens: usize) -> usize {
+        let mut end = tokens / SEGMENT_TOKENS;
+        loop {
+            let first = (end * SEGMENT_TOKENS).saturating_sub(self.model.window as usize);
+            match (first / SEGMENT_TOKENS..end).find(|&s| !self.whole[s]) {
+                // Whatever ends behind it needs it too.
+                Some(s) => end = s,
+                None => return end * SEGMENT_TOKENS,
+            }
         }
     }
 }
@@ -54,9 +87,10 @@ pub fn hash(bytes: &[u8]) -> u64 {
 
 /// Seed of the hash of a segment: its tokens and, through `prev` (the hash of the segment before,
 /// 0 for the first), everything before them. The state of a token depends on all of those, so an
-/// index that was edited cannot make state fit tokens it was not computed for.
-pub fn seed(prev: u64, tokens: &[i32]) -> u64 {
-    let bytes: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+/// index that was edited cannot make state fit tokens it was not computed for, nor pass for whole.
+pub fn seed(prev: u64, tokens: &[i32], whole: bool) -> u64 {
+    let mut bytes: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+    bytes.push(u8::from(whole));
     xxhash_rust::xxh64::xxh64(&bytes, prev)
 }
 
@@ -127,12 +161,12 @@ fn read_index(dir: &Path) -> Option<(Index, SystemTime)> {
     let there = std::fs::metadata(dir.join(STATE)).ok()?.len() / segment;
     let whole = (index.tokens.len() / SEGMENT_TOKENS)
         .min(index.segments.len())
+        .min(index.whole.len())
         .min(there as usize);
     if whole == 0 {
         return None;
     }
-    index.segments.truncate(whole);
-    index.tokens.truncate(whole * SEGMENT_TOKENS);
+    index.truncate(whole);
     let used = std::fs::metadata(&path).and_then(|m| m.modified()).ok()?;
     Some((index, used))
 }

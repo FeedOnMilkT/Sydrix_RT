@@ -8,6 +8,10 @@
   "chat": {
    "about": "Short questions, long answers.",
    "turns": [[96, 180], [41, 140], [67, 220], [33, 120]]
+  },
+  "long": {
+   "about": "An agent that has read several files, up to 8K tokens of context; after a pause (third number, seconds) the Neural Engine sleeps.",
+   "turns": [[3600, 90], [420, 60, 11], [1500, 120], [700, 80, 2], [1700, 150]]
   }
  }
 }

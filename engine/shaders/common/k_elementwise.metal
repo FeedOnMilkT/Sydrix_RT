@@ -1,6 +1,8 @@
-// Small elementwise kernels: residual add, bias add, SwiGLU. All activations are f32.
+// Small elementwise kernels: residual add, bias add, SwiGLU. Activations are f32, matmul inputs of
+// one or two tokens half (sdx_half_input.h).
 #include <metal_stdlib>
 
+#include "sdx_half_input.h"
 #include "sdx_shared.h"
 
 using namespace metal;
@@ -34,5 +36,5 @@ kernel void k_swiglu_f32(device const float* in [[buffer(0)]], device float* out
   const float g = row[i];
   const float u = row[p.width + i];
   const float silu = g / (1.0f + exp(min(-g, 80.0f)));  // clamp: no inf under fast-math
-  out[(ulong)t * p.out_stride + i] = silu * u;
+  store_input(out, (ulong)t * p.out_stride + i, silu * u);
 }

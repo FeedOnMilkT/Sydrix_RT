@@ -41,9 +41,9 @@ TEST_CASE("pacer: splits conservatively before anything is measured") {
   const GpuPacer p(36, 512);
   CHECK(p.prefill_chunk() == 64);
   CHECK(p.layers_per_cb(prefill(64), 0.050) == 1);
-  CHECK(p.layers_per_cb(kDecode, 0.050) == 0);  // a decode step fits the dedicated limit
-  CHECK(p.layers_per_cb(kDecode, 0.004) == 2);  // but not the companion one
-  CHECK(p.layers_per_cb(prefill(64), 0.0) == 0);   // no limit, no split
+  CHECK(p.layers_per_cb(kDecode, 0.050) == 0);    // a decode step fits the dedicated limit
+  CHECK(p.layers_per_cb(kDecode, 0.004) == 2);    // but not the companion one
+  CHECK(p.layers_per_cb(prefill(64), 0.0) == 0);  // no limit, no split
   CHECK(GpuPacer(2, 16).prefill_chunk() == 16);
 }
 
@@ -61,6 +61,22 @@ TEST_CASE("pacer: learns the layer cost and grows the chunk up to the limit") {
   // Decode is learned separately: 1 ms per layer allows 3 layers in 80% of 4 ms.
   CHECK(!p.observe(kDecode, pass(10e-3), 0.004));
   CHECK(p.layers_per_cb(kDecode, 0.004) == 3);
+}
+
+TEST_CASE("pacer: small chunks do not hold back large ones, and the other way round") {
+  // Like a mixture of experts: 3 ms per layer whatever the chunk, and 50 us per token.
+  GpuPacer p(28, 512);
+  const auto run = [&](uint32_t rows) {
+    p.observe(prefill(rows), pass(28 * (3e-3 + rows * 50e-6)), 0.050);
+  };
+  for (const uint32_t next : {128U, 256U, 512U, 512U}) {
+    run(p.prefill_chunk());
+    CHECK(p.prefill_chunk() == next);
+  }
+  run(30);
+  CHECK(p.prefill_chunk() == 512);
+  CHECK(p.layers_per_cb(prefill(512), 0.050) == 1);  // 28.6 ms per layer
+  CHECK(p.layers_per_cb(prefill(30), 0.050) == 8);   // 4.5 ms per layer
 }
 
 TEST_CASE("pacer: a command buffer far over the limit halves the chunk") {

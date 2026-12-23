@@ -54,9 +54,12 @@ class WatchdogEvaluator {
  public:
   explicit WatchdogEvaluator(const WatchdogConfig& config) : cfg_(config) {}
 
-  void set_headroom(uint64_t headroom_bytes) { cfg_.headroom_bytes = headroom_bytes; }
+  // Leaves L1 at once if the old headroom was the only reason for it.
+  void set_headroom(uint64_t headroom_bytes);
   [[nodiscard]] const WatchdogConfig& config() const { return cfg_; }
 
+  // Forgets every sample: the next one alone decides the level, and swap growth counts from there.
+  void start_over();
   // Advances state with one sample at monotonic timestamp `now_s`. Returns true if level changed.
   bool step(const SystemMemorySnapshot& snap, double now_s);
   [[nodiscard]] const WatchdogState& state() const { return state_; }
@@ -101,6 +104,9 @@ class MemoryWatchdog {
 
   void set_callback(CallbackFn cb);
   void set_probe(MemoryLedger::ProbeFn probe);
+  // Also starts over if this process has not held any memory yet: a level it kept from before is
+  // about programs that came earlier, and would refuse the model's sessions for seconds.
+  void set_headroom(uint64_t headroom_bytes);
 
   // Lock-free hot-path read (zero allocations).
   [[nodiscard]] WatchdogLevel level() const { return level_.load(std::memory_order_acquire); }
@@ -118,6 +124,7 @@ class MemoryWatchdog {
  private:
   void run_loop();
   bool step_locked(const SystemMemorySnapshot& snap, double now_s);
+  void publish_locked();
   void handle_sample(const SystemMemorySnapshot& snap, double now_s);
 
   MemoryLedger& ledger_;

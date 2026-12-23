@@ -6,6 +6,7 @@
 
 #include "blocks/attention/gqa.hpp"
 #include "blocks/ffn/dense_swiglu.hpp"
+#include "blocks/ffn/moe.hpp"
 
 namespace sydrix::blocks {
 
@@ -19,8 +20,8 @@ struct Entry {
   Factory create;
 };
 
-constexpr Entry kMixers[] = {{"gqa", &GqaBlock::create}};
-constexpr Entry kFfns[] = {{"dense_swiglu", &DenseSwigluBlock::create}};
+constexpr Entry kMixers[] = {{"gqa", &GqaBlock::create}, {"swa", &GqaBlock::create}};
+constexpr Entry kFfns[] = {{"dense_swiglu", &DenseSwigluBlock::create}, {"moe", &MoeBlock::create}};
 
 Result<std::unique_ptr<Block>> make(std::span<const Entry> table, const char* role,
                                     const core::SubBlockDesc& desc,

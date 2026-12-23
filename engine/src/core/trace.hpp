@@ -16,8 +16,9 @@ struct TraceEvent {
   std::string name;
   double start = 0.0;
   double end = 0.0;
-  uint64_t bytes = 0;  // weights / KV the work has to read, 0 when not tracked
-  uint64_t flops = 0;  // 0 when not tracked
+  uint64_t bytes = 0;         // weights / KV the work has to read, 0 when not tracked
+  uint64_t flops = 0;         // 0 when not tracked
+  uint64_t padded_flops = 0;  // of a graph with a fixed shape: what it computes for `flops`
 };
 
 // Who did what when, for the evaluation tools (ADR-011 ③). Nothing records unless a tool attaches

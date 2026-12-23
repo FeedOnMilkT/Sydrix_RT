@@ -7,11 +7,12 @@
 // simdgroup accumulates 32 of the 128 output dims (P V). Blocked online softmax as in
 // FlashAttention-2 / metal-flash-attention.
 //
-// Almost every step has all of its keys in reach of all rows, so that case has a path without tests:
-// deep in a context the scores and the softmax took two thirds of the time before.
+// Almost every step has all of its keys in reach of all rows, so that case has a path without
+// tests: deep in a context the scores and the softmax took two thirds of the time before.
 //
 // Keys are read in groups of 8, so the host must guarantee that the group holding the last key
-// lies inside the cache; slots past a query's position get weight 0 and must hold finite values.
+// lies inside the cache, and that a cache which has wrapped around holds whole blocks of 32; slots
+// past a query's position get weight 0 and must hold finite values.
 #include <metal_stdlib>
 
 #include "sdx_shared.h"
@@ -23,7 +24,8 @@ using namespace metal;
 constant constexpr float kNegLarge = -1.0e30f;  // finite "-inf": fast-math leaves inf undefined
 constant constexpr uint kDim = SDX_ATTN_MMA_HEAD_DIM;
 constant constexpr uint kRows = SDX_ATTN_MMA_ROWS;
-constant constexpr uint kKeys = 128;  // per step, 32 per simdgroup
+constant constexpr uint kKeys = 128;  // per step, a block per simdgroup
+constant constexpr uint kBlock = SDX_ATTN_MMA_KEY_BLOCK;
 
 // s[4 r + k] = Q K^T for 32 rows (row blocks r) and the 8 * `n8` keys from `keys` on.
 template <bool kAll>
@@ -70,6 +72,10 @@ kernel void k_attention_prefill(
   const uint nr = min(kRows, p.rows - r0);
   const uint g = h / (p.n_heads / p.n_kv_heads);
   const uint end = p.pos0 + r0 + nr;  // one past the last key any row of the block attends
+  // The first key of the block's first row, down to the start of its block of keys: these are one
+  // piece of the cache also where it wraps around.
+  const uint first_end = p.pos0 + r0 + 1;
+  const uint begin = (first_end - min(first_end, p.window)) / kBlock * kBlock;
 
   device const float* qr = qkv + (ulong)r0 * p.q_stride + (ulong)h * kDim + tid;
   for (uint r = 0; r < kRows; ++r) {
@@ -84,19 +90,21 @@ kernel void k_attention_prefill(
   part_sum[tid] = 0.0f;
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  device const half* kh = k_cache + (ulong)g * p.max_ctx * kDim;
-  device const half* vh = v_cache + (ulong)g * p.max_ctx * kDim + 32 * sg;
+  device const half* kh = k_cache + (ulong)g * p.capacity * kDim;
+  device const half* vh = v_cache + (ulong)g * p.capacity * kDim + 32 * sg;
   simdgroup_float8x8 acc[16];  // [4 row blocks][4 dim blocks]
   SDX_UNROLL for (ushort i = 0; i < 16; ++i) { acc[i] = make_filled_simdgroup_matrix<float, 8>(0); }
 
   uint old_max = 0;  // which half of row_max holds the current maximum
-  for (uint j0 = p.kv_begin; j0 < end; j0 += kKeys) {
+  for (uint j0 = begin; j0 < end; j0 += kKeys) {
+    const uint slot0 = j0 % p.capacity;
     // Scores of keys [first, first + 32).
     const uint first = j0 + 32 * sg;
     threadgroup float* mine = score + 32 * sg;
     if (first < end) {
       simdgroup_float8x8 s[16];
-      device const half* keys = kh + (ulong)first * kDim;
+      const uint slot = slot0 + kBlock * sg;
+      device const half* keys = kh + (ulong)(slot < p.capacity ? slot : slot - p.capacity) * kDim;
       const ushort n8 = ushort(min(4u, (end - first + 7) / 8));
       if (n8 == 4) {
         score_keys<true>(s, q, keys, n8);
@@ -109,17 +117,21 @@ kernel void k_attention_prefill(
       simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // The softmax, one row per lane. Row r attends the keys up to pos0 + r0 + r; the rows past nr
-    // are never read.
+    // The softmax, one row per lane. Row r attends the last `window` keys up to pos0 + r0 + r, here
+    // [below, in_reach) of this simdgroup's 32; the rows past nr are never read.
     threadgroup float4* row = (threadgroup float4*)(mine + lane * kKeys);
     const uint reach = p.pos0 + r0 + min(lane, nr - 1) + 1;
     const uint in_reach = first < reach ? min(32u, reach - first) : 0;
+    const uint row_begin = reach - min(reach, p.window);
+    const uint below = first < row_begin ? min(32u, row_begin - first) : 0;
+    const bool whole = in_reach == 32 && below == 0;
     float4 mx = kNegLarge;
-    if (in_reach == 32) {
+    if (whole) {
       SDX_UNROLL for (uint k = 0; k < 8; ++k) { mx = max(mx, row[k]); }
     } else {
       SDX_UNROLL for (uint k = 0; k < 8; ++k) {
-        row[k] = select(float4(kNegLarge), row[k], 4 * k + uint4(0, 1, 2, 3) < in_reach);
+        const uint4 at = 4 * k + uint4(0, 1, 2, 3);
+        row[k] = select(float4(kNegLarge), row[k], at >= below && at < in_reach);
         mx = max(mx, row[k]);
       }
     }
@@ -134,8 +146,9 @@ kernel void k_attention_prefill(
     float4 sum = 0.0f;
     SDX_UNROLL for (uint k = 0; k < 8; ++k) {
       float4 pj = exp(row[k] - m_new);
-      if (in_reach != 32) {
-        pj = select(float4(0.0f), pj, 4 * k + uint4(0, 1, 2, 3) < in_reach);
+      if (!whole) {
+        const uint4 at = 4 * k + uint4(0, 1, 2, 3);
+        pj = select(float4(0.0f), pj, at >= below && at < in_reach);
       }
       row[k] = pj;
       sum += pj;
@@ -149,7 +162,7 @@ kernel void k_attention_prefill(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // acc = diag(corr) acc + P V for dims [32 sg, 32 sg + 32).
-    if (j0 != p.kv_begin) {
+    if (j0 != begin) {
       SDX_UNROLL for (ushort b = 0; b < 4; ++b) {
         simdgroup_float8x8 c;
         simdgroup_load(c, rescale + 64 * b, 8, 0, false);
@@ -157,15 +170,16 @@ kernel void k_attention_prefill(
       }
     }
     const ushort k8 = ushort(min(kKeys / 8, (end - j0 + 7) / 8));
-    device const half* vr = vh + (ulong)j0 * kDim;
     for (ushort k = 0; k < k8; ++k) {
+      const uint slot = slot0 + 8 * k;
+      device const half* vr = vh + (ulong)(slot < p.capacity ? slot : slot - p.capacity) * kDim;
       simdgroup_float8x8 mp[4];
       simdgroup_half8x8 mv[4];
       SDX_UNROLL for (ushort i = 0; i < 4; ++i) {
         simdgroup_load(mp[i], score + 8 * i * kKeys + 8 * k, kKeys, 0, false);
       }
       SDX_UNROLL for (ushort i = 0; i < 4; ++i) {
-        simdgroup_load(mv[i], vr + 8 * k * kDim + 8 * i, kDim, 0, false);
+        simdgroup_load(mv[i], vr + 8 * i, kDim, 0, false);
       }
       SDX_UNROLL for (ushort i = 0; i < 16; ++i) {
         simdgroup_multiply_accumulate(acc[i], mp[i / 4], mv[i % 4], acc[i]);

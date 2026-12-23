@@ -108,6 +108,9 @@ TEST_CASE("policy: budgets and headroom scale with the machine") {
   const auto companion = resource_policy(Profile::kCompanion, 16 * kGiB, 12 * kGiB);
   CHECK(dedicated.headroom_bytes == 2 * kGiB);
   CHECK(companion.headroom_bytes == 4 * kGiB);
+  // Dedicated gives up half of it for a model that needs it; the companion is there to leave room.
+  CHECK(dedicated.min_headroom_bytes == 1 * kGiB);
+  CHECK(companion.min_headroom_bytes == companion.headroom_bytes);
   CHECK(companion.memory_budget_bytes == 7 * kGiB);
   // The companion gives way: to the foreground all the time, and altogether when nobody uses it.
   CHECK(dedicated.gpu_duty_cycle_pct == 100 && companion.gpu_duty_cycle_pct <= 50);

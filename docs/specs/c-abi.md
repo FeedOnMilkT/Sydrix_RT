@@ -164,29 +164,31 @@ sdx_status sdx_session_decode(sdx_session* session, const sdx_sampling* sampling
                               const uint32_t* allowed_mask, size_t mask_words, int32_t* out_token);
 
 /* Prefix KV reuse: keep the first keep_tokens tokens, drop the rest (keep_tokens <= n_tokens). */
-sdx_status sdx_session_truncate(sdx_session* session, size_t keep_tokens);
+sdx_status sdx_session_truncate(sdx_session* session, size_t keep_tokens, size_t* out_kept);
 size_t sdx_session_n_tokens(const sdx_session* session);
 size_t sdx_session_max_context(const sdx_session* session);
 ```
 
 - 每次 `decode` 只出一个 token：约束解码的 mask 每一步都变（mask 也只能走 `decode`）。要一次生成多个 token 用 §4.3.1 的 `sdx_session_generate`。
 - `decode` 路径上的停止条件（EOS、停止串、最大长度）完全由前端判断；取消就是不再调用。`generate` 路径见 §4.3.1。
-- 前缀复用：前端比较新请求与 session 里已有的 token 序列，求最长公共前缀后 `truncate`，再 `prefill` 剩余部分。
+- 前缀复用：前端比较新请求与 session 里已有的 token 序列，求最长公共前缀后 `truncate`，再从 `*out_kept` 开始 `prefill` 剩余部分。
+- `*out_kept` 是实际保留的 token 数：`keep_tokens`，或者 0。模型有滑动窗口层时，引擎只保留这些层最近的一段状态（[ADR-016](../kb/decisions/adr-016-memory-for-both-units.md)），退得太远就只能从头开始。从曾经的最大长度往回 1024 个 token 以内总能保留。`out_kept` 不能为 `NULL`。
 
-### 4.3.0 状态的导出与导入（ADR-009，v3 内追加）
+### 4.3.0 状态的导出与导入（ADR-009；v4 加了 `out_window`、`out_whole`、`whole`）
 
 ```c
 sdx_status sdx_session_state_info(const sdx_session* session, uint64_t* out_bytes_per_token,
-                                  uint64_t* out_layout_id);
+                                  uint64_t* out_layout_id, uint32_t* out_window);
 sdx_status sdx_session_state_export(const sdx_session* session, size_t first, size_t n, void* dst,
-                                    size_t dst_bytes);
+                                    size_t dst_bytes, int32_t* out_whole);
 sdx_status sdx_session_state_import(sdx_session* session, const int32_t* tokens, size_t n,
-                                    const void* src, size_t src_bytes);
+                                    const void* src, size_t src_bytes, int32_t whole);
 ```
 
 - 把 token 区间 `[first, first + n)` 的状态复制成一段连续字节，或把这样一段接到上下文末尾。引擎只复制，不知道文件、配额和闲置；策略在 `sydrix-session-store` 和服务端。
 - 缓冲大小必须等于 `n * bytes_per_token`。一段只能按导出时的 `n` 整段导入，前面的上下文也必须相同；换了模型文件或 `layout_id` 不同都不能导入（由调用方检查）。
 - 导入不跑前向，之后没有待用 logits：下一次 `decode` 重算最后一个 token，和 `truncate` 之后一样。上下文放不下时返回 `SDX_ERR_CONTEXT_FULL`，session 不变。
+- 滑动窗口层可能已经丢掉较早的状态：`*out_whole` 为 0 表示这一段不完整，缺的部分填 0；导入时把它原样交给 `whole`。要在 n 个 token 之后继续，最后 `*out_window` 个 token 的状态必须完整（0 表示总是完整），否则 `prefill` 和 `decode` 返回 `INVALID_ARGUMENT`，只能继续导入或 `truncate`。
 - 只能在两次调用之间使用（session 本来就不能并发），生成循环里没有与它有关的代码。
 
 ### 4.3.1 多 token 生成（ABI v3，ADR-008 ⑤）
@@ -265,7 +267,9 @@ typedef struct sdx_memory_plan {
   uint32_t pressure_level;
 } sdx_memory_plan;
 
-/* system_reclaimable_bytes（这里和 sdx_stats 里相同）：空闲 + 文件缓存 + purgeable，见 ADR-007 ② */
+/* system_reclaimable_bytes（这里和 sdx_stats 里相同）：空闲 + 文件缓存 + purgeable，见 ADR-007 ②。
+   headroom_bytes：留给系统的内存。sdx_memory_plan 里是加载这个模型时会留的量，模型大时会缩小
+   （ADR-007 ②「保底线随模型缩小」）；sdx_stats 里是当前生效的量 */
 void sdx_memory_plan_init(sdx_memory_plan* plan);
 sdx_status sdx_memory_estimate(const sdx_runtime* runtime, const char* sdx_path,
                                const sdx_session_options* options, sdx_memory_plan* out_plan);
@@ -324,10 +328,10 @@ void sdx_set_memory_callback(sdx_runtime* runtime, sdx_memory_fn fn, void* user)
 | :--- | :--- |
 | 放置 | Decode 只用 GPU。`calib_dir` 里有所选位数的 ANE 图（[ane-artifacts.md](ane-artifacts.md)）时，第一个会话的状态分配完后，剩下的内存放得下几层就由 GPU + ANE 分担几层的 FFN（先舍弃靠前的层），`placed_units` 从那时起含 `SDX_UNIT_ANE`，`shared_layers` 是层数；之后创建会话时若内存够放全部层，会重新加载；没有图、图不匹配、ANE 出错、内存不够放下所要的上下文、或 L3 释放之后，都退回纯 GPU，`placed_units` 随之改变。用哪个框架驱动 ANE 不经过 ABI |
 | 权重 | 2-D 张量支持 `f16`、`q8_0`、`q4_k`、`q6_k`（后三种来自 GGUF，P1.6），其他 dtype 返回 `UNSUPPORTED`；同一模型里各张量可以不同，融合矩阵可以按行分段（[arch-descriptor.md](arch-descriptor.md) §5）；整个 `.sdx` 文件 mmap 后零拷贝包成一个 Metal buffer |
-| 激活 / KV | 激活 f32，KV cache f16；`SDX_KV_Q8` 返回 `UNSUPPORTED`，`SDX_KV_DEFAULT` 在两个档位都是 f16 |
+| 激活 / KV | 激活 f32，只有一次前向一两个 token 时 matmul 的输入是 half（ADR-008 ②）；KV cache f16；`SDX_KV_Q8` 返回 `UNSUPPORTED`，`SDX_KV_DEFAULT` 在两个档位都是 f16 |
 | 内存预算 | dedicated 为 GPU 推荐工作集的 90%，companion 为物理内存的 7/16（16 GB 机器上是 7 GiB），`sdx_pacing.memory_budget_bytes` 可覆盖；模型或 KV 超预算返回 `OUT_OF_MEMORY` |
 | `max_context = 0` | 取 `min(context_length, 预算扣除已驻留字节和 scratch 后能放下的 token 数)`；显式值大于 `context_length` 返回 `INVALID_ARGUMENT` |
-| `truncate` | 截断后待用 logits 失效；下一次 `decode` 会先重算最后一个保留 token（KV 写入相同值） |
+| `truncate` | 可能保留 0 个 token（§4.3）；截断后待用 logits 失效；下一次 `decode` 会先重算最后一个保留 token（KV 写入相同值） |
 | `sdx_pacing` | 命令缓冲时长上限和 GPU 占空比都已生效，0 用档位默认值（[ADR-012](../kb/decisions/adr-012-resource-profiles.md)） |
 | `sdx_host_policy` | 档位里引擎自己做不了的部分：模型和会话归调用方所有，由调用方释放。引擎只给数字，不检查是否照做 |
 | `sdx_stats` | `unit_busy_fraction`：GPU 为命令缓冲的 GPU 时间 / 墙钟时间，ANE 为图调用时间 / 墙钟时间；CPU 为 0 |

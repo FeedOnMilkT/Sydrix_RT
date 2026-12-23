@@ -15,7 +15,7 @@
 extern "C" {
 #endif
 
-#define SDX_ABI_VERSION 3u
+#define SDX_ABI_VERSION 4u
 
 typedef enum sdx_status {
   SDX_OK = 0,
@@ -232,8 +232,11 @@ void sdx_generate_options_init(sdx_generate_options* options);
 sdx_status sdx_session_generate(sdx_session* session, const sdx_generate_options* options,
                                 uint32_t* out_n_tokens, sdx_finish_reason* out_reason);
 
-/* Prefix KV reuse: keep the first keep_tokens tokens, drop the rest (keep_tokens <= n_tokens). */
-sdx_status sdx_session_truncate(sdx_session* session, size_t keep_tokens);
+/* Prefix KV reuse: keep the first keep_tokens tokens, drop the rest (keep_tokens <= n_tokens).
+ * *out_kept is the number of tokens the session has now: keep_tokens, or 0 when the model reads
+ * windows of the context and the session no longer has the one before that point (ADR-016). Going
+ * back at most 1024 tokens from the longest the context ever was always works. */
+sdx_status sdx_session_truncate(sdx_session* session, size_t keep_tokens, size_t* out_kept);
 size_t sdx_session_n_tokens(const sdx_session* session);
 size_t sdx_session_max_context(const sdx_session* session);
 
@@ -241,16 +244,21 @@ size_t sdx_session_max_context(const sdx_session* session);
  * only copies: it knows nothing of files, and none of this runs during generation.
  * layout_id changes whenever dtype or layout does; bytes with another id must not be imported. Only
  * meaningful together with the same model file. */
+/* *out_window: layers of the model that read a window of the context may have lost the state of
+ * older tokens. To go on after n tokens, the state of the last *out_window of them must be whole;
+ * 0: it always is. */
 sdx_status sdx_session_state_info(const sdx_session* session, uint64_t* out_bytes_per_token,
-                                  uint64_t* out_layout_id);
-/* Copies the state of tokens [first, first + n) to dst; dst_bytes == n * bytes_per_token. */
+                                  uint64_t* out_layout_id, uint32_t* out_window);
+/* Copies the state of tokens [first, first + n) to dst; dst_bytes == n * bytes_per_token.
+ * *out_whole: 1, or 0 if some of it is lost; that part of dst is zero. */
 sdx_status sdx_session_state_export(const sdx_session* session, size_t first, size_t n, void* dst,
-                                    size_t dst_bytes);
+                                    size_t dst_bytes, int32_t* out_whole);
 /* Appends n tokens whose state was exported in one call, for the same n tokens after the same
- * context. No forward pass runs; as after sdx_session_truncate, the next decode recomputes the last
- * token. SDX_ERR_CONTEXT_FULL leaves the session unchanged. */
+ * context; `whole` as that call returned it. No forward pass runs; as after sdx_session_truncate,
+ * the next decode recomputes the last token. SDX_ERR_CONTEXT_FULL leaves the session unchanged.
+ * While the last *out_window tokens are not whole, prefill and decode are refused. */
 sdx_status sdx_session_state_import(sdx_session* session, const int32_t* tokens, size_t n,
-                                    const void* src, size_t src_bytes);
+                                    const void* src, size_t src_bytes, int32_t whole);
 
 /* ---- Resource control, memory awareness and statistics (c-abi.md §4.5, ADR-007) ---------- */
 
@@ -280,7 +288,7 @@ typedef struct sdx_memory_plan {
   uint64_t available_bytes;   /* min(profile remaining, system reclaimable - peers - headroom) */
   uint64_t profile_budget_bytes;
   uint64_t system_reclaimable_bytes; /* free + file cache + purgeable */
-  uint64_t headroom_bytes;
+  uint64_t headroom_bytes; /* left to the rest of the system; less next to a large model */
   uint32_t fits;           /* 1 if it fits right now, 0 otherwise */
   uint32_t pressure_level; /* sdx_memory_pressure */
 } sdx_memory_plan;

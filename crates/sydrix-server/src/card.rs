@@ -21,6 +21,10 @@ const CARDS: &[(&str, &str)] = &[
         "qwen3-4b",
         include_str!("../../../configs/models/qwen3-4b.toml"),
     ),
+    (
+        "mellum2.1-12b-instruct",
+        include_str!("../../../configs/models/mellum2.1-12b-instruct.toml"),
+    ),
 ];
 
 #[derive(Debug, Clone, Deserialize)]
@@ -175,7 +179,6 @@ mod tests {
         for id in ModelCard::ids() {
             let card = ModelCard::get(id)?;
             assert_eq!(card.chat_format()?.name, card.model.chat_format);
-            assert!(card.sampling.no_think.is_some());
             assert!(card.profiles.companion.max_context <= card.profiles.dedicated.max_context);
         }
         assert!(ModelCard::get("nope").is_err());

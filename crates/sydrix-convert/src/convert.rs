@@ -54,6 +54,10 @@ pub struct ConvertOptions {
     pub model_id: String,
     /// Output `.sdx` path; tokenizer files go to the same directory.
     pub out_path: PathBuf,
+    /// Keep only the first N layers and drop the MTP head: a small model with the same
+    /// architecture for golden tests of models that do not fit in memory (ADR-003). Weights of
+    /// the dropped layers are ignored, so this is for test files only.
+    pub max_layers: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -76,8 +80,8 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> ConvertError + '_ {
 /// Checks the plan against the actual weights before anything is written: every planned source
 /// exists with a matching shape, every source tensor is used exactly once (an unmapped tensor
 /// means the family module misunderstands this checkpoint), and dropped duplicates really are
-/// bit-identical.
-fn check_plan(plan: &ArchPlan, weights: &WeightSet) -> Result<(), ConvertError> {
+/// bit-identical. Unused sources are only tolerated when `truncated` drops layers on purpose.
+fn check_plan(plan: &ArchPlan, weights: &WeightSet, truncated: bool) -> Result<(), ConvertError> {
     let mut used = BTreeSet::new();
     for out in &plan.tensors {
         let mut rows = 0_u64;
@@ -89,13 +93,27 @@ fn check_plan(plan: &ArchPlan, weights: &WeightSet) -> Result<(), ConvertError> 
                 ConvertError::Check(format!("'{}' needs missing source '{name}'", out.name))
             })?;
             let shape: Vec<u64> = src.shape.iter().map(|&d| d as u64).collect();
-            if shape.len() != out.shape.len() || shape[1..] != out.shape[1..] {
+            // Grouped sources are `[groups, r, in]` stacks that contribute `groups * r` rows.
+            let fits = if out.groups == 1 {
+                shape.len() == out.shape.len() && shape[1..] == out.shape[1..]
+            } else {
+                out.shape.len() == 2
+                    && shape.len() == 3
+                    && shape[0] == out.groups
+                    && shape[2] == out.shape[1]
+            };
+            if !fits {
                 return Err(ConvertError::Check(format!(
-                    "'{}': source '{name}' has shape {shape:?}, incompatible with {:?}",
-                    out.name, out.shape
+                    "'{}': source '{name}' has shape {shape:?}, incompatible with {:?} \
+                     ({} group(s))",
+                    out.name, out.shape, out.groups
                 )));
             }
-            rows += shape[0];
+            rows += if out.groups == 1 {
+                shape[0]
+            } else {
+                shape[0] * shape[1]
+            };
         }
         if rows != out.shape[0] {
             return Err(ConvertError::Check(format!(
@@ -117,7 +135,7 @@ fn check_plan(plan: &ArchPlan, weights: &WeightSet) -> Result<(), ConvertError> 
         used.insert(dup.as_str());
     }
     let unused: Vec<&str> = weights.names().filter(|n| !used.contains(n)).collect();
-    if !unused.is_empty() {
+    if !unused.is_empty() && !truncated {
         return Err(ConvertError::Check(format!(
             "{} source tensor(s) not mapped, e.g. {:?}",
             unused.len(),
@@ -153,12 +171,15 @@ struct Segment {
     dtype: Dtype,
     shape: Vec<u64>,
     sources: Vec<String>,
+    /// See [`OutTensor::groups`].
+    groups: u64,
 }
 
 /// Splits the planned tensors into what is written. 1-D tensors are f32. A matrix whose sources
 /// all store as the same dtype is one tensor; otherwise (e.g. Q4_K_M: Q/K in Q4_K, V in Q6_K)
 /// each run of consecutive same-dtype sources becomes a row part `<name>.part<k>`
-/// (arch-descriptor.md §5) — no source is ever re-quantized to make the types match.
+/// (arch-descriptor.md §5) — no source is ever re-quantized to make the types match. Interleaved
+/// (expert) tensors are never split: their sources must share one dtype.
 fn segments(plan: &ArchPlan, weights: &WeightSet) -> Result<Vec<Segment>, ConvertError> {
     let mut out = Vec::new();
     for t in &plan.tensors {
@@ -168,6 +189,31 @@ fn segments(plan: &ArchPlan, weights: &WeightSet) -> Result<Vec<Segment>, Conver
                 dtype: Dtype::F32,
                 shape: t.shape.clone(),
                 sources: t.sources.clone(),
+                groups: 1,
+            });
+            continue;
+        }
+        if t.full_precision {
+            // Only an f32 source is copied as f32; a quantized or bf16 router would need a
+            // conversion this converter does not do.
+            let all_f32 = t.groups == 1
+                && t.sources.iter().all(|n| {
+                    weights
+                        .get(n)
+                        .is_some_and(|w| w.dtype == SrcType::F32 && w.shape.len() == 2)
+                });
+            if !all_f32 {
+                return Err(ConvertError::Check(format!(
+                    "'{}': expected F32 matrix source(s) {:?}",
+                    t.name, t.sources
+                )));
+            }
+            out.push(Segment {
+                name: t.name.clone(),
+                dtype: Dtype::F32,
+                shape: t.shape.clone(),
+                sources: t.sources.clone(),
+                groups: 1,
             });
             continue;
         }
@@ -178,7 +224,11 @@ fn segments(plan: &ArchPlan, weights: &WeightSet) -> Result<Vec<Segment>, Conver
                 .get(name)
                 .ok_or_else(|| ConvertError::Check(format!("missing source '{name}'")))?;
             let dtype = matrix_dtype(name, src.dtype)?;
-            let rows = src.shape[0] as u64;
+            let rows = if t.groups == 1 {
+                src.shape[0] as u64
+            } else {
+                (src.shape[0] * src.shape[1]) as u64
+            };
             match runs.last_mut() {
                 Some((d, r, names)) if *d == dtype => {
                     *r += rows;
@@ -186,6 +236,18 @@ fn segments(plan: &ArchPlan, weights: &WeightSet) -> Result<Vec<Segment>, Conver
                 }
                 _ => runs.push((dtype, rows, vec![name.clone()])),
             }
+        }
+        if t.groups > 1 && runs.len() > 1 {
+            return Err(ConvertError::Check(format!(
+                "'{}': sources {:?} are stored as different dtypes ({}); interleaved tensors \
+                 cannot be split into row parts",
+                t.name,
+                t.sources,
+                runs.iter()
+                    .map(|(d, ..)| d.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
         }
         let single = runs.len() == 1;
         for (k, (dtype, rows, sources)) in runs.into_iter().enumerate() {
@@ -198,40 +260,57 @@ fn segments(plan: &ArchPlan, weights: &WeightSet) -> Result<Vec<Segment>, Conver
                 dtype,
                 shape: vec![rows, t.shape[1]],
                 sources,
+                groups: t.groups,
             });
         }
     }
     Ok(out)
 }
 
+/// The bytes of one segment. Sources are cut into `groups` equal runs of whole rows and
+/// emitted group by group (source 0's run, source 1's run, ...), so for one group per source
+/// this is plain row concatenation.
 fn produce(seg: &Segment, weights: &WeightSet) -> Result<Vec<u8>, ConvertError> {
     let tag = |source| ConvertError::Dtype {
         tensor: seg.name.clone(),
         source,
     };
+    let sources = seg
+        .sources
+        .iter()
+        .map(|name| {
+            weights
+                .get(name)
+                .ok_or_else(|| ConvertError::Check(format!("missing source '{name}'")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let groups = seg.groups as usize;
     let mut bytes = Vec::new();
-    // Quantized dtypes: one Vec per plane, filled source by source, concatenated at the end.
+    // Quantized dtypes: one Vec per plane, filled run by run, concatenated at the end.
     let mut planes: Vec<Vec<u8>> = seg
         .dtype
         .planes()
         .map_or_else(Vec::new, |p| vec![Vec::new(); p.bytes.len()]);
-    for name in &seg.sources {
-        let src = weights
-            .get(name)
-            .ok_or_else(|| ConvertError::Check(format!("missing source '{name}'")))?;
-        // Row-major [out, in] sources stack along dim 0 by plain concatenation (per plane).
-        if seg.dtype == Dtype::F32 {
-            dtype::append_f32(src.dtype, src.data, &mut bytes).map_err(tag)?;
-            continue;
-        }
-        // A matrix must come from the GGUF type this dtype stores losslessly (dtype table).
-        if dtype::gguf_source(seg.dtype) != Some(src.dtype) {
-            return Err(tag(DtypeError::Unsupported(src.dtype)));
-        }
-        if seg.dtype.planes().is_some() {
-            dtype::split_blocks(seg.dtype, src.data, &mut planes).map_err(tag)?;
-        } else {
-            bytes.extend_from_slice(src.data); // f16: bit-exact copy, no planes
+    for group in 0..groups {
+        for (src, name) in sources.iter().zip(&seg.sources) {
+            let run = src.data.len() / groups;
+            let data = src
+                .data
+                .get(group * run..(group + 1) * run)
+                .ok_or_else(|| ConvertError::Check(format!("'{name}': bad group size")))?;
+            if seg.dtype == Dtype::F32 {
+                dtype::append_f32(src.dtype, data, &mut bytes).map_err(tag)?;
+                continue;
+            }
+            // A matrix must come from the GGUF type this dtype stores losslessly (dtype table).
+            if dtype::gguf_source(seg.dtype) != Some(src.dtype) {
+                return Err(tag(DtypeError::Unsupported(src.dtype)));
+            }
+            if seg.dtype.planes().is_some() {
+                dtype::split_blocks(seg.dtype, data, &mut planes).map_err(tag)?;
+            } else {
+                bytes.extend_from_slice(data); // f16: bit-exact copy, no planes
+            }
         }
     }
     for plane in planes {
@@ -270,7 +349,11 @@ pub fn convert(opts: &ConvertOptions) -> Result<ConvertReport, ConvertError> {
     let (mut weights, gguf) = WeightSet::open_gguf(&path)?;
     let mapping = arch::gguf_mapping(&gguf)?;
     weights.rename(mapping.rename)?;
-    let plan = arch::plan(&mapping.config)?;
+    let mut config = mapping.config;
+    if let Some(n) = opts.max_layers {
+        arch::truncate_layers(&mut config, n)?;
+    }
+    let plan = arch::plan(&config)?;
     let quant_label = gguf.quant_label().unwrap_or_else(|| "GGUF".into());
     let source = json!({
         "kind": "hf",
@@ -278,7 +361,7 @@ pub fn convert(opts: &ConvertOptions) -> Result<ConvertReport, ConvertError> {
         "revision": opts.snapshot.revision,
         "file": file,
     });
-    check_plan(&plan, &weights)?;
+    check_plan(&plan, &weights, opts.max_layers.is_some())?;
 
     let tok_dir = opts
         .tokenizer_from
@@ -287,7 +370,11 @@ pub fn convert(opts: &ConvertOptions) -> Result<ConvertReport, ConvertError> {
     if let Some(base) = &opts.tokenizer_from
         && base.dir.join("config.json").is_file()
     {
-        let base_arch = arch::plan(&read_config(&base.dir)?)?.arch;
+        let mut base_config = read_config(&base.dir)?;
+        if let Some(n) = opts.max_layers {
+            arch::truncate_layers(&mut base_config, n)?;
+        }
+        let base_arch = arch::plan(&base_config)?.arch;
         if base_arch != plan.arch {
             return Err(ConvertError::Check(format!(
                 "{} describes a different model than the weights:\n  weights: {}\n  {}: {}",
@@ -338,6 +425,9 @@ pub fn convert(opts: &ConvertOptions) -> Result<ConvertReport, ConvertError> {
     let mut metadata = json!({"quant": quant_label});
     if let Some(base) = &opts.tokenizer_from {
         metadata["tokenizer_source"] = json!({"id": repo_id(base), "revision": base.revision});
+    }
+    if let Some(n) = opts.max_layers {
+        metadata["max_layers"] = json!(n);
     }
     header.insert("metadata".into(), metadata);
 

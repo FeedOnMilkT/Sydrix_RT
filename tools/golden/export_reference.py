@@ -21,7 +21,10 @@ gguf_reference.py): the HF repo in [model] supplies config and tokenizer only, t
 `cases_from` names the shared case file. It runs on CPU with eager attention in the case
 file's dtype, so results are deterministic; files come from $HF_HUB_CACHE only
 (scripts/dev hf-fetch first), no network.
-Which models get a golden check at all is decided by ADR-003 (validation tiers).
+Which models get a golden check at all is decided by ADR-003 (validation tiers). A model
+without a small size is cut with `layers = N` in [model] or [model.gguf]: the HF config and the
+dequantized tensors both stop after N blocks (gguf_reference.py), and the engine side is
+converted with `sydrix convert --layers N`.
 
 Usage:
   scripts/dev golden tests/golden/qwen3-0.6b-q4_k_m.toml [--cases prefill-en,greedy-chat]
@@ -228,8 +231,11 @@ def main() -> None:
     tokenizer = AutoTokenizer.from_pretrained(local)
     gguf_dir = cached(gguf_spec["hf"], gguf_spec.get("revision") or None, [gguf_spec["file"]])
     stem = Path(gguf_spec["file"]).stem
+    layers = gguf_spec.get("layers", model_spec.get("layers"))  # truncated model (ADR-003 tier 3)
     cache = REPO_ROOT / ".scratch" / "gguf-f32" / f"{stem}-{gguf_dir.name[:12]}"
-    model, summary = build_model(local, gguf_dir / gguf_spec["file"], cache, dtype)
+    if layers is not None:
+        cache = cache.with_name(f"{cache.name}-{layers}l")
+    model, summary = build_model(local, gguf_dir / gguf_spec["file"], cache, dtype, layers)
     gguf_meta = {**gguf_spec, "revision": gguf_dir.name, **summary}
     print(f"weights from {gguf_spec['hf']}/{gguf_spec['file']}: {summary['tensor_types']}")
     model.eval()

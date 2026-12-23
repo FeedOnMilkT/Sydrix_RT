@@ -1,11 +1,13 @@
-// The FFN split with the Neural Engine (ADR-010), driven by a stand-in framework that computes its
-// share on the CPU: everything above backends/ane is tested without Core ML.
+// Prefill shared with the Neural Engine (ADR-010): FFNs, QKV projections, experts. Driven by a
+// stand-in framework that computes its share on the CPU: everything above backends/ane is tested
+// without Core ML.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -47,13 +49,17 @@ int g_fail_at = -1;      // the call that fails; -1 = none
 int g_overflow_at = -1;  // the call whose result has one value that is not finite; -1 = none
 bool g_available = true;
 
-// A "graph" is a file of f32: gate [units, hidden], up [units, hidden], down [hidden, units].
+// A "graph" is a file of f32: `experts`, `units`, then with units == 0 one matrix [outputs,
+// inputs], else gate [n, hidden], up [n, hidden], down [hidden, n]. n = units, or with experts != 0
+// experts * units: input channel hidden + e then scales the units of expert e.
 class FakeGraphSet final : public GraphSet {
  public:
   explicit FakeGraphSet(const GraphSetSpec& spec) : spec_(spec) {
     // A stride other than the token count, as surfaces have.
     stride_ = spec.tokens + 32;
-    bytes_ = (static_cast<size_t>(stride_) * spec.channels * 2 + kPage - 1) / kPage * kPage;
+    bytes_ = (static_cast<size_t>(stride_) * std::max(spec.channels, spec.out_channels) * 2 +
+              kPage - 1) /
+             kPage * kPage;
     for (uint32_t slot = 0; slot < kSlots; ++slot) {
       in_[slot] = std::aligned_alloc(kPage, bytes_);
       out_[slot] = std::aligned_alloc(kPage, bytes_);
@@ -84,10 +90,26 @@ class FakeGraphSet final : public GraphSet {
     if (g_runs++ == g_fail_at) {
       return {Code::kDevice, "injected failure"};
     }
-    const uint32_t H = spec_.channels;
-    const auto& w = weights_[index];
-    const auto units = static_cast<uint32_t>(w.size() / (3ULL * H));
-    const float* gate = w.data();
+    const auto& file = weights_[index];
+    const auto experts = static_cast<uint32_t>(file[0]);
+    const uint32_t units = static_cast<uint32_t>(file[1]) * std::max(experts, 1U);
+    const float* w = file.data() + 2;
+    if (units == 0) {
+      project(w, slot);
+    } else {
+      swiglu(w, units, experts, slot);
+    }
+    // Spoils the last value of the output if this is the call to spoil.
+    if (g_runs - 1 == g_overflow_at) {
+      const size_t row = size_t{spec_.out_channels} - 1;
+      static_cast<__fp16*>(out_[slot])[row * stride_ + spec_.tokens - 1] = -INFINITY;
+    }
+    return Status::ok();
+  }
+
+ private:
+  void swiglu(const float* gate, uint32_t units, uint32_t experts, uint32_t slot) {
+    const uint32_t H = spec_.out_channels;
     const float* up = gate + static_cast<size_t>(units) * H;
     const float* down = up + static_cast<size_t>(units) * H;
     const auto* x = static_cast<const __fp16*>(in_[slot]);
@@ -102,7 +124,9 @@ class FakeGraphSet final : public GraphSet {
           g += gate[static_cast<size_t>(u) * H + c] * xc;
           v += up[static_cast<size_t>(u) * H + c] * xc;
         }
-        act[u] = g / (1.0F + std::exp(-g)) * v;
+        const size_t channel = H + (experts != 0 ? u / (units / experts) : 0);
+        const float p = experts != 0 ? static_cast<float>(x[channel * stride_ + t]) : 1.0F;
+        act[u] = p * g / (1.0F + std::exp(-g)) * v;
       }
       for (uint32_t c = 0; c < H; ++c) {
         float s = 0.0F;
@@ -112,13 +136,23 @@ class FakeGraphSet final : public GraphSet {
         y[static_cast<size_t>(c) * stride_ + t] = static_cast<__fp16>(s);
       }
     }
-    if (g_runs - 1 == g_overflow_at) {
-      y[static_cast<size_t>(H - 1) * stride_ + spec_.tokens - 1] = -INFINITY;
-    }
-    return Status::ok();
   }
 
- private:
+  void project(const float* w, uint32_t slot) {
+    const uint32_t H = spec_.channels;
+    const auto* x = static_cast<const __fp16*>(in_[slot]);
+    auto* y = static_cast<__fp16*>(out_[slot]);
+    for (size_t o = 0; o < spec_.out_channels; ++o) {
+      for (uint32_t t = 0; t < spec_.tokens; ++t) {
+        float s = 0.0F;
+        for (size_t c = 0; c < H; ++c) {
+          s += w[o * H + c] * static_cast<float>(x[c * stride_ + t]);
+        }
+        y[o * stride_ + t] = static_cast<__fp16>(s);
+      }
+    }
+  }
+
   GraphSetSpec spec_;
   uint32_t stride_;
   size_t bytes_;
@@ -151,10 +185,18 @@ TinyConfig split_config(SdxDtype matrices, SdxDtype down) {
   return c;
 }
 
-// Writes the graphs for every layer but the last, from the weights as stored in the .sdx.
+// What the graphs take over.
+struct Shared {
+  uint32_t units = kUnits;      // the last ones of the FFN of every layer but the last
+  uint32_t experts = 0;         // instead: experts 1, 3, ... of every layer but the last
+  bool projections = false;     // the QKV matrix of every layer
+  uint64_t bytes = 1ULL << 20;  // of each graph, as the manifest says
+};
+constexpr Shared kProjections{.units = 0, .projections = true};
+
+// Writes the graphs from the weights as stored in the .sdx.
 void write_graphs(const std::filesystem::path& sdx, const TinyConfig& c,
-                  const std::filesystem::path& calib_dir, uint64_t weight_bytes = 1 << 20,
-                  uint32_t units = kUnits) {
+                  const std::filesystem::path& calib_dir, const Shared& shared = {}) {
   const auto dir = calib_dir / "ane" / sdx.stem() / "fake-8bit";
   std::filesystem::remove_all(calib_dir);
   std::filesystem::create_directories(dir);
@@ -164,51 +206,105 @@ void write_graphs(const std::filesystem::path& sdx, const TinyConfig& c,
   const std::vector<uint8_t> file((std::istreambuf_iterator<char>(in)), {});
   const size_t H = c.hidden;
   const size_t I = c.intermediate;
-  json layers = json::array();
-  for (uint32_t li = 0; li + 1 < c.n_layers; ++li) {
-    const std::string prefix = "layers." + std::to_string(li) + ".ffn.";
-    std::vector<float> graph;
-    json sources;
-    const auto load = [&](const std::string& name) {
-      for (const auto& t : header.value().tensors) {
-        if (t.name == name) {
-          sources[name] = t.xxh64;
-          return sydrix::test::codec(t.dtype).dequant_row(
-              {t.dtype, file.data() + header.value().file.data_offset + t.offset, t.bytes,
-               static_cast<size_t>(t.shape[0] * t.shape[1])});
+  const uint32_t outputs = (c.n_heads + 2 * c.n_kv_heads) * c.head_dim;
+  json graphs = json::array();
+  json sources;
+  std::vector<float> graph;
+  const auto load = [&](const std::string& name) {
+    for (const auto& t : header.value().tensors) {
+      if (t.name == name) {
+        sources[name] = t.xxh64;
+        return sydrix::test::codec(t.dtype).dequant_row(
+            {t.dtype, file.data() + header.value().file.data_offset + t.offset, t.bytes,
+             static_cast<size_t>(t.shape[0] * t.shape[1])});
+      }
+    }
+    return std::vector<float>();
+  };
+  const auto copy = [&](const std::vector<float>& m, size_t begin, size_t n) {
+    graph.insert(graph.end(), m.begin() + static_cast<ptrdiff_t>(begin),
+                 m.begin() + static_cast<ptrdiff_t>(begin + n));
+  };
+  const auto write = [&](uint32_t layer, const std::string& part, const json& experts) {
+    const std::string name = part + std::to_string(layer) + ".bin";
+    std::ofstream(dir / name, std::ios::binary)
+        .write(reinterpret_cast<const char*>(graph.data()),
+               static_cast<std::streamsize>(graph.size() * sizeof(float)));
+    graphs.push_back({{"part", part},
+                      {"layer", layer},
+                      {"file", name},
+                      {"bytes", shared.bytes},
+                      {"sources", sources}});
+    if (!experts.empty()) {
+      graphs.back()["experts"] = experts;
+    }
+    sources.clear();
+  };
+  for (uint32_t li = 0; li < c.n_layers; ++li) {
+    const std::string prefix = "layers." + std::to_string(li) + ".";
+    if (shared.projections) {
+      graph = {0.0F, 0.0F};
+      const auto qkv = load(prefix + "attn.qkv");
+      REQUIRE(qkv.size() == outputs * H);
+      copy(qkv, 0, qkv.size());
+      write(li, "qkv", {});
+    }
+    if (li + 1 == c.n_layers || shared.units + shared.experts == 0) {
+      continue;
+    }
+    if (shared.experts != 0) {
+      const auto gate_up = load(prefix + "ffn.experts.gate_up");
+      const auto down = load(prefix + "ffn.experts.down");
+      REQUIRE(gate_up.size() == c.n_experts * 2 * I * H && down.size() == c.n_experts * H * I);
+      graph = {static_cast<float>(shared.experts), static_cast<float>(I)};
+      json ids = json::array();
+      for (uint32_t i = 0; i < shared.experts; ++i) {
+        ids.push_back(2 * i + 1);
+        copy(gate_up, ids.back().get<size_t>() * 2 * I * H, I * H);
+      }
+      for (const auto& e : ids) {
+        copy(gate_up, (e.get<size_t>() * 2 + 1) * I * H, I * H);
+      }
+      for (size_t r = 0; r < H; ++r) {
+        for (const auto& e : ids) {
+          copy(down, (e.get<size_t>() * H + r) * I, I);
         }
       }
-      return std::vector<float>();
-    };
-    const auto gate_up = load(prefix + "gate_up");
-    const auto down = load(prefix + "down");
+      write(li, "experts", ids);
+      continue;
+    }
+    const uint32_t units = shared.units;
+    const auto gate_up = load(prefix + "ffn.gate_up");
+    const auto down = load(prefix + "ffn.down");
     REQUIRE(gate_up.size() == 2 * I * H && down.size() == H * I);
-    const auto copy = [&](const std::vector<float>& m, size_t begin, size_t n) {
-      graph.insert(graph.end(), m.begin() + static_cast<ptrdiff_t>(begin),
-                   m.begin() + static_cast<ptrdiff_t>(begin + n));
-    };
+    graph = {0.0F, static_cast<float>(units)};
     copy(gate_up, (I - units) * H, units * H);
     copy(gate_up, (2 * I - units) * H, units * H);
     for (size_t r = 0; r < H; ++r) {
       copy(down, r * I + I - units, units);
     }
-    const std::string name = "l" + std::to_string(li) + ".bin";
-    std::ofstream(dir / name, std::ios::binary)
-        .write(reinterpret_cast<const char*>(graph.data()),
-               static_cast<std::streamsize>(graph.size() * sizeof(float)));
-    layers.push_back({{"layer", li}, {"file", name}, {"sources", sources}});
+    write(li, "ffn", {});
   }
-  const json manifest = {{"format", "sydrix-ane-ffn"},
+  json shares = json::object();
+  if (shared.projections) {
+    shares["qkv"] = {{"outputs", outputs}, {"min_tokens", kTokens + kMinTokens}};
+  }
+  if (shared.experts != 0) {
+    // One more channel than any graph reads.
+    shares["experts"] = {
+        {"units", I}, {"max_experts", shared.experts + 1}, {"min_tokens", kMinTokens}};
+  } else if (shared.units != 0) {
+    shares["ffn"] = {{"units", shared.units}, {"min_tokens", kMinTokens}};
+  }
+  const json manifest = {{"format", "sydrix-ane"},
                          {"version", sydrix::format::kAneManifestVersion},
                          {"framework", "fake"},
                          {"weight_bits", 8},
-                         {"tokens", kTokens},
-                         {"min_tokens", kMinTokens},
-                         {"min_tokens_asleep", kMinTokensAsleep},
                          {"hidden", c.hidden},
-                         {"units", units},
-                         {"weight_bytes", weight_bytes},
-                         {"layers", layers}};
+                         {"tokens", kTokens},
+                         {"min_tokens_asleep", kMinTokensAsleep},
+                         {"shares", shares},
+                         {"graphs", graphs}};
   std::ofstream(dir / "manifest.json") << manifest.dump();
 }
 
@@ -228,8 +324,7 @@ struct SplitFixture {
 
 // The same model twice: on the GPU alone and with the split; nullptr without GPU or metallib.
 std::unique_ptr<SplitFixture> load_split(const TinyConfig& c, const std::string& stem,
-                                         uint64_t weight_bytes = 1 << 20,
-                                         uint32_t units = kUnits) {
+                                         const Shared& shared = {}) {
   g_runs = 0;
   g_fail_at = -1;
   g_overflow_at = -1;
@@ -242,7 +337,7 @@ std::unique_ptr<SplitFixture> load_split(const TinyConfig& c, const std::string&
   }
   const auto path = sydrix::test::write_tiny_model(c, stem + ".sdx");
   const auto calib = sydrix::test::test_tmp_dir() / (stem + "_calib");
-  write_graphs(path, c, calib, weight_bytes, units);
+  write_graphs(path, c, calib, shared);
   auto plain = sydrix::runtime::Model::load(*fx->runtime, path, {});
   auto split = sydrix::runtime::Model::load(*fx->runtime, path, split_options(calib));
   if (!plain.is_ok() || !split.is_ok()) {
@@ -273,7 +368,7 @@ std::vector<float> prefill_logits(sydrix::runtime::Model& model, std::span<const
 
 }  // namespace
 
-TEST_CASE("ffn offload: a split prefill matches the GPU alone and the CPU reference") {
+TEST_CASE("ane offload: a split prefill matches the GPU alone and the CPU reference") {
   for (const auto& [matrices, down] :
        {std::pair{SdxDtype::kQ8_0, SdxDtype::kQ8_0}, std::pair{SdxDtype::kQ4K, SdxDtype::kQ6K},
         std::pair{SdxDtype::kF16, SdxDtype::kF16}}) {
@@ -327,9 +422,9 @@ TEST_CASE("ffn offload: a split prefill matches the GPU alone and the CPU refere
   }
 }
 
-TEST_CASE("ffn offload: the whole FFN may go to the Neural Engine") {
+TEST_CASE("ane offload: the whole FFN may go to the Neural Engine") {
   const TinyConfig c = split_config(SdxDtype::kQ4K, SdxDtype::kQ6K);
-  auto fx = load_split(c, "split_whole", 1 << 20, c.intermediate);
+  auto fx = load_split(c, "split_whole", {.units = c.intermediate});
   if (!fx) {
     SKIP("GPU runtime / metallib / Neural Engine unavailable");
   }
@@ -340,27 +435,185 @@ TEST_CASE("ffn offload: the whole FFN may go to the Neural Engine") {
   CHECK(g_runs == 9);
 }
 
-TEST_CASE("ffn offload: chunks side by side compute what they compute one after the other") {
+TEST_CASE("ane offload: chunks side by side compute what they compute one after the other") {
   for (const uint32_t units : {kUnits, 768U}) {
     const TinyConfig c = split_config(SdxDtype::kQ8_0, SdxDtype::kQ8_0);
-    auto fx = load_split(c, "split_pair", 1 << 20, units);
+    auto fx = load_split(c, "split_pair", {.units = units});
     if (!fx) {
       SKIP("GPU runtime / metallib / Neural Engine unavailable");
     }
-    // Two full chunks; a full one and one that is shared too; one that stays on the GPU.
-    for (const uint32_t second : {kTokens, kMinTokens, kMinTokens - 1}) {
-      const auto tokens = token_seq(kTokens + second, c.vocab, 7);
+    // A pass of 32 tokens is one chunk, one of 64 two of these.
+    constexpr uint32_t kHalf = kTokens / 2;
+    for (const uint32_t second : {kHalf, kMinTokens}) {
+      const auto tokens = token_seq(kHalf + second, c.vocab, 7);
       auto s = make_session(*fx->split, 512);
       REQUIRE(s != nullptr);
-      CHECK(s->prefill(std::span(tokens).first(kTokens)).is_ok());
-      CHECK(s->prefill(std::span(tokens).subspan(kTokens)).is_ok());
+      CHECK(s->prefill(std::span(tokens).first(kHalf)).is_ok());
+      CHECK(s->prefill(std::span(tokens).subspan(kHalf)).is_ok());
       const auto want = s->pending_logits();
       CHECK(prefill_logits(*fx->split, tokens) == std::vector<float>(want.begin(), want.end()));
     }
   }
 }
 
-TEST_CASE("ffn offload: a sleeping Neural Engine is woken up for long prompts only") {
+TEST_CASE("ane offload: what would fit into one chunk is cut into two halves") {
+  const TinyConfig c = split_config(SdxDtype::kQ8_0, SdxDtype::kQ8_0);
+  auto fx = load_split(c, "split_halves");
+  if (!fx) {
+    SKIP("GPU runtime / metallib / Neural Engine unavailable");
+  }
+  // Graphs of 64 tokens. Never more than two chunks, the first one of whole tiles.
+  const auto offload = fx->split->offload();
+  for (const auto& [rows, first] : {std::pair{1U, 32U}, std::pair{33U, 32U}, std::pair{64U, 32U},
+                                    std::pair{65U, 64U}, std::pair{128U, 64U}}) {
+    CHECK(offload->chunk_rows(rows) == first);
+  }
+  const auto tokens = token_seq(kTokens, c.vocab, 5);
+  const auto want = prefill_logits(*fx->plain, tokens);
+  g_runs = 0;
+  CHECK(sydrix::test::cosine(prefill_logits(*fx->split, tokens), want) >= 0.9999);
+  CHECK(g_runs == 6);  // two chunks, three of the four layers
+}
+
+TEST_CASE("ane offload: the Neural Engine may take the QKV projections instead") {
+  const TinyConfig c = split_config(SdxDtype::kQ8_0, SdxDtype::kQ8_0);
+  auto fx = load_split(c, "split_qkv", kProjections);
+  if (!fx) {
+    SKIP("GPU runtime / metallib / Neural Engine unavailable");
+  }
+  const auto tokens = token_seq(2 * kTokens, c.vocab, 5);
+  const auto prefill = [&](uint32_t n, int runs) {
+    const auto part = std::span(tokens).first(n);
+    const auto want = prefill_logits(*fx->plain, part);
+    g_runs = 0;
+    const auto got = prefill_logits(*fx->split, part);
+    CHECK(g_runs == runs);
+    CHECK(sydrix::test::cosine(got, want) >= 0.9999);
+    return got;
+  };
+  prefill(kTokens + kMinTokens - 1, 0);  // too short to pay
+  prefill(kTokens + kMinTokens, 8);      // the second chunk does not fill a graph
+  const auto got = prefill(2 * kTokens, 8);
+
+  // One chunk after the other: the second one is alone, so it stays on the GPU.
+  auto s = make_session(*fx->split, 512);
+  REQUIRE(s != nullptr);
+  CHECK(s->prefill(std::span(tokens).first(kTokens)).is_ok());
+  CHECK(s->prefill(std::span(tokens).subspan(kTokens)).is_ok());
+  CHECK(sydrix::test::cosine(got, s->pending_logits()) >= 0.9999);
+
+  // Stopping between layers: every activation.
+  const auto pair = std::span(tokens).first(2 * kTokens);
+  const auto ref = sydrix::test::ref_forward(fx->split->plan(), fx->file.data(), pair, true);
+  CHECK(sydrix::test::cosine(got, std::span(ref.logits).last(c.vocab)) >= 0.9999);
+}
+
+TEST_CASE(
+    "ane offload: the Neural Engine may take some experts, alone and next to the projections") {
+  for (const auto& [top_k, norm_topk, projections] :
+       {std::tuple{2U, true, false}, std::tuple{4U, false, true}, std::tuple{8U, true, true}}) {
+    TinyConfig c = split_config(SdxDtype::kQ4K, SdxDtype::kQ5_0);
+    c.intermediate = 256;
+    c.n_experts = 8;
+    c.top_k = top_k;
+    c.norm_topk = norm_topk;
+    auto fx = load_split(c, "split_experts" + std::to_string(top_k),
+                         {.units = 0, .experts = 3, .projections = projections});
+    if (!fx) {
+      SKIP("GPU runtime / metallib / Neural Engine unavailable");
+    }
+    CHECK(fx->split->offload()->layers() == (projections ? 4 : 3));
+    const auto tokens = token_seq(2 * kTokens, c.vocab, 5);
+    // Too short a pass for the projections; the shortest one for them; two full chunks.
+    for (const auto& [n, projected] :
+         {std::pair{kTokens, 0}, std::pair{kTokens + kMinTokens, 8}, std::pair{2 * kTokens, 8}}) {
+      const auto part = std::span(tokens).first(n);
+      const auto want = prefill_logits(*fx->plain, part);
+      g_runs = 0;
+      const double cos = sydrix::test::cosine(prefill_logits(*fx->split, part), want);
+      std::fprintf(stderr, "  top_k %u, %u tokens: cosine %.8f\n", top_k, n, cos);
+      CHECK(cos >= 0.9999);
+      CHECK(g_runs == 6 + (projections ? projected : 0));
+    }
+
+    // Stopping between layers: every activation of one chunk, next to those of the GPU alone.
+    const auto chunk = std::span(tokens).first(kTokens);
+    const auto ref = sydrix::test::ref_forward(fx->split->plan(), fx->file.data(), chunk, true);
+    const auto worst = [&](sydrix::runtime::Model& model, int runs) {
+      auto s = make_session(model, 512);
+      if (s == nullptr) {
+        return 0.0;
+      }
+      sydrix::test::CollectTap tap;
+      s->set_tap(&tap);
+      g_runs = 0;
+      CHECK(s->prefill(chunk).is_ok());
+      CHECK(g_runs == runs);
+      double least = 1.0;
+      for (const auto& [name, activation] : ref.taps) {
+        if (name != "output_norm") {
+          least =
+              std::min(least, sydrix::test::min_row_cosine(tap.taps[name], activation, c.hidden));
+        }
+      }
+      return least;
+    };
+    const double gpu = worst(*fx->plain, 0);
+    const double both = worst(*fx->split, projections ? 7 : 3);
+    std::fprintf(stderr, "  worst activation: GPU %.6f, split %.6f\n", gpu, both);
+    CHECK(gpu >= 0.999);
+    // The projections' f16 rounding is in every layer, and random weights let it grow.
+    CHECK(both >= (projections ? 0.998 : 1.0 - 1.5 * (1.0 - gpu)));
+
+    // Only some of the graphs: the first two are of layer 0, or of layers 0 and 1.
+    const std::vector<uint32_t> two = {0, 1};
+    fx->split->offload()->share_only(two);
+    g_runs = 0;
+    CHECK(sydrix::test::cosine(prefill_logits(*fx->split, tokens),
+                               prefill_logits(*fx->plain, tokens)) >= 0.9999);
+    CHECK(g_runs == 4);
+
+    // None of them: the GPU computes what it computes without a Neural Engine, in whole passes.
+    fx->split->offload()->share_only({});
+    CHECK(!fx->split->offload()->pays(2 * kTokens, sydrix::core::monotonic_seconds()));
+    g_runs = 0;
+    CHECK(prefill_logits(*fx->split, tokens) == prefill_logits(*fx->plain, tokens));
+    CHECK(g_runs == 0);
+  }
+}
+
+TEST_CASE("ane offload: graphs of experts that do not fit the model are ignored") {
+  TinyConfig c = split_config(SdxDtype::kQ8_0, SdxDtype::kQ8_0);
+  c.intermediate = 256;
+  c.n_experts = 8;
+  auto runtime = sydrix::test::make_runtime();
+  if (!runtime || (runtime->device_info().available_units & sydrix::runtime::kUnitAne) == 0) {
+    SKIP("GPU runtime / metallib / Neural Engine unavailable");
+  }
+  const auto path = sydrix::test::write_tiny_model(c, "experts_bad.sdx");
+  const auto calib = sydrix::test::test_tmp_dir() / "experts_bad_calib";
+  const auto manifest = calib / "ane" / "experts_bad" / "fake-8bit" / "manifest.json";
+  const auto with = [&](const char* key, const json& value) {
+    write_graphs(path, c, calib, {.units = 0, .experts = 2});
+    std::ifstream in(manifest);
+    json j = json::parse(in);
+    j[json::json_pointer(key)] = value;
+    std::ofstream(manifest) << j.dump();
+    auto m = sydrix::runtime::Model::load(*runtime, path, split_options(calib));
+    CHECK(m.is_ok());
+    return m.is_ok() && make_session(*m.value(), kTokens) != nullptr &&
+           m.value()->offload() != nullptr;
+  };
+  CHECK(with("/graphs/0/experts", {1, 3}));
+  CHECK(!with("/graphs/0/experts", json::array()));
+  CHECK(!with("/graphs/0/experts", {3, 1}));
+  CHECK(!with("/graphs/0/experts", {1, 8}));        // there are 8
+  CHECK(!with("/graphs/0/experts", {0, 1, 2, 3}));  // more than channels
+  CHECK(!with("/shares/experts/max_experts", 0));
+  CHECK(!with("/graphs/0/sources", {{"layers.0.ffn.experts.down", "0"}}));
+}
+
+TEST_CASE("ane offload: a sleeping Neural Engine is woken up for long prompts only") {
   const TinyConfig c = split_config(SdxDtype::kQ8_0, SdxDtype::kQ8_0);
   auto fx = load_split(c, "split_asleep");
   if (!fx) {
@@ -377,7 +630,7 @@ TEST_CASE("ffn offload: a sleeping Neural Engine is woken up for long prompts on
   CHECK(offload->pays(kMinTokensAsleep, later));
 }
 
-TEST_CASE("ffn offload: a failing graph falls back to the GPU with identical results") {
+TEST_CASE("ane offload: a failing graph falls back to the GPU with identical results") {
   const TinyConfig c = split_config(SdxDtype::kQ8_0, SdxDtype::kQ8_0);
   for (const int fail_at : {0, 1, 2, 5}) {
     auto fx = load_split(c, "split_fail");
@@ -398,12 +651,12 @@ TEST_CASE("ffn offload: a failing graph falls back to the GPU with identical res
   }
 }
 
-TEST_CASE("ffn offload: a result that is not finite is replaced by the GPU's") {
+TEST_CASE("ane offload: a result that is not finite is replaced by the GPU's") {
   auto fx = load_split(split_config(SdxDtype::kQ8_0, SdxDtype::kQ8_0), "split_overflow");
   if (!fx) {
     SKIP("GPU runtime / metallib / Neural Engine unavailable");
   }
-  const auto tokens = token_seq(kTokens, fx->plain->plan().arch.vocab_size, 9);
+  const auto tokens = token_seq(2 * kTokens, fx->plain->plan().arch.vocab_size, 9);
   const auto want = prefill_logits(*fx->plain, tokens);
   g_runs = 0;
   g_overflow_at = 1;
@@ -411,8 +664,23 @@ TEST_CASE("ffn offload: a result that is not finite is replaced by the GPU's") {
   CHECK(fx->split->offload() == nullptr);
 }
 
-TEST_CASE("ffn offload: a deep model split after every layer does not block itself") {
-  // Two command buffers per layer and chunk, all of them open until the encoding thread serves the graphs.
+TEST_CASE("ane offload: a value that is not finite is found in every output of a projection") {
+  auto fx = load_split(split_config(SdxDtype::kQ8_0, SdxDtype::kQ8_0), "split_qkv_overflow",
+                       kProjections);
+  if (!fx) {
+    SKIP("GPU runtime / metallib / Neural Engine unavailable");
+  }
+  const auto tokens = token_seq(2 * kTokens, fx->plain->plan().arch.vocab_size, 9);
+  const auto want = prefill_logits(*fx->plain, tokens);
+  g_runs = 0;
+  g_overflow_at = 7;  // the last call: no later graph would stumble over it
+  CHECK(prefill_logits(*fx->split, tokens) == want);
+  CHECK(fx->split->offload() == nullptr);
+}
+
+TEST_CASE("ane offload: a deep model split after every layer does not block itself") {
+  // Two command buffers per layer and chunk, all of them open until the encoding thread serves the
+  // graphs.
   TinyConfig c = split_config(SdxDtype::kQ8_0, SdxDtype::kQ8_0);
   c.n_layers = 48;
   auto fx = load_split(c, "split_deep");
@@ -427,12 +695,13 @@ TEST_CASE("ffn offload: a deep model split after every layer does not block itse
   CHECK(fx->runtime->stats().command_buffer_count > 64);  // Metal's default limit per queue
 }
 
-TEST_CASE("ffn offload: gives its memory back when a session needs it") {
+TEST_CASE("ane offload: gives its memory back when a session needs it") {
   using sydrix::resource::MemCategory;
   TinyConfig c = split_config(SdxDtype::kQ8_0, SdxDtype::kQ8_0);
   c.context_length = 1U << 16;
-  constexpr uint64_t kCopy = 64ULL << 20;
-  auto fx = load_split(c, "split_memory", kCopy);
+  constexpr uint64_t kGraph = 16ULL << 20;
+  constexpr uint64_t kCopy = 3 * kGraph;
+  auto fx = load_split(c, "split_memory", {.bytes = kGraph});
   if (!fx) {
     SKIP("GPU runtime / metallib / Neural Engine unavailable");
   }
@@ -455,17 +724,18 @@ TEST_CASE("ffn offload: gives its memory back when a session needs it") {
   CHECK(ledger.usage().of(MemCategory::kNeuralEngine) == 0);
 }
 
-TEST_CASE("ffn offload: takes only the memory a session leaves") {
+TEST_CASE("ane offload: takes only the memory a session leaves") {
   TinyConfig c = split_config(SdxDtype::kQ8_0, SdxDtype::kQ8_0);
   c.context_length = 1U << 16;
-  constexpr uint64_t kCopy = 64ULL << 20;
+  constexpr uint64_t kGraph = 16ULL << 20;
+  constexpr uint64_t kCopy = 3 * kGraph;
   auto runtime = sydrix::test::make_runtime();
   if (!runtime || (runtime->device_info().available_units & sydrix::runtime::kUnitAne) == 0) {
     SKIP("GPU runtime / metallib / Neural Engine unavailable");
   }
   const auto path = sydrix::test::write_tiny_model(c, "split_rest.sdx");
   const auto calib = sydrix::test::test_tmp_dir() / "split_rest_calib";
-  write_graphs(path, c, calib, kCopy);
+  write_graphs(path, c, calib, {.bytes = kGraph});
   std::vector<float> want;
   {
     auto plain = sydrix::runtime::Model::load(*runtime, path, {});
@@ -486,7 +756,7 @@ TEST_CASE("ffn offload: takes only the memory a session leaves") {
     // One of the three layers with a graph fits, so one is shared.
     REQUIRE(model.value()->offload() != nullptr);
     CHECK(model.value()->offload()->layers() == 1);
-    CHECK(ledger.usage().of(sydrix::resource::MemCategory::kNeuralEngine) == kCopy / 3);
+    CHECK(ledger.usage().of(sydrix::resource::MemCategory::kNeuralEngine) == kGraph);
     CHECK(large->prefill(token_seq(2 * kTokens, c.vocab, 3)).is_ok());
     const auto got = large->pending_logits();
     CHECK(sydrix::test::min_row_cosine(got, want, c.vocab) >= 0.9999);
@@ -497,7 +767,7 @@ TEST_CASE("ffn offload: takes only the memory a session leaves") {
   CHECK(model.value()->offload()->layers() == 3);
 }
 
-TEST_CASE("ffn offload: releasing a session under pressure releases the copy too") {
+TEST_CASE("ane offload: releasing a session under pressure releases the copy too") {
   auto fx = load_split(split_config(SdxDtype::kQ8_0, SdxDtype::kQ8_0), "split_release");
   if (!fx) {
     SKIP("GPU runtime / metallib / Neural Engine unavailable");
@@ -508,7 +778,7 @@ TEST_CASE("ffn offload: releasing a session under pressure releases the copy too
   CHECK(fx->split->offload() == nullptr);
 }
 
-TEST_CASE("ffn offload: unusable graphs are ignored, the model still loads") {
+TEST_CASE("ane offload: unusable graphs are ignored, the model still loads") {
   const TinyConfig c = split_config(SdxDtype::kQ4K, SdxDtype::kQ4K);
   auto runtime = sydrix::test::make_runtime();
   if (!runtime) {
@@ -537,15 +807,24 @@ TEST_CASE("ffn offload: unusable graphs are ignored, the model still loads") {
   CHECK(with("/version", sydrix::format::kAneManifestVersion) == ane);
   CHECK(!with("/version", sydrix::format::kAneManifestVersion - 1));
   CHECK(!with("/hidden", 128));
-  CHECK(!with("/units", 100));  // cuts a super-block
-  CHECK(!with("/units", 1024));  // more than there are
+  CHECK(!with("/shares/ffn/units", 100));   // cuts a super-block
+  CHECK(!with("/shares/ffn/units", 1024));  // more than there are
+  CHECK(!with("/shares/ffn/min_tokens", 2 * kTokens + 1));
+  CHECK(!with("/shares/other", json::object()));
+  CHECK(!with("/shares/qkv", json::object()));  // without its outputs
+  CHECK(!with("/min_tokens_asleep", kMinTokens - 1));
   CHECK(!with("/weight_bits", 4));
   CHECK(!with("/framework", "other"));
-  CHECK(!with("/layers/0/file", "../l0.bin"));
-  CHECK(!with("/layers/2/layer", 9));
-  CHECK(!with("/layers/0/sources", {{"layers.0.ffn.down", "0"}}));
-  CHECK(!with("/layers/0/sources/layers.0.ffn.down", "0123456789abcdef"));
-  CHECK(!with("/weight_bytes", 1ULL << 40));
+  CHECK(!with("/graphs/0/part", "qkv"));  // there is no such share
+  CHECK(!with("/graphs/0/file", "../ffn0.bin"));
+  CHECK(!with("/graphs/2/layer", 9));
+  CHECK(!with("/graphs/2/layer", 1));  // twice
+  CHECK(!with("/graphs/0/sources", {{"layers.0.ffn.down", "0"}}));
+  CHECK(!with("/graphs/0/sources/layers.0.ffn.down", "0123456789abcdef"));
+  CHECK(!with("/graphs/0/bytes", 1ULL << 40));
+  CHECK(with("/fixed_bytes", 4096) == ane);
+  CHECK(!with("/fixed_bytes", 1ULL << 40));  // no memory for it
+  CHECK(!with("/fixed_bytes", -1));
 
   write_graphs(path, c, calib);
   auto four_bit = split_options(calib);
@@ -559,7 +838,7 @@ TEST_CASE("ffn offload: unusable graphs are ignored, the model still loads") {
   g_available = true;
 }
 
-TEST_CASE("ffn offload: the framework table") {
+TEST_CASE("ane offload: the framework table") {
   const auto table = sydrix::backends::ane::frameworks();
   CHECK(table.size() == 2);
   CHECK(table[0].name == "coreml" && table[1].name == "coreai");

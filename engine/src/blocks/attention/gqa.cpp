@@ -1,5 +1,6 @@
 #include "blocks/attention/gqa.hpp"
 
+#include <cmath>
 #include <limits>
 #include <memory>
 #include <string>
@@ -55,10 +56,25 @@ Result<GqaParams> parse_gqa(const core::SubBlockDesc& mixer, const core::ArchDes
     return bad("n_heads (" + std::to_string(p.n_heads) + ") is not a multiple of n_kv_heads (" +
                std::to_string(p.n_kv_heads) + ")");
   }
-  if (arch.rope.kind != core::RopeKind::kNone) {
-    p.rotary_dim = arch.rope.rotary_dim == 0 ? p.head_dim : arch.rope.rotary_dim;
-    if (p.rotary_dim > p.head_dim || p.rotary_dim % 2 != 0) {
+  if (mixer.kind == "swa" && !read_u32(j, "window", p.window)) {
+    return bad("swa needs a positive \"window\"");
+  }
+  auto rope = core::rope_of(mixer, arch);
+  if (!rope.is_ok()) {
+    return rope.status();
+  }
+  p.rope = rope.value();
+  if (p.rope.kind == core::RopeKind::kNone) {
+    p.rope = {.kind = core::RopeKind::kNone, .rotary_dim = 0, .yarn = {}};
+  } else {
+    if (p.rope.rotary_dim == 0) {
+      p.rope.rotary_dim = p.head_dim;
+    }
+    if (p.rope.rotary_dim > p.head_dim || p.rope.rotary_dim % 2 != 0) {
       return bad("rope.rotary_dim must be even and <= head_dim");
+    }
+    if (p.rope.yarn && p.rope.rotary_dim != p.head_dim) {
+      return unsupported("YaRN with a partial rotary_dim");
     }
   }
   // Limits of the current Metal kernels: attention keeps head_dim / 32 values per lane (this also
@@ -81,11 +97,12 @@ Result<std::unique_ptr<Block>> GqaBlock::create(const core::SubBlockDesc& desc,
 }
 
 GqaBlock::GqaBlock(const GqaParams& p, const core::ArchDescriptor& arch)
-    : p_(p),
-      heads_(p.heads()),
-      hidden_(arch.hidden),
-      norm_{arch.norm.eps, arch.norm.offset},
-      neox_(arch.rope.kind == core::RopeKind::kNeox) {}
+    : p_(p), heads_(p.heads()), hidden_(arch.hidden), norm_{arch.norm.eps, arch.norm.offset} {}
+
+float GqaParams::scale() const {
+  const double yarn = rope.yarn ? rope.yarn->attention_factor : 1.0;
+  return static_cast<float>(yarn * yarn / std::sqrt(static_cast<double>(head_dim)));
+}
 
 BlockFootprint GqaBlock::footprint() const {
   const auto h = p_.heads();
@@ -93,14 +110,15 @@ BlockFootprint GqaBlock::footprint() const {
       // f16 K and V rows of every KV head.
       .state_bytes_per_position = 2ULL * h.kv_width() * sizeof(uint16_t),
       .state_run_bytes = h.head_dim * sizeof(uint16_t),
+      .state_window = p_.window == SDX_ATTN_NO_WINDOW ? 0 : p_.window,
       // Fused QKV rows, then the attention output rows.
       .scratch_bytes_per_row = (static_cast<uint64_t>(h.qkv_width()) + h.q_width()) * sizeof(float),
-      .rotary_dim = p_.rotary_dim,
+      .rope = p_.rope,
   };
 }
 
-Status GqaBlock::bind(WeightBinder& binder, uint32_t layer) {
-  const std::string prefix = "layers." + std::to_string(layer) + ".attn.";
+Status GqaBlock::bind(WeightBinder& binder, const std::string& layer) {
+  const std::string prefix = layer + "attn.";
   binder.heads(heads_);
   const auto& h = heads_;
   if (auto st = binder.matrix(prefix + "qkv", h.qkv_width(), hidden_, w_.qkv); !st.is_ok()) {
@@ -129,18 +147,33 @@ void GqaBlock::encode(backends::metal::MetalOps& ops, const BlockIo& io) const {
   // State layout: the K cache, then the V cache.
   const backends::metal::KvView kv{
       io.state,
-      io.state.bytes_at(static_cast<uint64_t>(h.kv_width()) * io.max_ctx * sizeof(uint16_t)),
-      io.max_ctx};
+      io.state.bytes_at(static_cast<uint64_t>(h.kv_width()) * io.state_capacity * sizeof(uint16_t)),
+      io.state_capacity};
 
-  ops.matmul(io.in, w_.qkv, qkv, io.rows, h.qkv_width(), hidden_);
+  const auto product = [&](backends::metal::BufView x, const format::MatrixRef& w,
+                           backends::metal::BufView y, uint32_t n, uint32_t k) {
+    if (io.unit == nullptr || !io.unit->product(ops, x, w, y, io.rows, n, k)) {
+      ops.matmul(x, w, y, io.rows, n, k);
+    }
+  };
+  if (!io.projected) {
+    product(io.in, w_.qkv, qkv, h.qkv_width(), hidden_);
+  }
   if (p_.bias) {
     ops.add_bias(qkv, w_.bias, io.rows, h.qkv_width());
   }
   // Absent norm weights (no QK norm) and rotary_dim 0 (no RoPE) switch those steps off.
-  const backends::metal::QkSpec spec{w_.q_norm, w_.k_norm, norm_, p_.rotary_dim, neox_};
+  const backends::metal::QkSpec spec{w_.q_norm, w_.k_norm, norm_, p_.rope.rotary_dim,
+                                     p_.rope.kind == core::RopeKind::kNeox};
+  if (io.unit != nullptr) {
+    io.unit->begin_state();
+  }
   ops.qk_prep(qkv, h, spec, io.rope_inv_freq, kv, io.rows, io.pos0);
-  ops.attention(qkv, h, kv, attn, io.rows, io.pos0);
-  ops.matmul(attn, w_.o, io.out, io.rows, hidden_, h.q_width());
+  ops.attention(qkv, h, kv, attn, io.rows, io.pos0, p_.scale(), p_.window);
+  if (io.unit != nullptr) {
+    io.unit->end_state();
+  }
+  product(attn, w_.o, io.out, hidden_, h.q_width());
 }
 
 }  // namespace sydrix::blocks

@@ -36,13 +36,20 @@ struct TinyConfig {
   std::optional<format::SdxDtype> head_dtype;
   std::optional<format::SdxDtype> v_dtype;
   std::optional<format::SdxDtype> down_dtype;
+  // Experts per layer (0 = a dense FFN), each with `intermediate` units.
+  uint32_t n_experts = 0;
+  uint32_t top_k = 2;
+  bool norm_topk = true;
+  // Positions seen by every layer but the last (0 = all). The last layer then gets a YaRN rope of
+  // its own, like Mellum2.
+  uint32_t window = 0;
   uint64_t seed = 1;
 };
 
 struct TinyTensor {
   std::string name;
   std::vector<uint64_t> shape;
-  std::vector<float> values;                        // stored f32 if 1-D, else `dtype`
+  std::vector<float> values;
   format::SdxDtype dtype = format::SdxDtype::kF16;  // of 2-D tensors; 1-D tensors are always f32
 };
 

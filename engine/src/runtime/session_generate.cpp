@@ -151,6 +151,7 @@ Status Session::generate_pipelined(const GenerateOptions& options, const TokenCa
       const CpuSpan span(pipeline_trace_, "encode");
       const uint32_t i = submitted++;
       const size_t position = n0 + i;
+      written_ = std::max(written_, position + 1);
       if (sampled) {
         const auto u = static_cast<float>(sampling::step_uniform(sp.seed, position));
         sample.uniform = std::min(u, std::nextafter(1.0F, 0.0F));  // rounding must not reach 1

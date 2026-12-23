@@ -9,9 +9,15 @@ an .npy cache under .scratch/gguf-f32/, and the parameters are memory-mapped fro
 pages weights in from disk during the forward pass instead of holding all of them. The HF
 repo's own safetensors are never needed (config + tokenizer only).
 
-Only architectures whose GGUF tensors map 1:1 onto HF tensors are listed; an architecture whose
-llama.cpp conversion transforms weights (e.g. LLaMA's Q/K row permutation) needs the inverse
-transform here before it can be added.
+Only architectures whose GGUF tensors map 1:1 onto HF tensors (or are plain concatenations of
+them, like Mellum's fused gate/up experts) are listed; an architecture whose llama.cpp
+conversion transforms weights (e.g. LLaMA's Q/K row permutation) needs the inverse transform
+here before it can be added.
+
+`layers` truncates the model (ADR-003 tier 3, families without a small model): only the tensors
+of the first `layers` blocks are dequantized and loaded, so HF's config must be cut the same way
+(see `truncate_config`). Blocks past the config's `num_hidden_layers`, which include the MTP
+block of Mellum (blk.<N>.nextn.*), are never read: HF ignores them too.
 """
 
 from __future__ import annotations
@@ -43,7 +49,27 @@ BLOCK_NAMES = {
         "ffn_up": "mlp.up_proj",
         "ffn_down": "mlp.down_proj",
     },
+    # transformers' `mellum` (MoE): the experts are two 3-D parameters, [E, 2*I, H] with the gate
+    # rows first and then the up rows, and [E, H, I]; see FUSED below for the gate/up join.
+    "mellum": {
+        "attn_norm": "input_layernorm",
+        "attn_q": "self_attn.q_proj",
+        "attn_k": "self_attn.k_proj",
+        "attn_v": "self_attn.v_proj",
+        "attn_output": "self_attn.o_proj",
+        "attn_q_norm": "self_attn.q_norm",
+        "attn_k_norm": "self_attn.k_norm",
+        "ffn_norm": "post_attention_layernorm",
+        "ffn_gate_inp": "mlp.gate",  # router [E, H]
+        "ffn_down_exps": "mlp.experts.down_proj",  # a bare parameter: no ".weight" suffix
+        "ffn_gate_up_exps": "mlp.experts.gate_up_proj",  # built from ffn_gate_exps + ffn_up_exps
+    },
 }
+# Per arch: GGUF tensors that are concatenated (axis 1, in this order) into one HF parameter,
+# named by the first element's block name with `_exps` replaced.
+FUSED = {"mellum": {"ffn_gate_up_exps": ("ffn_gate_exps", "ffn_up_exps")}}
+BARE_PARAMS = {"ffn_down_exps", "ffn_gate_up_exps"}  # HF parameters without ".weight"
+CHUNK_FLOATS = 1 << 24  # dequantize at most this many values at a time (64 MB of float32)
 GLOBAL_NAMES = {
     "token_embd.weight": "model.embed_tokens.weight",
     "output_norm.weight": "model.norm.weight",
@@ -58,38 +84,108 @@ def hf_name(arch: str, name: str) -> str:
     m = BLOCK_RE.match(name)
     if not m or m.group(2) not in BLOCK_NAMES[arch]:
         raise SystemExit(f"no HF name for GGUF tensor {name!r} ({arch})")
-    return f"model.layers.{m.group(1)}.{BLOCK_NAMES[arch][m.group(2)]}.{m.group(3)}"
+    base = f"model.layers.{m.group(1)}.{BLOCK_NAMES[arch][m.group(2)]}"
+    return base if m.group(2) in BARE_PARAMS else f"{base}.{m.group(3)}"
 
 
-def read_state_dict(path: Path, cache: Path) -> tuple[dict[str, torch.Tensor], dict]:
+def truncate_config(config, layers: int) -> None:
+    """Cuts an HF config to its first `layers` blocks, per-layer lists included, and drops the
+    MTP block (ADR-003 tier 3)."""
+    if not 0 < layers <= config.num_hidden_layers:
+        raise SystemExit(f"layers = {layers} is not within 1..{config.num_hidden_layers}")
+    config.num_hidden_layers = layers
+    for key in ("layer_types", "mlp_layer_types"):
+        if getattr(config, key, None) is not None:
+            setattr(config, key, getattr(config, key)[:layers])
+    for key in ("num_mtp_layers", "mtp_layer_types", "mtp_mlp_layer_types"):
+        if getattr(config, key, None):
+            setattr(config, key, None if key != "num_mtp_layers" else 0)
+
+
+def write_dequantized(tensors: list, out: Path) -> None:
+    """Dequantizes GGUF tensors into one float32 .npy; several tensors are concatenated along
+    axis 1 (the fused gate/up experts). Works in slices of axis 0 so peak memory stays small."""
+    # ggml dims are innermost-first; numpy/HF shapes are outermost-first.
+    shapes = [tuple(int(d) for d in reversed(t.shape)) for t in tensors]
+    shape = (
+        (shapes[0][0], sum(s[1] for s in shapes), *shapes[0][2:]) if len(shapes) > 1 else shapes[0]
+    )
+    tmp = out.with_name(out.stem + ".tmp.npy")
+    dst = np.lib.format.open_memmap(tmp, mode="w+", dtype=np.float32, shape=shape)
+    step = (
+        max(1, CHUNK_FLOATS // max(1, int(np.prod(shape[1:], dtype=np.int64))))
+        if len(shape) > 1
+        else 1
+    )
+    for lo in range(0, shape[0], step):
+        hi = min(lo + step, shape[0])
+        col = 0
+        for t, s in zip(tensors, shapes, strict=True):
+            part = (
+                dequantize(t.data[lo:hi], t.tensor_type)
+                if len(s) > 1
+                else dequantize(t.data, t.tensor_type)
+            )
+            part = part.astype(np.float32, copy=False).reshape(
+                (hi - lo, *s[1:]) if len(s) > 1 else s
+            )
+            if len(s) > 1:
+                dst[lo:hi, col : col + s[1]] = part
+                col += s[1]
+            else:
+                dst[...] = part
+    dst.flush()
+    del dst
+    tmp.rename(out)
+
+
+def read_state_dict(
+    path: Path, cache: Path, layers: int | None = None
+) -> tuple[dict[str, torch.Tensor], dict]:
     """Dequantized float32 tensors under HF names, memory-mapped from `cache` (filled on first
-    use, one .npy per tensor), plus a summary of the GGUF tensor types."""
+    use, one .npy per tensor), plus a summary of the GGUF tensor types. Only the first `layers`
+    blocks are read (all blocks of the HF model when None; anything past them is skipped)."""
     reader = GGUFReader(path)
     arch_field = reader.fields["general.architecture"]
     arch = bytes(arch_field.parts[arch_field.data[0]]).decode()
     if arch not in BLOCK_NAMES:
         raise SystemExit(f"GGUF architecture {arch!r} has no HF name map yet")
-    done = cache / "complete.json"
+    if layers is None:
+        layers = int(reader.fields[f"{arch}.block_count"].parts[-1][0])
+
+    def wanted(name: str) -> bool:
+        m = re.match(r"^blk\.(\d+)\.", name)
+        return m is None or (int(m.group(1)) < layers and ".nextn." not in name)
+
+    by_name = {t.name: t for t in reader.tensors if wanted(t.name)}
+    # cache file name -> GGUF tensors it is made of
+    jobs: dict[str, list] = {}
+    fused_parts = {p for parts in FUSED.get(arch, {}).values() for p in parts}
+    for name, t in by_name.items():
+        m = BLOCK_RE.match(name)
+        part = m.group(2) if m else None
+        if part in fused_parts:
+            for fused, parts in FUSED[arch].items():
+                if part == parts[0]:
+                    jobs[f"blk.{m.group(1)}.{fused}.{m.group(3)}"] = [
+                        by_name[f"blk.{m.group(1)}.{p}.{m.group(3)}"] for p in parts
+                    ]
+        else:
+            jobs[name] = [t]
     types: dict[str, int] = {}
-    for t in reader.tensors:
+    for t in by_name.values():
         types[t.tensor_type.name] = types.get(t.tensor_type.name, 0) + 1
+    done = cache / "complete.json"
     if not done.exists():
         cache.mkdir(parents=True, exist_ok=True)
-        for t in reader.tensors:
-            # ggml dims are innermost-first; numpy/HF shapes are outermost-first.
-            shape = tuple(int(d) for d in reversed(t.shape))
-            values = dequantize(t.data, t.tensor_type).astype(np.float32, copy=False)
-            tmp = cache / f"{t.name}.tmp.npy"
-            np.save(tmp, values.reshape(shape))
-            tmp.rename(cache / f"{t.name}.npy")
-        done.write_text(json.dumps({"file": path.name, "tensor_types": types}))
+        for name, tensors in jobs.items():
+            write_dequantized(tensors, cache / f"{name}.npy")
+        done.write_text(json.dumps({"file": path.name, "layers": layers, "tensor_types": types}))
     state: dict[str, torch.Tensor] = {}
-    for t in reader.tensors:
+    for name in jobs:
         # Copy-on-write mapping: writable for torch, pages stay backed by the cache file.
-        state[hf_name(arch, t.name)] = torch.from_numpy(
-            np.load(cache / f"{t.name}.npy", mmap_mode="c")
-        )
-    return state, {"architecture": arch, "tensor_types": types}
+        state[hf_name(arch, name)] = torch.from_numpy(np.load(cache / f"{name}.npy", mmap_mode="c"))
+    return state, {"architecture": arch, "layers": layers, "tensor_types": types}
 
 
 @contextlib.contextmanager
@@ -112,15 +208,18 @@ def params_on_meta() -> Iterator[None]:
 
 
 def build_model(
-    hf_dir: Path, gguf_path: Path, cache: Path, dtype: torch.dtype
+    hf_dir: Path, gguf_path: Path, cache: Path, dtype: torch.dtype, layers: int | None = None
 ) -> tuple[torch.nn.Module, dict]:
-    """The HF model of `hf_dir`'s config.json running `gguf_path`'s dequantized weights."""
+    """The HF model of `hf_dir`'s config.json running `gguf_path`'s dequantized weights, cut to
+    its first `layers` blocks when given (`cache` must then be specific to that cut)."""
     if dtype != torch.float32:
         raise SystemExit("GGUF references run in float32 (the .npy cache is float32)")
     config = AutoConfig.from_pretrained(hf_dir)
+    if layers is not None:
+        truncate_config(config, layers)
     with params_on_meta():
         model = AutoModelForCausalLM.from_config(config, dtype=dtype, attn_implementation="eager")
-    state, summary = read_state_dict(gguf_path, cache)
+    state, summary = read_state_dict(gguf_path, cache, config.num_hidden_layers)
     load_into(model, state)
     return model, summary
 

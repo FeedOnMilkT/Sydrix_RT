@@ -23,7 +23,6 @@ scripts/dev lint       # clippy、ruff、引擎模块分层检查
 scripts/dev bench ..   # 与 llama.cpp 对照；--check 查回归
 scripts/dev tune-gpu ..  # 实测本机 GPU 的内核参数
 scripts/dev py-sync    # 用 uv 建立 tools/.venv（torch、transformers、coremltools）
-scripts/dev ane-probe  # Core ML / Neural Engine 冒烟测试与计时
 scripts/dev help
 ```
 

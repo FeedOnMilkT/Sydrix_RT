@@ -124,7 +124,9 @@ pub enum GgufValue {
     F64(f64),
     Bool(bool),
     Str(String),
-    /// Contents skipped; element type id and length kept.
+    /// An array of bools, kept whole (per-layer flags such as the sliding-window pattern).
+    Bools(Vec<bool>),
+    /// Any other array: contents skipped; element type id and length kept.
     Array {
         elem_type: u32,
         len: u64,
@@ -145,6 +147,13 @@ impl GgufValue {
             Self::F64(v) => Some(v),
             Self::U64(v) => Some(v as f64),
             Self::I64(v) => Some(v as f64),
+            _ => None,
+        }
+    }
+
+    pub fn as_bools(&self) -> Option<&[bool]> {
+        match self {
+            Self::Bools(v) => Some(v),
             _ => None,
         }
     }
@@ -258,8 +267,13 @@ impl<'a> Cursor<'a> {
             9 => {
                 let elem_type = self.u32()?;
                 let len = self.u64()?;
-                self.skip_array(elem_type, len)?;
-                GgufValue::Array { elem_type, len }
+                if elem_type == 7 {
+                    let n = usize::try_from(len).or_else(|_| err("array too long"))?;
+                    GgufValue::Bools(self.take(n)?.iter().map(|&b| b != 0).collect())
+                } else {
+                    self.skip_array(elem_type, len)?;
+                    GgufValue::Array { elem_type, len }
+                }
             }
             10 => GgufValue::U64(self.u64()?),
             11 => GgufValue::I64(i64::from_le_bytes(self.array()?)),

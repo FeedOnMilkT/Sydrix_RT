@@ -7,6 +7,7 @@
 
 #include "backends/metal/chip_profile.hpp"
 #include "backends/metal/metal_device.hpp"
+#include "common/sdx_shared.h"
 #include "core/status.hpp"
 #include "format/dtype.hpp"
 #include "format/weight_ref.hpp"
@@ -22,34 +23,55 @@ struct MatmulKernel {
   uint32_t threadgroup_bytes = 0;  // threadgroup(0) memory length, 0 = none
 };
 
-// The kernels of one matrix, by row count M (ADR-008 ②).
+// The kernels of one matrix, by row count M (ADR-008 ②). For experts (MatrixShape::use) M counts
+// the tokens per expert, see MetalOps::moe_sorts().
 struct MatmulKernels {
-  MatmulKernel gemv;  // M < gemm_min_rows, one dispatch per input row
-  MatmulKernel gemm;  // M >= gemm_min_rows
+  MatmulKernel gemv;          // M < gemm_min_rows, one dispatch per input row
+  MatmulKernel gemv_half[2];  // for half inputs: one token, and two with one read of the weights
+  MatmulKernel gemm[SDX_GEMM_SHAPES];  // M >= gemm_min_rows, by tile shape
   uint32_t gemm_min_rows = 0;
+};
+
+// A kernel that writes or reads matmul inputs, for each of their formats (sdx_half_input.h).
+struct InputKernel {
+  MTL::ComputePipelineState* f32 = nullptr;
+  MTL::ComputePipelineState* half = nullptr;
+  [[nodiscard]] MTL::ComputePipelineState* get(bool half_inputs) const {
+    return half_inputs ? half : f32;
+  }
 };
 
 // Compute pipelines of every kernel the ops dispatch, resolved once per model.
 struct Kernels {
   // Indexed by format::index_of(dtype); set for dtypes with matrix_kernels (ADR-005 A).
   MTL::ComputePipelineState* embed[format::kDtypeCount] = {};
+  MTL::ComputePipelineState* unpack[format::kDtypeCount] = {};  // of these, the quantized ones
   // Matmul kernels compiled for each ExecutionPlan::matrix_shapes entry (MatrixPart::shape), and
   // the generic ones per dtype for matrices outside a plan (kNoMatrixShape).
   std::vector<MatmulKernels> shaped;
   MatmulKernels generic[format::kDtypeCount];
-  MTL::ComputePipelineState* rmsnorm = nullptr;
-  MTL::ComputePipelineState* add_rmsnorm = nullptr;
+  InputKernel rmsnorm;
+  InputKernel add_rmsnorm;
   MTL::ComputePipelineState* bias = nullptr;
   MTL::ComputePipelineState* qk_prep = nullptr;
   MTL::ComputePipelineState* attention = nullptr;
   // k_attention_decode compiled for each ExecutionPlan::head_shapes entry (HeadShape::shape).
-  std::vector<MTL::ComputePipelineState*> attention_decode;
+  std::vector<InputKernel> attention_decode;
   MTL::ComputePipelineState* attention_prefill = nullptr;
   MTL::ComputePipelineState* add = nullptr;
-  MTL::ComputePipelineState* swiglu = nullptr;
+  InputKernel swiglu;
   MTL::ComputePipelineState* to_channel_rows = nullptr;
   MTL::ComputePipelineState* from_channel_rows = nullptr;
   MTL::ComputePipelineState* add_channel_rows = nullptr;
+  // Only with experts among the shapes.
+  InputKernel moe_logits;
+  MTL::ComputePipelineState* moe_topk = nullptr;
+  MTL::ComputePipelineState* moe_sort = nullptr;
+  MTL::ComputePipelineState* moe_act = nullptr;
+  MTL::ComputePipelineState* moe_sum = nullptr;
+  MTL::ComputePipelineState* moe_channel_rows = nullptr;
+  MTL::ComputePipelineState* moe_gather = nullptr;
+  MTL::ComputePipelineState* moe_add_picked = nullptr;
   MTL::ComputePipelineState* sample_topk = nullptr;
   MTL::ComputePipelineState* sample_merge = nullptr;
 

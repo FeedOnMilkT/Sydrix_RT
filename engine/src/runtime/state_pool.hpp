@@ -23,7 +23,13 @@ class StatePool {
     uint32_t max_ctx = 0;
     uint32_t max_rows = 0;        // tokens per forward chunk
     uint32_t max_logit_rows = 1;  // rows of logits kept (1 = last token only)
+    // How far a session can always go back (Session::truncate()) in layers that read a window.
+    uint32_t rewind = kRewind;
   };
+  // The next prompt of a conversation differs from what the session holds in the last reply at
+  // most, usually in a few dozen tokens: chat templates render tool calls anew. A pass may write
+  // that many positions anyway, so this costs nothing.
+  static constexpr uint32_t kRewind = 1024;
 
   // Bytes of everything but the per-position state: activations, Block scratch, logits, RoPE
   // table (independent of max_ctx).
@@ -31,8 +37,23 @@ class StatePool {
   // Positions allocated for a context of max_ctx: whole groups of 8, as the matrix attention kernel
   // reads the keys. Without this a prefill into the last, partial group needs the slow kernel.
   static uint32_t capacity(uint32_t max_ctx) { return (max_ctx + 7) / 8 * 8; }
-  // Per-position state of every layer for a context of max_ctx positions.
-  static uint64_t state_bytes(const ExecutionPlan& plan, uint32_t max_ctx);
+  // The same for the state of one Block: no more than a ring of its window, the positions that a
+  // pass writes before it reads, and those to go back (ADR-016).
+  static uint32_t capacity(const blocks::BlockFootprint& block, const Shape& shape);
+  // Per-position state of every layer.
+  static uint64_t state_bytes(const ExecutionPlan& plan, const Shape& shape);
+  // A Block that reads the latest `window` positions and keeps `capacity` of them.
+  struct Window {
+    uint32_t window = 0;
+    uint32_t capacity = 0;
+    bool operator==(const Window&) const = default;
+  };
+  // Every different one of the plan; empty when all Blocks read all positions.
+  [[nodiscard]] std::span<const Window> windows() const { return windows_; }
+  // What a session of this shape cannot do without. If its context may be clamped, that is one of
+  // kEssentialContext positions.
+  static constexpr uint32_t kEssentialContext = 4096;
+  static uint64_t essential_bytes(const ExecutionPlan& plan, const Shape& wanted, bool clamp);
   // Largest max_ctx (<= the model's context_length) whose pool fits in `available` bytes; 0 when
   // not even the fixed part fits. The one place that sizes a context (ADR-007 ③).
   static uint32_t fit_context(const ExecutionPlan& plan, const Shape& shape, uint64_t available);
@@ -63,7 +84,8 @@ class StatePool {
   resource::Reservation fixed_;  // activations, scratch, logits, RoPE table
   resource::Reservation state_reservation_;
   std::vector<NS::SharedPtr<MTL::Buffer>> buffers_;
-  std::vector<MTL::Buffer*> layer_state_;
+  std::vector<runtime::LayerState> layer_state_;
+  std::vector<Window> windows_;
   runtime::GpuState state_;
 };
 

@@ -159,6 +159,10 @@ struct ConvertArgs {
     /// Output path instead of the default.
     #[arg(long)]
     out: Option<PathBuf>,
+    /// Keep only the first N layers and drop the MTP head (ADR-003 golden tests on models that
+    /// do not fit in memory). Test files only: the default output path is not used, give --out.
+    #[arg(long, requires = "out")]
+    layers: Option<u64>,
 }
 
 /// Quant label of a GGUF file (`general.file_type`), read before converting to name the output.
@@ -175,6 +179,7 @@ fn convert(args: ConvertArgs) -> anyhow::Result<()> {
         tokenizer_from,
         revision,
         out,
+        layers,
     } = args;
     let home = sydrix_format::store::sydrix_home()?;
     let hub_cache = std::env::var_os("HF_HUB_CACHE")
@@ -200,6 +205,7 @@ fn convert(args: ConvertArgs) -> anyhow::Result<()> {
         snapshot,
         model_id: model_id.clone(),
         out_path,
+        max_layers: layers,
     })
     .with_context(|| format!("converting {model}"))?;
     println!(
@@ -348,6 +354,7 @@ fn main() -> anyhow::Result<()> {
                     plan.state_bytes_per_token as f64 / 1024.0
                 );
                 println!("total needed       {:.2} GiB", gib(plan.total_bytes));
+                println!("left to the system {:.2} GiB", gib(plan.headroom_bytes));
                 println!(
                     "max fitting ctx    {} / {} tokens",
                     plan.fit_context, plan.model_context_length

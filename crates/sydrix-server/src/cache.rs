@@ -68,6 +68,7 @@ fn model_key(sdx: &Path, session: &Session<'_>) -> anyhow::Result<ModelKey> {
         file_bytes: file.file_bytes,
         layout_id: state.layout_id,
         bytes_per_token: state.bytes_per_token,
+        window: state.window,
     })
 }
 
@@ -150,12 +151,15 @@ impl SessionCache {
                 }
             };
             let first = s * SEGMENT_TOKENS;
-            if let Err(e) = session.export_state(first, SEGMENT_TOKENS, &mut buffer) {
-                eprintln!("[session cache] cannot save: {e}");
-                break;
-            }
+            let whole = match session.export_state(first, SEGMENT_TOKENS, &mut buffer) {
+                Ok(whole) => whole,
+                Err(e) => {
+                    eprintln!("[session cache] cannot save: {e}");
+                    break;
+                }
+            };
             let tokens = &history[first..first + SEGMENT_TOKENS];
-            self.store.write(&plan, tokens, buffer);
+            self.store.write(&plan, tokens, buffer, whole);
         }
         self.store.commit(&plan);
         while job.is_none() && !self.store.try_release_buffers() {
@@ -185,13 +189,16 @@ impl SessionCache {
             return Ok(());
         }
         let started = Instant::now();
-        session.truncate(from)?;
+        let from = session.truncate(from)?;
         history.truncate(from);
-        let restored = self.store.restore(&found, from, |tokens, state| {
-            session.import_state(tokens, state)?;
+        let restored = self.store.restore(&found, from, |tokens, state, whole| {
+            session.import_state(tokens, state, whole)?;
             history.extend_from_slice(tokens);
             Ok(())
-        })?;
+        });
+        // A restore that ended early may have left a point the session cannot go on from.
+        history.truncate(session.truncate(history.len())?);
+        let restored = restored?;
         eprintln!(
             "[session cache] restored {restored} tokens in {:.0} ms",
             started.elapsed().as_secs_f64() * 1e3

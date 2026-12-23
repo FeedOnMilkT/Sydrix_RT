@@ -165,6 +165,7 @@ fn convert_variant(v: &Variant) -> Result<PathBuf, BoxError> {
         tokenizer_from: Some(resolve("Test/E2e")?),
         model_id: format!("e2e-{}", v.name),
         out_path: out_path.clone(),
+        max_layers: None,
     })?;
     Ok(out_path)
 }
@@ -265,7 +266,7 @@ fn q8_0_model_runs_through_the_engine() -> TestResult {
     assert_eq!(s.n_tokens(), 16);
 
     // Prefix reuse reproduces the same greedy continuation.
-    s.truncate(prompt.len())?;
+    assert_eq!(s.truncate(prompt.len())?, prompt.len());
     let mut again = Vec::new();
     for _ in 0..6 {
         again.push(s.decode(&greedy, None)?);
@@ -286,7 +287,7 @@ fn q8_0_model_runs_through_the_engine() -> TestResult {
     };
     let n = s.n_tokens();
     let a = s.decode(&hot, None)?;
-    s.truncate(n)?;
+    assert_eq!(s.truncate(n)?, n);
     let b = s.decode(&hot, None)?;
     assert_eq!(a, b);
 

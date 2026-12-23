@@ -25,7 +25,9 @@ from common import REPO_ROOT  # noqa: E402
 
 PROFILER = REPO_ROOT / "build/release/tools/bench/kernels/sydrix_kernel_profile"
 CHIP_RE = re.compile(r"^chip (\S+), parameters of (\S+)", re.MULTILINE)
-DECODE_RE = re.compile(r"^decode at depth \d+: [\d.]+ tok/s, ([\d.]+) ms/token", re.MULTILINE)
+DECODE_RE = re.compile(
+    r"^decode at depth \d+, 1 per pass: [\d.]+ tok/s, ([\d.]+) ms/pass", re.MULTILINE
+)
 PREFILL_RE = re.compile(r"^prefill (\d+) tokens: ([\d.]+) tok/s", re.MULTILINE)
 DTYPES = {"q8_0": ["q8_0"], "q4_k_m": ["q4_k", "q6_k"]}
 GEMV_SHAPES = ["2x1", "2x2", "2x4", "4x1", "4x2", "4x4", "8x1", "8x2"]

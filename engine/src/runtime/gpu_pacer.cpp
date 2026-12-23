@@ -1,6 +1,7 @@
 #include "runtime/gpu_pacer.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <thread>
 
@@ -21,6 +22,10 @@ double smoothed(double average, double sample) {
   return average == 0.0 ? sample : 0.7 * average + 0.3 * sample;
 }
 
+size_t size_class(uint32_t chunk) {
+  return std::min<size_t>(std::bit_width(chunk), GpuPacer::kSizeClasses) - 1;
+}
+
 }  // namespace
 
 GpuPacer::GpuPacer(uint32_t n_layers, uint32_t max_rows)
@@ -28,12 +33,28 @@ GpuPacer::GpuPacer(uint32_t n_layers, uint32_t max_rows)
       max_rows_(max_rows),
       prefill_chunk_(std::min(kFirstChunk, max_rows)) {}
 
+double GpuPacer::prefill_cost(uint32_t chunk) const {
+  // Without a sample of this size a smaller one is the safe guess, then the next larger one.
+  const size_t own = size_class(chunk);
+  for (size_t i = own + 1; i-- > 0;) {
+    if (prefill_layer_tok_s_[i] > 0.0) {
+      return prefill_layer_tok_s_[i];
+    }
+  }
+  for (size_t i = own + 1; i < kSizeClasses; ++i) {
+    if (prefill_layer_tok_s_[i] > 0.0) {
+      return prefill_layer_tok_s_[i];
+    }
+  }
+  return 0.0;
+}
+
 double GpuPacer::layer_seconds(const Pass& pass) const {
   switch (pass.kind) {
     case Kind::kDecode:
       return decode_layer_s_;
     case Kind::kPrefill:
-      return prefill_layer_tok_s_ * pass.chunk;
+      return prefill_cost(pass.chunk) * pass.chunk;
     case Kind::kShared:
       return shared_layer_tok_s_ * pass.chunk;
   }
@@ -77,10 +98,11 @@ bool GpuPacer::observe(const Pass& pass, const backends::metal::GpuTiming& timin
       }
     } else {
       passes_alone_ -= std::min(passes_alone_, 1U);
-      prefill_layer_tok_s_ = smoothed(prefill_layer_tok_s_, layer_tok_s);
+      double& cost = prefill_layer_tok_s_[size_class(pass.chunk)];
+      cost = smoothed(cost, layer_tok_s);
       if (budget_s > 0.0) {
-        const auto safe_rows =
-            static_cast<uint32_t>(std::max(1.0, kTargetFraction * budget_s / prefill_layer_tok_s_));
+        const auto safe_rows = static_cast<uint32_t>(
+            std::max(1.0, kTargetFraction * budget_s / prefill_cost(prefill_chunk_)));
         prefill_chunk_ = std::max(1U, std::min({max_rows_, safe_rows, prefill_chunk_ * 2U}));
       }
     }

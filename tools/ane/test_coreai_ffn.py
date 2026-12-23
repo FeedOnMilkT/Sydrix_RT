@@ -8,27 +8,28 @@ from pathlib import Path
 
 import coreai_ffn
 import numpy as np
+from graphs import Swiglu
 
 
 def toy(rng, hidden=256, units=512):
-    return tuple(
-        rng.normal(size=s).astype(np.float32) * 0.05
-        for s in ((units, hidden),) * 2 + ((hidden, units),)
-    )
+    shapes = ((units, hidden),) * 2 + ((hidden, units),)
+    matrices = (rng.normal(size=s).astype(np.float32) * 0.05 for s in shapes)
+    states = rng.normal(size=(16, hidden)).astype(np.float32)
+    return Swiglu(*matrices, np.ones(hidden, np.float32), states)
 
 
 class Text(unittest.TestCase):
-    def test_graph_has_three_convolutions_and_names_its_surfaces(self):
-        text = coreai_ffn.mlir(*toy(np.random.default_rng(0)), 8, 1.0, 256)
-        self.assertEqual(text.count("coreai.conv2d"), 3)
-        self.assertEqual(text.count("coreai.lut_to_dense"), 3)
+    def test_graph_has_a_convolution_per_table_and_names_its_surfaces(self):
+        text = coreai_ffn.mlir(toy(np.random.default_rng(0)), (8, 4), 256)
+        self.assertEqual(text.count("coreai.conv2d"), 6)  # two tables per matrix
+        self.assertEqual(text.count("coreai.lut_to_dense"), 6)
         self.assertIn('{coreai.name = "x"}', text)
         self.assertIn('{coreai.name = "y"}', text)
         self.assertIn("tensor<512x256x1x1xui8>", text)
         self.assertIn("tensor<32x1x1x1x256x1xf16>", text)  # one table per 16 rows
 
     def test_four_bit_tables_have_sixteen_entries(self):
-        text = coreai_ffn.mlir(*toy(np.random.default_rng(0)), 4, 1.0, 256)
+        text = coreai_ffn.mlir(toy(np.random.default_rng(0)), (4,), 256)
         self.assertIn("tensor<32x1x1x1x16x1xf16>", text)
         self.assertIn("xui4>", text)
 
@@ -44,7 +45,7 @@ class Compiled(unittest.TestCase):
         rng = np.random.default_rng(0)
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
-            text = coreai_ffn.mlir(*toy(rng), 8, 1.0, 256)
+            text = coreai_ffn.mlir(toy(rng), (8, 4), 256)
             ne = coreai_ffn.compile(text, tmp / "ne.aimodelc", arch)
             self.assertTrue(coreai_ffn.fully_on_neural_engine(ne))
             source = tmp / "g.aimodel"

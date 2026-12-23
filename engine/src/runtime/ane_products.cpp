@@ -1,0 +1,510 @@
+#include "runtime/ane_products.hpp"
+
+#include <chrono>
+#include <cstring>
+#include <string>
+#include <utility>
+
+#include "core/clock.hpp"
+#include "core/log.hpp"
+
+namespace sydrix::runtime {
+
+using backends::ane::Element;
+using backends::ane::Port;
+using backends::metal::BufView;
+using backends::metal::CommandStream;
+using backends::metal::ExpertRows;
+using backends::metal::Int8Rows;
+using backends::metal::MetalOps;
+using backends::metal::MoeRouting;
+using backends::metal::MoeSpec;
+using format::AneProduct;
+
+namespace {
+
+// Longest wait for the GPU to reach a call; it only gets there if a command buffer has failed.
+constexpr auto kReadyTimeout = std::chrono::seconds(10);
+// Two lanes take three turns per layer each (CommandStream::yield()):
+//   1. the rest of the experts of the layer before, then the input of the attention's first product
+//   2. the attention, up to the input of its last product
+//   3. the routing, the input of the picked experts, and the first part of the other experts
+// The first two end with work for the Neural Engine, during which the GPU has the rest of the other
+// lane's experts to compute. How much of them is the first part, the calibration finds by trying
+// (format::AneProductSet::experts_head).
+
+// Order of the inputs, as in tools/ane/weightless.py.
+enum ProductInput : uint8_t { kX, kW, kWScale };
+enum ExpertsInput : uint8_t { kExpertsX, kGateUp, kGateUpScale, kDown, kDownScale };
+
+backends::ane::ProductGraphSpec graph_spec(const AneProduct& g, const std::filesystem::path& dir) {
+  backends::ane::ProductGraphSpec s{.path = dir / g.file};
+  if (g.kind == AneProduct::Kind::kProduct) {
+    s.inputs = {{"x", Element::kF16, 1, g.cols, g.tokens},
+                {"w", Element::kInt8, 1, g.rows, g.cols, /*shared=*/true, /*weights=*/true},
+                {"w_scale", Element::kF16, 1, g.rows, 1, /*shared=*/true, /*weights=*/true}};
+    s.output = {"y", Element::kF16, 1, g.rows, g.tokens};
+    s.instances = kLanes;
+  } else {
+    s.inputs = {{"x", Element::kF16, g.experts, g.hidden, g.tokens},
+                {"gate_up", Element::kInt8, g.experts, 2 * g.inter, g.hidden, false, true},
+                {"gate_up_scale", Element::kF16, g.experts, 2 * g.inter, 1, false, true},
+                {"down", Element::kInt8, g.experts, g.hidden, g.inter, false, true},
+                {"down_scale", Element::kF16, g.experts, g.hidden, 1, false, true}};
+    s.output = {"y", Element::kF16, g.experts, g.hidden, g.tokens};
+    s.instances = kLanes * g.calls;
+  }
+  return s;
+}
+
+uint64_t surface_bytes(const Port& p) {
+  constexpr uint64_t kRowAlign = 64;
+  constexpr uint64_t kPage = 16384;
+  const uint64_t row = uint64_t{p.cols} * (p.element == Element::kInt8 ? 1 : 2);
+  const uint64_t bytes = (row + kRowAlign - 1) / kRowAlign * kRowAlign * p.matrices * p.rows;
+  return (bytes + kPage - 1) / kPage * kPage;
+}
+
+// `lent`: the weights are in the surfaces of another graph.
+uint64_t surface_bytes(const backends::ane::ProductGraphSpec& s, bool lent) {
+  uint64_t bytes = s.instances * surface_bytes(s.output);
+  for (const auto& p : s.inputs) {
+    if (!p.weights || !lent) {
+      bytes += (p.shared ? 1 : s.instances) * surface_bytes(p);
+    }
+  }
+  return bytes;
+}
+
+// Whether `a` has room for the weights of `b`, as graphs for chunks of different sizes have.
+bool lends_weights(const AneProduct& a, const AneProduct& b) {
+  return a.kind == b.kind && a.rows == b.rows && a.cols == b.cols && a.experts == b.experts &&
+         a.hidden == b.hidden && a.inter == b.inter && a.calls >= b.calls;
+}
+// Whether `b` is the same graph, with no more calls per layer.
+bool covers(const AneProduct& a, const AneProduct& b) {
+  return a.file == b.file && a.tokens == b.tokens && lends_weights(a, b);
+}
+// The graphs of all sets, those of the largest first: they have the most calls, so the others can
+// borrow their surfaces.
+std::vector<AneProduct> loading_order(const format::AneProducts& m) {
+  std::vector<AneProduct> all;
+  for (auto set = m.sets.rbegin(); set != m.sets.rend(); ++set) {
+    all.insert(all.end(), set->graphs.begin(), set->graphs.end());
+  }
+  return all;
+}
+
+bool quantized(const format::WeightRef& w) { return format::planes_of(w.dtype).count != 0; }
+
+}  // namespace
+
+std::optional<ProductsArtifact> find_products(
+    const std::filesystem::path& root, uint32_t weight_bits,
+    std::span<const backends::ane::Framework> frameworks) {
+  for (const auto& fw : frameworks) {
+    const auto dir = root / (std::string(fw.name) + "-" + std::to_string(weight_bits) + "bit");
+    const auto path = dir / "products.json";
+    std::error_code ec;
+    if (fw.load_product == nullptr || !std::filesystem::exists(path, ec) || !fw.available()) {
+      continue;
+    }
+    auto manifest = format::read_ane_products(path);
+    if (manifest.is_ok() && manifest.value().framework == fw.name) {
+      return ProductsArtifact{&fw, dir, std::move(manifest.value())};
+    }
+    log::warn("ignoring the Neural Engine graphs in " + dir.string() + ": " +
+              (manifest.is_ok() ? "made for another framework" : manifest.status().message()));
+  }
+  return std::nullopt;
+}
+
+uint64_t AneProducts::bytes_of(const ProductsArtifact& artifact) {
+  uint64_t bytes = 0;
+  const auto all = loading_order(artifact.manifest);
+  for (auto g = all.begin(); g != all.end(); ++g) {
+    const std::span<const AneProduct> before(all.begin(), g);
+    if (std::ranges::any_of(before, [&](const AneProduct& other) { return covers(other, *g); })) {
+      continue;
+    }
+    const bool lent = std::ranges::any_of(
+        before, [&](const AneProduct& other) { return lends_weights(other, *g); });
+    bytes += g->bytes + surface_bytes(graph_spec(*g, artifact.dir), lent);
+  }
+  return bytes;
+}
+
+Result<std::unique_ptr<AneProducts>> AneProducts::create(backends::metal::MetalDevice& gpu,
+                                                         resource::MemoryLedger& ledger,
+                                                         const ProductsArtifact& artifact) {
+  constexpr const char* kWhat = "the Neural Engine's surfaces";
+  auto reserved = ledger.reserve(resource::MemCategory::kNeuralEngine, bytes_of(artifact), kWhat);
+  ProductsArtifact fits = artifact;
+  while (reserved.status().code() == Code::kOutOfMemory && fits.manifest.sets.size() > 1) {
+    fits.manifest.sets.pop_back();
+    auto fewer = ledger.reserve(resource::MemCategory::kNeuralEngine, bytes_of(fits), kWhat);
+    if (fewer.is_ok()) {
+      reserved = std::move(fewer);
+    }
+  }
+  if (!reserved.is_ok()) {
+    return reserved.status();
+  }
+  std::unique_ptr<AneProducts> o(new AneProducts(fits.manifest));
+  o->reservation_ = std::move(reserved.value());
+  if (auto st = o->load(gpu, fits); !st.is_ok()) {
+    return st;
+  }
+  o->reservation_.mark_taken();
+  return o;
+}
+
+Status AneProducts::load(backends::metal::MetalDevice& gpu, const ProductsArtifact& artifact) {
+  const auto all = loading_order(artifact.manifest);
+  auto first = static_cast<uint32_t>(all.size());
+  for (const auto& set : artifact.manifest.sets) {
+    first -= static_cast<uint32_t>(set.graphs.size());
+    sets_.push_back(
+        {set.tokens, set.experts_head, first, static_cast<uint32_t>(set.graphs.size())});
+  }
+  graphs_.reserve(all.size());
+  for (const auto& g : all) {
+    if (const auto same = std::ranges::find_if(
+            graphs_, [&](const Graph& other) { return covers(other.spec, g); });
+        same != graphs_.end()) {
+      graphs_.push_back(*same);
+      graphs_.back().spec = g;
+      continue;
+    }
+    auto spec = graph_spec(g, artifact.dir);
+    const auto like = std::ranges::find_if(
+        graphs_, [&](const Graph& other) { return lends_weights(other.spec, g); });
+    const auto lender = like - graphs_.begin();
+    if (like != graphs_.end()) {
+      spec.like = like->graph.get();
+    }
+    Graph& graph = graphs_.emplace_back();
+    graph.spec = g;
+    graph.flops = 2ULL * g.tokens *
+                  (g.kind == AneProduct::Kind::kProduct ? uint64_t{g.rows} * g.cols
+                                                        : 3ULL * g.experts * g.hidden * g.inter);
+    auto loaded = artifact.framework->load_product(spec);
+    if (!loaded.is_ok()) {
+      return loaded.status();
+    }
+    graph.graph = std::move(loaded.value());
+    const auto wrap = [&](const backends::ane::Surface& s, NS::SharedPtr<MTL::Buffer>& buffer,
+                          uint32_t& stride) {
+      auto wrapped = gpu.wrap_host_memory(s.data, s.bytes);
+      if (!wrapped.is_ok()) {
+        return wrapped.status();
+      }
+      std::memset(s.data, 0, s.bytes);  // a new surface may hold anything
+      buffer = std::move(wrapped.value());
+      stride = s.stride;
+      return Status::ok();
+    };
+    for (uint32_t i = 0; i < spec.instances; ++i) {
+      Instance& in = graph.instances.emplace_back();
+      for (uint32_t p = 0; p < spec.inputs.size(); ++p) {
+        const Instance* from = spec.inputs[p].shared && i != 0 ? &graph.instances[0]
+                               : spec.inputs[p].weights && spec.like != nullptr
+                                   ? &graphs_[static_cast<size_t>(lender)].instances[i]
+                                   : nullptr;
+        if (from != nullptr) {
+          in.in[p] = from->in[p];
+          in.in_stride[p] = from->in_stride[p];
+          continue;
+        }
+        if (auto st = wrap(graph.graph->input(i, p), in.in[p], in.in_stride[p]); !st.is_ok()) {
+          return st;
+        }
+      }
+      if (auto st = wrap(graph.graph->output(i), in.out, in.out_stride); !st.is_ok()) {
+        return st;
+      }
+    }
+  }
+  listener_ = NS::TransferPtr(MTL::SharedEventListener::alloc()->init());
+  bool ok = static_cast<bool>(listener_);
+  for (uint32_t lane = 0; lane < kLanes; ++lane) {
+    ready_[lane] = NS::TransferPtr(gpu.device()->newSharedEvent());
+    done_[lane] = NS::TransferPtr(gpu.device()->newSharedEvent());
+    ok = ok && ready_[lane] && done_[lane];
+    // Two samples per encoder; past the end encoders go untimed.
+    if (auto samples = gpu.new_timestamp_buffer(4 * backends::metal::kMaxPassCbs);
+        samples.is_ok()) {
+      encoder_samples_[lane] = std::move(samples.value());
+    }
+  }
+  if (!ok) {
+    return {Code::kDevice, "cannot create a Metal event"};
+  }
+  // The first call of a graph is slow.
+  for (const auto& graph : graphs_) {
+    if (auto st = run_call({.graph = &graph}, nullptr); !st.is_ok()) {
+      return st;
+    }
+  }
+  return Status::ok();
+}
+
+// Without what fills up the graph's fixed shape.
+uint64_t AneProducts::used_flops(const Call& call) {
+  const auto& g = call.graph->spec;
+  uint64_t tokens = call.rows;
+  for (uint32_t e = 0; call.picked != nullptr && e < g.experts; ++e) {
+    tokens += call.picked[e].count;
+  }
+  return 2 * tokens *
+         (g.kind == AneProduct::Kind::kProduct ? uint64_t{g.rows} * g.cols
+                                               : 3ULL * g.hidden * g.inter);
+}
+
+Status AneProducts::run_call(const Call& call, core::Trace* trace) {
+  const Graph& g = *call.graph;
+  const double start = core::monotonic_seconds();
+  Status st = g.graph->run(call.instance);
+  const double end = core::monotonic_seconds();
+  if (!st.is_ok()) {
+    failed_ = true;
+  }
+  busy_seconds_ = busy_seconds_ + (end - start);
+  last_used_ = end;
+  if (trace != nullptr) {
+    trace->add({core::TraceUnit::kAne,
+                g.spec.kind == AneProduct::Kind::kProduct ? "product" + std::to_string(g.spec.rows)
+                                                          : "experts",
+                start, end, 0, used_flops(call), g.flops});
+  }
+  return st;
+}
+
+// ------------------------------------------------------------------------------------------ Lane
+
+class AneProducts::Pass::Lane final : public blocks::ProductUnit {
+ public:
+  Lane(Pass& pass, uint32_t index, CommandStream& stream)
+      : pass_(pass), o_(pass.o_), index_(index), stream_(stream) {}
+
+  bool product(MetalOps& ops, BufView in, const format::MatrixRef& w, BufView out, uint32_t rows,
+               uint32_t n, uint32_t k) override {
+    const auto it = std::ranges::find_if(pass_.graphs_, [&](const Graph& g) {
+      return g.spec.kind == AneProduct::Kind::kProduct && g.spec.rows == n && g.spec.cols == k &&
+             rows <= g.spec.tokens;
+    });
+    if (it == pass_.graphs_.end() ||
+        !std::ranges::all_of(w.parts, [](const auto& p) { return quantized(p.w); })) {
+      return false;
+    }
+    const Instance& s = it->instances[index_];
+    if (index_ == 0) {
+      if (it->unpacked != nullptr) {
+        return false;  // the second lane still needs the matrix that is there
+      }
+      stream_.start_after(it->used_place);
+      ops.unpack(w, k,
+                 {{s.in[kW].get()}, {s.in[kWScale].get()}, s.in_stride[kW], s.in_stride[kWScale]});
+      it->unpacked = pass_.lane_count_ > 1 ? &w : nullptr;
+      it->unpacked_place = stream_.place();
+    } else if (std::exchange(it->unpacked, nullptr) == &w) {
+      stream_.start_after(it->unpacked_place);
+    } else {
+      return false;
+    }
+    ops.to_channel_rows(in, {s.in[kX].get()}, rows, k, s.in_stride[kX]);
+    add_call({.graph = &*it, .instance = index_, .rows = rows});
+    hand_over();
+    stream_.yield();
+    collect(o_.calls_[index_].size());
+    if (index_ != 0) {
+      it->used_place = stream_.place();
+    }
+    ops.from_channel_rows(out, {s.out.get()}, rows, n, s.out_stride);
+    return true;
+  }
+
+  void begin_state() override {
+    if (index_ != 0) {
+      stream_.start_after(pass_.state_place_);
+    }
+  }
+  void end_state() override {
+    if (index_ == 0) {
+      pass_.state_place_ = stream_.place();
+    }
+  }
+
+  bool pick_experts(MoeSpec& spec) override {
+    spec.head = pass_.lane_count_ > 1 ? pass_.set_.experts_head : 0;
+    const auto it = std::ranges::find_if(pass_.graphs_, [&](const Graph& g) {
+      return g.spec.kind == AneProduct::Kind::kExperts && g.spec.hidden == spec.hidden &&
+             g.spec.inter == spec.inter && g.spec.experts * g.spec.calls <= spec.n_experts;
+    });
+    if (it == pass_.graphs_.end()) {
+      return false;
+    }
+    experts_ = &*it;
+    spec.picks = it->spec.experts * it->spec.calls;
+    spec.pick_tokens = it->spec.tokens;
+    return true;
+  }
+
+  void begin_experts(MetalOps& ops, BufView in, const format::MatrixPart& gate_up,
+                     const format::MatrixPart& down, const MoeRouting& r, const MoeSpec& spec,
+                     uint32_t rows) override {
+    const Graph& g = *experts_;
+    for (uint32_t c = 0; c < g.spec.calls; ++c) {
+      const uint32_t instance = index_ * g.spec.calls + c;
+      const Instance& s = g.instances[instance];
+      const uint32_t first = c * g.spec.experts;
+      const BufView picked = r.picked.bytes_at(first * sizeof(SdxMoeTile));
+      ops.unpack_experts(gate_up, picked, g.spec.experts,
+                         {{s.in[kGateUp].get()},
+                          {s.in[kGateUpScale].get()},
+                          s.in_stride[kGateUp],
+                          s.in_stride[kGateUpScale]});
+      ops.unpack_experts(down, picked, g.spec.experts,
+                         {{s.in[kDown].get()},
+                          {s.in[kDownScale].get()},
+                          s.in_stride[kDown],
+                          s.in_stride[kDownScale]});
+      ops.moe_gather(in, r,
+                     {{s.in[kExpertsX].get()}, s.in_stride[kExpertsX], g.spec.experts, first}, spec,
+                     rows);
+      const auto* tiles = static_cast<const uint8_t*>(picked.buf->contents());
+      add_call({.graph = &g,
+                .instance = instance,
+                .picked = tiles == nullptr
+                              ? nullptr
+                              : reinterpret_cast<const SdxMoeTile*>(tiles + picked.offset)});
+    }
+    first_experts_call_ = o_.calls_[index_].size() - g.spec.calls + 1;
+    hand_over();
+  }
+
+  void end_experts(MetalOps& ops, const MoeRouting& r, BufView out, const MoeSpec& spec,
+                   uint32_t rows) override {
+    const Graph& g = *experts_;
+    for (uint32_t c = 0; c < g.spec.calls; ++c) {
+      const Instance& s = g.instances[index_ * g.spec.calls + c];
+      collect(first_experts_call_ + c);
+      ops.moe_add_picked({{s.out.get()},
+                          s.out_stride,
+                          g.spec.experts,
+                          c * g.spec.experts,
+                          static_cast<float>(g.spec.shrink)},
+                         r, out, spec, rows);
+    }
+  }
+
+ private:
+  // The inputs of `call` are encoded: it is the next one of the lane.
+  void add_call(const Call& call) {
+    o_.calls_[index_].push_back(call);
+    if (pass_.stepwise_) {
+      Status st = stream_.sync();
+      if (st.is_ok()) {
+        st = o_.run_call(call, nullptr);
+      }
+      if (pass_.status_.is_ok()) {
+        pass_.status_ = st;
+      }
+    }
+  }
+  // The Neural Engine may start with the calls added so far.
+  void hand_over() {
+    if (!pass_.stepwise_) {
+      const uint64_t value = o_.calls_before_[index_] + o_.calls_[index_].size();
+      stream_.signal(o_.ready_[index_].get(), value);
+      o_.ready_[index_]->notifyListener(
+          o_.listener_.get(), value,
+          MTL::SharedEventNotificationFunction(
+              [wake = o_.wake_](MTL::SharedEvent*, uint64_t) { wake->release(); }));
+    }
+  }
+  void collect(uint64_t call) {
+    if (!pass_.stepwise_) {
+      stream_.wait_for(o_.done_[index_].get(), o_.calls_before_[index_] + call);
+    }
+  }
+
+  Pass& pass_;
+  AneProducts& o_;
+  uint32_t index_;
+  CommandStream& stream_;
+  const Graph* experts_ = nullptr;  // that pick_experts() chose
+  uint64_t first_experts_call_ = 0;
+};
+
+// ------------------------------------------------------------------------------------------ Pass
+
+AneProducts::Pass::Pass(AneProducts& products, uint32_t set, uint32_t lanes, bool stepwise,
+                        core::Trace* trace)
+    : lock_(products.mutex_),
+      o_(products),
+      set_(products.sets_[set]),
+      graphs_(std::span(products.graphs_).subspan(set_.first_graph, set_.graph_count)),
+      lane_count_(lanes),
+      stepwise_(stepwise),
+      trace_(trace) {
+  for (auto& calls : o_.calls_) {
+    calls.clear();
+  }
+  for (auto& graph : o_.graphs_) {
+    graph.unpacked = nullptr;
+    graph.used_place = 0;
+  }
+}
+
+AneProducts::Pass::~Pass() = default;
+
+blocks::ProductUnit* AneProducts::Pass::unit(uint32_t lane, CommandStream& stream) {
+  lanes_[lane] = std::make_unique<Lane>(*this, lane, stream);
+  return lanes_[lane].get();
+}
+
+Status AneProducts::Pass::serve(size_t count) {
+  while (!stepwise_ && status_.is_ok() && next_[0] + next_[1] < std::min(count, calls())) {
+    // Whole products first: their lane has nothing to do without them, while the GPU computes the
+    // other experts during those of the Neural Engine.
+    int pick = -1;
+    bool pick_whole = false;
+    for (uint32_t lane = 0; lane < kLanes; ++lane) {
+      const auto& calls = o_.calls_[lane];
+      const size_t next = next_[lane];
+      if (next == calls.size() ||
+          o_.ready_[lane]->signaledValue() < o_.calls_before_[lane] + next + 1) {
+        continue;
+      }
+      const bool whole = calls[next].graph->spec.kind == AneProduct::Kind::kProduct;
+      if (pick < 0 || (whole && !pick_whole)) {
+        pick = static_cast<int>(lane);
+        pick_whole = whole;
+      }
+    }
+    if (pick >= 0) {
+      status_ = o_.run_call(o_.calls_[pick][next_[pick]], trace_);
+      if (status_.is_ok()) {
+        o_.done_[pick]->setSignaledValue(o_.calls_before_[pick] + ++next_[pick]);
+      }
+    } else if (!o_.wake_->try_acquire_for(kReadyTimeout)) {
+      o_.failed_ = true;
+      status_ = {Code::kDevice, "the GPU did not reach a product of the Neural Engine"};
+    }
+  }
+  return status_;
+}
+
+Status AneProducts::Pass::finish() {
+  (void)serve(calls());
+  if (!stepwise_) {
+    for (uint32_t lane = 0; lane < kLanes; ++lane) {
+      o_.calls_before_[lane] += o_.calls_[lane].size();
+      o_.done_[lane]->setSignaledValue(o_.calls_before_[lane]);  // for what waits after an error
+    }
+  }
+  return status_;
+}
+
+}  // namespace sydrix::runtime

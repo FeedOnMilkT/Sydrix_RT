@@ -7,11 +7,9 @@ dependencies = [
   "numpy>=2.0",
   "torch>=2.6",
   "transformers>=4.51",
-  "safetensors>=0.5",
   "huggingface-hub>=0.30",
   "gguf>=0.17",
   "coremltools>=8.3",
-  "tqdm>=4.66",
 ]
 
 [dependency-groups]

@@ -30,7 +30,7 @@ std::unique_ptr<runtime::Runtime> make_runtime(const backends::metal::ChipProfil
   auto rt = std::move(created.value());
   rt->watchdog().set_probe(healthy_memory);
   rt->watchdog().evaluate_now(healthy_memory(), core::monotonic_seconds() + 10.0);
-  rt->memory().set_system_policy(healthy_memory, 2 * kGiB);
+  rt->memory().set_system_policy(healthy_memory, 2 * kGiB, 1 * kGiB);
   rt->memory().set_growth_veto(false);
   return rt;
 }

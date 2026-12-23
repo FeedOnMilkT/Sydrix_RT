@@ -49,7 +49,14 @@ P1 内核在 4B q4_k_m 上 decode 14.5 tok/s。只加单 token GEMV 之后（202
   | 现在 | 29.5 ms | 41.9 ms | 54.5 ms | 67.1 ms | 79.4 ms | 82.5 ms |
 
   阈值 `gemm_min_rows`：q8_0 为 4，q4_k / q6_k 为 7（f16 未调，取 3）。0.6B 的 M = 6 慢约 0.3 ms，其余测过的点持平或更快。
-- **留给 P5**：MTP 验证（M = 2–4）仍要把权重读 M 遍。要让验证一步的耗时接近单 token，需要一个多 token 共享权重读取的 GEMV。
+- **GEMM 瓦片改为三种形状（2026-12-23，P5）**：原来只有 64 列 × 32 token。每个权重在一个瓦片里只反量化一次，所以瓦片里 token 越多越快；但不足的 token 照样要乘。现在是 64 × 64、64 × 32，专家另有 128 × 16。每种形状单独编译（`SDX_FC_GEMM_SHAPE`）：两种编进同一个管线时，每一种都会变慢。
+  - 稠密矩阵一次只用一种形状（`dense_tile_shape()`）。为零头再派发一次，等待的时间比省下的多：80 token 时慢 12%。
+  - 专家按剩余 token 数切瓦片（`sdx_moe_tile_shape()`）。真实文本上每块 512 token，只用 64 × 32 时乘法多算 26%。
+  - 往 threadgroup 内存写数据的地址在 K 循环外算好，循环里只剩常量偏移；收尾写回不再用除法。这两处让专家的 GEMM 再快 5%。
+  - 交替对照（tok/s，旧 → 新）：4B q4_k_m 512 token 480 → 535；1.7B 40 / 80 / 300 token 735 / 1016 / 1151 → 720 / 997 / 1226（300 token 是改地址之前测的）；Mellum 1024 token 722 → 786。
+  - 试过但没用：让没有 token 的 SIMD 组跳过乘法（整组跳过不变，按 8 行细分慢 9%）；每块 1024 token（一层约 50 ms，超过命令缓冲上限）。
+- **一两个 token 的 matmul 输入用 half（2026-12-23，P5）**：范数、注意力、swiglu 的输出除以 32 存成 half（`sdx_half_input.h`），GEMV 少读一半激活。0.6B 单 token 从约 235 提到 247 tok/s，4B 从 57.4 提到 59.7。代价是 0.6B q4_k_m 的 1024 token 对照里，与参考不同的从 1 个增加到 4 个，都是前两名几乎相等的位置。更长的 pass 不受影响。
+- **两个 token 共享一次权重读取（P5）**：GEMV 编译成一次算两个 token（`SDX_FC_GEMV_TOKENS`）。稠密矩阵两个 token 只要一个的 1.3 倍时间，专家要 1.7–2.1 倍，因为相邻 token 选中的专家大多不同。完整 Mellum 一步 11.80 → 19.47 ms，MTP 因此搁置（见[开发计划](../../dev/development-plan.md) P5）。
 
 ### ③ decode 注意力（M = 1）
 
@@ -145,7 +152,7 @@ subagent 各自在独立 worktree 里工作，只跑合成小模型的测试；�
 ## 备选方案
 
 - **逐算子一个命令缓冲来计时**：实现更简单，但每次提交都让 GPU 空转并降频，小算子的数字会偏大。不采用。
-- **小 M 直接用 simdgroup MMA 寄存器内反量化**（llama.cpp `mul_mv_mma`、MLX `qmv_mma`）：对 MTP 和 MoE 有价值，P2 没有使用者，留到 P5。
+- **小 M 直接用 simdgroup MMA 寄存器内反量化**（llama.cpp `mul_mv_mma`、MLX `qmv_mma`）：对 MTP 和 MoE 有价值，P2 没有使用者。P5 搁置 MTP 之后仍没有使用者。
 - **照搬 llama.cpp 的跨线程组 split-K**：每层多一次归约 dispatch，先看单线程组方案够不够。
 
 ## 关联

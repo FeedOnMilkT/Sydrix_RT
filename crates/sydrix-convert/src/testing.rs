@@ -1,5 +1,5 @@
 //! Test fixtures for this crate's tests and dependent crates' tests (feature `test-support`):
-//! a minimal GGUF writer, encoders for test tensor data, and a tiny synthetic Qwen3 written as
+//! a minimal GGUF writer, encoders for test tensor data, and tiny synthetic Qwen3 / Mellum written as
 //! a Hugging Face hub cache (GGUF repo + base repo with config.json / tokenizer.json). The
 //! converter itself never writes GGUF.
 
@@ -12,9 +12,11 @@ use crate::gguf::GgmlType;
 
 pub enum Value {
     U32(u32),
+    Bool(bool),
     F32(f32),
     Str(String),
     StrArray(Vec<String>),
+    BoolArray(Vec<bool>),
 }
 
 pub struct Tensor {
@@ -44,6 +46,10 @@ pub fn gguf(kv: &[(&str, Value)], tensors: &[Tensor]) -> Vec<u8> {
                 out.extend_from_slice(&4_u32.to_le_bytes());
                 out.extend_from_slice(&x.to_le_bytes());
             }
+            Value::Bool(x) => {
+                out.extend_from_slice(&7_u32.to_le_bytes());
+                out.push(u8::from(*x));
+            }
             Value::F32(x) => {
                 out.extend_from_slice(&6_u32.to_le_bytes());
                 out.extend_from_slice(&x.to_le_bytes());
@@ -51,6 +57,12 @@ pub fn gguf(kv: &[(&str, Value)], tensors: &[Tensor]) -> Vec<u8> {
             Value::Str(s) => {
                 out.extend_from_slice(&8_u32.to_le_bytes());
                 put_str(&mut out, s);
+            }
+            Value::BoolArray(items) => {
+                out.extend_from_slice(&9_u32.to_le_bytes());
+                out.extend_from_slice(&7_u32.to_le_bytes());
+                out.extend_from_slice(&(items.len() as u64).to_le_bytes());
+                out.extend(items.iter().map(|&b| u8::from(b)));
             }
             Value::StrArray(items) => {
                 out.extend_from_slice(&9_u32.to_le_bytes());
@@ -101,20 +113,21 @@ pub fn q8_0(values: &[f32]) -> Vec<u8> {
     out
 }
 
-/// `n_weights / 256` pseudo-random `Q4_K` or `Q6_K` blocks (deterministic in `seed`) with
-/// finite f16 scale fields. Not a quantization of anything: tests that only check the
-/// bit-exact re-layout need arbitrary valid blocks.
+/// Pseudo-random `Q4_K`, `Q6_K` or `Q5_0` blocks (deterministic in `seed`) covering
+/// `n_weights`, with finite f16 scale fields. Not a quantization of anything: tests that only
+/// check the bit-exact re-layout need arbitrary valid blocks.
 pub fn k_blocks(t: GgmlType, n_weights: u64, seed: u64) -> Vec<u8> {
-    let (bytes, f16_at): (usize, &[usize]) = match t {
-        GgmlType::Q4K => (144, &[0, 2]),
-        GgmlType::Q6K => (210, &[208]),
-        _ => panic!("k_blocks: {} is not a K-quant handled here", t.name()),
+    let (weights, bytes, f16_at): (u64, usize, &[usize]) = match t {
+        GgmlType::Q4K => (256, 144, &[0, 2]),
+        GgmlType::Q6K => (256, 210, &[208]),
+        GgmlType::Q5_0 => (32, 22, &[0]),
+        _ => panic!("k_blocks: {} is not a quant handled here", t.name()),
     };
     let mut state = seed
         .wrapping_mul(6364136223846793005)
         .wrapping_add(1442695040888963407);
     let mut out = Vec::new();
-    for b in 0..n_weights / 256 {
+    for b in 0..n_weights / weights {
         let start = out.len();
         out.extend((0..bytes).map(|_| {
             state = state
@@ -123,7 +136,7 @@ pub fn k_blocks(t: GgmlType, n_weights: u64, seed: u64) -> Vec<u8> {
             (state >> 56) as u8
         }));
         for (k, &at) in f16_at.iter().enumerate() {
-            let d = half::f16::from_f32(0.01 * (1.0 + b as f32 + k as f32));
+            let d = half::f16::from_f32(0.01 * (1.0 + (b % 50) as f32 + k as f32));
             out[start + at..start + at + 2].copy_from_slice(&d.to_bits().to_le_bytes());
         }
     }
@@ -146,7 +159,7 @@ pub fn values(n: u64, seed: u64, scale: f32, center: f32) -> Vec<f32> {
 
 /// Test bytes of `n` weights of GGML type `ggml_type`, deterministic in `seed`: real Q8_0 /
 /// F16 / BF16 / F32 encodings of [`values`] (1-D tensors are norms near 1), arbitrary valid
-/// K-quant blocks, zeros for any other type (error-path tests).
+/// Q4_K / Q6_K / Q5_0 blocks, zeros for any other type (error-path tests).
 pub fn tensor_data(ggml_type: u32, n: u64, seed: u64, is_norm: bool) -> Vec<u8> {
     let (scale, center) = if is_norm { (0.2, 1.0) } else { (0.25, 0.0) };
     let v = values(n, seed + 1, scale, center);
@@ -162,8 +175,7 @@ pub fn tensor_data(ggml_type: u32, n: u64, seed: u64, is_norm: bool) -> Vec<u8> 
             .flat_map(|x| half::bf16::from_f32(*x).to_bits().to_le_bytes())
             .collect(),
         GgmlType::Q8_0 => q8_0(&v),
-        t @ (GgmlType::Q4K | GgmlType::Q6K) => k_blocks(t, n, seed),
-        GgmlType::Q5_0 => vec![0; (n / 32 * 22) as usize],
+        t @ (GgmlType::Q4K | GgmlType::Q6K | GgmlType::Q5_0) => k_blocks(t, n, seed),
         _ => vec![0; n as usize],
     }
 }
@@ -254,6 +266,175 @@ impl TinyQwen3 {
     }
 }
 
+/// A tiny Mellum: `layers` trunk blocks (3 sliding-window, then 1 global, repeating) plus an MTP
+/// block, 4-expert top-2 MoE in every block. Sizes keep every matrix `in` dimension a multiple
+/// of its quant group: 256 for the K-quants (hidden, head_dim x heads), 32 for Q5_0 / Q8_0
+/// (expert_ff).
+#[derive(Debug, Clone, Copy)]
+pub struct TinyMellum {
+    pub vocab: u64,
+    pub hidden: u64,
+    pub layers: u64,
+    pub heads: u64,
+    pub kv_heads: u64,
+    pub head_dim: u64,
+    pub experts: u64,
+    pub top_k: u64,
+    pub expert_ff: u64,
+    pub window: u64,
+    pub context: u64,
+    /// Whether the checkpoint carries the MTP block (GGUF block `layers`).
+    pub mtp: bool,
+}
+
+impl TinyMellum {
+    pub const DEFAULT: Self = Self {
+        vocab: 8,
+        hidden: 256,
+        layers: 4,
+        heads: 2,
+        kv_heads: 1,
+        head_dim: 128,
+        experts: 4,
+        top_k: 2,
+        expert_ff: 64,
+        window: 16,
+        context: 256,
+        mtp: true,
+    };
+
+    fn is_swa(i: u64) -> bool {
+        i % 4 != 3
+    }
+
+    /// The base repo's HF `config.json` (as JetBrains ships it).
+    pub fn config(&self) -> serde_json::Value {
+        let types: Vec<&str> = (0..self.layers)
+            .map(|i| {
+                if Self::is_swa(i) {
+                    "sliding_attention"
+                } else {
+                    "full_attention"
+                }
+            })
+            .collect();
+        json!({
+            "model_type": "mellum", "attention_bias": false, "dtype": "bfloat16",
+            "head_dim": self.head_dim, "hidden_act": "silu", "hidden_size": self.hidden,
+            "layer_types": types, "mlp_layer_types": vec!["sparse"; self.layers as usize],
+            "max_position_embeddings": self.context,
+            "moe_intermediate_size": self.expert_ff, "norm_topk_prob": true,
+            "num_attention_heads": self.heads, "num_experts": self.experts,
+            "num_experts_per_tok": self.top_k, "num_hidden_layers": self.layers,
+            "num_key_value_heads": self.kv_heads,
+            "num_nextn_predict_layers": u64::from(self.mtp), "rms_norm_eps": 1e-06,
+            "rope_parameters": {
+                "full_attention": {
+                    "rope_type": "yarn", "rope_theta": 500000.0, "factor": 16.0,
+                    "original_max_position_embeddings": 8192, "beta_fast": 32.0,
+                    "beta_slow": 1.0, "attention_factor": 1.2772588722239782
+                },
+                "sliding_attention": {"rope_type": "default", "rope_theta": 500000.0}
+            },
+            "sliding_window": self.window, "tie_word_embeddings": false,
+            "use_sliding_window": true, "vocab_size": self.vocab
+        })
+    }
+
+    /// Every GGUF tensor in file order: `matrix(name)` gives each matrix's type (llama.cpp
+    /// keeps the router `ffn_gate_inp` F32); norms are F32. Expert tensors are 3-D
+    /// `[experts, out, in]`.
+    pub fn tensors(&self, matrix: &dyn Fn(&str) -> u32) -> Vec<TensorDef> {
+        let (h, e, f) = (self.hidden, self.experts, self.expert_ff);
+        let (q, kv) = (self.heads * self.head_dim, self.kv_heads * self.head_dim);
+        let m = |name: String, shape: Vec<u64>| {
+            let ty = matrix(&name);
+            (name, shape, ty)
+        };
+        let mut out = vec![m("token_embd.weight".into(), vec![self.vocab, h])];
+        for i in 0..self.layers + u64::from(self.mtp) {
+            let b = |s: &str| format!("blk.{i}.{s}.weight");
+            out.extend([
+                (b("attn_norm"), vec![h], 0),
+                m(b("attn_q"), vec![q, h]),
+                m(b("attn_k"), vec![kv, h]),
+                m(b("attn_v"), vec![kv, h]),
+                m(b("attn_output"), vec![h, q]),
+                (b("attn_q_norm"), vec![self.head_dim], 0),
+                (b("attn_k_norm"), vec![self.head_dim], 0),
+                (b("ffn_norm"), vec![h], 0),
+                m(b("ffn_gate_inp"), vec![e, h]),
+                m(b("ffn_gate_exps"), vec![e, f, h]),
+                m(b("ffn_up_exps"), vec![e, f, h]),
+                m(b("ffn_down_exps"), vec![e, h, f]),
+            ]);
+            if i == self.layers {
+                out.extend([
+                    m(b("nextn.eh_proj"), vec![h, 2 * h]),
+                    (b("nextn.enorm"), vec![h], 0),
+                    (b("nextn.hnorm"), vec![h], 0),
+                    (b("nextn.shared_head_norm"), vec![h], 0),
+                ]);
+            }
+        }
+        out.push(("output_norm.weight".into(), vec![h], 0));
+        out.push(m("output.weight".into(), vec![self.vocab, h]));
+        out
+    }
+
+    /// GGUF metadata as llama.cpp writes it for Mellum (the MTP block counts in `block_count`
+    /// and in the sliding-window pattern); `file_type` 15 = Q4_K_M.
+    pub fn metadata(&self, file_type: u32) -> Vec<(&'static str, Value)> {
+        let u = |x: u64| Value::U32(x as u32);
+        let blocks = self.layers + u64::from(self.mtp);
+        let mut kv = vec![
+            ("general.architecture", Value::Str("mellum".into())),
+            ("general.file_type", Value::U32(file_type)),
+            ("mellum.block_count", u(blocks)),
+            ("mellum.context_length", u(self.context)),
+            ("mellum.embedding_length", u(self.hidden)),
+            ("mellum.feed_forward_length", u(7168)),
+            ("mellum.attention.head_count", u(self.heads)),
+            ("mellum.attention.head_count_kv", u(self.kv_heads)),
+            ("mellum.rope.scaling.type", Value::Str("yarn".into())),
+            ("mellum.rope.scaling.factor", Value::F32(16.0)),
+            ("mellum.rope.scaling.original_context_length", u(8192)),
+            (
+                "mellum.rope.scaling.yarn_attn_factor",
+                Value::F32(1.277_258_9),
+            ),
+            ("mellum.rope.scaling.yarn_beta_fast", Value::F32(32.0)),
+            ("mellum.rope.scaling.yarn_beta_slow", Value::F32(1.0)),
+            ("mellum.rope.freq_base", Value::F32(500000.0)),
+            ("mellum.rope.freq_base_swa", Value::F32(500000.0)),
+            ("mellum.attention.layer_norm_rms_epsilon", Value::F32(1e-6)),
+            ("mellum.expert_count", u(self.experts)),
+            ("mellum.expert_used_count", u(self.top_k)),
+            ("mellum.attention.key_length", u(self.head_dim)),
+            ("mellum.attention.value_length", u(self.head_dim)),
+            ("mellum.expert_feed_forward_length", u(self.expert_ff)),
+            ("mellum.attention.sliding_window", u(self.window)),
+            (
+                "mellum.attention.sliding_window_pattern",
+                Value::BoolArray(
+                    (0..blocks)
+                        .map(|i| i >= self.layers || Self::is_swa(i))
+                        .collect(),
+                ),
+            ),
+            ("mellum.expert_weights_norm", Value::Bool(true)),
+            (
+                "tokenizer.ggml.tokens",
+                Value::StrArray(vec!["x".into(); self.vocab as usize]),
+            ),
+        ];
+        if self.mtp {
+            kv.push(("mellum.nextn_predict_layers", u(1)));
+        }
+        kv
+    }
+}
+
 /// A Hugging Face hub cache under `root` (`models--<org>--<name>/snapshots/<sha>/`).
 pub struct Hub<'a> {
     pub root: &'a Path,
@@ -274,7 +455,12 @@ impl Hub<'_> {
             .join(sha);
         std::fs::create_dir_all(&dir)?;
         for (name, bytes) in files {
-            std::fs::write(dir.join(name), bytes)?;
+            let path = dir.join(name);
+            // A name may be in a subdirectory of the repo (e.g. `mtp/Model-Q4_K_M.gguf`).
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(path, bytes)?;
         }
         Ok(())
     }

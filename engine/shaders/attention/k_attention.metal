@@ -1,7 +1,8 @@
-// Causal GQA attention over an f16 cache laid out [n_kv_heads, max_ctx,
-// head_dim]. k_attention: one simdgroup per (query token, head); keys are scanned in blocks of 32
-// (one per lane) with an online softmax, and each lane accumulates head_dim / 32 output values. P1
-// baseline for both prefill and decode; flash-style tiling comes in P2.
+// Causal GQA attention over an f16 cache laid out [n_kv_heads, capacity,
+// head_dim], position p in slot p % capacity. k_attention: one simdgroup per (query token, head);
+// keys are scanned in blocks of 32 (one per lane) with an online softmax, and each lane accumulates
+// head_dim / 32 output values. P1 baseline for both prefill and decode; flash-style tiling comes in
+// P2.
 #include <metal_stdlib>
 
 #include "sdx_shared.h"
@@ -21,7 +22,8 @@ kernel void k_attention(device const float* qkv [[buffer(0)]],
   const uint h = tg.x;
   const uint t = tg.y;
   const uint g = h / (p.n_heads / p.n_kv_heads);
-  const uint last = p.pos0 + t;  // attends keys [kv_begin, last]
+  const uint last = p.pos0 + t;
+  const uint begin = last + 1 - min(last + 1, p.window);  // attends keys [begin, last]
 
   device const float* q = qkv + (ulong)t * p.q_stride + (ulong)h * p.head_dim;
   for (uint d = lane; d < p.head_dim; d += 32) {
@@ -32,8 +34,8 @@ kernel void k_attention(device const float* qkv [[buffer(0)]],
   const uint per_lane = p.head_dim / 32;
   const uint d4n = p.head_dim / 4;
   threadgroup const float4* q4 = (threadgroup const float4*)qs;
-  device const half* kb = k_cache + (ulong)g * p.max_ctx * p.head_dim;
-  device const half* vb = v_cache + (ulong)g * p.max_ctx * p.head_dim;
+  device const half* kb = k_cache + (ulong)g * p.capacity * p.head_dim;
+  device const half* vb = v_cache + (ulong)g * p.capacity * p.head_dim;
 
   float m = kNegLarge;
   float l = 0.0f;
@@ -42,12 +44,12 @@ kernel void k_attention(device const float* qkv [[buffer(0)]],
     acc[d] = 0.0f;
   }
 
-  for (uint j0 = p.kv_begin; j0 <= last; j0 += 32) {
+  for (uint j0 = begin; j0 <= last; j0 += 32) {
     const uint j = j0 + lane;
     const bool valid = j <= last;
     float s = kNegLarge;
     if (valid) {
-      device const half4* kr = (device const half4*)(kb + (ulong)j * p.head_dim);
+      device const half4* kr = (device const half4*)(kb + (ulong)(j % p.capacity) * p.head_dim);
       float dv = 0.0f;
       for (uint d4 = 0; d4 < d4n; ++d4) {
         dv += dot(q4[d4], float4(kr[d4]));
@@ -64,7 +66,7 @@ kernel void k_attention(device const float* qkv [[buffer(0)]],
     const uint nj = min(32u, last + 1 - j0);
     for (uint jj = 0; jj < nj; ++jj) {
       const float pjj = simd_shuffle(pj, ushort(jj));
-      device const half* vr = vb + (ulong)(j0 + jj) * p.head_dim + lane;
+      device const half* vr = vb + (ulong)((j0 + jj) % p.capacity) * p.head_dim + lane;
       for (uint d = 0; d < kMaxPerLane; ++d) {
         if (d < per_lane) {
           acc[d] += pjj * float(vr[32 * d]);

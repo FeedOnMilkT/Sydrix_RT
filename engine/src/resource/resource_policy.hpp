@@ -13,6 +13,7 @@ enum class Profile : uint8_t { kDedicated = 0, kCompanion = 1 };
 struct ResourcePolicy {
   uint64_t memory_budget_bytes = 0;    // what models and sessions may hold
   uint64_t headroom_bytes = 0;         // reclaimable memory left to the rest of the system
+  uint64_t min_headroom_bytes = 0;     // and what is left of it when a model needs the rest
   uint32_t max_command_buffer_us = 0;  // longest single command buffer (ADR-007 ⑤)
   uint32_t gpu_duty_cycle_pct = 100;   // largest share of the time on the GPU
   uint32_t l1_step_pause_ms = 0;       // pause between decode steps at watchdog L1

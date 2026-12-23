@@ -11,7 +11,7 @@ use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, ensure};
+use anyhow::{Context, bail, ensure};
 use serde_json::{Value, json};
 use sydrix::{
     FinishReason, GenerateOptions, KvDtype, LoadOptions, Pacing, Sampling, Session, SessionOptions,
@@ -110,12 +110,25 @@ impl DecodeBytes {
     }
 }
 
+/// The `ffn` description of the layer that tensor `layers.<i>.*` belongs to: `arch.layers` is a list,
+/// or a pattern that repeats (arch-descriptor.md).
+fn layer_ffn<'a>(header: &'a Header, tensor: &str) -> Option<&'a Value> {
+    let layer: usize = tensor.split('.').nth(1)?.parse().ok()?;
+    let layers = &header.json["arch"]["layers"];
+    let list = layers.as_array().or_else(|| layers["pattern"].as_array())?;
+    let index = if layers.is_array() {
+        layer
+    } else {
+        layer % list.len().max(1)
+    };
+    Some(&list.get(index)?["ffn"])
+}
+
 /// Bytes of weights one decode step reads, from a `.sdx` header (sdx-format.md §2.3).
 ///
-/// Together with the engine's per-position state size this is the bandwidth model. It is exact
-/// for dense models. It is NOT correct for MoE models (P5): a decode step reads only the routed
-/// experts (top_k + shared) of each MoE layer, so the expert tensors must be counted per active
-/// expert, not as a whole. Recurrent mixers (`mamba2`, `kda`, `gated_mla`, P6) read a fixed
+/// Together with the engine's per-position state size this is the bandwidth model. Of an MoE layer a
+/// step reads the `top_k` routed experts; of the MTP block nothing (it drafts, it is not part of the
+/// step). Recurrent mixers (`mamba2`, `kda`, `gated_mla`, P6) read a fixed
 /// state rather than per-position KV; the engine reports that as per-position state too, so
 /// their state reads need their own accounting when they arrive.
 pub fn weight_bytes(header: &Header) -> anyhow::Result<u64> {
@@ -125,7 +138,18 @@ pub fn weight_bytes(header: &Header) -> anyhow::Result<u64> {
 
     let mut total = 0_u64;
     for t in header.tensors() {
-        if t.name == "tok_embd" && !tie {
+        if t.name.starts_with("mtp.") {
+            continue;
+        }
+        if t.name.contains(".ffn.experts.") {
+            let ffn = layer_ffn(header, &t.name)
+                .with_context(|| format!("no MoE layer in arch.layers for {}", t.name))?;
+            let experts = ffn["n_experts"].as_u64().filter(|&n| n > 0);
+            let (Some(experts), Some(top_k)) = (experts, ffn["top_k"].as_u64()) else {
+                bail!("n_experts or top_k is missing for {}", t.name);
+            };
+            total += t.bytes * top_k / experts;
+        } else if t.name == "tok_embd" && !tie {
             // The token embedding is not also the output head: a decode step gathers one row.
             let rows = t.shape.first().copied().unwrap_or(0);
             ensure!(rows > 0, "tok_embd has no rows");
@@ -268,7 +292,9 @@ fn bench_decode(
         session.prefill(before)?;
     }
     let run = |session: &mut Session<'_>| -> anyhow::Result<f64> {
-        session.truncate(before.len())?;
+        if session.truncate(before.len())? != before.len() {
+            session.prefill(before)?;
+        }
         session.prefill(std::slice::from_ref(last))?; // the logits to start from
         timed(|| {
             let generated = session.generate(&options, |_| ControlFlow::Continue(()))?;
@@ -598,6 +624,28 @@ mod tests {
         };
         // Depth 1024 with 128 generated tokens reads on average 1024 + 64 positions.
         assert_eq!(bytes.per_token(1024.0 + 64.0), 1000.0 + 64.0 * 1088.0);
+    }
+
+    #[test]
+    fn only_routed_experts_and_no_draft_block_are_read() -> anyhow::Result<()> {
+        let mut h = header(true);
+        let moe = json!({"ffn": {"kind": "moe", "n_experts": 64, "top_k": 8}});
+        h.json["arch"]["layers"] =
+            json!({"pattern": [{"ffn": {"kind": "dense"}}, moe], "repeat": 2});
+        let tensor = |name: &str| {
+            json!({"name": name, "dtype": "q8_0", "shape": [128, 8], "layout": "row_major",
+                   "offset": 0, "bytes": 6400})
+        };
+        h.json["tensors"] = json!([
+            tensor("layers.3.ffn.experts.gate_up"),
+            tensor("layers.3.ffn.router"),
+            tensor("mtp.0.ffn.experts.down")
+        ]);
+        assert_eq!(weight_bytes(&h)?, 800 + 6400);
+
+        h.json["tensors"] = json!([tensor("layers.2.ffn.experts.gate_up")]); // a dense layer
+        assert!(weight_bytes(&h).is_err());
+        Ok(())
     }
 
     #[test]

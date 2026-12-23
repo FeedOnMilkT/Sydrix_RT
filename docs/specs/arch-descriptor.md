@@ -3,7 +3,7 @@ title: "ArchDescriptor 模型结构描述符"
 slug: "arch-descriptor"
 source: "local"
 status: "accepted"
-updated: "2026-12-10"
+updated: "2026-12-23"
 tags: [spec, arch-descriptor, model-decoupling]
 summary: "写入 .sdx 头部 arch 字段的规范化模型结构描述 v1：字段定义与默认值、逐层 mixer/ffn kind 登记表、规范张量名（含按行分段存储）、校验规则和 Qwen3-0.6B 完整示例。引擎据此组装 Block 与执行计划，从不按模型名分支。"
 ---
@@ -34,10 +34,12 @@ summary: "写入 .sdx 头部 arch 字段的规范化模型结构描述 v1：字�
 | `rope` | object | ✅ | `{"kind": "neox" \| "gptj" \| "none", "theta": float, "rotary_dim": int, "scaling": null \| {...}}`；`rotary_dim` 默认等于 `head_dim` |
 | `layers` | array \| object | ✅ | 逐层描述，见 §3 |
 | `final_norm` | bool | ✅ | 输出前是否有 `output_norm` |
-| `heads` | object | ✅ | `{"mtp": null \| {...}}`（`lm_head` 是否独立由 `tie_embeddings` 决定） |
+| `heads` | object | ✅ | `{"mtp": null \| {...}}`，见 §4.1（`lm_head` 是否独立由 `tie_embeddings` 决定） |
 | `activation_dtype` | string | — | 参考实现的激活精度，`"bf16"` / `"f16"` / `"f32"`，只用于对拍容差，默认 `"bf16"` |
 
-`rope.scaling` 目前支持：`{"kind": "yarn", "factor": float, "original_context": int, "beta_fast": float, "beta_slow": float}`、`{"kind": "linear", "factor": float}`。新增种类按 §5 流程登记。
+`rope.scaling` 目前支持 `{"kind": "yarn", "factor": float, "original_context": int, "beta_fast": float, "beta_slow": float, "attention_factor": float}`，语义同 HF `transformers` 的 YaRN。`attention_factor` 同时乘在旋转后的 Q 和 K 上，因此要求 `rotary_dim == head_dim`；缺省为 `0.1·ln(factor) + 1`。`{"kind": "linear", "factor": float}` 只登记、未实现。新增种类按 §8 流程登记。
+
+顶层 `rope` 是各层的默认值。某一层的位置编码不同时，在它的 `mixer` 里写一个同样格式的 `rope` 对象，整个替换默认值（不逐字段合并）。例：Mellum 的全局层用 YaRN，滑窗层用不缩放的 RoPE。
 
 ## 3. 层描述
 
@@ -59,13 +61,25 @@ summary: "写入 .sdx 头部 arch 字段的规范化模型结构描述 v1：字�
 | 位置 | kind | 状态 | 首次需要 | 参数 |
 | :--- | :--- | :--- | :--- | :--- |
 | mixer | `gqa` | **定稿** | P1 Qwen3 | `n_heads`、`n_kv_heads`、`head_dim`、`qk_norm`（bool，每个 head 上做 RMSNorm）、`bias`（bool，QKV 是否带偏置，默认 `false`） |
-| mixer | `swa` | 登记 | P5 Mellum | `gqa` 的全部参数 + `window` |
-| mixer | `mamba2` | 登记 | P6 Nemotron | `d_state`、`d_conv`、`n_groups`、`expand`、`head_dim`；循环状态 fp32 |
+| mixer | `swa` | 登记 | P5 Mellum | `gqa` 的全部参数 + `window`（int > 0）：位置 `t` 只看 `(t − window, t]`，即连同自己共 `window` 个位置。引擎据此只保留最近一段 KV（[ADR-016](../kb/decisions/adr-016-memory-for-both-units.md)） |
+| mixer | `mamba2` | 登记 | P7 Nemotron | `d_state`、`d_conv`、`n_groups`、`expand`、`head_dim`；循环状态 fp32 |
 | mixer | `kda` | 登记 | P6 Ling | 线性注意力（门控 delta 规则族），参数在 P6 定 |
 | mixer | `gated_mla` | 登记 | P6 Ling | 门控多头潜在注意力，参数在 P6 定 |
 | ffn | `dense_swiglu` | **定稿** | P1 | `intermediate`；计算 `down(silu(gate(x)) * up(x))` |
-| ffn | `moe` | 登记 | P5 | `n_experts`、`top_k`、`n_shared`、`expert_intermediate`、`router`（`{"score": "softmax" \| "sigmoid", "norm_topk": bool}`） |
-| head | `mtp` | 登记 | P5 Mellum | 多 token 预测头，参数在 P5 定 |
+| ffn | `moe` | 登记 | P5 | `n_experts`、`top_k`、`n_shared`（目前只能为 0）、`expert_intermediate`、`router`（`{"score": "softmax" \| "sigmoid", "norm_topk": bool}`，目前只实现 `softmax`）。`p = softmax(router·x)`，取最大的 `top_k` 个；`norm_topk` 时再除以它们的和；输出 `Σ p_e · down_e(silu(gate_e(x)) * up_e(x))` |
+| head | `mtp` | 登记 | P5 Mellum | 多 token 预测头，见 §4.1 |
+
+各 `mixer` 都可以带 §2 的 `rope` 覆盖项。
+
+### 4.1 MTP 头
+
+`heads.mtp = {"layers": [ {layer}, ... ]}`，`layers` 的写法同 §3，长度是 MTP 块数（目前只支持 1）。第 `j` 块在位置 `t` 的输入是第 `t + 1` 个 token 的嵌入 `e` 和主干在位置 `t`、**过了 `output_norm` 之后**的隐藏状态 `h`：
+
+```
+x = eh_proj( concat(enorm(e), hnorm(h)) )      # e 在前
+x = 一个普通的层(x)                              # §3.2，状态与主干各层分开
+logits(t + 2) = lm_head( mtp_norm(x) )          # 与主干共用 lm_head
+```
 
 ## 5. 规范张量名（P1 定稿部分）
 
@@ -84,19 +98,25 @@ summary: "写入 .sdx 头部 arch 字段的规范化模型结构描述 v1：字�
 | `layers.{i}.ffn.down` | `[hidden, intermediate]` | |
 | `output_norm` | `[hidden]` | 仅 `final_norm: true` |
 | `lm_head` | `[vocab_size, hidden]` | 仅 `tie_embeddings: false` |
+| `layers.{i}.ffn.router` | `[n_experts, hidden]` | 仅 `moe`；唯一允许为 `f32` 的 2 维张量，且必须是 `f32` |
+| `layers.{i}.ffn.experts.gate_up` | `[n_experts·2·expert_intermediate, hidden]` | 仅 `moe`；按专家连续存放，每个专家内前半 gate、后半 up：专家 `e` 占行 `[e·2f, (e+1)·2f)` |
+| `layers.{i}.ffn.experts.down` | `[n_experts·hidden, expert_intermediate]` | 仅 `moe`；专家 `e` 占行 `[e·hidden, (e+1)·hidden)` |
+| `mtp.{j}.enorm` / `hnorm` / `norm` | `[hidden]` | 仅 `heads.mtp`；`norm` 即 §4.1 的 `mtp_norm` |
+| `mtp.{j}.eh_proj` | `[hidden, 2·hidden]` | 仅 `heads.mtp` |
+| `mtp.{j}.<层内张量>` | 同 `layers.{i}.<层内张量>` | MTP 块自己的层，如 `mtp.0.attn.qkv`、`mtp.0.ffn.router` |
 
 其他 kind 的张量名在 §4 定稿时补进本表。
 
-**行分段**：参与矩阵乘的 2 维张量（`attn.qkv`、`attn.o`、`ffn.gate_up`、`ffn.down`、`lm_head`）可以不存成一个张量，而按行顺序切成分段 `<名字>.part0`、`<名字>.part1`…：每段形状 `[r_k, in]`，各段 `in` 相同，`Σ r_k` 等于上表的行数，每段有自己的 dtype。转换器只在融合的各来源量化类型不同、拼不成一个张量时这样存（如 GGUF Q4_K_M：Q、K 为 `q4_k`，V 为 `q6_k`，则 `attn.qkv.part0` 为 Q+K 行、`attn.qkv.part1` 为 V 行）。引擎对每段各做一次矩阵乘，写到输出的对应列。同一个名字不能既有整张量又有分段；`tok_embd` 不分段。
+**行分段**：参与矩阵乘的 2 维张量（`attn.qkv`、`attn.o`、`ffn.gate_up`、`ffn.down`、`lm_head`）可以不存成一个张量，而按行顺序切成分段 `<名字>.part0`、`<名字>.part1`…：每段形状 `[r_k, in]`，各段 `in` 相同，`Σ r_k` 等于上表的行数，每段有自己的 dtype。转换器只在融合的各来源量化类型不同、拼不成一个张量时这样存（如 GGUF Q4_K_M：Q、K 为 `q4_k`，V 为 `q6_k`，则 `attn.qkv.part0` 为 Q+K 行、`attn.qkv.part1` 为 V 行）。引擎对每段各做一次矩阵乘，写到输出的对应列。同一个名字不能既有整张量又有分段；`tok_embd`、`ffn.experts.*` 不分段（专家内 gate 与 up 的来源类型不同时，转换器报错）。
 
 ## 6. 校验规则（引擎加载期）
 
 1. `arch_version == 1`；所有必填字段存在且类型正确。
 2. `layers` 展开后长度等于 `n_layers`；每层的 `mixer.kind`、`ffn.kind` 在 BlockRegistry 里有实现，且该 Block 的 `validate()` 通过（如 `gqa` 要求 `n_heads % n_kv_heads == 0`）。
 3. §5 中该结构需要的每个张量都存在，形状与参数推出的形状一致；多出来的张量报 `WARN` 但不失败。
-4. `rope.rotary_dim` ≤ `head_dim` 且为偶数。
+4. `rope.rotary_dim`（含各层的覆盖项）≤ `head_dim` 且为偶数。
 
-当前内核的额外限制（不满足时返回 `UNSUPPORTED`，随内核扩展放宽）：`head_dim` 是 32 的倍数且 ≤ 256；`hidden`、`n_heads·head_dim`、`intermediate` 是 4 的倍数；所有层的 `rotary_dim` 相同；`norm.kind = layernorm`、`rope.scaling` 非空、`post_mixer_norm` / `post_ffn_norm` 尚未实现。`heads.mtp` 非空时只报 `WARN`（P1 不用 MTP）。
+当前内核的额外限制（不满足时返回 `UNSUPPORTED`，随内核扩展放宽）：`head_dim` 是 32 的倍数且 ≤ 256；`hidden`、`n_heads·head_dim`、`intermediate` 是 4 的倍数；所有层的 `rotary_dim` 相同；`norm.kind = layernorm`、`rope.scaling` 非空、`post_mixer_norm` / `post_ffn_norm` 尚未实现。`heads.mtp` 的张量目前不参与执行：转换器把它们排在文件最后，引擎只映射到执行计划用到的最后一个张量为止，它们不占内存，也不计入权重与 KV 的预算（MTP 已搁置，加载时报一行 `INFO`）。
 
 ## 7. 完整示例：Qwen3-0.6B
 

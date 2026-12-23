@@ -33,6 +33,7 @@ fn model(path: &str, header_hash: u64) -> ModelKey {
         file_bytes: 1000,
         layout_id: 7,
         bytes_per_token: BYTES_PER_TOKEN as u64,
+        window: 0,
     }
 }
 
@@ -63,6 +64,16 @@ fn conversation(seed: i32, n: usize) -> Vec<i32> {
 
 /// Writes what `plan` asks for, at most `max` segments; returns the segments written.
 fn save(store: &mut SessionStore, tokens: &[i32], max: usize) -> usize {
+    save_with(store, tokens, max, |_| true)
+}
+
+/// The same, with segments that are only `whole` in part.
+fn save_with(
+    store: &mut SessionStore,
+    tokens: &[i32],
+    max: usize,
+    whole: impl Fn(usize) -> bool,
+) -> usize {
     let Some(plan) = store.plan(tokens) else {
         return 0;
     };
@@ -73,7 +84,7 @@ fn save(store: &mut SessionStore, tokens: &[i32], max: usize) -> usize {
             break;
         };
         buffer.copy_from_slice(&state_of(part, s * SEGMENT_TOKENS));
-        store.write(&plan, part, buffer);
+        store.write(&plan, part, buffer, whole(s));
         written += 1;
     }
     store.commit(&plan);
@@ -86,7 +97,7 @@ fn load(store: &mut SessionStore, prompt: &[i32], from: usize) -> usize {
         return 0;
     };
     let mut at = from;
-    let got = store.restore(&found, from, |tokens, state| {
+    let got = store.restore(&found, from, |tokens, state, _| {
         assert_eq!(tokens, &prompt[at..at + SEGMENT_TOKENS]);
         assert!(
             state == state_of(tokens, at),
@@ -126,6 +137,44 @@ fn survives_a_restart_and_only_appends() -> TestResult {
     assert_eq!(store.totals().written_bytes, 6 * segment);
     drop(store);
     assert_eq!(list(&dir.0)?.1.restores, 3);
+    Ok(())
+}
+
+#[test]
+fn only_what_a_session_can_continue_is_offered() -> TestResult {
+    let dir = Dir::new("window");
+    let key = ModelKey {
+        window: 70, // reaches into the third segment before
+        ..model("a", 1)
+    };
+    let talk = conversation(1, 400);
+    let whole = |s: usize| s != 3 && s != 4;
+    let mut store = SessionStore::open(&dir.0, key.clone(), limits(1000))?;
+    assert_eq!(save_with(&mut store, &talk, usize::MAX, whole), 12);
+    for _ in 0..2 {
+        let offered = |n: usize| store.lookup(&talk[..n]).map_or(0, |m| m.tokens);
+        assert_eq!(offered(260), 256); // 5, 6 and 7 are whole
+        assert_eq!(offered(255), 96); // 6, 5 and 4 are not, nor is anything that ends in 3 or 4
+        assert_eq!(offered(130), 96);
+        assert_eq!(offered(90), 64);
+        assert_eq!(offered(31), 0);
+        let found = store.lookup(&talk).ok_or("nothing found")?;
+        let mut flags = Vec::new();
+        let got = store.restore(&found, 64, |_, _, w| {
+            flags.push(w);
+            Ok::<(), Infallible>(())
+        });
+        assert_eq!(got, Ok(320));
+        assert_eq!(flags[..4], [true, false, false, true]);
+        assert!(flags[4..].iter().all(|w| *w));
+        drop(store);
+        store = SessionStore::open(&dir.0, key.clone(), limits(1000))?;
+    }
+    // A conversation that shares less, but all of it whole, is worth more.
+    let mut other = talk[..170].to_vec();
+    other.extend(conversation(2, 400));
+    assert_eq!(save(&mut store, &other, usize::MAX), 17);
+    assert_eq!(load(&mut store, &talk[..200], 0), 160);
     Ok(())
 }
 
@@ -503,7 +552,7 @@ fn damage(rng: &mut Rng, bytes: &mut Vec<u8>, how: usize) -> &'static str {
 /// An index that parses but says something else.
 fn mutate_index(rng: &mut Rng, index: &[u8]) -> Result<(Vec<u8>, &'static str), serde_json::Error> {
     let mut v: serde_json::Value = serde_json::from_slice(index)?;
-    let how = rng.below(15);
+    let how = rng.below(17);
     let name = match how {
         0 => {
             v["model"]["bytes_per_token"] = u64::MAX.into();
@@ -568,6 +617,14 @@ fn mutate_index(rng: &mut Rng, index: &[u8]) -> Result<(Vec<u8>, &'static str), 
         13 => {
             v["segments"][rng.below(6)] = u64::MAX.into();
             "segment_hash"
+        }
+        14 => {
+            v["whole"][rng.below(6)] = false.into();
+            "not_whole"
+        }
+        15 => {
+            v["whole"] = vec![true; rng.below(9)].into();
+            "whole_count"
         }
         _ => {
             v["tokens"][rng.below(100)] = (-1i64).into();
@@ -967,4 +1024,12 @@ fn a_thousand_random_damages_cost_a_recomputation_and_nothing_else() -> TestResu
         started.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+#[test]
+fn common_prefix_lengths() {
+    assert_eq!(common_prefix(&[], &[1, 2]), 0);
+    assert_eq!(common_prefix(&[1, 2, 3], &[1, 2, 4]), 2);
+    assert_eq!(common_prefix(&[1, 2], &[1, 2, 3]), 2);
+    assert_eq!(common_prefix(&[1, 2, 3], &[1, 2]), 2);
 }

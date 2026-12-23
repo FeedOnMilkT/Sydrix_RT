@@ -16,23 +16,35 @@
 #define SDX_ATTN_MMA_HEAD_DIM 128   // the only head width of k_attention_prefill
 #define SDX_ATTN_MMA_ROWS 32        // query tokens per threadgroup of k_attention_prefill
 #define SDX_ATTN_MMA_THREADS 128    // and its threads (4 simdgroups)
+#define SDX_ATTN_MMA_KEY_BLOCK 32   // keys it reads as one piece of the cache
 #define SDX_CHANNEL_ROWS_SIDE 32    // k_*_channel_rows: threadgroup of side x side threads
 #define SDX_MAX_HEAD_DIM 256        // k_attention keeps head_dim / 32 values per lane
-// k_gemm_*: one threadgroup (4 simdgroups) computes a 64 (n) x 32 (token) output tile, K in
-// steps of 32; threadgroup memory holds the dequantized weight tile and the f32 x tile (4 KiB),
-// reused as the f32 output staging area (8 KiB) of edge tiles. The weight tile is half, as in
-// llama.cpp: at most half's rounding (3e-4 relative at kernel level), and pp512 of the 4B q4_k_m
-// is 447 instead of 401 tok/s. SDX_GEMM_HALF_WEIGHTS 0 gives an f32 tile.
-#define SDX_GEMM_ROWS 64
-#define SDX_GEMM_TOKENS 32
+// k_gemm_*, k_moe_gemm_*: one threadgroup (4 simdgroups) computes one tile of the output, K in
+// steps of 32. A weight is dequantized once per tile, so tiles of many tokens are the fastest, but
+// tokens missing from a tile are multiplied all the same. Hence three shapes, n x tokens: 0 is 64 x
+// 64, 1 is 64 x 32, 2 is 128 x 16 (experts only). The weight tile is half, as in llama.cpp: at most
+// half's rounding (3e-4 relative at kernel level); SDX_GEMM_HALF_WEIGHTS 0 gives an f32 tile.
+// Threadgroup memory holds the weight tile and the f32 x tile, or the f32 output of an edge tile.
+#define SDX_GEMM_SHAPES 3
+#define SDX_GEMM_ROWS(shape) ((shape) == 2 ? 128u : 64u)
+#define SDX_GEMM_TOKENS(shape) (64u >> (shape))
 #define SDX_GEMM_K 32
 #define SDX_GEMM_THREADS 128
 #define SDX_GEMM_HALF_WEIGHTS 1
-#define SDX_GEMM_WEIGHT_TILE_BYTES (SDX_GEMM_ROWS * SDX_GEMM_K * (SDX_GEMM_HALF_WEIGHTS ? 2 : 4))
-#define SDX_GEMM_SHMEM_BYTES (SDX_GEMM_WEIGHT_TILE_BYTES + SDX_GEMM_TOKENS * SDX_GEMM_K * 4)
-#define SDX_SAMPLE_GROUPS 64    // threadgroups of k_sample_topk: each scans a slice of the vocab
-#define SDX_SAMPLE_THREADS 256  // threads per threadgroup of both sampling kernels
-#define SDX_SAMPLE_MAX_K 64     // largest top-k the GPU sampler handles
+#define SDX_GEMM_WEIGHT_TILE_BYTES(shape) \
+  (SDX_GEMM_ROWS(shape) * SDX_GEMM_K * (SDX_GEMM_HALF_WEIGHTS ? 2 : 4))
+#define SDX_GEMM_INPUT_BYTES(shape) \
+  (SDX_GEMM_WEIGHT_TILE_BYTES(shape) + SDX_GEMM_TOKENS(shape) * SDX_GEMM_K * 4)
+#define SDX_GEMM_OUTPUT_BYTES(shape) (SDX_GEMM_ROWS(shape) * SDX_GEMM_TOKENS(shape) * 4)
+#define SDX_GEMM_SHMEM_BYTES(shape)                                                         \
+  (SDX_GEMM_INPUT_BYTES(shape) > SDX_GEMM_OUTPUT_BYTES(shape) ? SDX_GEMM_INPUT_BYTES(shape) \
+                                                              : SDX_GEMM_OUTPUT_BYTES(shape))
+#define SDX_MOE_MAX_EXPERTS 256  // k_moe_topk, k_moe_sort: experts of one layer
+#define SDX_MOE_MAX_TOP_K 16     // and experts per token
+#define SDX_MOE_ROUTE_EXPERTS 4  // rows of the router per simdgroup of k_moe_logits
+#define SDX_SAMPLE_GROUPS 64     // threadgroups of k_sample_topk: each scans a slice of the vocab
+#define SDX_SAMPLE_THREADS 256   // threads per threadgroup of both sampling kernels
+#define SDX_SAMPLE_MAX_K 64      // largest top-k the GPU sampler handles
 
 // Function constant indices (one space for the whole metallib).
 #define SDX_FC_GEMV_ROWS 0  // k_gemv_*: output rows per simdgroup
@@ -43,6 +55,11 @@
 #define SDX_FC_ATTN_KV_HEADS 5
 #define SDX_FC_ATTN_HEAD_DIM 6
 #define SDX_FC_MATMUL_W_STRIDE 7  // with the other SDX_FC_MATMUL_*
+#define SDX_FC_HALF_INPUT 8       // 1: matmul inputs are half (sdx_half_input.h), default f32
+#define SDX_FC_GEMV_TOKENS 9      // *_gemv_*: tokens per weight read, 1 (default) or 2
+#define SDX_FC_GEMM_SHAPE 10      // *_gemm_*: tile shape, default 0
+
+#define SDX_HALF_INPUT_SCALE 32.0f  // half matmul inputs are stored divided by this
 
 struct SdxAddParams {
   uint32_t n;
@@ -68,7 +85,8 @@ struct SdxRmsNormParams {
 };
 
 // QK norm, RoPE and KV store of `rows` fused QKV rows (stride = their width) at positions pos0...
-// (k_qk_prep). qk_norm / neox: 0 or 1; rotary_dim 0 = no rotation.
+// (k_qk_prep). qk_norm / neox: 0 or 1; rotary_dim 0 = no rotation. The cache has `capacity` slots
+// per KV head; position p is in slot p % capacity.
 struct SdxQkPrepParams {
   uint32_t rows;
   uint32_t pos0;
@@ -78,25 +96,26 @@ struct SdxQkPrepParams {
   uint32_t rotary_dim;
   uint32_t neox;
   uint32_t qk_norm;
-  uint32_t max_ctx;
+  uint32_t capacity;
   uint32_t stride;
   float eps;
   float offset;
 };
 
-// Causal attention of `rows` query tokens (absolute positions pos0 ...) over the f16 cache. Keys
-// before kv_begin are not attended (sliding-window layers, ADR-006 decision 7 seam 6).
+// Causal attention of `rows` query tokens (absolute positions pos0 ...) over the f16 cache. The
+// query at position t attends the keys (t - window, t]; SDX_ATTN_NO_WINDOW = all of them.
+#define SDX_ATTN_NO_WINDOW 0xFFFFFFFFu
 struct SdxAttentionParams {
   uint32_t rows;
   uint32_t pos0;
   uint32_t n_heads;
   uint32_t n_kv_heads;
   uint32_t head_dim;
-  uint32_t max_ctx;
+  uint32_t capacity;
   uint32_t q_stride;
   uint32_t out_stride;
   float scale;
-  uint32_t kv_begin;
+  uint32_t window;
 };
 
 struct SdxEmbedParams {
@@ -112,6 +131,76 @@ struct SdxSwigluParams {
   uint32_t out_stride;
 };
 
+// Mixture-of-experts FFN over `rows` tokens, each of which goes to top_k of n_experts
+// (k_moe.metal). An entry is one (token, slot) pair: entry = token * top_k + slot, slots in order
+// of falling probability.
+struct SdxMoeParams {
+  uint32_t rows;
+  uint32_t n_experts;
+  uint32_t top_k;
+  uint32_t hidden;
+  uint32_t inter;      // units of one expert
+  uint32_t norm_topk;  // 1: the probabilities of the chosen experts are scaled to sum up to 1
+  // A bit per expert, SDX_MOE_IS_ABSENT(): its products are left out, for another compute unit
+  // that has them. Only the kernels for many tokens know this.
+  uint32_t absent[SDX_MOE_MAX_EXPERTS / 32];
+  // The `picks` experts with the most entries leave their first `pick_tokens` entries to another
+  // compute unit, which the host cannot tell in advance. At most n_experts.
+  uint32_t picks;
+  uint32_t pick_tokens;
+  // So many eighths of the product with gate | up on the sorted path are dispatched on their own, a
+  // part of the output columns, so that other work can go before the rest.
+  uint32_t head;
+};
+// Threadgroups along the `n` output columns, and those of the head.
+static inline uint32_t sdx_moe_groups(uint32_t n, uint32_t shape) {
+  return (n + SDX_GEMM_ROWS(shape) - 1) / SDX_GEMM_ROWS(shape);
+}
+static inline uint32_t sdx_moe_head(uint32_t n, uint32_t shape, uint32_t head) {
+  return sdx_moe_groups(n, shape) * head / 8;
+}
+// The indirect grids {tiles, threadgroups, 1} of k_moe_gemm_*, one per tile shape for each of
+// these.
+#define SDX_MOE_GRID_HEAD 0  // gate | up
+#define SDX_MOE_GRID_REST 1  // gate | up
+#define SDX_MOE_GRID_DOWN 2
+#define SDX_MOE_GRID_SETS 3
+#define SDX_MOE_IS_ABSENT(absent, e) (((absent)[(e) / 32] >> ((e) % 32) & 1U) != 0)
+
+// One call of the unit that takes the picked experts: `experts` of them, from `first_pick` on.
+struct SdxMoePickParams {
+  uint32_t rows;
+  uint32_t top_k;
+  uint32_t hidden;
+  uint32_t experts;
+  uint32_t first_pick;
+  uint32_t pick_tokens;
+  uint32_t stride;  // elements per channel row
+  float shrink;     // the results in the surface are smaller by this factor
+};
+
+struct SdxMoeChannelRowsParams {
+  uint32_t top_k;
+  uint32_t stride;  // elements per row
+};
+
+// Up to SDX_GEMM_TOKENS(shape) entries of one expert, consecutive in the order of k_moe_sort. The
+// tiles of each shape are a list of their own.
+struct SdxMoeTile {
+  uint32_t expert;
+  uint32_t first;
+  uint32_t count;
+};
+// The tile shape for the next of the `rest` entries of an expert, by the cost of the shapes on real
+// text (M2 Pro, relative to 64 x 32: 1.95 to 2.1 for 64 x 64, 1.5 to 1.7 for 128 x 16).
+static inline uint32_t sdx_moe_tile_shape(uint32_t rest) {
+  return rest > 48 ? 0 : rest > 16 ? 1 : 2;
+}
+// Where the list of a shape starts; of SDX_GEMM_SHAPES: the length of all.
+static inline uint32_t sdx_moe_tiles_at(uint32_t entries, uint32_t n_experts, uint32_t shape) {
+  return shape == 0 ? 0 : entries / 64 + shape * n_experts;
+}
+
 // x[t, i] += b[i]
 struct SdxBiasParams {
   uint32_t rows;
@@ -120,6 +209,16 @@ struct SdxBiasParams {
 };
 
 // Activations [tokens, channels] <-> a surface of `channels` rows, `stride` elements apart.
+// Weight rows as int8 (k_unpack.metal).
+struct SdxUnpackParams {
+  uint32_t rows;          // of one matrix
+  uint32_t k;             // weights per row
+  uint32_t w_stride;      // weights per stored row
+  uint32_t y_stride;      // bytes per output row, a multiple of 4
+  uint32_t first;         // output row of the first matrix's row 0
+  uint32_t scale_stride;  // elements from the scale of one output row to that of the next
+};
+
 struct SdxChannelRowsParams {
   uint32_t channels;
   uint32_t stride;
@@ -154,7 +253,12 @@ static_assert(sizeof(SdxQkPrepParams) == 48, "SdxQkPrepParams layout changed");
 static_assert(sizeof(SdxAttentionParams) == 40, "SdxAttentionParams layout changed");
 static_assert(sizeof(SdxEmbedParams) == 8, "SdxEmbedParams layout changed");
 static_assert(sizeof(SdxSwigluParams) == 16, "SdxSwigluParams layout changed");
+static_assert(sizeof(SdxMoeParams) == 68, "SdxMoeParams layout changed");
+static_assert(sizeof(SdxMoePickParams) == 32, "SdxMoePickParams layout changed");
+static_assert(sizeof(SdxMoeChannelRowsParams) == 8, "SdxMoeChannelRowsParams layout changed");
+static_assert(sizeof(SdxMoeTile) == 12, "SdxMoeTile layout changed");
 static_assert(sizeof(SdxBiasParams) == 12, "SdxBiasParams layout changed");
+static_assert(sizeof(SdxUnpackParams) == 24, "SdxUnpackParams layout changed");
 static_assert(sizeof(SdxChannelRowsParams) == 8, "SdxChannelRowsParams layout changed");
 static_assert(sizeof(SdxCand) == 8, "SdxCand layout changed");
 static_assert(sizeof(SdxSampleParams) == 28, "SdxSampleParams layout changed");

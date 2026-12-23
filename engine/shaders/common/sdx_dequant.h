@@ -2,12 +2,12 @@
 // float, a template argument), straight from the .sdx planes (sdx-format.md §2.4). Metal only. The
 // functions know nothing about matmul: they take the plane pointers of ONE row (already offset to
 // that row) and the index k0 of the first weight inside the row (a multiple of 16), so the
-// embedding gather (k_embed.metal), the dense GEMM (k_gemm.metal) and the P5 MoE GEMM share them.
+// embedding gather (k_embed.metal) and the GEMM tiles (sdx_gemm.h) share them.
 // Values are the exact GGUF ones, computed in f32 and rounded once to T.
 //
 // Alignment: the row pointers must be 16-byte aligned for the 16-byte plane reads, which the
-// planes' 256-byte alignment gives for every row of a q4_k / q6_k / q8_0 matrix; f16 rows need
-// 8-byte alignment (K a multiple of 4).
+// planes' 256-byte alignment gives for every row of a quantized matrix (q5_0: K a multiple of 32);
+// f16 rows need 8-byte alignment (K a multiple of 4).
 #ifndef SYDRIX_SDX_DEQUANT_H
 #define SYDRIX_SDX_DEQUANT_H
 
@@ -47,6 +47,27 @@ static inline matrix<T, 4, 4> sdx_dequant_q8_0(device const char* qs_row,
   matrix<T, 4, 4> r;
   for (uint j = 0; j < 4; ++j) {
     r[j] = vec<T, 4>(float4(q[j]) * d);
+  }
+  return r;
+}
+
+// q5_0: per group of 32 weights qs 16 bytes (low 4 bits: weights 0..15 in the low nibbles, 16..31
+// in the high ones), qh 32 bits (bit i = fifth bit of weight i) and an f16 scale; w = scale * (q -
+// 16).
+template <typename T>
+static inline matrix<T, 4, 4> sdx_dequant_q5_0(device const uchar* qs_row,
+                                               device const ushort* qh_row,
+                                               device const half* scales_row, uint k0) {
+  const uint g = k0 / 32;
+  const ushort shift = (k0 & 16) != 0 ? 4 : 0;
+  const ushort bits = qh_row[k0 / 16];
+  const float d = float(scales_row[g]);
+  device const uchar4* q = (device const uchar4*)(qs_row + 16 * g);
+  matrix<T, 4, 4> r;
+  for (ushort j = 0; j < 4; ++j) {
+    const ushort4 low = (ushort4(q[j]) >> shift) & 0xF;
+    const ushort4 high = ((ushort4(bits >> (4 * j)) >> ushort4(0, 1, 2, 3)) & 1) << 4;
+    r[j] = vec<T, 4>(d * float4(short4(low | high) - 16));
   }
   return r;
 }

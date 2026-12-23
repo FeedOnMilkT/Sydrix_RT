@@ -13,6 +13,7 @@ ResourcePolicy resource_policy(Profile profile, uint64_t ram_bytes,
       const uint64_t base = gpu_working_set_bytes != 0 ? gpu_working_set_bytes : ram_bytes / 4 * 3;
       p.memory_budget_bytes = base / 10 * 9;
       p.headroom_bytes = std::max(2 * kGiB, ram_bytes * 12 / 100);
+      p.min_headroom_bytes = p.headroom_bytes / 2;
       p.max_command_buffer_us = 50000;
       p.l1_step_pause_ms = 0;
       p.l2_step_pause_ms = 10;
@@ -21,6 +22,7 @@ ResourcePolicy resource_policy(Profile profile, uint64_t ram_bytes,
     case Profile::kCompanion:
       p.memory_budget_bytes = ram_bytes / 16 * 7;
       p.headroom_bytes = std::max(4 * kGiB, ram_bytes / 4);
+      p.min_headroom_bytes = p.headroom_bytes;  // it is there to leave room
       p.max_command_buffer_us = 4000;
       p.gpu_duty_cycle_pct = 40;  // measured, see ADR-012
       p.l1_step_pause_ms = 2;

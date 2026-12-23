@@ -59,6 +59,67 @@ Status reap(std::span<MTL::CommandBuffer* const> cbs, GpuTiming& timing,
 
 }  // namespace
 
+Interleaver::~Interleaver() {
+  close(0);
+  close(1);
+}
+
+Interleaver::Turn Interleaver::new_turn() {
+  Turn t{.used = 0, .place = ++places_};
+  for (auto& cb : t.cbs) {
+    cb = queue_->commandBuffer();
+    cb->enqueue();
+  }
+  return t;
+}
+
+void Interleaver::start_turn(uint32_t stream) {
+  if (taken_[stream] != count_[stream]) {
+    current_[stream] = reserved_[stream][taken_[stream]++];
+    return;
+  }
+  while (true) {
+    const uint32_t turn = turn_;
+    turn_ = places_ + 1 < lead_ ? 0 : 1 - turn;
+    if (turn == stream) {
+      current_[stream] = new_turn();
+      return;
+    }
+    if (!closed_[turn] && count_[turn] != kMaxPassCbs) {
+      reserved_[turn][count_[turn]++] = new_turn();
+    }
+  }
+}
+
+MTL::CommandBuffer* Interleaver::next(uint32_t stream) {
+  if (current_[stream].used == kTurnCbs) {
+    start_turn(stream);
+  }
+  return current_[stream].cbs[current_[stream].used++];
+}
+
+void Interleaver::end_turn(uint32_t stream) {
+  for (Turn& t = current_[stream]; t.used != kTurnCbs; ++t.used) {
+    t.cbs[t.used]->commit();  // empty
+  }
+}
+
+void Interleaver::skip_to(uint32_t stream, uint32_t place) {
+  while (taken_[stream] != count_[stream] && reserved_[stream][taken_[stream]].place < place) {
+    start_turn(stream);
+    end_turn(stream);
+  }
+}
+
+void Interleaver::close(uint32_t stream) {
+  closed_[stream] = true;
+  end_turn(stream);
+  while (taken_[stream] != count_[stream]) {
+    start_turn(stream);
+    end_turn(stream);
+  }
+}
+
 CommandStream::~CommandStream() {
   if (enc_ != nullptr) {  // abandoned by an error path: end it so Metal can release it
     enc_->endEncoding();
@@ -67,14 +128,22 @@ CommandStream::~CommandStream() {
 
 MTL::ComputeCommandEncoder* CommandStream::begin(const char* op, uint64_t bytes, uint64_t flops) {
   if (cmd_ == nullptr) {
-    cmd_ = queue_->commandBuffer();
+    cmd_ = open();
+  }
+  if (encoder_per_op_ && enc_ != nullptr) {
+    enc_->endEncoding();
+    enc_ = nullptr;
   }
   if (profiler_ == nullptr) {
     if (enc_ == nullptr && samples_ != nullptr) {
       auto* pass = MTL::ComputePassDescriptor::computePassDescriptor();
       auto* attachment = pass->sampleBufferAttachments()->object(0);
       // Past the end of the buffer an encoder goes untimed and counts as waiting.
-      if (2 * (encoders_ + 1) <= samples_->sampleCount()) {
+      const auto room = static_cast<uint32_t>(samples_->sampleCount() / 2);
+      if (!waits_ && encoders_ == room) {
+        encoders_ = 0;
+      }
+      if (encoders_ < room) {
         attachment->setSampleBuffer(samples_);
         attachment->setStartOfEncoderSampleIndex(2 * encoders_);
         attachment->setEndOfEncoderSampleIndex(2 * encoders_ + 1);
@@ -94,13 +163,31 @@ MTL::ComputeCommandEncoder* CommandStream::begin(const char* op, uint64_t bytes,
   return enc_;
 }
 
+MTL::CommandBuffer* CommandStream::open() {
+  return order_ != nullptr ? order_->next(index_) : queue_->commandBuffer();
+}
+
 void CommandStream::end_encoder() {
   if (enc_ != nullptr) {
     enc_->endEncoding();
     enc_ = nullptr;
   }
   if (cmd_ == nullptr) {
-    cmd_ = queue_->commandBuffer();
+    cmd_ = open();
+  }
+}
+
+void CommandStream::yield() {
+  if (order_ != nullptr) {
+    commit_current();
+    order_->end_turn(index_);
+  }
+}
+
+void CommandStream::start_after(uint32_t place) {
+  if (order_ != nullptr && order_->place(index_) < place) {
+    yield();
+    order_->skip_to(index_, place);
   }
 }
 
@@ -149,11 +236,31 @@ Status CommandStream::sync() {
   Status status = reap({committed_, committed_count_}, timing_);
   committed_count_ = 0;
   if (profiler_ != nullptr) {
-    profiler_->resolve();
-  } else if (samples_ != nullptr && status.is_ok()) {
+    if (order_ == nullptr) {  // else the other stream's ops may still be running
+      profiler_->resolve();
+    }
+  } else if (waits_ && status.is_ok()) {
     timing_.event_wait_seconds = std::max(0.0, timing_.gpu_seconds - encoder_seconds());
   }
   return status;
+}
+
+void CommandStream::busy_intervals(std::vector<std::pair<uint64_t, uint64_t>>& out) const {
+  const auto* data = samples_ != nullptr && encoders_ != 0
+                         ? samples_->resolveCounterRange(NS::Range(0, 2ULL * encoders_))
+                         : nullptr;
+  if (data == nullptr) {
+    return;
+  }
+  const auto* t =
+      static_cast<const MTL::CounterResultTimestamp*>(const_cast<NS::Data*>(data)->bytes());
+  for (uint32_t i = 0; i < encoders_; ++i) {
+    const uint64_t from = t[2 * i].timestamp;
+    const uint64_t to = t[2 * i + 1].timestamp;
+    if (from != MTL::CounterErrorValue && to != MTL::CounterErrorValue && to > from) {
+      out.emplace_back(from, to);
+    }
+  }
 }
 
 double CommandStream::encoder_seconds() const {

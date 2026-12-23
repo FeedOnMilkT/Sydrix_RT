@@ -1,0 +1,244 @@
+"""A/B comparison of two builds, or of two settings of one build, on the conversations (ADR-013).
+
+`scripts/dev eval --ab <git-ref | probe:"args">`: the baseline is the other revision (built in a
+worktree under .scratch/ab/) or the probe without the extra arguments; the candidate is this tree,
+or the probe with them. Whole runs of one probe process alternate A B B A A B B A ..., one process
+at a time, and every adjacent pair gives one ratio of conversation seconds. The mean log-ratio and
+its confidence interval say whether the candidate is faster, slower or the same.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import math
+import shlex
+import shutil
+import statistics
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
+
+import texts  # noqa: E402
+from common import REPO_ROOT, gpu_lock, sydrix_home  # noqa: E402
+
+Json = dict[str, Any]
+
+SCENARIOS = Path(__file__).resolve().parent / "scenarios.json"
+PROBE = REPO_ROOT / "build" / "release" / "tools" / "eval" / "sydrix_eval_probe"
+AB_DIR = REPO_ROOT / ".scratch" / "ab"
+# A difference is only reported when its interval excludes 0 and it is at least this large.
+MIN_EFFECT = 0.003
+# Pairs further than this many standard deviations (at least MIN_SCALE) from the median are spoilt.
+OUTLIER_SIGMA = 4.0
+MIN_SCALE = 0.003
+# Pairs are added until the interval of all conversations together reaches no further than this to
+# either side of its middle. The verdict must not end the run: looking at it after every pair and
+# stopping at the first difference would report one far more often than 1% of the time.
+TARGET_HALF_WIDTH = 0.0075
+MAX_PAIRS = 16
+# Two-sided 99% quantiles of Student's t by degrees of freedom; the verdict is deliberately strict,
+# because every pair of builds is judged on every conversation.
+T_99 = {1: 63.657, 2: 9.925, 3: 5.841, 4: 4.604, 5: 4.032, 6: 3.707, 7: 3.499, 8: 3.355, 9: 3.250,
+        10: 3.169, 12: 3.055, 14: 2.977, 16: 2.921, 20: 2.845, 30: 2.750, 60: 2.660}  # fmt: skip
+
+
+def t_quantile(df: int) -> float:
+    """The next tabulated value at or below `df`: a little too wide, never too narrow."""
+    if df < 1:
+        raise ValueError("a confidence interval needs two pairs")
+    return T_99[max(k for k in T_99 if k <= df)] if df < 60 else 2.576
+
+
+def outliers(logs: list[float]) -> set[int]:
+    """Pairs that a disturbance of the machine spoiled: far from the others, judged by the median
+    absolute deviation. A real change moves every pair alike and never lands here."""
+    mid = statistics.median(logs)
+    scale = max(1.4826 * statistics.median(abs(x - mid) for x in logs), MIN_SCALE)
+    return {i for i, x in enumerate(logs) if abs(x - mid) > OUTLIER_SIGMA * scale}
+
+
+def paired_change(base: list[float], cand: list[float]) -> Json:
+    """Ratio candidate / baseline of paired seconds, as a change with a 99% interval."""
+    if len(base) != len(cand) or len(base) < 3:
+        raise ValueError("pairs of at least three runs are needed")
+    all_logs = [math.log(c / b) for b, c in zip(base, cand, strict=True)]
+    dropped = outliers(all_logs)
+    logs = [x for i, x in enumerate(all_logs) if i not in dropped]
+    mean = statistics.fmean(logs)
+    half = t_quantile(len(logs) - 1) * statistics.stdev(logs) / math.sqrt(len(logs))
+    low, high = (math.expm1(x) for x in (mean - half, mean + half))
+    change = math.expm1(mean)
+    if low > 0 and change >= MIN_EFFECT:
+        verdict = "slower"
+    elif high < 0 and change <= -MIN_EFFECT:
+        verdict = "faster"
+    else:
+        verdict = "same"
+    return {"n": len(logs), "dropped": len(dropped), "change": change, "low": low, "high": high,
+            "verdict": verdict, "bound": max(abs(low), abs(high)), "half_width": half}  # fmt: skip
+
+
+def describe(name: str, r: Json) -> str:
+    spoilt = f", {r['dropped']} spoilt by the machine and left out" if r["dropped"] else ""
+    interval = f"{r['low']:+.2%} .. {r['high']:+.2%}, {r['n']} pairs{spoilt}"
+    if r["verdict"] == "same":
+        return (
+            f"{name}: no difference larger than {r['bound']:.1%} ({r['change']:+.2%}; {interval})"
+        )
+    return f"{name}: {r['verdict']} by {abs(r['change']):.1%} ({r['change']:+.2%}; {interval})"
+
+
+def seconds_of(doc: Json) -> dict[str, float]:
+    """Seconds of one run per conversation: the median of its rounds. Reads the layout of every
+    version of the probe, as the baseline may be an old revision."""
+    out = {}
+    for name, scenario in doc["scenarios"].items():
+        rounds = scenario["rounds"] if isinstance(scenario, dict) else scenario
+        turns = [r["turns"] if isinstance(r, dict) else r for r in rounds]
+        out[name] = statistics.median(sum(t["wall_s"] for t in r) for r in turns)
+    return out
+
+
+def order(blocks: int) -> list[str]:
+    """A B B A per block: the two adjacent pairs of a block run in opposite orders."""
+    return ["A", "B", "B", "A"] * blocks
+
+
+def pairs_of(
+    runs: list[tuple[str, dict[str, float]]],
+) -> dict[str, tuple[list[float], list[float]]]:
+    """Per conversation (and "all" for their sum): the baseline and candidate seconds of the
+    adjacent pairs, taking the runs two by two."""
+    out: dict[str, tuple[list[float], list[float]]] = {}
+    for (who1, s1), (who2, s2) in zip(runs[0::2], runs[1::2], strict=True):
+        if {who1, who2} != {"A", "B"}:
+            raise ValueError("a pair needs one run of each")
+        base, cand = (s1, s2) if who1 == "A" else (s2, s1)
+        for name in (*s1, "all"):
+            b = sum(base.values()) if name == "all" else base[name]
+            c = sum(cand.values()) if name == "all" else cand[name]
+            out.setdefault(name, ([], []))[0].append(b)
+            out[name][1].append(c)
+    return out
+
+
+def git(*args: str, cwd: Path = REPO_ROOT) -> str:
+    done = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=False)
+    if done.returncode != 0:
+        raise SystemExit(f"git {' '.join(args)} failed: {done.stderr.strip()}")
+    return done.stdout.strip()
+
+
+class Build:
+    """The probe of another revision, built in a worktree that is gone again afterwards."""
+
+    def __init__(self, ref: str, log: Path) -> None:
+        self.sha = git("rev-parse", "--short", ref)
+        self.dir = AB_DIR / self.sha
+        self.log = log
+
+    def __enter__(self) -> Path:
+        AB_DIR.mkdir(parents=True, exist_ok=True)
+        if self.dir.exists():
+            self.remove()
+        git("worktree", "add", "--detach", str(self.dir), self.sha)
+        with self.log.open("w") as f:
+            for cmd in (["cmake", "--preset", "release"],
+                        ["cmake", "--build", "--preset", "release", "--target",
+                         "sydrix_eval_probe"]):  # fmt: skip
+                if subprocess.run(cmd, cwd=self.dir, stdout=f, stderr=f, check=False).returncode:
+                    raise SystemExit(f"building {self.sha} failed; see {self.log}")
+        return self.dir / "build" / "release" / "tools" / "eval" / "sydrix_eval_probe"
+
+    def __exit__(self, *_: object) -> None:
+        self.remove()
+
+    def legacy(self) -> bool:
+        """The probe of a revision before --rounds takes the old way to say 'just one round'."""
+        source = (self.dir / "tools" / "eval" / "eval_probe.cpp").read_text()
+        return '"--rounds"' not in source
+
+    def remove(self) -> None:
+        subprocess.run(["git", "worktree", "remove", "--force", str(self.dir)], cwd=REPO_ROOT,
+                       capture_output=True, check=False)  # fmt: skip
+        shutil.rmtree(self.dir, ignore_errors=True)
+        subprocess.run(
+            ["git", "worktree", "prune"], cwd=REPO_ROOT, capture_output=True, check=False
+        )
+
+
+def run_probe(probe: Path, model: Path, extra: list[str], rounds: int, out: Path,
+              legacy: bool = False) -> dict[str, float]:  # fmt: skip
+    cmd = [
+        str(probe),
+        str(model),
+        "--out",
+        str(out),
+        "--scenarios",
+        str(SCENARIOS),
+        "--seconds",
+        "0",
+    ]
+    if legacy:
+        cmd += ["--prefill", "0", "--depths", "0", "--gen", "2", "--reps", "1"]
+    else:
+        cmd += ["--rounds", str(rounds)]
+    with gpu_lock():
+        done = subprocess.run([*cmd, *extra], capture_output=True, text=True, check=False)
+    if done.returncode != 0:
+        raise SystemExit(f"{' '.join(cmd)} failed:\n{done.stderr[-800:]}")
+    return seconds_of(json.loads(out.read_text()))
+
+
+def run_ab(spec: str, model: str, pairs: int, rounds: int, out: Path, extra: str = "") -> Json:
+    """Runs the comparison; `spec` is a git ref or 'probe:<arguments of the candidate>'."""
+    name, _, quant = model.partition("/")
+    path = sydrix_home() / "models" / name / f"{quant or 'q4_k_m'}.sdx"
+    if not path.is_file():
+        raise SystemExit(f"{path} is missing")
+    out.mkdir(parents=True, exist_ok=True)
+    base_extra = [*shlex.split(extra), *texts.words_option(path, out)]
+    ref = None if spec.startswith("probe:") else Build(spec, out / "ab-build.log")
+    cand_extra = base_extra + (shlex.split(spec.removeprefix("probe:")) if ref is None else [])
+    runs: list[tuple[str, dict[str, float]]] = []
+    with contextlib.ExitStack() as stack:
+        base_probe = stack.enter_context(ref) if ref else PROBE
+        for block in range(MAX_PAIRS // 2):
+            for who in order(1):
+                candidate = who == "B"
+                seconds = run_probe(
+                    PROBE if candidate or ref is None else base_probe,
+                    path,
+                    cand_extra if candidate else base_extra,
+                    rounds,
+                    out / f"run{len(runs):02d}-{who}.json",
+                    legacy=bool(ref) and not candidate and ref.legacy(),
+                )
+                runs.append((who, seconds))
+                shown = ", ".join(f"{k} {v:.3f} s" for k, v in seconds.items())
+                print(f"  run {len(runs)} {who}: {shown}", flush=True)
+            if 2 * (block + 1) >= max(pairs, 3):
+                total = paired_change(*pairs_of(runs)["all"])
+                if total["half_width"] <= TARGET_HALF_WIDTH:
+                    break
+    result = {n: paired_change(*p) for n, p in pairs_of(runs).items()}
+    return {"spec": spec, "model": model, "rounds": rounds,
+            "runs": [{"who": w, "seconds": s} for w, s in runs], "result": result}  # fmt: skip
+
+
+def main_report(ab: Json) -> str:
+    if ab["spec"].startswith("probe:"):
+        arguments = ab["spec"].removeprefix("probe:") or "(none)"
+        what = (
+            f"this tree with the arguments {arguments} (candidate) against this tree without them"
+        )
+    else:
+        what = f"this tree (candidate) against {ab['spec']}"
+    lines = [f"A/B on {ab['model']}: {what}"]
+    for name, r in ab["result"].items():
+        lines.append("  " + describe(name if name != "all" else "all conversations", r))
+    return "\n".join(lines)

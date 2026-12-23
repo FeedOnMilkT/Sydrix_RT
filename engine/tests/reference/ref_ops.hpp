@@ -38,23 +38,38 @@ enum class RopePairing {
   kGptj,  // element 2i pairs with 2i + 1 (interleaved)
 };
 
-// Rotates the first rotary_dim elements of each of the first n_heads head vectors of every packed
-// row (so n_heads = Q heads + K heads rotates Q and K but not V). Position of row t is t:
-// angle = t * theta^(-2i / rotary_dim). The tail beyond rotary_dim is untouched (partial RoPE).
-void rope(std::span<float> qkv, size_t T, size_t row_width, size_t n_heads, size_t head_dim,
-          size_t rotary_dim, float theta, RopePairing pairing);
+// theta^(-2i / rotary_dim) for i < rotary_dim / 2.
+std::vector<float> rope_freqs(size_t rotary_dim, float theta);
 
-// Causal GQA attention over rows 0..T-1 (no KV cache), scale 1 / sqrt(head_dim), softmax in
-// double. q [T, n_heads * head_dim] starts at row stride q_stride, k and v at kv_stride (rows of
-// n_kv_heads * head_dim); for packed [Q | K | V] rows pass qkv, qkv.subspan(q_w),
-// qkv.subspan(q_w + kv_w) and the packed row width for both strides. Returns [T, n_heads * hd].
+// The same with YaRN (transformers' _compute_yarn_parameters, without the attention factor).
+std::vector<float> yarn_freqs(size_t rotary_dim, double theta, double factor,
+                              double original_context, double beta_fast, double beta_slow);
+
+// Rotates the first 2 * freqs.size() elements of each of the first n_heads head vectors of every
+// packed row (so n_heads = Q heads + K heads rotates Q and K but not V). Position of row t is t:
+// angle = t * freqs[i]. The tail of a head is untouched (partial RoPE).
+void rope(std::span<float> qkv, size_t T, size_t row_width, size_t n_heads, size_t head_dim,
+          std::span<const float> freqs, RopePairing pairing);
+
+// Causal GQA attention over rows 0..T-1 (no KV cache): row t sees the `window` rows up to and
+// including itself (0 = all); scores are multiplied by `scale`; softmax in double. q [T, n_heads *
+// head_dim] starts at row stride q_stride, k and v at kv_stride (rows of n_kv_heads * head_dim);
+// for packed [Q | K | V] rows pass qkv, qkv.subspan(q_w), qkv.subspan(q_w + kv_w) and the packed
+// row width for both strides. Returns [T, n_heads * hd].
 std::vector<float> causal_attention(std::span<const float> q, size_t q_stride,
                                     std::span<const float> k, std::span<const float> v,
                                     size_t kv_stride, size_t T, size_t n_heads, size_t n_kv_heads,
-                                    size_t head_dim);
+                                    size_t head_dim, float scale, size_t window = 0);
 
 // gate_up [T, 2 * I] holds gate in columns [0, I) and up in [I, 2I) of every row; returns
 // silu(gate) * up as [T, I].
 std::vector<float> swiglu(std::span<const float> gate_up, size_t T, size_t I);
+
+// Mixture of experts, one token and one expert at a time: p = softmax(router x), the top_k largest
+// (scaled to sum up to 1 with `norm_topk`), out = sum of p_e * down_e(silu(gate_e x) * up_e x).
+// router [E, H], gate_up [E, 2 I, H] (gate rows, then up rows), down [E, H, I]; returns [T, H].
+std::vector<float> moe(std::span<const float> x, std::span<const float> router,
+                       std::span<const float> gate_up, std::span<const float> down, size_t T,
+                       size_t H, size_t I, size_t E, size_t top_k, bool norm_topk);
 
 }  // namespace sydrix::test::ref

@@ -28,8 +28,10 @@ class OpProfiler {
   // kUnsupported when the device cannot sample timestamps at encoder boundaries.
   static Result<std::unique_ptr<OpProfiler>> create(MetalDevice& gpu);
 
-  // Pass descriptor of the encoder for the next op; null once the sample buffer is full (the op
-  // then runs untimed and dropped() counts it).
+  // Pass descriptor of the encoder for the next op; null once there is no room for more samples
+  // (the op then runs untimed and dropped() counts it). Streams that run at the same time can share
+  // a profiler if one thread encodes them: their ops overlap, so the sum of the times is no
+  // duration.
   MTL::ComputePassDescriptor* begin(const std::string& op, uint64_t bytes, uint64_t flops);
   // Also records every op, with its place in time; null to stop.
   void set_trace(core::Trace* trace) { trace_ = trace; }
@@ -49,10 +51,12 @@ class OpProfiler {
   };
 
   OpProfiler() = default;
+  // An op that ran between these timestamps; `offset`: from the GPU's clock to the trace's.
+  void add(const Pending& p, uint64_t start, uint64_t end, double offset);
 
-  MTL::Device* device_ = nullptr;
+  MetalDevice* gpu_ = nullptr;
   core::Trace* trace_ = nullptr;
-  NS::SharedPtr<MTL::CounterSampleBuffer> samples_;
+  std::vector<NS::SharedPtr<MTL::CounterSampleBuffer>> samples_;  // one after another
   std::vector<Pending> pending_;
   std::vector<Total> totals_;
   uint64_t dropped_ = 0;

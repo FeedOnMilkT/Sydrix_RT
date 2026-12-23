@@ -9,11 +9,12 @@
 
 namespace sydrix::format {
 
-// Read-only mmap of a whole file. The mapping length is rounded up to the VM page size so the
-// region can back a no-copy Metal buffer; bytes past EOF in the last page read as zero.
+// Read-only mmap of a file or of its first bytes. The mapping length is rounded up to the VM page
+// size so the region can back a no-copy Metal buffer; bytes past EOF in the last page read as zero.
 class MappedFile {
  public:
-  static Result<std::unique_ptr<MappedFile>> open(const std::filesystem::path& path);
+  static Result<std::unique_ptr<MappedFile>> open(const std::filesystem::path& path,
+                                                  uint64_t first_bytes = UINT64_MAX);
   ~MappedFile();
   MappedFile(const MappedFile&) = delete;
   MappedFile& operator=(const MappedFile&) = delete;

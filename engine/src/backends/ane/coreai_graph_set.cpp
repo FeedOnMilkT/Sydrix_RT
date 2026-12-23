@@ -74,6 +74,9 @@ class CoreAiGraphSet final : public GraphSet {
     if (spec.graphs.empty() || spec.channels == 0 || spec.tokens == 0) {
       return {Code::kInvalidArgument, "Core AI: nothing to load"};
     }
+    if (spec.out_channels != spec.channels) {
+      return {Code::kUnsupported, "Core AI: graphs with other outputs than inputs"};
+    }
     // Each graph was placed when it was compiled, so each one is looked at: a layer that fell
     // back to the GPU or the CPU would slow the whole chunk down.
     for (const auto& graph : spec.graphs) {

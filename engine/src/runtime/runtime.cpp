@@ -60,7 +60,8 @@ Result<std::unique_ptr<Runtime>> Runtime::create(const RuntimeConfig& config) {
   rt->memory_wait_seconds_ =
       resource::MachineCoordinator::resolve_wait_seconds(config.memory_wait_seconds);
   rt->coordinator_ = std::make_unique<resource::MachineCoordinator>();
-  rt->ledger_.set_system_policy(resource::SystemMemory::probe, rt->policy_.headroom_bytes);
+  rt->ledger_.set_system_policy(resource::SystemMemory::probe, rt->policy_.headroom_bytes,
+                                rt->policy_.min_headroom_bytes);
   rt->ledger_.set_peer_reserved_probe(
       [coord = rt->coordinator_.get()]() { return coord->peer_uncommitted_bytes(); });
   resource::WatchdogConfig wd_cfg;
@@ -69,6 +70,19 @@ Result<std::unique_ptr<Runtime>> Runtime::create(const RuntimeConfig& config) {
                                                              resource::SystemMemory::probe, wd_cfg);
   rt->watchdog_->start();
   return rt;
+}
+
+void Runtime::make_room(uint64_t essential_bytes) {
+  const uint64_t before = ledger_.headroom_bytes();
+  const uint64_t headroom = ledger_.make_room(essential_bytes);
+  const bool tight = headroom < policy_.headroom_bytes;
+  // With exactly what the system can spare as its line, the watchdog would refuse all growth from
+  // the first page that anyone else takes.
+  watchdog_->set_headroom(tight ? policy_.min_headroom_bytes : headroom);
+  if (tight && before == policy_.headroom_bytes) {
+    log::warn("memory is tight: the model leaves " + resource::format_bytes(headroom) +
+              " to other programs instead of " + resource::format_bytes(before));
+  }
 }
 
 Status Runtime::selftest() {

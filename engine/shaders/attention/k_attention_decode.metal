@@ -1,14 +1,16 @@
 // Causal GQA attention for few query tokens (decode, M = 1..8) over the f16 cache laid out
-// [n_kv_heads, max_ctx, head_dim]; q and out are f32. Grid = (n_heads, query tokens); threadgroup =
-// S x 32 threads for one query head. Simdgroup s scans keys s, s + S, s + 2S, ... with its own
-// online softmax and the S partial results are merged in threadgroup memory. A lane holds
-// head_dim / 32 consecutive dims, so a simdgroup reads each K and V row as one contiguous run.
-// Same scheme as MLX sdpa_vector (sdpa_vector.h @ b38ebf45).
+// [n_kv_heads, capacity, head_dim], position p in slot p % capacity; q is f32, out a matmul input
+// (sdx_half_input.h). Grid = (n_heads, query tokens); threadgroup = S x 32 threads for one query
+// head. Simdgroup s scans keys s, s + S, s + 2S, ... with its own online softmax and the S partial
+// results are merged in threadgroup memory. A lane holds head_dim / 32 consecutive dims, so a
+// simdgroup reads each K and V row as one contiguous run. Same scheme as MLX sdpa_vector
+// (sdpa_vector.h @ b38ebf45).
 //
 // The head geometry is compiled in (one pipeline per ExecutionPlan::head_shapes entry): the strides
 // fold into the addressing and only one of the two attend() variants is left.
 #include <metal_stdlib>
 
+#include "sdx_half_input.h"
 #include "sdx_shared.h"
 
 using namespace metal;
@@ -38,7 +40,8 @@ void attend(device const float* qkv, device const half* k_cache, device const ha
   const uint h = tg.x;
   const uint t = tg.y;
   const uint g = h / kQueriesPerKv;
-  const uint last = p.pos0 + t;  // attends keys [kv_begin, last]
+  const uint last = p.pos0 + t;
+  const uint begin = last + 1 - min(last + 1, p.window);  // attends keys [begin, last]
   const uint n = MaxN == 1 ? 1 : kHeadDim / (32 * kWidth);
   const uint first_dim = lane * n * kWidth;
 
@@ -51,13 +54,15 @@ void attend(device const float* qkv, device const half* k_cache, device const ha
     acc[d] = F(0.0f);
   }
 
-  const ulong at = ((ulong)g * p.max_ctx + p.kv_begin + sg) * kHeadDim + first_dim;
+  uint slot = (begin + sg) % p.capacity;
+  const ulong at = ((ulong)g * p.capacity + slot) * kHeadDim + first_dim;
   device const H* kr = (device const H*)(k_cache + at);
   device const H* vr = (device const H*)(v_cache + at);
   const uint step = sgs * kHeadDim / kWidth;
+  const ulong ring = (ulong)p.capacity * kHeadDim / kWidth;
   float m = kNegLarge;
   float l = 0.0f;
-  for (uint j = p.kv_begin + sg; j <= last; j += sgs) {
+  for (uint j = begin + sg; j <= last; j += sgs) {
     float s = 0.0f;
     for (uint d = 0; d < n; ++d) {
       s += dot_lane(q[d], F(kr[d]));
@@ -71,8 +76,14 @@ void attend(device const float* qkv, device const half* k_cache, device const ha
       acc[d] = acc[d] * corr + pj * F(vr[d]);
     }
     m = m_new;
+    slot += sgs;
     kr += step;
     vr += step;
+    if (slot >= p.capacity) {
+      slot -= p.capacity;
+      kr -= ring;
+      vr -= ring;
+    }
   }
 
   if (lane == 0) {
@@ -103,9 +114,9 @@ void attend(device const float* qkv, device const half* k_cache, device const ha
       acc[d] += w * part[d];
     }
   }
-  device F* o = (device F*)(out + (ulong)t * kOutStride + (ulong)h * kHeadDim + first_dim);
+  const ulong o = ((ulong)t * kOutStride + (ulong)h * kHeadDim + first_dim) / kWidth;
   for (uint d = 0; d < n; ++d) {
-    o[d] = acc[d] / l_all;
+    store_input((device F*)out, o + d, acc[d] / l_all);
   }
 }
 

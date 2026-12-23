@@ -107,6 +107,12 @@ class Runtime {
   [[nodiscard]] Stats& stats() { return stats_; }
   void reset_stats();
 
+  // Before reserving memory that a model cannot run without, or the little that lets the Neural
+  // Engine share prefill without a copy of weights: gives up as much of the headroom as that takes
+  // (MemoryLedger::make_room), and moves the watchdog's lines along with it. 0 when nothing needs
+  // it any more.
+  void make_room(uint64_t essential_bytes);
+
   void set_pacing(const Pacing& pacing) {
     pacing_ = pacing;
     ledger_.set_budget(memory_budget_bytes());

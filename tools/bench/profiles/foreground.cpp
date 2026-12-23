@@ -82,18 +82,18 @@ int main(int argc, char** argv) {
   auto* pool = NS::AutoreleasePool::alloc()->init();
   auto device = NS::TransferPtr(MTL::CreateSystemDefaultDevice());
   NS::Error* error = nullptr;
-  auto library = NS::TransferPtr(device->newLibrary(
-      NS::String::string(kShader, NS::UTF8StringEncoding), nullptr, &error));
+  auto library = NS::TransferPtr(
+      device->newLibrary(NS::String::string(kShader, NS::UTF8StringEncoding), nullptr, &error));
   if (!library) {
     std::fprintf(stderr, "sydrix_foreground: the shader does not compile\n");
     return 1;
   }
-  auto fn = NS::TransferPtr(
-      library->newFunction(NS::String::string("frame", NS::UTF8StringEncoding)));
+  auto fn =
+      NS::TransferPtr(library->newFunction(NS::String::string("frame", NS::UTF8StringEncoding)));
   auto pso = NS::TransferPtr(device->newComputePipelineState(fn.get(), &error));
   auto queue = NS::TransferPtr(device->newCommandQueue());
-  auto image = NS::TransferPtr(
-      device->newBuffer(uint64_t{kPixels} * 16, MTL::ResourceStorageModePrivate));
+  auto image =
+      NS::TransferPtr(device->newBuffer(uint64_t{kPixels} * 16, MTL::ResourceStorageModePrivate));
 
   std::atomic<bool> stop{false};
   uint64_t blocks[2] = {};
@@ -108,8 +108,8 @@ int main(int argc, char** argv) {
   uint32_t late = 0;
   uint32_t ticks = 0;
   const auto start = Clock::now();
-  const auto end = start + std::chrono::duration_cast<Clock::duration>(
-                               std::chrono::duration<double>(seconds));
+  const auto end =
+      start + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(seconds));
   for (auto tick = start; tick < end;) {
     std::this_thread::sleep_until(tick);
     auto* frame_pool = NS::AutoreleasePool::alloc()->init();

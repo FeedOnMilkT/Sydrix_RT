@@ -8,7 +8,7 @@
 //
 // inv_freq[i] = theta^(-2i / rotary_dim) comes from the host in f32 (same as the HF reference);
 // the angle is pos * inv_freq in f32. head_dim is a multiple of 32, at most SDX_MAX_HEAD_DIM.
-// Cache layout [n_kv_heads, max_ctx, head_dim].
+// Cache layout [n_kv_heads, capacity, head_dim], position p in slot p % capacity.
 #include <metal_stdlib>
 
 #include "sdx_shared.h"
@@ -67,7 +67,7 @@ kernel void k_qk_prep(device float4* qkv [[buffer(0)]], device const float4* q_n
   const float pos = float(p.pos0 + t);
   threadgroup const float* v = (threadgroup const float*)head;
   const uint g = h - p.n_heads;  // KV head, when is_k
-  const ulong slot = ((ulong)g * p.max_ctx + p.pos0 + t) * n;
+  const ulong slot = ((ulong)g * p.capacity + (p.pos0 + t) % p.capacity) * n;
   for (uint i = lane; i < n; i += 32) {
     const float4 r =
         float4(rotated(v, 4 * i, pos, inv_freq, p), rotated(v, 4 * i + 1, pos, inv_freq, p),

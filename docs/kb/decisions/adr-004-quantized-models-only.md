@@ -35,7 +35,7 @@ summary: "2026-12-10 决定：项目只运行量化模型，浮点模型不会�
 
 ## 后果
 
-- 删除：`crates/sydrix-convert/tests/convert_tiny.rs`、`source.rs` 的 safetensors 读取、`dtype.rs` 的 f16 转换、CLI 的 `--quant`、工作区依赖 `safetensors`；`engine/tests/test_golden_qwen3.cpp` 的 f16 变体；`.scratch/golden/qwen3-0.6b/`。
+- 删除：`crates/sydrix-convert/tests/convert_tiny.rs`、`source.rs` 的 safetensors 读取、`dtype.rs` 的 f16 转换、CLI 的 `--quant`、工作区依赖 `safetensors`；`engine/tests/test_golden.cpp` 的 f16 变体；`.scratch/golden/qwen3-0.6b/`。
 - 转换器的端到端测试（`crates/sydrix/tests/engine_e2e.rs`）改用合成的 Q8_0 GGUF；GGUF 转换测试补上原 safetensors 测试覆盖的"未映射张量报错"和"输出逐字节可复现"。
 - `$SYDRIX_HOME/models/qwen3-0.6b/f16.sdx` 和 HF 缓存里的 Qwen3-0.6B bf16 权重不再被任何代码使用，可以删除。
 - `sdx-format.md` 里自定义仿射格式 `q8g128` / `q4g64` 仍在规范中，只是没有转换器路径，等有需要的模型时再说。（后续：[ADR-006](adr-006-p2-scope-and-decisions.md) 已把它们从规范和代码中删除。）

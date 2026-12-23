@@ -13,8 +13,9 @@
 #include "core/status.hpp"
 #include "format/mapped_file.hpp"
 #include "resource/memory.hpp"
+#include "runtime/ane_offload.hpp"
+#include "runtime/ane_products.hpp"
 #include "runtime/execution_plan.hpp"
-#include "runtime/ffn_offload.hpp"
 #include "runtime/gpu_forward.hpp"
 #include "runtime/runtime.hpp"
 
@@ -49,16 +50,22 @@ class Model {
   // The GPU has run over the weights: from now on they are out of the system's hands.
   void note_weights_used() { weights_reservation_.mark_taken(); }
   [[nodiscard]] uint32_t placed_units() const {
-    return kUnitGpu | (offload() != nullptr ? kUnitAne : 0U);
+    return kUnitGpu | (offload() != nullptr || products() != nullptr ? kUnitAne : 0U);
   }
   [[nodiscard]] const runtime::GpuForward& forward() const { return *forward_; }
 
   // The Neural Engine's share of prefill; null while the model runs on the GPU alone. It is an
   // extra that takes only memory nobody else asked for: loaded once a session has its state,
   // dropped when it fails or its memory is needed elsewhere, and then never brought back.
-  [[nodiscard]] std::shared_ptr<FfnOffload> offload() const {
+  [[nodiscard]] std::shared_ptr<AneOffload> offload() const {
     std::lock_guard lock(offload_mutex_);
     return offload_;
+  }
+  // The same for matrix products with weights at run time, which take the place of the graphs
+  // above.
+  [[nodiscard]] std::shared_ptr<AneProducts> products() const {
+    std::lock_guard lock(offload_mutex_);
+    return products_;
   }
   // Loads the graphs found by load(), for as many layers as fit now; a later call tries again for
   // those that did not.
@@ -85,7 +92,9 @@ class Model {
   std::optional<OffloadArtifact> split_;  // until all of its graphs are loaded
   // When the system has taken back the memory of the GPU slot's previous holder, at the latest.
   double reclaimed_by_ = 0.0;
-  std::shared_ptr<FfnOffload> offload_;
+  std::shared_ptr<AneOffload> offload_;
+  std::optional<ProductsArtifact> products_found_;  // until they are loaded
+  std::shared_ptr<AneProducts> products_;
   int live_sessions_ = 0;
 };
 

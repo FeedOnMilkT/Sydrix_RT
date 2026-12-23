@@ -44,6 +44,9 @@ pub struct ModelKey {
     pub file_bytes: u64,
     pub layout_id: u64,
     pub bytes_per_token: u64,
+    /// To go on after some tokens, the state of this many before must be whole. That of older ones
+    /// may lack what layers with a window of the context no longer read. 0: always whole.
+    pub window: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,7 +137,8 @@ pub struct SessionStore {
     _lock: std::fs::File,
 }
 
-fn common_prefix(a: &[i32], b: &[i32]) -> usize {
+/// How many leading tokens `a` and `b` share.
+pub fn common_prefix(a: &[i32], b: &[i32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
@@ -218,25 +222,28 @@ impl SessionStore {
             .max_by_key(|(_, common)| *common)
     }
 
-    /// The longest stored prefix of `prompt`, if there is a whole segment of it.
+    /// The longest stored prefix of `prompt` that a session can continue, if there is a segment.
     pub fn lookup(&self, prompt: &[i32]) -> Option<Match> {
-        let (i, common) = self.closest(prompt)?;
-        let tokens = common / SEGMENT_TOKENS * SEGMENT_TOKENS;
-        (tokens > 0).then(|| Match {
-            entry: self.entries[i].id.clone(),
-            tokens,
-        })
+        self.entries
+            .iter()
+            .filter(|e| e.index.model == self.model)
+            .map(|e| Match {
+                entry: e.id.clone(),
+                tokens: e.index.usable(common_prefix(&e.index.tokens, prompt)),
+            })
+            .max_by_key(|m| m.tokens)
+            .filter(|m| m.tokens > 0)
     }
 
     /// Reads the state of tokens `from..found.tokens` (`from` a multiple of [`SEGMENT_TOKENS`])
-    /// and hands it to `segment` in order: the tokens of one segment and their state. Returns how
-    /// many tokens were delivered; fewer than asked for when a segment is damaged, which also
+    /// and hands it to `segment` in order: the tokens of one segment, their state and whether it is
+    /// whole. Returns how many tokens were delivered; fewer than asked for when a segment is damaged, which also
     /// drops that segment and what follows it from the store. An error of `segment` ends it too.
     pub fn restore<E>(
         &mut self,
         found: &Match,
         from: usize,
-        mut segment: impl FnMut(&[i32], &[u8]) -> Result<(), E>,
+        mut segment: impl FnMut(&[i32], &[u8], bool) -> Result<(), E>,
     ) -> Result<usize, E> {
         while self.in_flight > 0 {
             self.receive(None); // writes of an interrupted flush
@@ -264,10 +271,7 @@ impl SessionStore {
                     id: found.entry.clone(),
                     offset: (asked * bytes) as u64,
                     hash: index.segments[asked],
-                    seed: files::seed(
-                        asked.checked_sub(1).map_or(0, |k| index.segments[k]),
-                        &index.tokens[asked * SEGMENT_TOKENS..(asked + 1) * SEGMENT_TOKENS],
-                    ),
+                    seed: index.seed(asked),
                     buffer,
                 };
                 self.send_with_buffer(command);
@@ -280,7 +284,8 @@ impl SessionStore {
             self.in_flight = self.in_flight.saturating_sub(1);
             if reply.ok {
                 let tokens = done * SEGMENT_TOKENS..(done + 1) * SEGMENT_TOKENS;
-                match segment(&self.entries[at].index.tokens[tokens], &reply.buffer) {
+                let index = &self.entries[at].index;
+                match segment(&index.tokens[tokens], &reply.buffer, index.whole[done]) {
                     Ok(()) => done += 1,
                     Err(e) => failure = Some(e),
                 }
@@ -318,9 +323,7 @@ impl SessionStore {
             self.send(Command::Remove(entry.id));
             return;
         }
-        let index = &mut self.entries[at].index;
-        index.segments.truncate(keep);
-        index.tokens.truncate(keep * SEGMENT_TOKENS);
+        self.entries[at].index.truncate(keep);
         self.send(Command::Commit {
             id: self.entries[at].id.clone(),
             index: self.entries[at].index.clone(),
@@ -384,11 +387,7 @@ impl SessionStore {
             self.send(Command::Remove(id));
         }
         match self.position(&id) {
-            Some(i) => {
-                let index = &mut self.entries[i].index;
-                index.segments.truncate(first);
-                index.tokens.truncate(first * SEGMENT_TOKENS);
-            }
+            Some(i) => self.entries[i].index.truncate(first),
             None => self.entries.push(Entry {
                 id: id.clone(),
                 index: Index::new(self.model.clone()),
@@ -411,8 +410,9 @@ impl SessionStore {
         self.spare.pop()
     }
 
-    /// Queues the next segment of `plan`: the state of `tokens`, which are [`SEGMENT_TOKENS`].
-    pub fn write(&mut self, plan: &Plan, tokens: &[i32], state: Vec<u8>) {
+    /// Queues the next segment of `plan`: the state of `tokens`, which are [`SEGMENT_TOKENS`], and
+    /// whether it is whole.
+    pub fn write(&mut self, plan: &Plan, tokens: &[i32], state: Vec<u8>, whole: bool) {
         let Some(at) = self.position(&plan.entry) else {
             self.spare.push(state);
             return;
@@ -421,9 +421,11 @@ impl SessionStore {
         let index = &mut self.entries[at].index;
         let offset = index.segments.len() as u64 * bytes;
         let prev = index.segments.last().copied().unwrap_or(0);
-        index
-            .segments
-            .push(files::segment_hash(&state, files::seed(prev, tokens)));
+        index.segments.push(files::segment_hash(
+            &state,
+            files::seed(prev, tokens, whole),
+        ));
+        index.whole.push(whole);
         index.tokens.extend_from_slice(tokens);
         self.totals.written_bytes = self.totals.written_bytes.saturating_add(bytes);
         self.send_with_buffer(Command::Write {

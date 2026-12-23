@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <numbers>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -21,11 +22,11 @@ std::string shape_text(const std::vector<uint64_t>& shape) {
   return s + "]";
 }
 
-Status check_dtype(const format::SdxTensor& t) {
+Status check_dtype(const format::SdxTensor& t, bool f32) {
   using format::SdxDtype;
-  if (t.shape.size() == 1) {
+  if (f32) {
     if (t.dtype != SdxDtype::kF32) {
-      return {Code::kFormat, "1-D tensor \"" + t.name + "\" must be f32"};
+      return {Code::kFormat, "tensor \"" + t.name + "\" must be f32"};
     }
     return Status::ok();
   }
@@ -51,8 +52,9 @@ class Binder final : public blocks::WeightBinder {
     }
   }
 
-  // 1-D tensors must be f32; matrices one of the dtypes with matmul / embedding kernels.
-  Status bind(const TensorRequirement& req, format::WeightRef& out) {
+  // 1-D tensors (and with `f32` a matrix) must be f32; other matrices one of the dtypes with matmul
+  // / embedding kernels.
+  Status bind(const TensorRequirement& req, format::WeightRef& out, bool f32 = false) {
     const auto it = by_name_.find(req.name);
     if (it == by_name_.end()) {
       return {Code::kFormat, "missing tensor \"" + req.name + "\""};
@@ -62,19 +64,25 @@ class Binder final : public blocks::WeightBinder {
       return {Code::kFormat, "tensor \"" + req.name + "\" has shape " + shape_text(t.shape) +
                                  ", expected " + shape_text(req.shape)};
     }
-    if (auto st = check_dtype(t); !st.is_ok()) {
+    if (auto st = check_dtype(t, f32 || t.shape.size() == 1); !st.is_ok()) {
       return st;
     }
     used_.insert(req.name);
     out = {header_.file.data_offset + t.offset, t.bytes, t.dtype, true};
+    end_ = std::max(end_, out.offset + t.bytes);
     return Status::ok();
   }
 
   // Files the part under its shape, so that the backend selects its kernels once, at load.
-  void assign_shape(format::MatrixPart& part, uint64_t cols, uint64_t out_width) {
+  void assign_shape(format::MatrixPart& part, uint64_t cols, uint64_t out_width,
+                    format::MatrixUse use = format::MatrixUse::kDense) {
     const format::MatrixShape shape{
-        part.w.dtype, part.rows, static_cast<uint32_t>(cols), static_cast<uint32_t>(out_width),
-        part.stored_rows != 0 ? part.stored_cols : static_cast<uint32_t>(cols)};
+        part.w.dtype,
+        part.rows,
+        static_cast<uint32_t>(cols),
+        static_cast<uint32_t>(out_width),
+        part.stored_rows != 0 ? part.stored_cols : static_cast<uint32_t>(cols),
+        use};
     const auto it = std::find(shapes_.begin(), shapes_.end(), shape);
     part.shape = static_cast<uint32_t>(it - shapes_.begin());
     if (it == shapes_.end()) {
@@ -135,6 +143,19 @@ class Binder final : public blocks::WeightBinder {
                 format::MatrixRef& out) override {
     return bind_matrix({name, {rows, cols}}, out);
   }
+  Status f32_matrix(const std::string& name, uint64_t rows, uint64_t cols,
+                    format::WeightRef& out) override {
+    return bind({name, {rows, cols}}, out, /*f32=*/true);
+  }
+  Status experts(const std::string& name, uint32_t n_experts, uint32_t rows, uint32_t cols,
+                 format::MatrixUse use, format::MatrixPart& out) override {
+    out = {.w = {}, .row0 = 0, .rows = rows, .stored_rows = n_experts * rows, .stored_cols = cols};
+    if (auto st = bind({name, {out.stored_rows, cols}}, out.w); !st.is_ok()) {
+      return st;
+    }
+    assign_shape(out, cols, rows, use);
+    return Status::ok();
+  }
   void window(uint64_t rows, uint64_t cols, format::MatrixRef& m) override {
     for (auto& part : m.parts) {
       assign_shape(part, cols, rows);
@@ -151,12 +172,24 @@ class Binder final : public blocks::WeightBinder {
   }
 
   void warn_unused() const {
+    size_t mtp = 0;
     for (const auto& t : header_.tensors) {
-      if (used_.count(t.name) == 0) {
+      if (used_.count(t.name) != 0) {
+        continue;
+      }
+      if (t.name.starts_with("mtp.")) {
+        ++mtp;
+      } else {
         log::warn("ignoring tensor \"" + t.name + "\" not required by the ArchDescriptor");
       }
     }
+    if (mtp != 0) {
+      log::info("not using the " + std::to_string(mtp) + " tensors of the MTP head");
+    }
   }
+
+  // Where the last bound tensor ends in the file.
+  [[nodiscard]] uint64_t end() const { return end_; }
 
  private:
   const format::SdxHeader& header_;
@@ -164,16 +197,16 @@ class Binder final : public blocks::WeightBinder {
   std::vector<format::HeadShape>& head_shapes_;
   std::unordered_map<std::string, const format::SdxTensor*> by_name_;
   std::unordered_set<std::string> used_;
+  uint64_t end_ = 0;
 };
 
 // Pre-norms bound here, mixer and FFN created by the registry and binding their own weights.
-Result<LayerPlan> build_layer(const core::ArchDescriptor& a, uint32_t i, Binder& binder) {
-  const auto& desc = a.layers[i];
+Result<LayerPlan> build_layer(const core::ArchDescriptor& a, const core::LayerDesc& desc,
+                              const std::string& prefix, Binder& binder) {
   if (desc.post_mixer_norm || desc.post_ffn_norm) {
     return Status(Code::kUnsupported, "post_mixer_norm / post_ffn_norm are not implemented yet");
   }
   LayerPlan L;
-  const std::string prefix = "layers." + std::to_string(i) + ".";
   auto mixer = blocks::make_mixer(desc.mixer, a);
   if (!mixer.is_ok()) {
     return mixer.status();
@@ -187,13 +220,13 @@ Result<LayerPlan> build_layer(const core::ArchDescriptor& a, uint32_t i, Binder&
   if (auto st = binder.vector(prefix + "attn_norm", a.hidden, L.attn_norm); !st.is_ok()) {
     return st;
   }
-  if (auto st = L.mixer->bind(binder, i); !st.is_ok()) {
+  if (auto st = L.mixer->bind(binder, prefix); !st.is_ok()) {
     return st;
   }
   if (auto st = binder.vector(prefix + "ffn_norm", a.hidden, L.ffn_norm); !st.is_ok()) {
     return st;
   }
-  if (auto st = L.ffn->bind(binder, i); !st.is_ok()) {
+  if (auto st = L.ffn->bind(binder, prefix); !st.is_ok()) {
     return st;
   }
   L.state_bytes_per_position =
@@ -201,18 +234,48 @@ Result<LayerPlan> build_layer(const core::ArchDescriptor& a, uint32_t i, Binder&
   return L;
 }
 
-Status split_ffns(const format::AneManifest& split, ExecutionPlan& plan, Binder& binder) {
-  if (split.hidden != plan.arch.hidden || split.layers.back().layer >= plan.layers.size()) {
-    return {Code::kFormat, "the Neural Engine graphs do not match the model's shape"};
+// Adds what the layer's Blocks need to the plan's sums and maxima.
+void account(LayerPlan& L, ExecutionPlan& plan) {
+  plan.state_bytes_per_position += L.state_bytes_per_position;
+  for (const auto* b : {L.mixer.get(), L.ffn.get()}) {
+    const auto fp = b->footprint();
+    plan.scratch_bytes_per_row = std::max(plan.scratch_bytes_per_row, fp.scratch_bytes_per_row);
+    plan.scratch_bytes_fixed = std::max(plan.scratch_bytes_fixed, fp.scratch_bytes_fixed);
   }
-  for (const auto& layer : split.layers) {
-    auto& L = plan.layers[layer.layer];
-    auto share = L.ffn->without_last_units(split.units, binder);
-    if (!share.is_ok()) {
-      return share.status();
+  const auto rope = L.mixer->footprint().rope;
+  if (rope.rotary_dim == 0) {
+    return;
+  }
+  for (const auto& known : plan.ropes) {
+    if (known == rope) {
+      return;
     }
-    L.ffn_shared = true;
-    L.ffn_gpu_share = std::move(share.value());
+    L.rope_offset += known.rotary_dim / 2;
+  }
+  plan.ropes.push_back(rope);
+}
+
+Status split_layers(const format::AneManifest& split, ExecutionPlan& plan, Binder& binder) {
+  for (const auto& graph : split.graphs) {
+    if (split.hidden != plan.arch.hidden || graph.layer >= plan.layers.size()) {
+      return {Code::kFormat, "the Neural Engine graphs do not match the model's shape"};
+    }
+    auto& L = plan.layers[graph.layer];
+    const auto& share = split.shares[graph.share];
+    if (share.part == format::AnePart::kQkv) {
+      if (L.mixer->input_projection() != share.outputs) {
+        return {Code::kFormat, "the graphs compute another projection than the mixer's"};
+      }
+      L.mixer_projected = true;
+      continue;
+    }
+    auto rest = share.part == format::AnePart::kFfn ? L.ffn->without_last_units(share.units, binder)
+                                                    : L.ffn->without_experts(graph.experts);
+    if (!rest.is_ok()) {
+      return rest.status();
+    }
+    L.ffn_shared = share.part;
+    L.ffn_gpu_share = std::move(rest.value());
   }
   return Status::ok();
 }
@@ -231,12 +294,6 @@ Result<ExecutionPlan> build_execution_plan(const format::SdxHeader& header,
 
   if (a.norm.kind != core::NormKind::kRmsNorm) {
     return Status(Code::kUnsupported, "norm kind layernorm is not implemented yet");
-  }
-  if (!a.rope.scaling.is_null()) {
-    return Status(Code::kUnsupported, "rope scaling is not implemented yet");
-  }
-  if (a.has_mtp) {
-    log::warn("heads.mtp is present but not used yet (single-token decode)");
   }
   if (a.hidden % 4 != 0) {
     return Status(Code::kUnsupported, "hidden must be a multiple of 4 for the matmul kernels");
@@ -262,43 +319,54 @@ Result<ExecutionPlan> build_execution_plan(const format::SdxHeader& header,
 
   plan.layers.reserve(a.n_layers);
   for (uint32_t i = 0; i < a.n_layers; ++i) {
-    auto layer = build_layer(a, i, binder);
+    auto layer = build_layer(a, a.layers[i], "layers." + std::to_string(i) + ".", binder);
     if (!layer.is_ok()) {
       return Status(layer.status().code(),
                     "layer " + std::to_string(i) + ": " + layer.status().message());
     }
-    LayerPlan& L = plan.layers.emplace_back(std::move(layer.value()));
-    plan.state_bytes_per_position += L.state_bytes_per_position;
-    for (const auto* b : {L.mixer.get(), L.ffn.get()}) {
-      const auto fp = b->footprint();
-      plan.scratch_bytes_per_row = std::max(plan.scratch_bytes_per_row, fp.scratch_bytes_per_row);
-      if (fp.rotary_dim != 0) {
-        if (plan.rotary_dim != 0 && fp.rotary_dim != plan.rotary_dim) {
-          return Status(Code::kUnsupported,
-                        "per-layer rotary_dim differences are not supported yet");
-        }
-        plan.rotary_dim = fp.rotary_dim;
-      }
-    }
+    account(plan.layers.emplace_back(std::move(layer.value())), plan);
   }
   if (split != nullptr) {
-    if (auto st = split_ffns(*split, plan, binder); !st.is_ok()) {
+    if (auto st = split_layers(*split, plan, binder); !st.is_ok()) {
       return st;
     }
   }
   binder.warn_unused();
+  plan.weights_end = binder.end();
   return plan;
 }
 
 std::vector<float> rope_inv_freq(const ExecutionPlan& plan) {
-  const uint32_t rd = plan.rotary_dim;
-  std::vector<float> inv(rd / 2);
-  const auto theta = static_cast<float>(plan.arch.rope.theta);
-  for (uint32_t i = 0; i < inv.size(); ++i) {
-    const float e = static_cast<float>(2 * i) / static_cast<float>(rd);
-    inv[i] = 1.0F / std::pow(theta, e);
+  std::vector<float> table;
+  for (const auto& rope : plan.ropes) {
+    const uint32_t n = rope.rotary_dim / 2;
+    const auto theta = static_cast<float>(rope.theta);
+    // YaRN: frequencies that turn less than beta_slow times over the original context are divided
+    // by `factor`, those above beta_fast are kept, with a ramp over the dims in between.
+    double low = 0.0;
+    double high = 0.0;
+    if (rope.yarn) {
+      const auto dim_of = [&](double turns) {
+        return rope.rotary_dim *
+               std::log(rope.yarn->original_context / (turns * 2.0 * std::numbers::pi)) /
+               (2.0 * std::log(rope.theta));
+      };
+      low = std::max(std::floor(dim_of(rope.yarn->beta_fast)), 0.0);
+      high = std::min(std::ceil(dim_of(rope.yarn->beta_slow)), rope.rotary_dim - 1.0);
+      high = high == low ? high + 0.001 : high;
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+      const float e = static_cast<float>(2 * i) / static_cast<float>(rope.rotary_dim);
+      const float freq = 1.0F / std::pow(theta, e);
+      if (!rope.yarn) {
+        table.push_back(freq);
+        continue;
+      }
+      const double kept = 1.0 - std::clamp((i - low) / (high - low), 0.0, 1.0);
+      table.push_back(static_cast<float>(freq * (kept + (1.0 - kept) / rope.yarn->factor)));
+    }
   }
-  return inv;
+  return table;
 }
 
 }  // namespace sydrix::runtime

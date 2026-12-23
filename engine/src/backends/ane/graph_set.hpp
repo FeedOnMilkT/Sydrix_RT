@@ -20,10 +20,11 @@ struct Surface {
   uint32_t stride = 0;  // elements, >= tokens
 };
 
-// What to load: compiled graphs that all map [channels, tokens] to [channels, tokens].
+// What to load: compiled graphs that all map [channels, tokens] to [out_channels, tokens].
 struct GraphSetSpec {
   std::vector<std::filesystem::path> graphs;
   uint32_t channels = 0;
+  uint32_t out_channels = 0;
   uint32_t tokens = 0;
 };
 
@@ -43,12 +44,17 @@ class GraphSet {
   virtual Status run(uint32_t index, uint32_t slot) = 0;
 };
 
+class ProductGraph;
+struct ProductGraphSpec;
+
 // One framework: a row of the table in frameworks.cpp and an implementation of GraphSet.
 struct Framework {
   std::string_view name;  // names its artifacts on disk
   bool (*available)();    // on this build and this macOS
   // Fails with kUnsupported when the graphs would not run on the Neural Engine.
   Result<std::unique_ptr<GraphSet>> (*load)(const GraphSetSpec& spec);
+  // A graph that takes its weights at run time (product_graph.hpp); null: not supported.
+  Result<std::unique_ptr<ProductGraph>> (*load_product)(const ProductGraphSpec& spec) = nullptr;
 };
 
 // Every framework, the preferred one first.

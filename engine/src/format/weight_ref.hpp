@@ -16,15 +16,20 @@ struct WeightRef {
   bool present = false;
 };
 
+// What multiplies a matrix: every token, or (k_moe.metal) the tokens routed to one of the experts
+// stacked in it.
+enum class MatrixUse : uint8_t { kDense, kExpertGateUp, kExpertDown };
+
 // Geometry of a matrix part: what a matmul kernel can be compiled for. `out_width` is the row
 // count of the whole matrix, i.e. the stride of the output rows; `stored_cols` the length of the
-// stored rows, of which the first `cols` are used.
+// stored rows, of which the first `cols` are used. For experts `rows` is the row count of one.
 struct MatrixShape {
   format::SdxDtype dtype = format::SdxDtype::kF32;
   uint32_t rows = 0;
   uint32_t cols = 0;
   uint32_t out_width = 0;
   uint32_t stored_cols = 0;
+  MatrixUse use = MatrixUse::kDense;
   bool operator==(const MatrixShape&) const = default;
 };
 inline constexpr uint32_t kNoMatrixShape = 0xFFFFFFFFU;
@@ -60,8 +65,8 @@ struct MatrixRef {
   std::vector<MatrixPart> parts;
 };
 
-// Appends rows [first, first + rows) of the unsliced matrix `m` (`stored_cols` columns) to `out`, as
-// its rows row0 ... No weights are copied. The slices still need their shapes filed.
+// Appends rows [first, first + rows) of the unsliced matrix `m` (`stored_cols` columns) to `out`,
+// as its rows row0 ... No weights are copied. The slices still need their shapes filed.
 inline void append_rows(const MatrixRef& m, uint32_t stored_cols, uint32_t first, uint32_t rows,
                         uint32_t row0, MatrixRef& out) {
   for (const auto& p : m.parts) {

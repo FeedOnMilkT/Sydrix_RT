@@ -27,7 +27,7 @@ summary: "以 BaseRT 为蓝本、面向 CPU+GPU+ANE 极致异构计算的 C++20 
 - 单机、单用户、以单会话为主的推理（pi agent 场景）。
 - 文本生成全链路：Prefill、Decode、采样、工具调用、结构化输出约束。
 - **三个计算单元的一等支持**：GPU（Metal）、ANE（Core ML）、CPU（Accelerate/NEON/AMX），以及基于 roofline 和离线 profiling 的算子放置。
-- 模型：Qwen3 小模型系列、Mellum2.1-12B-A2.5B、Nemotron、Ling-3.0-tiny、Gemma E4B，逐步接入。
+- 模型：Qwen3 小模型系列、Mellum2.1-12B-A2.5B、Ling-3.0-tiny、Qwen3.5-4B、Nemotron-3-Nano-4B、Gemma 4 E4B，逐步接入。Qwen3 从 P5 起只留作正确性的回归测试（用户 2026-12-23 决定）；性能工作先针对 Mellum 和备选的 MoE，Qwen3.5、Nemotron、Gemma 排在 Ling 之后（用户 2026-12-24 决定）。
 - 自有权重格式 `.sdx`、Rust 转换工具；ANE 子图由离线 Python 工具编译。
 - 资源档位与资源调控器。
 
@@ -306,22 +306,30 @@ const char* sdx_last_error(void);
 
 ### P5 MoE + MTP + ANE-MoE：Mellum2.1-12B-A2.5B
 
+> 努力方向见 [P5 OKR](p5-okr.md)，是否结束只看下面的退出标准。
+
 - GPU：MoE 路由、零重排 Indexed GEMV/GEMM、滑动窗口注意力（3:1）、MTP 自投机解码（草稿 k 个 → 一次 M=k+1 的验证）。
 - ANE：NPUMoE 式离线校准、容量分级、分组专家、热专家常驻；溢出 token 和冷专家走 GPU。
-- **退出标准**：Golden 对拍通过；MTP 让 Decode 提速 ≥ 1.4×；ANE-MoE 让 Prefill 比纯 GPU 更快，且不丢 token；pi 终端排障场景工具调用稳定。
+- **退出标准**：Golden 对拍通过；ANE-MoE 让 Prefill 比纯 GPU 更快，且不丢 token；pi 终端排障场景工具调用稳定。~~MTP 让 Decode 提速 ≥ 1.4×~~（搁置，见下）。
+- **MTP 搁置（用户 2026-12-23 决定）**：完整 Mellum q4_k_m 上，单 token 一步 11.80 ms，两 token 一步 19.47 ms（1.65 倍）。相邻两个 token 选中的专家大多不同（每层平均 11–12 个，共 16 个名额），权重读取几乎不能共享。加上约 1.5 ms 的草稿计算（估计值），按实测命中率 0.93 / 0.85 / 0.74，代码约快 8%、agent 约快 4%、中文约慢 2%。转换器仍保留 MTP 层的权重；引擎不执行，也不映射，不占内存。
 
-### P6 混合架构：SSM 与线性注意力
+### P6 线性注意力：Ling-3.0-tiny
 
-- Nemotron-3-Nano-4B：Mamba-2 Selective Scan、1D 因果卷积、无 RoPE 的 GQA，SSM 状态用 fp32。
-- Ling-3.0-tiny：KDA、Gated MLA、细粒度 MoE + 共享专家（KDA 与 Gated DeltaNet 同族，有望顺带支持 Qwen3.5）。
+- Ling-3.0-tiny：KDA、Gated MLA、细粒度 MoE + 共享专家（sigmoid 路由）。
+- 固定大小的循环状态第一次在这里出现。它不能按位置截断，多轮对话的回退要靠快照。
 - 循环状态在各单元之间的放置纳入 Planner（参考 Empowering Hybrid Attention on NPUs，arXiv:2609.32114）。
-- **退出标准**：两个模型对拍通过（新 Block 用小模型或截断层数的模型，按 ADR-003）；Nemotron 在 64K 上下文下内存基本不增长。
+- **退出标准**：对拍通过（新 Block 用小模型或截断层数的模型，按 ADR-003）。
 
-### P7 Gemma E4B
+### P7 Qwen3.5-4B、Nemotron-3-Nano-4B、Gemma 4 E4B
 
-- 接入前先读技术报告，确认版本（Gemma 3n 还是 Gemma 4 的 E 系列）和特殊结构（Per-Layer Embedding 等）。BaseRT 已支持 Gemma 4 E2B，可作可行性参照。
+用户 2026-12-24 决定加入，排在 Ling 之后。三者之间的先后是建议，按可复用的程度排。
 
-> 模型顺序按「新增算子量从小到大」排：Qwen3 → Mellum → Nemotron → Ling → Gemma。Qwen3 放在最前面，作为快速实验和对标基线。Nemotron 和 Ling 的先后可以互换。
+- Qwen3.5-4B：Gated DeltaNet（与 KDA 同族，复用 P6 的循环状态和快照）、注意力输出门控。
+- Nemotron-3-Nano-4B：Mamba-2 Selective Scan、1D 因果卷积、无 RoPE 的 GQA；一层只有 mixer 或只有 FFN；不带门控的 ReLU² FFN；SSM 状态用 fp32。
+- Gemma 4 E4B：逐层嵌入（Per-Layer Embedding）、跨层共享 KV、各层不同的旋转维度、额外的 norm、GELU、输出限幅。
+- **退出标准**：三个模型对拍通过；Nemotron 在 64K 上下文下内存基本不增长。
+
+> 模型顺序：Qwen3 → Mellum → Ling → Qwen3.5 → Nemotron → Gemma。Qwen3 放在最前面，作为快速实验和对标基线。
 
 ---
 

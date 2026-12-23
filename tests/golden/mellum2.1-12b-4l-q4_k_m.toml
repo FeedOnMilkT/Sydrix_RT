@@ -1,0 +1,47 @@
+# Golden cases for the new Mellum2.1-12B-A2.5B architecture (ADR-003 tier 3): MoE (64 experts, 8
+# per token), sliding-window layers (1024) with default RoPE and full-attention layers with YaRN.
+# The model has no small size, so both sides are cut to 4 layers (3 sliding + 1 full attention,
+# the first period of layer_types) and the MTP block is dropped: the reference is HF's `mellum`
+# with the Q4_K_M GGUF's dequantized weights of those layers, the engine runs the same cut
+# converted by `sydrix convert --layers 4` into the golden directory (see test_golden.cpp).
+# A truncated model writes nonsense, so there are no greedy or chat cases. Exported by
+# `scripts/dev golden tests/golden/mellum2.1-12b-4l-q4_k_m.toml`.
+
+[model]
+id = "mellum2.1-12b-4l-q4_k_m"
+hf = "JetBrains/Mellum2.1-12B-A2.5B-Instruct-MTP"     # config + tokenizer
+revision = "6eab285690cb330c4ee9f10056819cb3ae329b01"
+dtype = "float32"
+
+[model.gguf]
+hf = "JetBrains/Mellum2.1-12B-A2.5B-Instruct-GGUF"
+revision = "a7b59537ac5f9405d641b1dbef6ba3a6ba8c0ab1"
+file = "mtp/Mellum2.1-12B-A2.5B-Instruct-MTP-Q4_K_M.gguf"
+layers = 4
+
+# Thresholds (cosine >= 0.999, top-1 >= 99%) live in engine/tests/test_golden.cpp.
+
+[[case]]
+name = "prefill-en"
+kind = "prefill"
+text = "The capital of France is"
+
+[[case]]
+name = "prefill-zh"
+kind = "prefill"
+text = "统一内存架构让 CPU、GPU 和神经网络引擎共享同一块物理内存，"
+
+[[case]]
+name = "prefill-code"
+kind = "prefill"
+text = "fn align_up(value: u64, alignment: u64) -> u64 {\n"
+
+# Longer than the sliding window (1024), or the window mask is never exercised: positions
+# >= 1024 stop seeing the first tokens in the three sliding layers, the full layer sees them all.
+[[case]]
+name = "tf-long"
+kind = "teacher_forced"
+git_commit = "815396e"
+path = "docs/dev/development-plan.md"  # mixed Chinese / English / Markdown, 9k+ tokens
+max_tokens = 1400
+topk = 32

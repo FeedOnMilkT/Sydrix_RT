@@ -27,12 +27,14 @@ struct SessionOptions {
   uint32_t max_context = 0;  // 0 = min(context_length, what the memory budget allows)
   KvDtype kv_dtype = KvDtype::kDefault;
   bool allow_clamp_context = false;  // clamp max_context to fit with a warning (ADR-007 ③)
-  uint32_t max_chunk = 512;          // tokens per prefill forward (internal)
-  uint32_t max_logit_rows = 1;       // >1 only for teacher-forced evaluation (internal)
+  uint32_t max_chunk = 0;       // tokens per prefill chunk, 0 = what suits the model (internal)
+  uint32_t max_logit_rows = 1;  // >1 only for teacher-forced evaluation (internal)
+  uint32_t rewind = StatePool::kRewind;  // see StatePool::Shape (internal)
 
   // The StatePool these options ask for, before it is fitted to memory.
-  [[nodiscard]] StatePool::Shape pool_shape() const {
-    return {max_context, std::max(max_chunk, max_logit_rows), max_logit_rows};
+  [[nodiscard]] StatePool::Shape pool_shape(const ExecutionPlan& plan) const {
+    const uint32_t rows = max_chunk != 0 ? max_chunk : plan.prefill_rows;
+    return {max_context, std::max(rows, max_logit_rows), max_logit_rows, rewind};
   }
 };
 
@@ -116,19 +118,29 @@ class Session {
   // profiler attached) runs one synchronous step at a time through the CPU sampler.
   Status generate(const GenerateOptions& options, TokenCallback on_token, GenerateResult& result);
 
-  Status truncate(size_t keep_tokens);
+  // Goes back to the first `keep_tokens` tokens and returns how many it kept. That is none if a
+  // layer that reads a window of the context has overwritten what the next token would read
+  // (ADR-016); it never is within StatePool::kRewind tokens of the most the session held.
+  Result<size_t> truncate(size_t keep_tokens);
   // The state of tokens as bytes, so that it can outlive the session (ADR-009). A policy-free copy:
   // when, where and how much is the caller's business.
   struct StateInfo {
     uint64_t bytes_per_token = 0;
     uint64_t layout_id = 0;  // changes whenever the exported bytes mean something else
+    // The next token needs the state of this many tokens before it whole; 0: always is.
+    uint32_t window = 0;
   };
   [[nodiscard]] StateInfo state_info() const;
-  // Copies the state of tokens [first, first + n) to `dst` (n * bytes_per_token bytes).
-  Status export_state(size_t first, size_t n, std::span<std::byte> dst) const;
+  // Copies the state of tokens [first, first + n) to `dst` (n * bytes_per_token bytes). False: some
+  // of it has been overwritten in layers that read a window of the context, and is zero in `dst`.
+  // Tokens more than such a window later can do without.
+  Result<bool> export_state(size_t first, size_t n, std::span<std::byte> dst) const;
   // Appends `tokens`, whose state export_state() wrote for exactly this many tokens at this
-  // position. No forward pass runs, so no logits are pending afterwards, as after truncate().
-  Status import_state(std::span<const int32_t> tokens, std::span<const std::byte> src);
+  // position, and what it returned. No forward pass runs, so no logits are pending afterwards, as
+  // after truncate(). While what the next token reads is not whole, the session can only import
+  // more or be truncated.
+  Status import_state(std::span<const int32_t> tokens, std::span<const std::byte> src,
+                      bool whole = true);
   // Immediately frees StatePool buffers back to Metal and MemoryLedger (ADR-007 ④ L3).
   void release_state();
   [[nodiscard]] bool state_released() const { return pool_ == nullptr; }
@@ -151,30 +163,43 @@ class Session {
  private:
   Session(Model& model, std::unique_ptr<StatePool> pool, const StatePool::Shape& shape);
 
-  // Calls fn(array, run_bytes) for every array [max_ctx, run_bytes] of the state, in export order.
+  // Calls fn(array) for every array of the state, in export order.
+  struct StateArray {
+    std::byte* data = nullptr;  // [capacity, run_bytes], position p at p % capacity
+    uint64_t run_bytes = 0;
+    uint32_t capacity = 0;
+    bool windowed = false;
+  };
   template <typename Fn>
   void for_each_state_array(Fn&& fn) const;
+  // The first position from which on the state of a windowed Block with `capacity` is there.
+  [[nodiscard]] size_t held_from(uint32_t capacity) const;
+  // Whether every layer still has what a token after the first `n` reads.
+  [[nodiscard]] bool holds(size_t n) const;
   Status check_tokens(std::span<const int32_t> tokens) const;
-  // kMemoryPressure once the state has been released.
+  // kMemoryPressure once the state has been released, kInvalidArgument after importing only parts.
   [[nodiscard]] Status check_state() const;
   // kMemoryPressure with `what` and the watchdog's reason.
   [[nodiscard]] Status pressure_error(const char* what) const;
   Status wait_out_pressure();
   // The graphs that share the next pass when `remaining` tokens are left; null = the GPU alone.
   // Asked once per pass: the answer depends on the time.
-  [[nodiscard]] std::shared_ptr<FfnOffload> sharing(size_t remaining) const;
+  [[nodiscard]] std::shared_ptr<AneOffload> sharing(size_t remaining) const;
   [[nodiscard]] uint32_t layers_per_cb(const GpuPacer::Pass& pass) const;
   // Adds a finished pass to the statistics and lets the pacer learn from it.
   void record_timing(const GpuPacer::Pass& pass, const backends::metal::GpuTiming& timing);
   // The next pass of a prefill with `remaining` tokens left, and what shares it.
   struct Step {
     size_t tokens = 0;
-    std::shared_ptr<FfnOffload> offload;
+    std::shared_ptr<AneOffload> offload;
+    std::shared_ptr<AneProducts> products;
+    uint32_t product_set = 0;
   };
+  // With products: the pass that they plan; .products is null if the GPU is to go on alone.
+  [[nodiscard]] Step product_pass(size_t remaining) const;
   [[nodiscard]] Step next_pass(size_t remaining) const;
-  // One pass over all `tokens`, shared with `offload` unless that is null.
-  Status forward(std::span<const int32_t> tokens, Logits logits,
-                 const std::shared_ptr<FfnOffload>& offload = nullptr);
+  // One pass over all `tokens`, shared as `step` says.
+  Status forward(std::span<const int32_t> tokens, Logits logits, const Step& step);
   Status ensure_logits();
   // Applied between two steps (ADR-007 ④): pauses at L1 and L2 as long as the resource policy
   // says; true at L3, when the caller must release the state.
@@ -199,6 +224,8 @@ class Session {
   sampling::Sampler sampler_;
   std::vector<int32_t> history_;  // capacity max_ctx_, reserved up front
   uint32_t max_ctx_ = 0;
+  size_t written_ = 0;     // one past the last position that a pass or an import wrote
+  size_t whole_from_ = 0;  // windowed state before it was not whole when it was imported
   GpuPacer pacer_;
   DutyCycle duty_;
   bool logits_valid_ = false;

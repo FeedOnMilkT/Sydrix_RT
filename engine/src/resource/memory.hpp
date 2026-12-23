@@ -117,19 +117,24 @@ class MemoryLedger {
   // budget: the profile's ceiling for everything this runtime holds.
   explicit MemoryLedger(uint64_t budget) : budget_(budget) {}
 
-  // Attaches a system memory probe and headroom floor (ADR-007 ②). Passing an empty ProbeFn
+  // Attaches a system memory probe and the headroom to leave to the rest of the system (ADR-007
+  // ②), all but `min_headroom_bytes` of which make_room() may give up. Passing an empty ProbeFn
   // disables system-level admission (profile budget only, used by unit tests).
-  void set_system_policy(ProbeFn probe, uint64_t headroom_bytes);
-  void set_headroom(uint64_t headroom_bytes);
+  void set_system_policy(ProbeFn probe, uint64_t headroom_bytes, uint64_t min_headroom_bytes);
+  // Sets the headroom to what the system can spare next to `essential` bytes about to be reserved,
+  // between the minimum and the full one, and returns it. What a model cannot run without is worth
+  // some headroom, and so are the buffers through which the Neural Engine shares prefill; a longer
+  // context or a second copy of the weights is not, and since they are reserved without a call to
+  // this, they only get what the headroom leaves. 0: the full headroom.
+  uint64_t make_room(uint64_t essential);
   void set_peer_reserved_probe(PeerReservedFn fn);
-  // External veto (e.g., watchdog L1/L2/L3 refusing growth).
+  // External veto (e.g., watchdog L1/L2/L3 refusing growth). The watchdog keeps a level for seconds
+  // after its cause is gone, so that what this process holds does not swing. It does not bind a
+  // process that has never held anything: what the system has free right now decides about that.
   void set_growth_veto(bool veto, std::string reason = {});
 
   // Grants `bytes` if they fit; otherwise kOutOfMemory naming `what` and the current breakdown.
   Result<Reservation> reserve(MemCategory c, uint64_t bytes, std::string_view what);
-  // reserve() after wait_available().
-  Result<Reservation> reserve_within(MemCategory c, uint64_t bytes, std::string_view what,
-                                     double max_wait_seconds);
   // Waits for up to `max_wait_seconds` while only the system's free memory is short of `bytes`:
   // macOS takes a moment to reclaim the wired pages of a process that has just exited. Returns
   // whether they are available; at once if they are beyond the profile budget.
@@ -137,6 +142,8 @@ class MemoryLedger {
   // Bytes reserve() would grant right now.
   [[nodiscard]] uint64_t available() const;
   [[nodiscard]] AdmissionView admission_view() const;
+  // The same after make_room(essential).
+  [[nodiscard]] AdmissionView admission_view(uint64_t essential) const;
   [[nodiscard]] MemoryUsage usage() const;
   [[nodiscard]] uint64_t budget() const;
   [[nodiscard]] uint64_t headroom_bytes() const;
@@ -149,11 +156,17 @@ class MemoryLedger {
   friend class Reservation;
   void give_back(MemCategory c, uint64_t bytes, bool taken);
   [[nodiscard]] AdmissionView admission_view_locked() const;
+  // What make_room(essential) would set, seen from `v`; and `v` with that headroom.
+  [[nodiscard]] uint64_t fitted_headroom(const AdmissionView& v, uint64_t essential) const;
+  void set_headroom(AdmissionView& v, uint64_t headroom) const;
+  [[nodiscard]] bool vetoed_locked() const { return growth_veto_ && usage_.peak != 0; }
   [[nodiscard]] std::string describe_locked(const AdmissionView& view) const;
 
   mutable std::mutex mu_;
   uint64_t budget_;
-  uint64_t headroom_bytes_ = 0;
+  uint64_t headroom_bytes_ = 0;  // in force
+  uint64_t full_headroom_bytes_ = 0;
+  uint64_t min_headroom_bytes_ = 0;
   ProbeFn probe_;
   PeerReservedFn peer_reserved_;
   bool growth_veto_ = false;

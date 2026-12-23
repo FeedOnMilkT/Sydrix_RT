@@ -464,9 +464,7 @@ dependencies = [
     { name = "gguf" },
     { name = "huggingface-hub" },
     { name = "numpy" },
-    { name = "safetensors" },
     { name = "torch" },
-    { name = "tqdm" },
     { name = "transformers" },
 ]
 
@@ -481,9 +479,7 @@ requires-dist = [
     { name = "gguf", specifier = ">=0.17" },
     { name = "huggingface-hub", specifier = ">=0.30" },
     { name = "numpy", specifier = ">=2.0" },
-    { name = "safetensors", specifier = ">=0.5" },
     { name = "torch", specifier = ">=2.6" },
-    { name = "tqdm", specifier = ">=4.66" },
     { name = "transformers", specifier = ">=4.51" },
 ]
 

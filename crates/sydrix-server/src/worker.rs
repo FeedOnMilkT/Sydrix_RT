@@ -21,6 +21,7 @@ use sydrix::{
     SessionOptions, WatchdogLevel,
 };
 use sydrix_chat::{ChatModel, Detokenizer, OutputEvent, OutputParser, RenderOptions};
+use sydrix_session_store::common_prefix;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::cache::{CacheOptions, SessionCache};
@@ -256,10 +257,6 @@ impl Worker {
 }
 
 /// Length of the longest common prefix.
-fn common_prefix(a: &[i32], b: &[i32]) -> usize {
-    a.iter().zip(b).take_while(|(x, y)| x == y).count()
-}
-
 struct State<'m, 'c> {
     session: sydrix::Session<'m>,
     /// Tokens currently in the session's KV cache (prompt + generated).
@@ -606,7 +603,7 @@ impl State<'_, '_> {
         // Prefix reuse. Keeping the whole prompt is fine: generate recomputes the last kept token.
         let t0 = Instant::now();
         let mut keep = common_prefix(&self.history, prompt);
-        self.session.truncate(keep)?;
+        keep = self.session.truncate(keep)?;
         self.history.truncate(keep);
         if let Some(cache) = cache.as_mut() {
             // Whatever is not restored is prefilled; under memory pressure that says so itself.
@@ -757,14 +754,6 @@ impl State<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn common_prefix_lengths() {
-        assert_eq!(common_prefix(&[], &[1, 2]), 0);
-        assert_eq!(common_prefix(&[1, 2, 3], &[1, 2, 4]), 2);
-        assert_eq!(common_prefix(&[1, 2], &[1, 2, 3]), 2);
-        assert_eq!(common_prefix(&[1, 2, 3], &[1, 2]), 2);
-    }
 
     #[test]
     fn context_overflow_is_told_apart_from_other_errors() {

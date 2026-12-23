@@ -18,17 +18,18 @@ Result<std::unique_ptr<Session>> Session::create(Model& model, const SessionOpti
   if (options.kv_dtype == KvDtype::kQ8) {
     return Status(Code::kUnsupported, "q8 KV cache is not implemented yet (use f16)");
   }
-  if (options.max_chunk == 0 || options.max_logit_rows == 0) {
-    return Status(Code::kInvalidArgument, "max_chunk and max_logit_rows must be positive");
+  if (options.max_logit_rows == 0) {
+    return Status(Code::kInvalidArgument, "max_logit_rows must be positive");
   }
 
-  const StatePool::Shape wanted = options.pool_shape();
+  const StatePool::Shape wanted = options.pool_shape(plan);
   auto& ledger = rt.memory();
+  rt.make_room(StatePool::essential_bytes(plan, wanted, options.allow_clamp_context));
   uint64_t available = ledger.available();
   auto sized = StatePool::size(plan, wanted, options.allow_clamp_context, available);
   // The Neural Engine's weight copy never costs a session the context it asked for.
   if (sized.is_ok() && sized.value().fit_context < std::max(1U, options.max_context) &&
-      model.offload() != nullptr) {
+      (model.offload() != nullptr || model.products() != nullptr)) {
     model.drop_offload("its memory is needed for the context");
     available = ledger.available();
     sized = StatePool::size(plan, wanted, options.allow_clamp_context, available);
@@ -41,14 +42,14 @@ Result<std::unique_ptr<Session>> Session::create(Model& model, const SessionOpti
     return Status(Code::kOutOfMemory, "no memory left for a session (" + ledger.describe() + ")");
   }
   if (!fits) {
-    return Status(
-        Code::kOutOfMemory,
-        "max_context " + std::to_string(options.max_context) + " needs state " +
-            resource::format_bytes(StatePool::state_bytes(plan, options.max_context)) + " (" +
-            resource::format_bytes(plan.state_bytes_per_position) + " per position) + " +
-            resource::format_bytes(StatePool::fixed_bytes(plan, wanted)) +
-            " activations, but only " + resource::format_bytes(available) + " is available (" +
-            ledger.describe() + "); at most " + std::to_string(fit) + " positions fit");
+    return Status(Code::kOutOfMemory,
+                  "max_context " + std::to_string(options.max_context) + " needs state " +
+                      resource::format_bytes(StatePool::state_bytes(plan, wanted)) + " (up to " +
+                      resource::format_bytes(plan.state_bytes_per_position) + " per position) + " +
+                      resource::format_bytes(StatePool::fixed_bytes(plan, wanted)) +
+                      " activations, but only " + resource::format_bytes(available) +
+                      " is available (" + ledger.describe() + "); at most " + std::to_string(fit) +
+                      " positions fit");
   }
   if (options.max_context > shape.max_ctx) {
     log::warn("clamping max_context from " + std::to_string(options.max_context) + " to " +
@@ -111,21 +112,43 @@ Status Session::check_tokens(std::span<const int32_t> tokens) const {
   return Status::ok();
 }
 
-std::shared_ptr<FfnOffload> Session::sharing(size_t remaining) const {
+std::shared_ptr<AneOffload> Session::sharing(size_t remaining) const {
   auto offload = model_.offload();
   if (offload == nullptr || !pacer_.may_share()) {
     return nullptr;
   }
   const bool fits = std::min<size_t>(remaining, offload->tokens()) <= pool_->gpu_state().max_rows;
-  return fits && offload->pays(remaining, core::monotonic_seconds()) ? offload : nullptr;
+  const bool wanted = tap_ != nullptr || offload->pays(remaining, core::monotonic_seconds());
+  return fits && wanted ? offload : nullptr;
+}
+
+Session::Step Session::product_pass(size_t remaining) const {
+  auto products = model_.products();
+  if (products == nullptr || !pacer_.may_share()) {
+    return {};
+  }
+  const uint32_t rows = pool_->gpu_state().max_rows;
+  if (tap_ != nullptr) {  // a chunk by itself, with the largest graphs
+    const uint32_t set = products->sets() - 1;
+    if (products->tokens() > rows) {
+      return {};
+    }
+    return {.tokens = std::min<size_t>(products->tokens(), remaining),
+            .products = std::move(products),
+            .product_set = set};
+  }
+  const PassPlanner::Pass pass = products->next_pass(remaining, core::monotonic_seconds());
+  if (!pass.set || products->chunk_rows(*pass.set, pass.tokens) > rows) {
+    return {};
+  }
+  return {.tokens = pass.tokens, .products = std::move(products), .product_set = *pass.set};
 }
 
 uint32_t Session::layers_per_cb(const GpuPacer::Pass& pass) const {
   return pacer_.layers_per_cb(pass, model_.runtime().max_command_buffer_us() * 1e-6);
 }
 
-void Session::record_timing(const GpuPacer::Pass& pass,
-                            const backends::metal::GpuTiming& timing) {
+void Session::record_timing(const GpuPacer::Pass& pass, const backends::metal::GpuTiming& timing) {
   auto& rt = model_.runtime();
   auto& stats = rt.stats();
   stats.gpu_seconds += timing.gpu_seconds - timing.event_wait_seconds;
@@ -138,10 +161,10 @@ void Session::record_timing(const GpuPacer::Pass& pass,
     log::warn("GPU watchdog: command buffer took " +
               std::to_string(static_cast<uint64_t>(timing.max_cb_gpu_seconds * 1e3)) +
               " ms (limit " + std::to_string(rt.max_command_buffer_us() / 1000) + " ms" +
-              (timing.impacting_interactivity ? ", ImpactingInteractivity" : "") +
-              "); " + (pass.kind == GpuPacer::Kind::kShared
-                           ? "prefill runs on the GPU alone for a while"
-                           : "prefill chunk is now " + std::to_string(pacer_.prefill_chunk())));
+              (timing.impacting_interactivity ? ", ImpactingInteractivity" : "") + "); " +
+              (pass.kind == GpuPacer::Kind::kShared
+                   ? "prefill runs on the GPU alone for a while"
+                   : "prefill chunk is now " + std::to_string(pacer_.prefill_chunk())));
   }
 }
 
@@ -149,7 +172,21 @@ Status Session::check_state() const {
   if (!pool_) {
     return {Code::kMemoryPressure, "session state was released under memory pressure"};
   }
+  // Passes and truncate() keep what is needed, an import may not have had it.
+  if (whole_from_ != 0 && !holds(history_.size())) {
+    return {Code::kInvalidArgument, "the imported state lacks what the next token reads"};
+  }
   return Status::ok();
+}
+
+size_t Session::held_from(uint32_t capacity) const {
+  return std::max(whole_from_, written_ > capacity ? written_ - capacity : 0);
+}
+
+bool Session::holds(size_t n) const {
+  return std::ranges::all_of(pool_->windows(), [&](const StatePool::Window& w) {
+    return held_from(w.capacity) <= (n > w.window ? n - w.window : 0);
+  });
 }
 
 Status Session::pressure_error(const char* what) const {
@@ -157,41 +194,55 @@ Status Session::pressure_error(const char* what) const {
           std::string(what) + ": " + std::string(model_.runtime().watchdog().state().reason)};
 }
 
-Status Session::forward(std::span<const int32_t> tokens, Logits logits,
-                        const std::shared_ptr<FfnOffload>& offload) {
+Status Session::forward(std::span<const int32_t> tokens, Logits logits, const Step& step) {
+  const auto& [_, offload, products, product_set] = step;
   const auto& st = pool_->gpu_state();
   const auto rows = static_cast<uint32_t>(tokens.size());
   std::memcpy(st.tokens->contents(), tokens.data(), tokens.size_bytes());
   logits_valid_ = false;
   const auto pos0 = static_cast<uint32_t>(history_.size());
+  written_ = std::max(written_, size_t{pos0} + rows);  // also if the pass fails
   RunOptions options{.logits = logits, .tap = tap_, .profiler = profiler_};
-  const GpuPacer::Pass alone{
-      .kind = rows == 1 ? GpuPacer::Kind::kDecode : GpuPacer::Kind::kPrefill,
-      .rows = rows,
-      .chunk = rows};
+  const GpuPacer::Pass alone{.kind = rows == 1 ? GpuPacer::Kind::kDecode : GpuPacer::Kind::kPrefill,
+                             .rows = rows,
+                             .chunk = rows};
   GpuPacer::Pass pass = alone;
   if (offload != nullptr) {
     options.offload = offload.get();
-    options.chunk_rows = offload->tokens();
-    pass = {.kind = GpuPacer::Kind::kShared,
-            .rows = rows,
-            .chunk = std::min(rows, offload->tokens())};
+    const bool one_chunk = tap_ != nullptr || logits == Logits::kAll;
+    options.chunk_rows = one_chunk ? offload->tokens() : offload->chunk_rows(rows);
+    pass = {
+        .kind = GpuPacer::Kind::kShared, .rows = rows, .chunk = std::min(rows, options.chunk_rows)};
+  }
+  if (products != nullptr) {
+    options.products = products.get();
+    options.product_set = product_set;
+    options.chunk_rows =
+        tap_ != nullptr ? products->tokens(product_set) : products->chunk_rows(product_set, rows);
+    pass = {
+        .kind = GpuPacer::Kind::kShared, .rows = rows, .chunk = std::min(rows, options.chunk_rows)};
   }
   options.layers_per_cb = layers_per_cb(pass);
   duty_.wait_turn(model_.runtime().gpu_duty_cycle_pct());
   backends::metal::GpuTiming timing;
   Status s = model_.forward().run(st, rows, pos0, options, timing);
-  if (!s.is_ok() && options.offload != nullptr && offload->failed()) {
+  if (!s.is_ok() && ((options.offload != nullptr && offload->failed()) ||
+                     (options.products != nullptr && products->failed()))) {
     // Nothing of the failed pass is kept: the same tokens overwrite the same positions.
     model_.drop_offload(s.message());
     pass = alone;
     options.offload = nullptr;
+    options.products = nullptr;
+    options.chunk_rows = 0;
     options.layers_per_cb = layers_per_cb(pass);
     timing = {};
     s = model_.forward().run(st, rows, pos0, options, timing);
   }
   if (offload != nullptr) {
     model_.runtime().stats().ane_seconds += offload->take_busy_seconds();
+  }
+  if (products != nullptr) {
+    model_.runtime().stats().ane_seconds += products->take_busy_seconds();
   }
   record_timing(pass, timing);
   if (!s.is_ok()) {
@@ -229,6 +280,9 @@ Status Session::wait_out_pressure() {
 }
 
 Session::Step Session::next_pass(size_t remaining) const {
+  if (Step shared = product_pass(remaining); shared.products != nullptr) {
+    return shared;
+  }
   auto offload = sharing(remaining);
   if (offload == nullptr) {
     return {.tokens = std::min<size_t>(pacer_.prefill_chunk(), remaining)};
@@ -254,7 +308,7 @@ Status Session::prefill(std::span<const int32_t> tokens) {
     }
     const Step step = next_pass(tokens.size() - i);
     const Logits logits = i + step.tokens == tokens.size() ? Logits::kLast : Logits::kNone;
-    if (auto s = forward(tokens.subspan(i, step.tokens), logits, step.offload); !s.is_ok()) {
+    if (auto s = forward(tokens.subspan(i, step.tokens), logits, step); !s.is_ok()) {
       return s;
     }
     i += step.tokens;
@@ -274,11 +328,14 @@ Status Session::prefill_all_logits(std::span<const int32_t> tokens, const Logits
   }
   const auto& st = pool_->gpu_state();
   for (size_t i = 0; i < tokens.size();) {
-    const auto offload = sharing(tokens.size() - i);
-    const uint32_t chunk =
-        offload != nullptr ? std::min(st.max_logit_rows, offload->tokens()) : st.max_logit_rows;
-    const auto part = tokens.subspan(i, std::min<size_t>(chunk, tokens.size() - i));
-    if (auto s = forward(part, Logits::kAll, offload); !s.is_ok()) {
+    const size_t most = std::min<size_t>(st.max_logit_rows, tokens.size() - i);
+    Step step = product_pass(most);
+    if (step.products == nullptr) {
+      step.offload = sharing(tokens.size() - i);
+      step.tokens = step.offload != nullptr ? std::min<size_t>(step.offload->tokens(), most) : most;
+    }
+    const auto part = tokens.subspan(i, step.tokens);
+    if (auto s = forward(part, Logits::kAll, step); !s.is_ok()) {
       return s;
     }
     fn(i, static_cast<uint32_t>(part.size()), static_cast<const float*>(st.logits->contents()));
@@ -298,7 +355,7 @@ Status Session::ensure_logits() {
   // rewritten with identical values).
   const int32_t last = history_.back();
   history_.pop_back();
-  return forward(std::span<const int32_t>(&last, 1), Logits::kLast);
+  return forward(std::span<const int32_t>(&last, 1), Logits::kLast, {});
 }
 
 float* Session::logits_row() const {
@@ -373,7 +430,7 @@ Result<int32_t> Session::decode_step(const sampling::SamplingParams& params,
     return token;
   }
   const int32_t t = token.value();
-  if (auto s = forward(std::span<const int32_t>(&t, 1), Logits::kLast); !s.is_ok()) {
+  if (auto s = forward(std::span<const int32_t>(&t, 1), Logits::kLast, {}); !s.is_ok()) {
     return s;
   }
   return t;
@@ -391,20 +448,28 @@ Result<int32_t> Session::decode(const sampling::SamplingParams& params,
   return token;
 }
 
-Status Session::truncate(size_t keep_tokens) {
+Result<size_t> Session::truncate(size_t keep_tokens) {
   if (keep_tokens > history_.size()) {
-    return {Code::kInvalidArgument, "truncate: keep_tokens > n_tokens"};
+    return Status(Code::kInvalidArgument, "truncate: keep_tokens > n_tokens");
   }
-  if (keep_tokens < history_.size()) {
-    history_.resize(keep_tokens);
+  // Without its window a layer would have to start over, and so would every layer before it.
+  const size_t kept = pool_ != nullptr && holds(keep_tokens) ? keep_tokens : 0;
+  if (kept < history_.size()) {
+    history_.resize(kept);
     logits_valid_ = false;
   }
-  return Status::ok();
+  if (kept == 0) {
+    written_ = 0;
+    whole_from_ = 0;
+  }
+  return kept;
 }
 
 void Session::release_state() {
   pool_.reset();
   history_.clear();
+  written_ = 0;
+  whole_from_ = 0;
   logits_valid_ = false;
   logits_in_alt_ = false;
   model_.drop_offload("memory pressure");

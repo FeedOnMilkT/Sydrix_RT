@@ -89,7 +89,7 @@ T(n) = 固定部分 + 层数 × [ max( GPU(d_ff − n), ANE(n), 读取字节 / �
 - 候选图建在临时校准目录里，胜出的才换到正式位置。中途失败不影响原有的图。
 - 位数只影响内存，不影响速度，所以 int4 用 int8 的图搜索，再按结果建 int4。
 
-代码在 `tools/ane/`：`split_model.py`（纯算法，有单元测试）、`build_ffn.py`（建图）、`calibrate.py`（循环和安装）。引擎只读结果，加载后不再变，所以不需要 C++ 的 `hetero/` 模块；P5 / P6 有真正的组合搜索时再加。磁盘格式见 [`ane-artifacts.md`](../../specs/ane-artifacts.md)。没有图、或图与权重不匹配时，行为与纯 GPU 完全相同。
+代码在 `tools/ane/`：`split_model.py`（纯算法，有单元测试）、`build_graphs.py`（建图）、`calibrate.py`（循环和安装）。引擎只读结果，加载后不再变，所以不需要 C++ 的 `hetero/` 模块；P5 / P6 有真正的组合搜索时再加。磁盘格式见 [`ane-artifacts.md`](../../specs/ane-artifacts.md)。没有图、或图与权重不匹配时，行为与纯 GPU 完全相同。
 
 ### ④ 权重位数与框架
 
@@ -190,7 +190,7 @@ ANE:             FFN(A)     FFN(B)            ...
 
 ## 后果
 
-- P3 的新代码集中在 `backends/ane/`、`runtime/ffn_offload` 和 `tools/ane/`；decode 路径不变。
+- P3 的新代码集中在 `backends/ane/`、`runtime/ane_offload` 和 `tools/ane/`；decode 路径不变。
 - 额外内存计入 `MemoryLedger`，准入时一并计算。它是系统级 wired 内存，不出现在进程占用里，必须主动登记；内存不够时只加载放得下的最后几层，一层也放不下才退回纯 GPU；从不缩短上下文。为此图在会话的 KV 分配完之后才加载，只用剩下的内存；准入规则见 [ADR-007](adr-007-memory-ledger-and-awareness.md) ②。
 - ANE 前向的数值与 GPU 不再逐位相同，验收按余弦和 top-1，不按逐位一致。
 

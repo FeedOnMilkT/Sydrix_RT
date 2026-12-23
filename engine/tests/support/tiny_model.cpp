@@ -25,6 +25,32 @@ json tiny_arch(const TinyConfig& c) {
   if (c.rope == "none") {
     rope = {{"kind", "none"}};
   }
+  json ffn = {{"kind", "dense_swiglu"}, {"intermediate", c.intermediate}};
+  if (c.n_experts != 0) {
+    ffn = {{"kind", "moe"},
+           {"n_experts", c.n_experts},
+           {"top_k", c.top_k},
+           {"n_shared", 0},
+           {"expert_intermediate", c.intermediate},
+           {"router", {{"score", "softmax"}, {"norm_topk", c.norm_topk}}}};
+  }
+  json pattern = json::array();
+  for (uint32_t i = 0; i < c.n_layers; ++i) {
+    json mixer = {{"kind", "gqa"},          {"n_heads", c.n_heads}, {"n_kv_heads", c.n_kv_heads},
+                  {"head_dim", c.head_dim}, {"qk_norm", c.qk_norm}, {"bias", c.bias}};
+    if (c.window != 0 && i + 1 < c.n_layers) {
+      mixer["kind"] = "swa";
+      mixer["window"] = c.window;
+    } else if (c.window != 0) {
+      mixer["rope"] = rope;
+      mixer["rope"]["scaling"] = {{"kind", "yarn"},
+                                  {"factor", 16.0},
+                                  {"original_context", 64},
+                                  {"beta_fast", 32.0},
+                                  {"beta_slow", 1.0}};
+    }
+    pattern.push_back({{"mixer", mixer}, {"ffn", ffn}});
+  }
   return json{
       {"arch_version", 1},
       {"vocab_size", c.vocab},
@@ -34,17 +60,7 @@ json tiny_arch(const TinyConfig& c) {
       {"tie_embeddings", c.tie_embeddings},
       {"norm", {{"kind", "rmsnorm"}, {"eps", 1e-6}, {"offset", c.norm_offset}}},
       {"rope", rope},
-      {"layers",
-       {{"pattern",
-         {{{"mixer",
-            {{"kind", "gqa"},
-             {"n_heads", c.n_heads},
-             {"n_kv_heads", c.n_kv_heads},
-             {"head_dim", c.head_dim},
-             {"qk_norm", c.qk_norm},
-             {"bias", c.bias}}},
-           {"ffn", {{"kind", "dense_swiglu"}, {"intermediate", c.intermediate}}}}}},
-        {"repeat", c.n_layers}}},
+      {"layers", {{"pattern", pattern}, {"repeat", 1}}},
       {"final_norm", true},
       {"heads", {{"mtp", nullptr}}},
       {"activation_dtype", "f32"},
@@ -103,8 +119,15 @@ std::vector<TinyTensor> tiny_tensors(const TinyConfig& c) {
     }
     add(p + "attn.o", {H, q}, -0.15F, 0.15F);
     add(p + "ffn_norm", {H}, 0.8F, 1.2F);
-    add(p + "ffn.gate_up", {2ULL * c.intermediate, H}, -0.25F, 0.25F);
-    add(p + "ffn.down", {H, c.intermediate}, -0.15F, 0.15F, c.down_dtype);
+    if (c.n_experts == 0) {
+      add(p + "ffn.gate_up", {2ULL * c.intermediate, H}, -0.25F, 0.25F);
+      add(p + "ffn.down", {H, c.intermediate}, -0.15F, 0.15F, c.down_dtype);
+    } else {
+      const uint64_t E = c.n_experts;
+      add(p + "ffn.router", {E, H}, -0.5F, 0.5F, format::SdxDtype::kF32);
+      add(p + "ffn.experts.gate_up", {E * 2 * c.intermediate, H}, -0.25F, 0.25F);
+      add(p + "ffn.experts.down", {E * H, c.intermediate}, -0.15F, 0.15F, c.down_dtype);
+    }
   }
   add("output_norm", {H}, 0.8F, 1.2F);
   if (!c.tie_embeddings) {

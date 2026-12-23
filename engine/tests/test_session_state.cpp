@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <vector>
 
+#include "support/compare.hpp"
 #include "support/engine_fixture.hpp"
 #include "test_harness.hpp"
 
@@ -38,9 +39,38 @@ void move_state(const Session& from, Session& to, size_t n, size_t segment) {
   for (size_t at = 0; at < n; at += segment) {
     const size_t count = std::min(segment, n - at);
     std::vector<std::byte> bytes(count * info.bytes_per_token);
-    REQUIRE(from.export_state(at, count, bytes).is_ok());
-    REQUIRE(to.import_state(from.tokens().subspan(at, count), bytes).is_ok());
+    const auto whole = from.export_state(at, count, bytes);
+    REQUIRE(whole.is_ok());
+    REQUIRE(to.import_state(from.tokens().subspan(at, count), bytes, whole.value()).is_ok());
   }
+}
+
+// A session whose windowed layers keep the window, two chunks of 64 and `rewind` positions; with
+// kWhole all of them.
+constexpr uint32_t kWhole = 1U << 20;
+std::unique_ptr<Session> ring_session(sydrix::runtime::Model& model, uint32_t rewind) {
+  auto s = Session::create(
+      model, {.max_context = 1000, .max_chunk = 64, .max_logit_rows = 64, .rewind = rewind});
+  return s.is_ok() ? std::move(s.value()) : nullptr;
+}
+
+// Two of three layers read the last 45 positions, of which a ring_session() of 0 keeps 192.
+TinyConfig windowed(uint32_t head_dim) {
+  TinyConfig c;
+  c.n_layers = 3;
+  c.window = 45;
+  c.head_dim = head_dim;
+  c.rotary_dim = head_dim;
+  c.context_length = 1024;
+  return c;
+}
+
+std::vector<float> all_logits(Session& s, std::span<const int32_t> tokens) {
+  std::vector<float> out;
+  CHECK(s.prefill_all_logits(tokens, [&](size_t, uint32_t rows, const float* l) {
+           out.insert(out.end(), l, l + size_t{rows} * 96);
+         }).is_ok());
+  return out;
 }
 
 }  // namespace
@@ -109,8 +139,8 @@ TEST_CASE("session state: the layout id tells models apart, errors change nothin
   const auto tokens = token_seq(33, 96, 9);
   REQUIRE(s->prefill(tokens).is_ok());
   std::vector<std::byte> bytes(32 * info.bytes_per_token);
-  CHECK(s->export_state(2, 32, bytes).code() == Code::kInvalidArgument);  // past the end
-  CHECK(s->export_state(0, 31, bytes).code() == Code::kInvalidArgument);  // wrong size
+  CHECK(s->export_state(2, 32, bytes).status().code() == Code::kInvalidArgument);  // past the end
+  CHECK(s->export_state(0, 31, bytes).status().code() == Code::kInvalidArgument);  // wrong size
   REQUIRE(s->export_state(0, 32, bytes).is_ok());
   const auto more = std::span(tokens).first(32);
   CHECK(s->import_state(more, bytes).code() == Code::kContextFull);
@@ -124,7 +154,7 @@ TEST_CASE("session state: the layout id tells models apart, errors change nothin
   CHECK(s->n_tokens() == 0);
   CHECK(s->import_state(more, bytes).is_ok());
   s->release_state();
-  CHECK(s->export_state(0, 0, {}).code() == Code::kMemoryPressure);
+  CHECK(s->export_state(0, 0, {}).status().code() == Code::kMemoryPressure);
 
   TinyConfig other;
   other.n_kv_heads = 1;
@@ -135,4 +165,94 @@ TEST_CASE("session state: the layout id tells models apart, errors change nothin
   REQUIRE(s2 != nullptr);
   CHECK(s2->state_info().bytes_per_token == info.bytes_per_token);
   CHECK(s2->state_info().layout_id != info.layout_id);
+}
+
+TEST_CASE("session state: a ring of the window computes what the whole context does") {
+  // On every attention kernel: matrix units, few tokens, and the plain one for what is between.
+  for (const uint32_t head_dim : {128U, 64U}) {
+    const auto c = windowed(head_dim);
+    auto fx = load_tiny(c, "state_ring.sdx");
+    if (!fx) {
+      SKIP("GPU runtime / metallib unavailable");
+    }
+    auto ring = ring_session(*fx->model, 0);
+    auto whole = ring_session(*fx->model, kWhole);
+    CHECK(ring->state_pool().windows()[0].capacity == 192);
+    CHECK(whole->state_pool().windows()[0].capacity == 1000);
+    CHECK(ring->state_info().window == 45);
+    CHECK(ring->state_info().layout_id == whole->state_info().layout_id);
+    const auto tokens = token_seq(700, c.vocab, 5);
+    const std::span<const int32_t> all(tokens);
+    constexpr size_t kRows[] = {64, 9, 33, 1, 64, 2, 31, 8, 64, 63, 5, 12};
+    for (size_t at = 0, i = 0; at < all.size(); ++i) {
+      const auto part = all.subspan(at, std::min(kRows[i % std::size(kRows)], all.size() - at));
+      CHECK(all_logits(*ring, part) == all_logits(*whole, part));
+      at += part.size();
+    }
+    // Two steps in flight, around the ring once more.
+    CHECK(generate(*ring, 250) == generate(*whole, 250));
+  }
+}
+
+TEST_CASE("session state: going back is possible as far as a ring reaches, else to the start") {
+  const auto c = windowed(128);
+  auto fx = load_tiny(c, "state_rewind.sdx");
+  if (!fx) {
+    SKIP("GPU runtime / metallib unavailable");
+  }
+  const auto tokens = token_seq(700, c.vocab, 5);
+  const std::span<const int32_t> all(tokens);
+  auto ring = ring_session(*fx->model, 0);
+  auto whole = ring_session(*fx->model, kWhole);
+  for (auto* s : {ring.get(), whole.get()}) {
+    REQUIRE(s->prefill(all.first(500)).is_ok());
+    const auto kept = s->truncate(353);  // reads from 308 on, 500 - 192
+    CHECK(kept.is_ok() && kept.value() == 353);
+    REQUIRE(s->prefill(all.subspan(400, 20)).is_ok());
+  }
+  CHECK(std::ranges::equal(ring->pending_logits(), whole->pending_logits()));
+  // What counts is the most it ever held, not what it holds now.
+  CHECK(whole->truncate(352).value() == 352);
+  CHECK(ring->truncate(352).value() == 0);
+  CHECK(ring->n_tokens() == 0);
+  CHECK(ring->pending_logits().empty());
+  for (auto* s : {ring.get(), whole.get()}) {
+    REQUIRE(s->truncate(0).is_ok());
+    REQUIRE(s->prefill(all.first(100)).is_ok());
+    CHECK(s->truncate(1).value() == 1);  // never wrapped around: anywhere
+    REQUIRE(s->prefill(all.first(70)).is_ok());
+  }
+  CHECK(std::ranges::equal(ring->pending_logits(), whole->pending_logits()));
+}
+
+TEST_CASE("session state: what a ring has lost is marked, and refused where it is needed") {
+  const auto c = windowed(128);
+  auto fx = load_tiny(c, "state_ring_export.sdx");
+  if (!fx) {
+    SKIP("GPU runtime / metallib unavailable");
+  }
+  const auto tokens = token_seq(500, c.vocab, 5);
+  auto from = ring_session(*fx->model, 0);
+  REQUIRE(from->prefill(tokens).is_ok());
+  std::vector<std::byte> bytes(32 * from->state_info().bytes_per_token);
+  CHECK(!from->export_state(288, 32, bytes).value());  // positions from 308 on are left
+  CHECK(from->export_state(320, 32, bytes).value());
+
+  for (const uint32_t rewind : {0U, kWhole}) {
+    auto to = ring_session(*fx->model, rewind);
+    move_state(*from, *to, 352, 32);
+    CHECK(to->n_tokens() == 352);  // needs 307 to 351
+    const std::vector<int32_t> more(10, 7);
+    CHECK(to->prefill(more).code() == Code::kInvalidArgument);
+    CHECK(to->decode({}, {}).status().code() == Code::kInvalidArgument);
+    CHECK(to->truncate(352).value() == 0);
+
+    move_state(*from, *to, 480, 32);
+    auto same = ring_session(*fx->model, kWhole);
+    REQUIRE(same->prefill(std::span(tokens).first(480)).is_ok());
+    REQUIRE(to->prefill(more).is_ok());
+    REQUIRE(same->prefill(more).is_ok());
+    CHECK(sydrix::test::max_abs_diff(to->pending_logits(), same->pending_logits()) < 5e-3F);
+    CHECK(to->truncate(100).value() == 0);
+  }
 }

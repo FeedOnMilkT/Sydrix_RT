@@ -1,6 +1,6 @@
 {
- "version": 1,
- "about": "Fixed questions, greedy, judged by rules (ADR-011 ④). They find an engine that broke a model; they do not rank models. Changing one makes older records incomparable: raise version.",
+ "version": 2,
+ "about": "Greedy and judged by rules (ADR-011 ④, ADR-013). They find an engine that broke a model; they do not rank models. The long ones, which the Neural Engine takes part in, read files of this repository at a fixed commit: agent = the model calls read_file until it answers, dialog = several turns, open = no right answer, for reading in answers.md. Changing a task makes older records incomparable: raise version.",
  "tools": [
   {"type": "function", "function": {"name": "get_weather", "description": "Current weather of a city", "parameters": {"type": "object", "properties": {"city": {"type": "string", "description": "City name in English"}, "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}}, "required": ["city"]}}},
   {"type": "function", "function": {"name": "read_file", "description": "Read a text file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "limit": {"type": "integer", "description": "Maximum number of lines"}}, "required": ["path"]}}},
@@ -13,7 +13,6 @@
   {"id": "tool-read-zh", "kind": "tool", "prompt": "读取文件 /etc/hosts 的内容。", "name": "read_file", "args": {"path": "/etc/hosts"}},
   {"id": "tool-email", "kind": "tool", "prompt": "Email bob@example.com with the subject 'Lunch' and the body 'See you at noon'.", "name": "send_email", "args": {"to": "bob@example.com", "subject": "lunch"}},
   {"id": "tool-none", "kind": "text", "tools": true, "prompt": "Without using any tool, tell me what 6 times 7 is.", "any": ["42"]},
-
   {"id": "code-add", "quick": true, "kind": "code", "prompt": "Write a Python function `add(a, b)` that returns their sum. Reply with one code block only.", "test": "assert add(2, 3) == 5\nassert add(-1, 1) == 0"},
   {"id": "code-fact", "kind": "code", "prompt": "Write a Python function `factorial(n)` for n >= 0. Reply with one code block only.", "test": "assert factorial(0) == 1\nassert factorial(6) == 720"},
   {"id": "code-palindrome", "quick": true, "kind": "code", "prompt": "Write a Python function `is_palindrome(s)` that ignores case and every character that is not a letter or a digit. Reply with one code block only.", "test": "assert is_palindrome('A man, a plan, a canal: Panama')\nassert not is_palindrome('hello')"},
@@ -22,7 +21,6 @@
   {"id": "code-merge", "kind": "code", "prompt": "Write a Python function `merge(a, b)` that merges two sorted lists into one sorted list. Reply with one code block only.", "test": "assert merge([1, 3, 5], [2, 4]) == [1, 2, 3, 4, 5]\nassert merge([], [1]) == [1]"},
   {"id": "code-prime", "kind": "code", "prompt": "Write a Python function `primes(n)` that returns the list of all primes smaller than n. Reply with one code block only.", "test": "assert primes(20) == [2, 3, 5, 7, 11, 13, 17, 19]\nassert primes(2) == []"},
   {"id": "code-flatten-zh", "kind": "code", "prompt": "写一个 Python 函数 `flatten(x)`，把任意层嵌套的列表展开成一层列表。只回复一个代码块。", "test": "assert flatten([1, [2, [3, [4]]], 5]) == [1, 2, 3, 4, 5]"},
-
   {"id": "fact-france", "quick": true, "kind": "text", "prompt": "What is the capital of France? Answer with one word.", "any": ["Paris"]},
   {"id": "fact-water", "kind": "text", "prompt": "What is the chemical formula of water? Answer with the formula only.", "any": ["H2O", "H₂O"]},
   {"id": "fact-planet", "kind": "text", "prompt": "Which planet is the largest in the Solar System? One word.", "any": ["Jupiter"]},
@@ -41,11 +39,21 @@
   {"id": "calc-sum", "quick": true, "kind": "text", "prompt": "What is 17 + 25? Answer with the number only.", "any": ["42"]},
   {"id": "calc-price", "kind": "text", "prompt": "一支笔 3 元，买 4 支一共多少元？只回答数字。", "any": ["12"]},
   {"id": "calc-order", "kind": "text", "prompt": "Sort these numbers in ascending order, separated by commas: 9, 2, 7, 4", "any": ["2, 4, 7, 9", "2,4,7,9"]},
-
   {"id": "find-early", "kind": "find", "lines": 90, "at": 0.1, "needle": "The access code of the blue archive is 7316.", "prompt": "What is the access code of the blue archive? Answer with the number only.", "any": ["7316"]},
   {"id": "find-middle", "quick": true, "kind": "find", "lines": 60, "at": 0.5, "needle": "The access code of the green archive is 4082.", "prompt": "What is the access code of the green archive? Answer with the number only.", "any": ["4082"]},
   {"id": "find-late", "kind": "find", "lines": 90, "at": 0.9, "needle": "Maria hid the spare key under the clay pot.", "prompt": "Where did Maria hide the spare key? Answer in a few words.", "any": ["pot"]},
   {"id": "find-zh", "kind": "find", "lines": 90, "at": 0.4, "needle": "小林的火车在十七号站台出发。", "prompt": "小林的火车在几号站台出发？只回答数字。", "any": ["17", "十七"]},
-  {"id": "find-long", "kind": "find", "lines": 180, "at": 0.3, "needle": "The password of the lighthouse is 'copper-owl'.", "prompt": "What is the password of the lighthouse? Answer with the password only.", "any": ["copper-owl"]}
+  {"id": "find-long", "kind": "find", "lines": 180, "at": 0.3, "needle": "The password of the lighthouse is 'copper-owl'.", "prompt": "What is the password of the lighthouse? Answer with the password only.", "any": ["copper-owl"]},
+  {"id": "agent-sampler", "quick": true, "kind": "agent", "prompt": "Read engine/src/sampling/sampler.cpp. What is the value of kLogitWindow, and what is the name of the function that turns a random integer into a number between 0 and 1?", "all": [["40"], ["uniform01"]]},
+  {"id": "agent-bench", "kind": "agent", "prompt": "Read tools/bench/run_bench.py. By how many percent may the speed drop before --check fails, and which two tests does it check?", "all": [["5%", "5 %", "5 percent", "0.05"], ["tg128"], ["pp512"]]},
+  {"id": "agent-spec-zh", "kind": "agent", "prompt": "读一下 docs/specs/sdx-format.md：.sdx 文件的魔数是什么？张量数据区按多少字节对齐？", "all": [["SYDX"], ["65536", "64 KiB", "64KiB", "64 KB", "64KB"]]},
+  {"id": "agent-two-files", "kind": "agent", "prompt": "Read engine/src/resource/memory.cpp and engine/src/sampling/sampler.cpp. Which sysctl tells the engine how high the memory pressure is, and which error message does the sampler give for a negative temperature?", "all": [["kern.memorystatus_vm_pressure_level"], ["temperature must be >= 0"]]},
+  {"id": "dialog-code", "quick": true, "kind": "dialog", "turns": [{"file": "engine/src/sampling/sampler.cpp", "prompt": "Which constant does splitmix64 add to its state?", "all": [["9E3779B97F4A7C15"]]}, {"prompt": "Which values of top_p does validate() accept?", "all": [["(0, 1]", "0 < top_p", "greater than 0", "above 0", "0 (exclusive)", "0 and", "0.0 <"]]}, {"prompt": "Write a Python function `splitmix64(state)` that takes the state as an int and returns the tuple (new_state, output) of the C++ function, with 64-bit arithmetic. Reply with one code block only.", "test": "assert splitmix64(0) == (0x9E3779B97F4A7C15, 0xE220A8397B1DCDAF)\nassert splitmix64(0x9E3779B97F4A7C15)[1] == 0x6E789E6AA1B965F4"}]},
+  {"id": "dialog-files-zh", "kind": "dialog", "turns": [{"file": "docs/dev/development-conventions.md", "lines": [1, 130], "prompt": "按这份规范，临时文件应该放在哪个目录？只回答目录名。", "all": [[".scratch"]]}, {"prompt": "哪个脚本检查引擎模块的依赖方向？", "all": [["check_layers.py"]]}, {"file": "engine/src/resource/memory.cpp", "prompt": "再看这个文件：系统返回的内存压力值是 4 时，对应哪个级别？", "all": [["critical", "严重", "危急", "临界"]]}, {"prompt": "回到第一份文件：ADR 和基准报告放在哪个目录？", "all": [["decisions"]]}]},
+  {"id": "open-kv-zh", "quick": true, "kind": "open", "prompt": "用三到五句话解释大语言模型推理时 KV cache 的作用，以及它为什么占内存。"},
+  {"id": "open-summary-zh", "kind": "open", "file": "docs/kb/decisions/adr-007-memory-ledger-and-awareness.md", "lines": [1, 110], "prompt": "用五条要点总结这份设计决策。"},
+  {"id": "open-review", "kind": "open", "file": "engine/src/sampling/sampler.cpp", "prompt": "Review this file. Name the two most important risks, each in one or two sentences."},
+  {"id": "open-explain", "kind": "open", "file": "tools/bench/run_bench.py", "prompt": "Explain to a new colleague, in at most six sentences, how this script decides that a change has made the engine slower."},
+  {"id": "open-story", "kind": "open", "prompt": "Write a story of about 120 words about a lighthouse keeper who repairs a radio."}
  ]
 }

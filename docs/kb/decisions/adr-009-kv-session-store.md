@@ -55,7 +55,7 @@ libsydrix       两个无策略原语：导出 / 导入 [first, first + n) 的 K
 - 不启用时不创建 I/O 线程，也不打开任何文件。
 - 换策略、换存储位置（如外接盘），或整个去掉，都不改引擎。
 
-C ABI（以 [`c-abi.md`](../../specs/c-abi.md) §4.3.0 为准）：
+C ABI（以 [`c-abi.md`](../../specs/c-abi.md) §4.3.0 为准；v4 起每段还带「完整」标记，见 [ADR-016](adr-016-memory-for-both-units.md) ⑤）：
 
 ```c
 /* Bytes of one token's state; layout_id changes whenever dtype or layout does. */

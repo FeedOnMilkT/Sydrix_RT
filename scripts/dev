@@ -20,16 +20,19 @@ usage: scripts/dev <command> [args]
   hf-fetch ..  download a Hugging Face repo into $SYDRIX_HOME/hf-cache (prints path + commit sha)
   golden ...   export HF reference activations   (tools/golden/export_reference.py)
   chat-golden  export transformers chat template / tokenizer reference (tools/golden/chat_reference.py)
-  ane-probe .. Core ML / Neural Engine smoke + timing (tools/ane/ane_probe.py)
   ane-calibrate ..  find, build and install the fastest GPU / Neural Engine split of a model's
-               prefill on this Mac (tools/ane/calibrate.py; needs roofline first)
+               prefill on this Mac, judged by whole conversations (tools/ane/calibrate.py; a
+               dense model needs roofline first)
   roofline ..  CPU/GPU/ANE roofline suite -> $SYDRIX_HOME/calib/<chip-id>/roofline.json
                (release build; --baseline also updates tools/bench/baselines/)
   bench ..     sydrix vs llama.cpp on one model: pp/tg tables in
                .scratch/bench/<date>-<topic>/; --baseline writes tools/bench/baselines/,
                --check fails on a >5% tg128/pp512 regression (tools/bench/run_bench.py)
-  eval ..      speed, hardware use, idle time by cause and quality of the engine in one record;
-               --quick, --against last (tools/eval/run_eval.py, ADR-011)
+  eval ..      the engine on whole conversations: seconds, DRAM / energy / clock from the SoC
+               counters, ranked losses that add up to the time, quality (tools/eval, ADR-011, 013)
+                 --quick (about 90 s per model)   --against last   --record (append to the history)
+                 --history [MODEL]                --ab <git-ref | probe:"ARGS">  (A/B, 99% interval)
+  hw-check     do the hardware counters count right on this Mac? (known loads, no root)
   profile-ops ..  GPU time and bandwidth per kernel of one .sdx (tools/bench/kernels)
   tune-gpu ..  measure the ChipProfile row of this Mac's GPU (tools/bench/kernels/tune_gpu.py)
   bench-deps   clone and build the pinned llama.cpp llama-bench under $SYDRIX_HOME/tools
@@ -85,7 +88,6 @@ case "$cmd" in
   hf-fetch) uv run --project tools python tools/golden/hf_fetch.py "$@" ;;
   golden) uv run --project tools python tools/golden/export_reference.py "$@" ;;
   chat-golden) uv run --project tools python -I tools/golden/chat_reference.py "$@" ;;
-  ane-probe) uv run --project tools python tools/ane/ane_probe.py "$@" ;;
   ane-calibrate)
     cargo build --release -p sydrix-cli
     cmake --preset release >/dev/null
@@ -102,6 +104,11 @@ case "$cmd" in
     ;;
   eval)
     uv run --project tools python tools/eval/run_eval.py "$@"
+    ;;
+  hw-check)
+    cmake --preset release >/dev/null
+    cmake --build --preset release --target sydrix_hw_check >/dev/null
+    build/release/tools/eval/sydrix_hw_check "$@"
     ;;
   profile-ops)
     cmake --preset release >/dev/null

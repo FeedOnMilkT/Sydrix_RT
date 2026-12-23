@@ -6,7 +6,7 @@
 
 use std::os::raw::{c_char, c_int, c_void};
 
-pub const SDX_ABI_VERSION: u32 = 3;
+pub const SDX_ABI_VERSION: u32 = 4;
 
 pub type sdx_status = i32;
 pub const SDX_OK: sdx_status = 0;
@@ -344,13 +344,18 @@ unsafe extern "C" {
         out_n_tokens: *mut u32,
         out_reason: *mut sdx_finish_reason,
     ) -> sdx_status;
-    pub fn sdx_session_truncate(session: *mut sdx_session, keep_tokens: usize) -> sdx_status;
+    pub fn sdx_session_truncate(
+        session: *mut sdx_session,
+        keep_tokens: usize,
+        out_kept: *mut usize,
+    ) -> sdx_status;
     pub fn sdx_session_n_tokens(session: *const sdx_session) -> usize;
     pub fn sdx_session_max_context(session: *const sdx_session) -> usize;
     pub fn sdx_session_state_info(
         session: *const sdx_session,
         out_bytes_per_token: *mut u64,
         out_layout_id: *mut u64,
+        out_window: *mut u32,
     ) -> sdx_status;
     pub fn sdx_session_state_export(
         session: *const sdx_session,
@@ -358,6 +363,7 @@ unsafe extern "C" {
         n: usize,
         dst: *mut c_void,
         dst_bytes: usize,
+        out_whole: *mut i32,
     ) -> sdx_status;
     pub fn sdx_session_state_import(
         session: *mut sdx_session,
@@ -365,6 +371,7 @@ unsafe extern "C" {
         n: usize,
         src: *const c_void,
         src_bytes: usize,
+        whole: i32,
     ) -> sdx_status;
 
     pub fn sdx_memory_plan_init(plan: *mut sdx_memory_plan);

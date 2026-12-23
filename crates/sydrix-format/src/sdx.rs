@@ -51,6 +51,9 @@ pub enum Dtype {
     Q4K,
     /// GGUF `Q6_K` re-laid out as planes (bit-exact, ADR-002).
     Q6K,
+    /// GGUF `Q5_0` re-laid out as planes (bit-exact, ADR-002). Declared last: the order is the
+    /// C++ `Dtype` order.
+    Q5_0,
 }
 
 /// Plane layout of a quantized dtype (§2.4): every row of a `[out, in]` tensor is cut into
@@ -117,6 +120,15 @@ pub const DTYPES: &[DtypeInfo] = &[
         layout: Layout::Planes(Planes {
             group: 256,
             bytes: &[128, 64, 16, 2],
+        }),
+    },
+    DtypeInfo {
+        dtype: Dtype::Q5_0,
+        name: "q5_0",
+        // qs (low 4 bits), qh (5th bits), scales
+        layout: Layout::Planes(Planes {
+            group: 32,
+            bytes: &[16, 4, 2],
         }),
     },
 ];
@@ -508,6 +520,11 @@ mod tests {
             Some(151936 * 4 * 210)
         );
         assert_eq!(Dtype::Q4K.tensor_bytes(&[4096, 1024]), Some(4096 * 4 * 144));
+        // q5_0, [2, 64] = 4 groups: qs 64 | qh 16 at 256 | scales 8 at 512 -> 520.
+        assert_eq!(Dtype::Q5_0.tensor_bytes(&[2, 64]), Some(520));
+        assert_eq!(Dtype::Q5_0.tensor_bytes(&[2, 48]), None);
+        // Big tensors keep the GGUF size: Q5_0 is 22 bytes per 32.
+        assert_eq!(Dtype::Q5_0.tensor_bytes(&[2304, 896]), Some(2304 * 28 * 22));
         assert_eq!(Dtype::F16.tensor_bytes(&[4096, 1024]), Some(8_388_608));
         assert_eq!(Dtype::F32.tensor_bytes(&[1024]), Some(4096));
         assert_eq!(Dtype::Q4K.tensor_bytes(&[1024]), None);
@@ -517,7 +534,14 @@ mod tests {
 
     #[test]
     fn dtype_table_is_the_single_source() {
-        const ALL: [Dtype; 5] = [Dtype::F32, Dtype::F16, Dtype::Q8_0, Dtype::Q4K, Dtype::Q6K];
+        const ALL: [Dtype; 6] = [
+            Dtype::F32,
+            Dtype::F16,
+            Dtype::Q8_0,
+            Dtype::Q4K,
+            Dtype::Q6K,
+            Dtype::Q5_0,
+        ];
         assert_eq!(DTYPES.len(), ALL.len());
         for d in ALL {
             assert_eq!(d.info().dtype, d);

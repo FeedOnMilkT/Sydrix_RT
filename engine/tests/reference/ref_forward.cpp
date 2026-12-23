@@ -1,10 +1,12 @@
 #include "reference/ref_forward.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 
 #include "blocks/attention/gqa.hpp"
 #include "blocks/ffn/dense_swiglu.hpp"
+#include "blocks/ffn/moe.hpp"
 #include "reference/dtype_codec.hpp"
 #include "reference/ref_ops.hpp"
 
@@ -14,7 +16,7 @@ namespace {
 
 using format::WeightRef;
 
-// The reference implements one Block kind per role; reach its parameters and weights by kind.
+// Reaches the parameters and weights of a Block by its kind.
 template <typename B>
 const B& block_as(const blocks::Block& b) {
   if (b.kind() != B::kKind) {
@@ -40,6 +42,23 @@ std::vector<float> matmul(const std::vector<float>& x, size_t T, size_t K, const
     ref::matmul(x, W, std::span<float>(y).subspan(part.row0), T, part.rows, K, N);
   }
   return y;
+}
+
+std::vector<float> ffn_forward(const blocks::Block& block, const std::vector<float>& x, size_t T,
+                               size_t H, const uint8_t* base) {
+  if (block.kind() == blocks::BlockKind::kMoe) {
+    const auto& moe = block_as<blocks::MoeBlock>(block);
+    const auto& p = moe.params();
+    const auto& w = moe.weights();
+    const size_t I = p.expert_intermediate;
+    const size_t n = static_cast<size_t>(p.n_experts) * H * I;
+    return ref::moe(x, load(base, w.router), load(base, w.gate_up.w, 2 * n),
+                    load(base, w.down.w, n), T, H, I, p.n_experts, p.top_k, p.norm_topk);
+  }
+  const auto& dense = block_as<blocks::DenseSwigluBlock>(block);
+  const size_t I = dense.params().intermediate;
+  const auto gu = matmul(x, T, H, base, dense.weights().gate_up, 2 * I);
+  return matmul(ref::swiglu(gu, T, I), T, I, base, dense.weights().down, H);
 }
 
 }  // namespace
@@ -84,16 +103,23 @@ RefOutput ref_forward(const runtime::ExecutionPlan& plan, const uint8_t* base,
       ref::qk_norm(qkv, T, qkv_w, g.n_heads, g.n_kv_heads, hd, load(base, gw.q_norm),
                    load(base, gw.k_norm), a.norm.eps, a.norm.offset);
     }
-    if (g.rotary_dim != 0) {
+    double scale = 1.0 / std::sqrt(static_cast<double>(hd));
+    if (const auto& r = g.rope; r.rotary_dim != 0) {
+      const auto freqs =
+          r.yarn ? ref::yarn_freqs(r.rotary_dim, r.theta, r.yarn->factor, r.yarn->original_context,
+                                   r.yarn->beta_fast, r.yarn->beta_slow)
+                 : ref::rope_freqs(r.rotary_dim, static_cast<float>(r.theta));
       ref::rope(
-          qkv, T, qkv_w, g.n_heads + g.n_kv_heads, hd, g.rotary_dim,
-          static_cast<float>(a.rope.theta),
-          a.rope.kind == core::RopeKind::kNeox ? ref::RopePairing::kNeox : ref::RopePairing::kGptj);
+          qkv, T, qkv_w, g.n_heads + g.n_kv_heads, hd, freqs,
+          r.kind == core::RopeKind::kNeox ? ref::RopePairing::kNeox : ref::RopePairing::kGptj);
+      if (r.yarn) {  // cos and sin are multiplied by it, so Q and K both are
+        scale *= r.yarn->attention_factor * r.yarn->attention_factor;
+      }
     }
     const std::span<const float> qkv_view(qkv);
-    const auto attn =
-        ref::causal_attention(qkv_view, qkv_w, qkv_view.subspan(q_w), qkv_view.subspan(q_w + kv_w),
-                              qkv_w, T, g.n_heads, g.n_kv_heads, hd);
+    const auto attn = ref::causal_attention(
+        qkv_view, qkv_w, qkv_view.subspan(q_w), qkv_view.subspan(q_w + kv_w), qkv_w, T, g.n_heads,
+        g.n_kv_heads, hd, static_cast<float>(scale), g.window == SDX_ATTN_NO_WINDOW ? 0 : g.window);
     const auto mix = matmul(attn, T, q_w, base, gw.o, H);
     for (size_t i = 0; i < x.size(); ++i) {
       x[i] += mix[i];
@@ -101,11 +127,7 @@ RefOutput ref_forward(const runtime::ExecutionPlan& plan, const uint8_t* base,
 
     xn = x;
     ref::rmsnorm_rows(xn, T, H, H, load(base, L.ffn_norm), a.norm.eps, a.norm.offset);
-    const auto& ffn_block = block_as<blocks::DenseSwigluBlock>(*L.ffn);
-    const size_t I = ffn_block.params().intermediate;
-    const auto gu = matmul(xn, T, H, base, ffn_block.weights().gate_up, 2 * I);
-    const auto act = ref::swiglu(gu, T, I);
-    const auto ffn = matmul(act, T, I, base, ffn_block.weights().down, H);
+    const auto ffn = ffn_forward(*L.ffn, xn, T, H, base);
     for (size_t i = 0; i < x.size(); ++i) {
       x[i] += ffn[i];
     }

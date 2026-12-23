@@ -1,5 +1,6 @@
 #include "core/arch_descriptor.hpp"
 
+#include <cmath>
 #include <limits>
 #include <optional>
 
@@ -8,6 +9,8 @@ namespace sydrix::core {
 namespace {
 
 using nlohmann::json;
+
+constexpr uint64_t kMaxLayers = 4096;  // no real model comes near; bounds a corrupt "repeat"
 
 Status bad(const std::string& what) { return {Code::kFormat, "arch descriptor: " + what}; }
 
@@ -96,7 +99,7 @@ Status parse_layer(const json& v, LayerDesc& out) {
   return Status::ok();
 }
 
-Status parse_layers(const json* v, uint32_t n_layers, std::vector<LayerDesc>& out) {
+Status parse_layers(const json* v, std::vector<LayerDesc>& out) {
   if (v == nullptr) {
     return bad("\"layers\" is required");
   }
@@ -119,12 +122,11 @@ Status parse_layers(const json* v, uint32_t n_layers, std::vector<LayerDesc>& ou
     }
     pattern.push_back(std::move(layer));
   }
-  if (static_cast<uint64_t>(pattern.size()) * repeat != n_layers) {
-    return bad("\"layers\" expands to " + std::to_string(pattern.size() * repeat) +
-               " layers but n_layers is " + std::to_string(n_layers));
+  if (static_cast<uint64_t>(pattern.size()) * repeat > kMaxLayers) {
+    return bad("\"layers\" expands to more than " + std::to_string(kMaxLayers) + " layers");
   }
   out.clear();
-  out.reserve(n_layers);
+  out.reserve(pattern.size() * repeat);
   for (uint32_t r = 0; r < repeat; ++r) {
     out.insert(out.end(), pattern.begin(), pattern.end());
   }
@@ -162,6 +164,40 @@ Status parse_norm(const json* v, NormDesc& out) {
   return Status::ok();
 }
 
+Status parse_scaling(const json& v, RopeDesc& out) {
+  const json* kind = v.is_object() ? find(v, "kind") : nullptr;
+  if (kind == nullptr || !kind->is_string()) {
+    return bad("\"rope.scaling\" must be null or an object with \"kind\"");
+  }
+  if (kind->get_ref<const std::string&>() != "yarn") {
+    return {Code::kUnsupported, "arch descriptor: rope scaling \"" + kind->get<std::string>() +
+                                    "\" is not implemented"};
+  }
+  YarnDesc y;
+  const auto factor = as_number(find(v, "factor"));
+  if (!factor || !(*factor >= 1.0)) {
+    return bad("\"rope.scaling.factor\" must be a number >= 1");
+  }
+  y.factor = *factor;
+  y.attention_factor = 0.1 * std::log(y.factor) + 1.0;
+  if (auto st = required_u32(v, "original_context", y.original_context); !st.is_ok()) {
+    return st;
+  }
+  for (auto [key, dst] :
+       {std::pair{"beta_fast", &y.beta_fast}, std::pair{"beta_slow", &y.beta_slow},
+        std::pair{"attention_factor", &y.attention_factor}}) {
+    if (const json* f = find(v, key); f != nullptr) {
+      const auto x = as_number(f);
+      if (!x || !(*x > 0.0)) {
+        return bad(std::string("\"rope.scaling.") + key + "\" must be a positive number");
+      }
+      *dst = *x;
+    }
+  }
+  out.yarn = y;
+  return Status::ok();
+}
+
 Status parse_rope(const json* v, RopeDesc& out) {
   if (v == nullptr || !v->is_object()) {
     return bad("\"rope\" must be an object");
@@ -194,10 +230,7 @@ Status parse_rope(const json* v, RopeDesc& out) {
     out.rotary_dim = *r;
   }
   if (const json* sc = find(*v, "scaling"); sc != nullptr && !sc->is_null()) {
-    if (!sc->is_object() || find(*sc, "kind") == nullptr) {
-      return bad("\"rope.scaling\" must be null or an object with \"kind\"");
-    }
-    out.scaling = *sc;
+    return parse_scaling(*sc, out);
   }
   return Status::ok();
 }
@@ -238,8 +271,12 @@ Result<ArchDescriptor> parse_arch_descriptor(const json& arch) {
   if (auto st = parse_rope(find(arch, "rope"), d.rope); !st.is_ok()) {
     return st;
   }
-  if (auto st = parse_layers(find(arch, "layers"), d.n_layers, d.layers); !st.is_ok()) {
+  if (auto st = parse_layers(find(arch, "layers"), d.layers); !st.is_ok()) {
     return st;
+  }
+  if (d.layers.size() != d.n_layers) {
+    return bad("\"layers\" expands to " + std::to_string(d.layers.size()) +
+               " layers but n_layers is " + std::to_string(d.n_layers));
   }
 
   const json* heads = find(arch, "heads");
@@ -247,7 +284,12 @@ Result<ArchDescriptor> parse_arch_descriptor(const json& arch) {
     return bad("\"heads\" must be an object");
   }
   if (const json* mtp = find(*heads, "mtp"); mtp != nullptr && !mtp->is_null()) {
-    d.has_mtp = true;
+    if (!mtp->is_object()) {
+      return bad("\"heads.mtp\" must be null or an object");
+    }
+    if (auto st = parse_layers(find(*mtp, "layers"), d.mtp_layers); !st.is_ok()) {
+      return Status(st.code(), st.message() + " (heads.mtp)");
+    }
   }
   if (const json* act = find(arch, "activation_dtype"); act != nullptr) {
     if (!act->is_string()) {
@@ -260,6 +302,18 @@ Result<ArchDescriptor> parse_arch_descriptor(const json& arch) {
     }
   }
   return d;
+}
+
+Result<RopeDesc> rope_of(const SubBlockDesc& mixer, const ArchDescriptor& arch) {
+  const json* own = find(mixer.params, "rope");
+  if (own == nullptr || own->is_null()) {
+    return arch.rope;
+  }
+  RopeDesc rope;
+  if (auto st = parse_rope(own, rope); !st.is_ok()) {
+    return st;
+  }
+  return rope;
 }
 
 }  // namespace sydrix::core

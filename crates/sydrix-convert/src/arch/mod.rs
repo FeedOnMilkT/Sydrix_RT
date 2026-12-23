@@ -7,6 +7,7 @@
 //! the GGUF metadata and maps llama.cpp tensor names back to HF names, so a model converted from
 //! safetensors or from GGUF gets the same ArchDescriptor and fusion.
 
+pub mod mellum;
 pub mod qwen3;
 
 use serde_json::Value;
@@ -21,8 +22,40 @@ pub struct OutTensor {
     /// Logical shape `[out, in]` (or `[n]`), derived from config.json, not from the weights,
     /// so a checkpoint that disagrees with its own config is caught.
     pub shape: Vec<u64>,
-    /// Source tensors concatenated along dim 0, in order (fused QKV = [q, k, v]).
+    /// Source tensors concatenated along dim 0, in order (fused QKV = [q, k, v]); with
+    /// `groups > 1`, interleaved instead.
     pub sources: Vec<String>,
+    /// 1: every source is a 2-D matrix and the output is their plain row concatenation.
+    /// `g > 1`: every source is a 3-D `[g, r, in]` stack (MoE experts) and the output is
+    /// `[g * Σ r, in]`: group 0 of source 0, group 0 of source 1, ..., then group 1 of source 0,
+    /// and so on (arch-descriptor.md §5: expert `e` owns its gate rows, then its up rows). Only
+    /// whole rows move.
+    pub groups: u64,
+    /// A 2-D matrix stored as f32 from an f32 source (the MoE router): the only way a float
+    /// matrix gets in, since float models are not converted (ADR-004).
+    pub full_precision: bool,
+}
+
+impl OutTensor {
+    pub fn new(name: String, shape: Vec<u64>, sources: Vec<String>) -> Self {
+        Self {
+            name,
+            shape,
+            sources,
+            groups: 1,
+            full_precision: false,
+        }
+    }
+
+    pub fn interleaved(mut self, groups: u64) -> Self {
+        self.groups = groups;
+        self
+    }
+
+    pub fn full_precision(mut self) -> Self {
+        self.full_precision = true;
+        self
+    }
 }
 
 /// Everything the converter needs from a family module.
@@ -61,13 +94,22 @@ struct Family {
 
 /// Every supported family. This is the only place a family name is looked at; the engine never
 /// sees it (arch-descriptor.md §1).
-const FAMILIES: &[Family] = &[Family {
-    model_type: "qwen3",
-    gguf_arch: "qwen3",
-    plan: qwen3::plan,
-    config_from_gguf: qwen3::config_from_gguf,
-    rename: qwen3::hf_name,
-}];
+const FAMILIES: &[Family] = &[
+    Family {
+        model_type: "qwen3",
+        gguf_arch: "qwen3",
+        plan: qwen3::plan,
+        config_from_gguf: qwen3::config_from_gguf,
+        rename: qwen3::hf_name,
+    },
+    Family {
+        model_type: "mellum",
+        gguf_arch: "mellum",
+        plan: mellum::plan,
+        config_from_gguf: mellum::config_from_gguf,
+        rename: mellum::hf_name,
+    },
+];
 
 fn supported() -> String {
     let names: Vec<_> = FAMILIES.iter().map(|f| f.model_type).collect();
@@ -105,4 +147,141 @@ pub fn gguf_mapping(file: &GgufFile) -> Result<GgufMapping, ArchError> {
         config: (family.config_from_gguf)(file)?,
         rename: family.rename,
     })
+}
+
+/// Keeps only the first `n` layers of a config.json equivalent (golden tests on a model that
+/// does not fit in memory, ADR-003) and drops an MTP head, which hangs off the full trunk.
+pub fn truncate_layers(config: &mut Value, n: u64) -> Result<(), ArchError> {
+    let total = config["num_hidden_layers"]
+        .as_u64()
+        .ok_or_else(|| ArchError::Config("missing num_hidden_layers".into()))?;
+    if n == 0 || n > total {
+        return Err(ArchError::Unsupported(format!(
+            "cannot keep {n} of {total} layers"
+        )));
+    }
+    config["num_hidden_layers"] = n.into();
+    if config.get("num_nextn_predict_layers").is_some() {
+        config["num_nextn_predict_layers"] = 0.into();
+    }
+    Ok(())
+}
+
+/// GGUF stores float hyperparameters as f32; the shortest decimal that round-trips through f32
+/// recovers what config.json says (1e-6, not 9.999999974752427e-7).
+pub(crate) fn f32_decimal(x: f64) -> f64 {
+    (x as f32).to_string().parse().unwrap_or(x)
+}
+
+/// `activation_dtype` from the checkpoint's `torch_dtype` / `dtype`.
+pub(crate) fn activation_dtype(torch_dtype: Option<&str>) -> &'static str {
+    match torch_dtype {
+        Some("float16") => "f16",
+        Some("float32") => "f32",
+        _ => "bf16",
+    }
+}
+
+/// Shapes of one GQA attention block.
+pub(crate) struct AttnDims {
+    pub hidden: u64,
+    pub head_dim: u64,
+    pub q_dim: u64,
+    pub kv_dim: u64,
+    pub bias: bool,
+}
+
+/// The tensors of one GQA block with QK-norm (`attn_norm` through `attn.o`), fused as in
+/// arch-descriptor.md §5. `src` / `dst` turn a part name into the HF source name / canonical
+/// name of that layer (`layers.3.<part>`, `mtp.0.<part>`).
+pub(crate) fn attention_tensors(
+    d: &AttnDims,
+    src: &dyn Fn(&str) -> String,
+    dst: &dyn Fn(&str) -> String,
+) -> Vec<OutTensor> {
+    let (h, q, kv) = (d.hidden, d.q_dim, d.kv_dim);
+    let t = OutTensor::new;
+    let mut out = vec![
+        t(
+            dst("attn_norm"),
+            vec![h],
+            vec![src("input_layernorm.weight")],
+        ),
+        t(
+            dst("attn.qkv"),
+            vec![q + 2 * kv, h],
+            vec![
+                src("self_attn.q_proj.weight"),
+                src("self_attn.k_proj.weight"),
+                src("self_attn.v_proj.weight"),
+            ],
+        ),
+    ];
+    if d.bias {
+        out.push(t(
+            dst("attn.qkv_bias"),
+            vec![q + 2 * kv],
+            vec![
+                src("self_attn.q_proj.bias"),
+                src("self_attn.k_proj.bias"),
+                src("self_attn.v_proj.bias"),
+            ],
+        ));
+    }
+    out.extend([
+        t(
+            dst("attn.q_norm"),
+            vec![d.head_dim],
+            vec![src("self_attn.q_norm.weight")],
+        ),
+        t(
+            dst("attn.k_norm"),
+            vec![d.head_dim],
+            vec![src("self_attn.k_norm.weight")],
+        ),
+        t(
+            dst("attn.o"),
+            vec![h, q],
+            vec![src("self_attn.o_proj.weight")],
+        ),
+    ]);
+    out
+}
+
+/// llama.cpp tensor name -> HF name for the parts every GQA family shares: the global tensors
+/// and the attention part of a block (`gguf-py` `TensorNameMap`). `block_part` maps the rest of
+/// a block (FFN, MTP) from the llama.cpp part name to the HF one. Unknown names are returned
+/// unchanged so the converter reports them as unmapped.
+pub(crate) fn hf_name_with(gguf: &str, block_part: fn(&str) -> Option<&'static str>) -> String {
+    match gguf {
+        "token_embd.weight" => return "model.embed_tokens.weight".into(),
+        "output_norm.weight" => return "model.norm.weight".into(),
+        "output.weight" => return "lm_head.weight".into(),
+        _ => {}
+    }
+    let Some((layer, rest)) = gguf
+        .strip_prefix("blk.")
+        .and_then(|r| r.split_once('.'))
+        .filter(|(l, _)| l.parse::<u64>().is_ok())
+    else {
+        return gguf.to_string();
+    };
+    let Some((part, suffix)) = rest.rsplit_once('.') else {
+        return gguf.to_string();
+    };
+    let hf = match part {
+        "attn_norm" => "input_layernorm",
+        "attn_q" => "self_attn.q_proj",
+        "attn_k" => "self_attn.k_proj",
+        "attn_v" => "self_attn.v_proj",
+        "attn_output" => "self_attn.o_proj",
+        "attn_q_norm" => "self_attn.q_norm",
+        "attn_k_norm" => "self_attn.k_norm",
+        "ffn_norm" => "post_attention_layernorm",
+        other => match block_part(other) {
+            Some(hf) => hf,
+            None => return gguf.to_string(),
+        },
+    };
+    format!("model.layers.{layer}.{hf}.{suffix}")
 }
