@@ -78,7 +78,7 @@ void MetalOps::matmul(BufView x, const format::MatrixRef& w, BufView y, uint32_t
     const uint32_t stored_cols = sliced ? part.stored_cols : k;
     const uint64_t read_bytes =
         part.w.bytes * part.rows * k / (stored_rows * std::max(stored_cols, 1U));
-    auto* e = stream_.begin(kernel.name.c_str(), passes * read_bytes);
+    auto* e = stream_.begin(kernel.name.c_str(), passes * read_bytes, 2ULL * rows * part.rows * k);
     e->setComputePipelineState(kernel.pso);
     bind_weight(e, part.w, stored_rows * stored_cols,
                 static_cast<uint64_t>(part.first_row) * stored_cols);
@@ -253,6 +253,11 @@ void MetalOps::channel_rows(MTL::ComputePipelineState* pso, const char* name, Bu
 void MetalOps::to_channel_rows(BufView x, BufView y, uint32_t tokens, uint32_t channels,
                                uint32_t stride) {
   channel_rows(k_.to_channel_rows, "to_channel_rows", x, y, tokens, channels, stride);
+}
+
+void MetalOps::from_channel_rows(BufView x, BufView y, uint32_t tokens, uint32_t channels,
+                                 uint32_t stride) {
+  channel_rows(k_.from_channel_rows, "from_channel_rows", x, y, tokens, channels, stride);
 }
 
 void MetalOps::add_channel_rows(BufView x, BufView y, uint32_t tokens, uint32_t channels,

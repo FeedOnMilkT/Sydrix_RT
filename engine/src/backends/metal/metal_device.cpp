@@ -111,6 +111,34 @@ Result<NS::SharedPtr<MTL::Buffer>> MetalDevice::wrap_host_memory(const void* dat
   return buf;
 }
 
+Result<NS::SharedPtr<MTL::CounterSampleBuffer>> MetalDevice::new_timestamp_buffer(uint32_t count) {
+  AutoreleaseScope pool;
+  if (!device_->supportsCounterSampling(MTL::CounterSamplingPointAtStageBoundary)) {
+    return Status(Code::kUnsupported, "GPU cannot sample timestamps at encoder boundaries");
+  }
+  MTL::CounterSet* timestamps = nullptr;
+  auto* sets = device_->counterSets();
+  for (NS::UInteger i = 0; sets != nullptr && i < sets->count(); ++i) {
+    auto* set = sets->object<MTL::CounterSet>(i);
+    if (set->name()->isEqualToString(MTL::CommonCounterSetTimestamp)) {
+      timestamps = set;
+    }
+  }
+  if (timestamps == nullptr) {
+    return Status(Code::kUnsupported, "GPU has no timestamp counter set");
+  }
+  auto desc = NS::TransferPtr(MTL::CounterSampleBufferDescriptor::alloc()->init());
+  desc->setCounterSet(timestamps);
+  desc->setStorageMode(MTL::StorageModeShared);
+  desc->setSampleCount(count);
+  NS::Error* error = nullptr;
+  auto samples = NS::TransferPtr(device_->newCounterSampleBuffer(desc.get(), &error));
+  if (!samples) {
+    return Status(Code::kDevice, "cannot create a counter sample buffer: " + describe(error));
+  }
+  return samples;
+}
+
 Status MetalDevice::selftest() {
   if (!library_) {
     return Status(Code::kUnsupported, "GPU selftest unavailable: " + library_error_);

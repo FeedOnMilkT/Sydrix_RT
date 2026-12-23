@@ -60,8 +60,8 @@ class Model {
     std::lock_guard lock(offload_mutex_);
     return offload_;
   }
-  // Loads the graphs found by load() if there are any and they fit now; else a later call tries
-  // again.
+  // Loads the graphs found by load(), for as many layers as fit now; a later call tries again for
+  // those that did not.
   void load_offload();
   void drop_offload(std::string_view reason);
 
@@ -82,7 +82,9 @@ class Model {
   NS::SharedPtr<MTL::Buffer> weights_;
   std::unique_ptr<runtime::GpuForward> forward_;
   mutable std::mutex offload_mutex_;
-  std::optional<OffloadArtifact> split_;  // graphs that are not loaded yet
+  std::optional<OffloadArtifact> split_;  // until all of its graphs are loaded
+  // When the system has taken back the memory of the GPU slot's previous holder, at the latest.
+  double reclaimed_by_ = 0.0;
   std::shared_ptr<FfnOffload> offload_;
   int live_sessions_ = 0;
 };

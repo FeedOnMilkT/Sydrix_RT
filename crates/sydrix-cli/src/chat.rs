@@ -6,6 +6,7 @@ use anyhow::Context;
 use sydrix::Sampling;
 use sydrix_chat::{OutputEvent, RenderOptions};
 use sydrix_format::store::ModelStore;
+use sydrix_server::cache::CacheOptions;
 use sydrix_server::card::{self, ModelCard, ResolvedModel};
 use sydrix_server::worker::{
     ChatRequest, GenErrorKind, GenEvent, GenParams, Usage, Worker, WorkerOptions,
@@ -21,6 +22,8 @@ pub struct ModelArgs {
     /// Seconds to wait for the machine-wide GPU heavy-task slot (0 = env or immediate).
     pub memory_wait_seconds: u32,
     pub ane: sydrix::AneWeights,
+    /// Keeps the state of idle sessions on disk (ADR-009).
+    pub cache: Option<CacheOptions>,
 }
 
 pub fn start_worker(args: &ModelArgs) -> anyhow::Result<Worker> {
@@ -34,6 +37,8 @@ pub fn start_worker(args: &ModelArgs) -> anyhow::Result<Worker> {
             max_context: args.ctx,
             memory_wait_seconds: args.memory_wait_seconds,
             ane: args.ane,
+            cache: args.cache.clone(),
+            idle_release: None,
         },
     )?;
     eprintln!(
@@ -236,6 +241,7 @@ pub fn all_models(profile: sydrix::Profile) -> anyhow::Result<Vec<ModelArgs>> {
                 profile,
                 memory_wait_seconds: 600,
                 ane: sydrix::AneWeights::default(),
+                cache: None,
             })
         })
         .collect();

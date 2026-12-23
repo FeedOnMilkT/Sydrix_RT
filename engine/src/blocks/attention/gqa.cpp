@@ -92,6 +92,7 @@ BlockFootprint GqaBlock::footprint() const {
   return {
       // f16 K and V rows of every KV head.
       .state_bytes_per_position = 2ULL * h.kv_width() * sizeof(uint16_t),
+      .state_run_bytes = h.head_dim * sizeof(uint16_t),
       // Fused QKV rows, then the attention output rows.
       .scratch_bytes_per_row = (static_cast<uint64_t>(h.qkv_width()) + h.q_width()) * sizeof(float),
       .rotary_dim = p_.rotary_dim,

@@ -134,6 +134,12 @@ TEST_CASE("capi: session lifecycle, greedy decode and stats") {
   CHECK(sdx_runtime_stats(rt, &stats, 0) == SDX_OK);
   CHECK(stats.decode_tokens == 0);
 
+  sdx_host_policy policy;
+  CHECK(sdx_runtime_host_policy(rt, &policy) == SDX_OK);
+  CHECK(policy.struct_size == sizeof(sdx_host_policy));
+  CHECK(policy.release_model_on_pressure == 0 && policy.idle_release_seconds == 0);  // dedicated
+  CHECK(sdx_runtime_host_policy(rt, nullptr) == SDX_ERR_INVALID_ARGUMENT);
+
   sdx_session_destroy(s);
   sdx_model_destroy(model);
   CHECK(sdx_runtime_stats(rt, &stats, 0) == SDX_OK);

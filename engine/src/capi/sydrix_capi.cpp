@@ -36,9 +36,10 @@ struct sdx_session {
 // Layouts mirrored by crates/sydrix-sys (its tests assert the same sizes).
 static_assert(sizeof(sdx_runtime_config) == 32);
 static_assert(sizeof(sdx_device_info) == 104);
+static_assert(sizeof(sdx_host_policy) == 12);
 static_assert(sizeof(sdx_file_info) == 32);
 static_assert(sizeof(sdx_load_options) == 24);
-static_assert(sizeof(sdx_model_info) == 160);
+static_assert(sizeof(sdx_model_info) == 168);
 static_assert(sizeof(sdx_session_options) == 16);
 static_assert(sizeof(sdx_sampling) == 32);
 static_assert(sizeof(sdx_memory_plan) == 96);
@@ -200,6 +201,19 @@ sdx_status sdx_runtime_device_info(const sdx_runtime* runtime, sdx_device_info* 
   });
 }
 
+sdx_status sdx_runtime_host_policy(const sdx_runtime* runtime, sdx_host_policy* out_policy) {
+  return guarded("sdx_runtime_host_policy", [&]() -> sdx_status {
+    if (runtime == nullptr || out_policy == nullptr) {
+      return invalid("sdx_runtime_host_policy: null argument");
+    }
+    const auto& policy = runtime->impl->policy();
+    *out_policy = {.struct_size = sizeof(sdx_host_policy),
+                   .release_model_on_pressure = policy.release_model_on_pressure ? 1U : 0U,
+                   .idle_release_seconds = policy.idle_release_s};
+    return SDX_OK;
+  });
+}
+
 sdx_status sdx_runtime_selftest(sdx_runtime* runtime) {
   return guarded("sdx_runtime_selftest", [&]() -> sdx_status {
     if (runtime == nullptr) {
@@ -297,6 +311,8 @@ sdx_status sdx_model_info_get(const sdx_model* model, sdx_model_info* out_info) 
     out_info->context_length = m.plan().arch.context_length;
     out_info->placed_units = m.placed_units();
     out_info->weight_bytes = m.weight_bytes();
+    const auto offload = m.offload();
+    out_info->shared_layers = offload != nullptr ? offload->layers() : 0;
     return SDX_OK;
   });
 }
@@ -459,6 +475,40 @@ size_t sdx_session_max_context(const sdx_session* session) {
   return session == nullptr ? 0 : session->impl->max_context();
 }
 
+sdx_status sdx_session_state_info(const sdx_session* session, uint64_t* out_bytes_per_token,
+                                  uint64_t* out_layout_id) {
+  return guarded("sdx_session_state_info", [&]() -> sdx_status {
+    if (session == nullptr || out_bytes_per_token == nullptr || out_layout_id == nullptr) {
+      return invalid("sdx_session_state_info: null argument");
+    }
+    const auto info = session->impl->state_info();
+    *out_bytes_per_token = info.bytes_per_token;
+    *out_layout_id = info.layout_id;
+    return SDX_OK;
+  });
+}
+
+sdx_status sdx_session_state_export(const sdx_session* session, size_t first, size_t n, void* dst,
+                                    size_t dst_bytes) {
+  return guarded("sdx_session_state_export", [&]() -> sdx_status {
+    if (session == nullptr || (dst == nullptr && dst_bytes != 0)) {
+      return invalid("sdx_session_state_export: null argument");
+    }
+    return report(session->impl->export_state(first, n, {static_cast<std::byte*>(dst), dst_bytes}));
+  });
+}
+
+sdx_status sdx_session_state_import(sdx_session* session, const int32_t* tokens, size_t n,
+                                    const void* src, size_t src_bytes) {
+  return guarded("sdx_session_state_import", [&]() -> sdx_status {
+    if (session == nullptr || (n != 0 && (tokens == nullptr || src == nullptr))) {
+      return invalid("sdx_session_state_import: null argument");
+    }
+    return report(
+        session->impl->import_state({tokens, n}, {static_cast<const std::byte*>(src), src_bytes}));
+  });
+}
+
 void sdx_memory_plan_init(sdx_memory_plan* plan) {
   if (plan == nullptr) {
     return;
@@ -510,7 +560,6 @@ void sdx_pacing_init(sdx_pacing* pacing) {
   }
   *pacing = sdx_pacing{};
   pacing->struct_size = sizeof(sdx_pacing);
-  pacing->gpu_duty_cycle_pct = 100;
 }
 
 sdx_status sdx_runtime_set_pacing(sdx_runtime* runtime, const sdx_pacing* pacing) {
@@ -523,8 +572,8 @@ sdx_status sdx_runtime_set_pacing(sdx_runtime* runtime, const sdx_pacing* pacing
     if (!read_struct(pacing, p)) {
       return invalid("sdx_runtime_set_pacing: struct_size too small (call sdx_pacing_init)");
     }
-    if (p.gpu_duty_cycle_pct == 0 || p.gpu_duty_cycle_pct > 100) {
-      return invalid("sdx_runtime_set_pacing: gpu_duty_cycle_pct must be in [1, 100]");
+    if (p.gpu_duty_cycle_pct > 100) {
+      return invalid("sdx_runtime_set_pacing: gpu_duty_cycle_pct must be in [0, 100]");
     }
     sydrix::runtime::Pacing pc;
     pc.max_command_buffer_us = p.max_command_buffer_us;

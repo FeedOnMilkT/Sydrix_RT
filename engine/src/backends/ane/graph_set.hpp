@@ -27,16 +27,20 @@ struct GraphSetSpec {
   uint32_t tokens = 0;
 };
 
-// Loaded graphs sharing one input and one output surface. The whole contract between the engine
-// and a framework that drives the Neural Engine (ADR-010): nothing above this interface knows
-// which framework is behind it. Used by one thread at a time.
+// Pairs of an input and an output surface: while the Neural Engine works on one, the GPU fills or
+// reads the other.
+inline constexpr uint32_t kSlots = 2;
+
+// Loaded graphs that all work on the same surfaces. The whole contract between the engine and a
+// framework that drives the Neural Engine (ADR-010): nothing above this interface knows which
+// framework is behind it. Used by one thread at a time.
 class GraphSet {
  public:
   virtual ~GraphSet() = default;
-  [[nodiscard]] virtual Surface input() const = 0;
-  [[nodiscard]] virtual Surface output() const = 0;
-  // Runs graph `index` from input() to output(); returns when output() is complete.
-  virtual Status run(uint32_t index) = 0;
+  [[nodiscard]] virtual Surface input(uint32_t slot) const = 0;
+  [[nodiscard]] virtual Surface output(uint32_t slot) const = 0;
+  // Runs graph `index` from input(slot) to output(slot); returns when the output is complete.
+  virtual Status run(uint32_t index, uint32_t slot) = 0;
 };
 
 // One framework: a row of the table in frameworks.cpp and an implementation of GraphSet.

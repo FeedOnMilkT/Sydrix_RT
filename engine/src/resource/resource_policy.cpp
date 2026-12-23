@@ -22,8 +22,11 @@ ResourcePolicy resource_policy(Profile profile, uint64_t ram_bytes,
       p.memory_budget_bytes = ram_bytes / 16 * 7;
       p.headroom_bytes = std::max(4 * kGiB, ram_bytes / 4);
       p.max_command_buffer_us = 4000;
+      p.gpu_duty_cycle_pct = 40;  // measured, see ADR-012
       p.l1_step_pause_ms = 2;
       p.l2_step_pause_ms = 25;
+      p.release_model_on_pressure = true;
+      p.idle_release_s = 300;
       break;
   }
   return p;

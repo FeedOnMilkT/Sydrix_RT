@@ -90,6 +90,7 @@ Result<Kernels> Kernels::load(MetalDevice& gpu, const backends::metal::ChipProfi
                                 {"k_add_inplace_f32", &k.add, line},
                                 {"k_swiglu_f32", &k.swiglu, line},
                                 {"k_to_channel_rows", &k.to_channel_rows, kChannelRowsThreads},
+                                {"k_from_channel_rows", &k.from_channel_rows, kChannelRowsThreads},
                                 {"k_add_channel_rows", &k.add_channel_rows, kChannelRowsThreads},
                                 {"k_sample_topk", &k.sample_topk, SDX_SAMPLE_THREADS},
                                 {"k_sample_merge", &k.sample_merge, SDX_SAMPLE_THREADS}};

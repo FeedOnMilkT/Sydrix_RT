@@ -36,6 +36,7 @@ namespace {
 namespace fs = std::filesystem;
 using sydrix::runtime::Model;
 using sydrix::runtime::Runtime;
+using sydrix::runtime::Session;
 using sydrix::test::argmax;
 using sydrix::test::CollectTap;
 using sydrix::test::make_session;
@@ -287,15 +288,11 @@ struct PrefillRun {
   std::map<std::string, std::vector<float>> outs;  // layer outputs of the first chunk
 };
 
-PrefillRun run_prefill(Model& model, std::span<const int32_t> tokens, uint32_t chunk) {
+PrefillRun run_prefill(Session& s, size_t V, std::span<const int32_t> tokens, uint32_t chunk) {
   PrefillRun out;
-  const auto V = model.plan().arch.vocab_size;
-  auto s = make_session(model, 2048, 512, chunk);
-  if (s == nullptr) {
-    return out;  // the caller misses its tokens
-  }
+  CHECK(s.truncate(0).is_ok());
   double nll = 0.0;
-  CHECK(s->prefill_all_logits(tokens, [&](size_t first, uint32_t rows, const float* l) {
+  CHECK(s.prefill_all_logits(tokens, [&](size_t first, uint32_t rows, const float* l) {
            for (uint32_t i = 0; i < rows; ++i) {
              const std::span<const float> row(l + size_t{i} * V, V);
              out.top1.push_back(argmax(row));
@@ -312,9 +309,10 @@ PrefillRun run_prefill(Model& model, std::span<const int32_t> tokens, uint32_t c
   out.mean_nll = nll / static_cast<double>(tokens.size() - 1);
 
   CollectTap tap;
-  CHECK(s->truncate(0).is_ok());
-  s->set_tap(&tap);
-  CHECK(s->prefill_all_logits(tokens.first(chunk), [](size_t, uint32_t, const float*) {}).is_ok());
+  CHECK(s.truncate(0).is_ok());
+  s.set_tap(&tap);
+  CHECK(s.prefill_all_logits(tokens.first(chunk), [](size_t, uint32_t, const float*) {}).is_ok());
+  s.set_tap(nullptr);
   for (auto& [name, x] : tap.taps) {
     if (name.ends_with(".out")) {
       out.outs[name] = std::move(x);
@@ -358,11 +356,20 @@ void check_split(const Variant& v, uint32_t weight_bits, bool hf) {
     SKIP_ASSET("model file or golden dumps not present for variant");
   }
   Model& model = *fx->model;
-  REQUIRE(make_session(model, 512) != nullptr);  // loads the graphs
-  if (model.offload() == nullptr) {
+  // One session for everything: another one could need the memory of the graphs.
+  constexpr uint32_t chunk = 256;
+  const auto session = make_session(model, 1025, 512, chunk);
+  REQUIRE(session != nullptr);  // loads the graphs
+  const size_t V = model.plan().arch.vocab_size;
+  const auto shared_layers = std::ranges::count_if(
+      model.plan().layers, [](const auto& layer) { return layer.ffn_shared; });
+  if (shared_layers == 0) {
     SKIP_ASSET("no Neural Engine graphs for variant (scripts/dev ane-calibrate)");
   }
-  const uint32_t chunk = model.offload()->tokens();
+  if (model.offload() == nullptr || model.offload()->layers() != shared_layers) {
+    SKIP_ASSET("not enough free memory to share every layer, which is what has to be judged");
+  }
+  REQUIRE(model.offload()->tokens() == chunk);
 
   struct Text {
     const char* name;
@@ -380,9 +387,10 @@ void check_split(const Variant& v, uint32_t weight_bits, bool hf) {
     REQUIRE(npz.has_value());
     texts.push_back({name, npz->at("tokens").i32(), npz->at("argmax").i32(), {}});
     REQUIRE(texts.back().tokens.size() % chunk == 0);  // every chunk is split
+    REQUIRE(texts.back().tokens.size() < session->max_context());
   }
   for (Text& text : texts) {
-    text.split = run_prefill(model, text.tokens, chunk);
+    text.split = run_prefill(*session, V, text.tokens, chunk);
     REQUIRE(model.offload() != nullptr);  // no graph failed on the way
   }
   model.drop_offload("now the GPU alone");
@@ -394,7 +402,7 @@ void check_split(const Variant& v, uint32_t weight_bits, bool hf) {
   size_t measured = 0;
   size_t close = 0;
   for (const Text& text : texts) {
-    const auto gpu = run_prefill(model, text.tokens, chunk);
+    const auto gpu = run_prefill(*session, V, text.tokens, chunk);
     const size_t n = text.tokens.size();
     REQUIRE(text.split.top1.size() == n && gpu.top1.size() == n && text.hf_top1.size() == n);
     REQUIRE(gpu.outs.size() == model.plan().layers.size());

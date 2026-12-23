@@ -17,8 +17,8 @@ struct LayerPlan {
   format::WeightRef attn_norm, ffn_norm;  // pre-norms, applied by the layer loop
   std::unique_ptr<blocks::Block> mixer;
   std::unique_ptr<blocks::Block> ffn;
-  // The GPU's share of `ffn` in a pass split with the Neural Engine; null = never split.
-  std::unique_ptr<blocks::Block> ffn_gpu_share;
+  bool ffn_shared = false;  // the Neural Engine takes part in `ffn` or all of it
+  std::unique_ptr<blocks::Block> ffn_gpu_share;  // what is left to the GPU then; null = nothing
   uint64_t state_bytes_per_position = 0;  // mixer state, then ffn state
 };
 

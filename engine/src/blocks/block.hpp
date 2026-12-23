@@ -20,6 +20,9 @@ struct BlockFootprint {
   // Persistent state per context position (a KV cache). Fixed-size recurrent state (SSM, P6)
   // becomes another field.
   uint64_t state_bytes_per_position = 0;
+  // Its layout: state_bytes_per_position / state_run_bytes arrays, one after another, each
+  // [max_ctx, state_run_bytes]. Lets the engine copy the state of a range of positions (ADR-009).
+  uint64_t state_run_bytes = 0;
   // Temporaries per token of a forward chunk (MoE routing buffers in P5 go here too). One scratch
   // region is shared by every Block, since Blocks run one after another.
   uint64_t scratch_bytes_per_row = 0;
@@ -68,7 +71,7 @@ class Block {
   virtual void encode(backends::metal::MetalOps& ops, const BlockIo& io) const = 0;
   // For an FFN whose output is a sum over intermediate units: a Block over all but the last
   // `units` of them, on the same weights (called after bind()). Another compute unit adds the rest
-  // (ADR-010). Its footprint is at most this Block's.
+  // (ADR-010). Null when nothing is left to compute. Its footprint is at most this Block's.
   virtual Result<std::unique_ptr<Block>> without_last_units(uint32_t /*units*/,
                                                             WeightBinder& /*binder*/) const {
     return Status(Code::kUnsupported, "this Block cannot be split by units");

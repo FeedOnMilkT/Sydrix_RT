@@ -14,7 +14,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, ensure};
 use serde_json::{Value, json};
 use sydrix::{
-    FinishReason, GenerateOptions, KvDtype, LoadOptions, Sampling, Session, SessionOptions,
+    FinishReason, GenerateOptions, KvDtype, LoadOptions, Pacing, Sampling, Session, SessionOptions,
 };
 use sydrix_format::sdx::{self, Header};
 use sydrix_server::card;
@@ -34,7 +34,7 @@ pub struct BenchArgs {
     /// Quant file under the model directory (default: the model card's default_quant).
     #[arg(long)]
     pub quant: Option<String>,
-    /// Prompt lengths of the pp tests (prefill throughput).
+    /// Prompt lengths of the pp tests (prefill throughput); 0 = none.
     #[arg(
         short = 'p',
         long = "prompt",
@@ -42,7 +42,7 @@ pub struct BenchArgs {
         default_values_t = [128, 256, 512, 1024, 2048]
     )]
     pub prompts: Vec<u32>,
-    /// Generated tokens of each tg test (decode throughput).
+    /// Generated tokens of each tg test (decode throughput); 0 = none.
     #[arg(short = 'n', long = "gen", value_delimiter = ',', default_values_t = [128])]
     pub gens: Vec<u32>,
     /// Context depths of the tg tests: decode after this many prefilled tokens.
@@ -59,6 +59,29 @@ pub struct BenchArgs {
     /// Untimed repetitions per test before the timed ones.
     #[arg(long, default_value_t = 1)]
     pub warmup: u32,
+    /// Repeat each test for at least this long instead of --reps times: a steady load for
+    /// tools/bench/profiles.
+    #[arg(long, value_name = "SECONDS", conflicts_with = "reps")]
+    pub seconds: Option<f64>,
+    /// Created when the first timed repetition starts.
+    #[arg(long, value_name = "FILE")]
+    pub ready_file: Option<PathBuf>,
+    /// Largest share of the time on the GPU, in percent (default: the profile's).
+    #[arg(
+        long,
+        value_name = "PERCENT",
+        default_value_t = 0,
+        hide_default_value = true
+    )]
+    pub gpu_duty: u32,
+    /// Longest command buffer in microseconds (default: the profile's).
+    #[arg(
+        long,
+        value_name = "US",
+        default_value_t = 0,
+        hide_default_value = true
+    )]
+    pub max_cb_us: u32,
     /// Write the full result as JSON here (the markdown table is always printed).
     #[arg(long)]
     pub out: Option<PathBuf>,
@@ -169,6 +192,23 @@ fn timed(f: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<f64> {
     Ok(started.elapsed().as_secs_f64())
 }
 
+/// Runs `rep` for the timed repetitions that the options ask for.
+fn repeat(args: &BenchArgs, mut rep: impl FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+    if let Some(file) = &args.ready_file {
+        std::fs::write(file, "")?;
+    }
+    let started = Instant::now();
+    let mut done = 0;
+    while args
+        .seconds
+        .map_or(done < args.reps, |s| started.elapsed().as_secs_f64() < s)
+    {
+        rep()?;
+        done += 1;
+    }
+    Ok(())
+}
+
 /// pp<p>: prefill `tokens` from an empty session, `warmup` + `reps` times.
 fn bench_prefill(
     rt: &sydrix::Runtime,
@@ -183,11 +223,12 @@ fn bench_prefill(
     }
     rt.stats(true)?;
     let mut tok_s = Vec::with_capacity(args.reps as usize);
-    for _ in 0..args.reps {
+    repeat(args, || {
         session.truncate(0)?;
         let secs = timed(|| Ok(session.prefill(tokens)?))?;
         tok_s.push(f64::from(p) / secs);
-    }
+        Ok(())
+    })?;
     let st = rt.stats(false)?;
     Ok(TestResult {
         name: format!("pp{p}"),
@@ -205,7 +246,7 @@ fn bench_prefill(
     })
 }
 
-/// tg<n>@d<d>: prefill `prefix` (untimed), then time one greedy `generate` of `n` tokens. `bytes`
+/// tg<n>@d<d>: prefill `prefix` once, then time greedy `generate`s of `n` tokens from its end. `bytes`
 /// turns the token rate into the bandwidth column at the average context `d + n / 2`.
 fn bench_decode(
     rt: &sydrix::Runtime,
@@ -221,9 +262,14 @@ fn bench_decode(
         max_tokens: n,
         stop_tokens: &[],
     };
+    let (last, before) = prefix.split_last().context("an empty prefix")?;
+    session.truncate(0)?;
+    if !before.is_empty() {
+        session.prefill(before)?;
+    }
     let run = |session: &mut Session<'_>| -> anyhow::Result<f64> {
-        session.truncate(0)?;
-        session.prefill(prefix)?;
+        session.truncate(before.len())?;
+        session.prefill(std::slice::from_ref(last))?; // the logits to start from
         timed(|| {
             let generated = session.generate(&options, |_| ControlFlow::Continue(()))?;
             ensure!(
@@ -240,10 +286,11 @@ fn bench_decode(
     }
     rt.stats(true)?;
     let mut tok_s = Vec::with_capacity(args.reps as usize);
-    for _ in 0..args.reps {
+    repeat(args, || {
         let secs = run(session)?;
         tok_s.push(f64::from(n) / secs);
-    }
+        Ok(())
+    })?;
     let st = rt.stats(false)?;
 
     let avg_ctx = f64::from(depth) + f64::from(n) / 2.0;
@@ -320,15 +367,14 @@ fn result_json(t: &TestResult) -> Value {
     })
 }
 
-pub fn run(args: &BenchArgs, options: &sydrix::RuntimeOptions) -> anyhow::Result<()> {
+pub fn run(mut args: BenchArgs, options: &sydrix::RuntimeOptions) -> anyhow::Result<()> {
+    args.prompts.retain(|&p| p != 0);
+    args.gens.retain(|&n| n != 0);
+    let args = &args;
     ensure!(args.reps >= 1, "--reps must be at least 1");
     ensure!(
         !args.prompts.is_empty() || !args.gens.is_empty(),
         "nothing to run: give --prompt and/or --gen"
-    );
-    ensure!(
-        args.prompts.iter().all(|&p| p >= 1) && args.gens.iter().all(|&n| n >= 1),
-        "prompt and generation lengths must be at least 1"
     );
 
     let resolved = card::resolve(&args.model, args.quant.as_deref())?;
@@ -343,7 +389,12 @@ pub fn run(args: &BenchArgs, options: &sydrix::RuntimeOptions) -> anyhow::Result
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
 
-    let rt = sydrix::Runtime::new(options).context("creating runtime")?;
+    let mut rt = sydrix::Runtime::new(options).context("creating runtime")?;
+    rt.set_pacing(&Pacing {
+        max_command_buffer_us: args.max_cb_us,
+        gpu_duty_cycle_pct: args.gpu_duty,
+        ..Pacing::default()
+    })?;
     // Header-only: nothing is mapped or allocated.
     let plan = rt
         .estimate_memory(&sdx_path, &SessionOptions::default())
@@ -410,8 +461,9 @@ pub fn run(args: &BenchArgs, options: &sydrix::RuntimeOptions) -> anyhow::Result
 
     print_table(&model_id, &quant, &results);
     // Read after the tests: the engine drops the Neural Engine when it fails or memory runs short.
-    let prefill_units = model.info()?.placed_units.to_string();
-    println!("prefill units: {prefill_units}");
+    let placed = model.info()?;
+    let (prefill_units, shared_layers) = (placed.placed_units.to_string(), placed.shared_layers);
+    println!("prefill units: {prefill_units}, {shared_layers} layers shared");
 
     if let Some(out) = &args.out {
         let profile = match options.profile {
@@ -433,6 +485,7 @@ pub fn run(args: &BenchArgs, options: &sydrix::RuntimeOptions) -> anyhow::Result
             "profile": profile,
             "kv_dtype": "f16",
             "prefill_units": prefill_units,
+            "shared_layers": shared_layers,
             "arch": {
                 "n_layers": info.n_layers,
                 "vocab_size": info.vocab_size,

@@ -172,6 +172,14 @@ unsafe extern "C" fn token_trampoline<F: FnMut(i32) -> ControlFlow<()>>(
     }
 }
 
+/// What the bytes of [`Session::export_state`] are.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StateInfo {
+    pub bytes_per_token: u64,
+    /// Changes whenever the bytes mean something else; only valid for the same model file.
+    pub layout_id: u64,
+}
+
 /// One conversation's KV cache and token history.
 pub struct Session<'m> {
     pub(crate) raw: NonNull<sys::sdx_session>,
@@ -256,6 +264,49 @@ impl Session<'_> {
     pub fn max_context(&self) -> u32 {
         // SAFETY: live session handle.
         unsafe { sys::sdx_session_max_context(self.raw.as_ptr()) as u32 }
+    }
+
+    /// Size and meaning of the state [`Session::export_state`] copies.
+    pub fn state_info(&self) -> Result<StateInfo> {
+        let mut info = StateInfo::default();
+        // SAFETY: live session; both outputs are writable.
+        check(unsafe {
+            sys::sdx_session_state_info(
+                self.raw.as_ptr(),
+                &mut info.bytes_per_token,
+                &mut info.layout_id,
+            )
+        })?;
+        Ok(info)
+    }
+
+    /// Copies the state of tokens `first..first + n` to `dst`, `n * bytes_per_token` bytes.
+    pub fn export_state(&self, first: usize, n: usize, dst: &mut [u8]) -> Result<()> {
+        // SAFETY: live session; dst is writable for its length.
+        check(unsafe {
+            sys::sdx_session_state_export(
+                self.raw.as_ptr(),
+                first,
+                n,
+                dst.as_mut_ptr().cast(),
+                dst.len(),
+            )
+        })
+    }
+
+    /// Appends `tokens` with the state that `export_state` wrote for exactly these tokens after
+    /// the same context, without running them. Logits are gone afterwards, as after `truncate`.
+    pub fn import_state(&mut self, tokens: &[i32], src: &[u8]) -> Result<()> {
+        // SAFETY: live session, exclusively borrowed; both slices are valid for their length.
+        check(unsafe {
+            sys::sdx_session_state_import(
+                self.raw.as_ptr(),
+                tokens.as_ptr(),
+                tokens.len(),
+                src.as_ptr().cast(),
+                src.len(),
+            )
+        })
     }
 }
 

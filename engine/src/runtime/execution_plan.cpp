@@ -211,6 +211,7 @@ Status split_ffns(const format::AneManifest& split, ExecutionPlan& plan, Binder&
     if (!share.is_ok()) {
       return share.status();
     }
+    L.ffn_shared = true;
     L.ffn_gpu_share = std::move(share.value());
   }
   return Status::ok();

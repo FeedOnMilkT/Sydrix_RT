@@ -7,6 +7,9 @@
 // simdgroup accumulates 32 of the 128 output dims (P V). Blocked online softmax as in
 // FlashAttention-2 / metal-flash-attention.
 //
+// Almost every step has all of its keys in reach of all rows, so that case has a path without tests:
+// deep in a context the scores and the softmax took two thirds of the time before.
+//
 // Keys are read in groups of 8, so the host must guarantee that the group holding the last key
 // lies inside the cache; slots past a query's position get weight 0 and must hold finite values.
 #include <metal_stdlib>
@@ -21,6 +24,30 @@ constant constexpr float kNegLarge = -1.0e30f;  // finite "-inf": fast-math leav
 constant constexpr uint kDim = SDX_ATTN_MMA_HEAD_DIM;
 constant constexpr uint kRows = SDX_ATTN_MMA_ROWS;
 constant constexpr uint kKeys = 128;  // per step, 32 per simdgroup
+
+// s[4 r + k] = Q K^T for 32 rows (row blocks r) and the 8 * `n8` keys from `keys` on.
+template <bool kAll>
+static inline void score_keys(thread simdgroup_float8x8* s, threadgroup const half* q,
+                              device const half* keys, ushort n8) {
+  SDX_UNROLL for (ushort i = 0; i < 16; ++i) { s[i] = make_filled_simdgroup_matrix<float, 8>(0); }
+  for (ushort d = 0; d < kDim / 8; ++d) {
+    simdgroup_half8x8 mk[4];
+    simdgroup_half8x8 mq[4];
+    SDX_UNROLL for (ushort i = 0; i < 4; ++i) {
+      if (kAll || i < n8) {
+        simdgroup_load(mk[i], keys + 8 * i * kDim + 8 * d, kDim, 0, true);
+      } else {
+        mk[i] = make_filled_simdgroup_matrix<half, 8>(0);
+      }
+    }
+    SDX_UNROLL for (ushort i = 0; i < 4; ++i) {
+      simdgroup_load(mq[i], q + 8 * i * kDim + 8 * d, kDim, 0, false);
+    }
+    SDX_UNROLL for (ushort i = 0; i < 16; ++i) {
+      simdgroup_multiply_accumulate(s[i], mq[i / 4], mk[i % 4], s[i]);
+    }
+  }
+}
 
 kernel void k_attention_prefill(
     device const float* qkv [[buffer(0)]], device const half* k_cache [[buffer(1)]],
@@ -69,27 +96,12 @@ kernel void k_attention_prefill(
     threadgroup float* mine = score + 32 * sg;
     if (first < end) {
       simdgroup_float8x8 s[16];
-      SDX_UNROLL for (ushort i = 0; i < 16; ++i) {
-        s[i] = make_filled_simdgroup_matrix<float, 8>(0);
-      }
+      device const half* keys = kh + (ulong)first * kDim;
       const ushort n8 = ushort(min(4u, (end - first + 7) / 8));
-      device const half* kr = kh + (ulong)first * kDim;
-      for (ushort d = 0; d < kDim / 8; ++d) {
-        simdgroup_half8x8 mk[4];
-        simdgroup_half8x8 mq[4];
-        SDX_UNROLL for (ushort i = 0; i < 4; ++i) {
-          if (i < n8) {
-            simdgroup_load(mk[i], kr + 8 * i * kDim + 8 * d, kDim, 0, true);
-          } else {
-            mk[i] = make_filled_simdgroup_matrix<half, 8>(0);
-          }
-        }
-        SDX_UNROLL for (ushort i = 0; i < 4; ++i) {
-          simdgroup_load(mq[i], q + 8 * i * kDim + 8 * d, kDim, 0, false);
-        }
-        SDX_UNROLL for (ushort i = 0; i < 16; ++i) {
-          simdgroup_multiply_accumulate(s[i], mq[i / 4], mk[i % 4], s[i]);
-        }
+      if (n8 == 4) {
+        score_keys<true>(s, q, keys, n8);
+      } else {
+        score_keys<false>(s, q, keys, n8);
       }
       SDX_UNROLL for (ushort i = 0; i < 16; ++i) {
         simdgroup_store(s[i], mine + 8 * (i / 4) * kKeys + 8 * (i % 4), kKeys, 0, false);
@@ -97,36 +109,41 @@ kernel void k_attention_prefill(
       simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Row maxima. Row r attends keys up to pos0 + r0 + r.
-    const uint key = first + lane;
-    for (uint r = 0; r < kRows; ++r) {
-      const bool valid = key < end && key <= p.pos0 + r0 + r;
-      const float s = valid ? mine[r * kKeys + lane] : kNegLarge;
-      mine[r * kKeys + lane] = s;
-      const float mx = simd_max(s);
-      if (lane == 0) {
-        part_max[4 * r + sg] = mx;
+    // The softmax, one row per lane. Row r attends the keys up to pos0 + r0 + r; the rows past nr
+    // are never read.
+    threadgroup float4* row = (threadgroup float4*)(mine + lane * kKeys);
+    const uint reach = p.pos0 + r0 + min(lane, nr - 1) + 1;
+    const uint in_reach = first < reach ? min(32u, reach - first) : 0;
+    float4 mx = kNegLarge;
+    if (in_reach == 32) {
+      SDX_UNROLL for (uint k = 0; k < 8; ++k) { mx = max(mx, row[k]); }
+    } else {
+      SDX_UNROLL for (uint k = 0; k < 8; ++k) {
+        row[k] = select(float4(kNegLarge), row[k], 4 * k + uint4(0, 1, 2, 3) < in_reach);
+        mx = max(mx, row[k]);
       }
     }
+    part_max[4 * lane + sg] = max(max(mx.x, mx.y), max(mx.z, mx.w));
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // Weights relative to the new maximum.
-    for (uint r = 0; r < kRows; ++r) {
-      const float4 pm = part_max4[r];
-      const float m_old = row_max[old_max + r];
-      const float m_new = max(m_old, max(max(pm.x, pm.y), max(pm.z, pm.w)));
-      const float corr = exp(m_old - m_new);
-      const float s = mine[r * kKeys + lane];
-      const float pj = s > 0.5f * kNegLarge ? exp(s - m_new) : 0.0f;
-      mine[r * kKeys + lane] = pj;
-      const float sum = simd_sum(pj);
-      if (lane == 0) {
-        part_sum[4 * r + sg] = part_sum[4 * r + sg] * corr + sum;
-        if (sg == 0) {
-          row_max[(old_max ^ kRows) + r] = m_new;
-          rescale[64 * (r / 8) + 9 * (r % 8)] = corr;
-        }
+    const float4 pm = part_max4[lane];
+    const float m_old = row_max[old_max + lane];
+    const float m_new = max(m_old, max(max(pm.x, pm.y), max(pm.z, pm.w)));
+    const float corr = exp(m_old - m_new);
+    float4 sum = 0.0f;
+    SDX_UNROLL for (uint k = 0; k < 8; ++k) {
+      float4 pj = exp(row[k] - m_new);
+      if (in_reach != 32) {
+        pj = select(float4(0.0f), pj, 4 * k + uint4(0, 1, 2, 3) < in_reach);
       }
+      row[k] = pj;
+      sum += pj;
+    }
+    part_sum[4 * lane + sg] = part_sum[4 * lane + sg] * corr + sum.x + sum.y + sum.z + sum.w;
+    if (sg == 0) {
+      row_max[(old_max ^ kRows) + lane] = m_new;
+      rescale[64 * (lane / 8) + 9 * (lane % 8)] = corr;
     }
     old_max ^= kRows;
     threadgroup_barrier(mem_flags::mem_threadgroup);

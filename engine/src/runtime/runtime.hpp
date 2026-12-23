@@ -37,7 +37,8 @@ struct Stats {
   uint64_t decode_tokens = 0;
   double prefill_seconds = 0.0;
   double decode_seconds = 0.0;
-  double gpu_seconds = 0.0;         // GPU time of finished command buffers
+  double gpu_seconds = 0.0;         // GPU time of finished command buffers, without the waits
+  double gpu_wait_seconds = 0.0;    // GPU time spent waiting for the Neural Engine
   double ane_seconds = 0.0;         // time in Neural Engine graphs
   double max_cb_gpu_seconds = 0.0;  // peak single command buffer GPU time since last reset
   double cb_gap_seconds = 0.0;      // sum of inter-CB gaps when split
@@ -48,7 +49,7 @@ struct Stats {
 // Fine-grained resource controls (c-abi.md §4.5).
 struct Pacing {
   uint32_t max_command_buffer_us = 0;  // 0 = the profile's default
-  uint32_t gpu_duty_cycle_pct = 100;   // stored; enforced from P4
+  uint32_t gpu_duty_cycle_pct = 0;     // 0 = the profile's default, 100 = no limit
   uint64_t memory_budget_bytes = 0;    // 0 = the profile's default
 };
 
@@ -114,6 +115,11 @@ class Runtime {
   [[nodiscard]] uint32_t max_command_buffer_us() const {
     return pacing_.max_command_buffer_us != 0 ? pacing_.max_command_buffer_us
                                               : policy_.max_command_buffer_us;
+  }
+  // The largest share of the time that the GPU may work for this runtime.
+  [[nodiscard]] uint32_t gpu_duty_cycle_pct() const {
+    return pacing_.gpu_duty_cycle_pct != 0 ? pacing_.gpu_duty_cycle_pct
+                                           : policy_.gpu_duty_cycle_pct;
   }
 
  private:

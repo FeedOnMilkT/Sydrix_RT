@@ -1,6 +1,7 @@
 //! `sydrix` CLI; `sydrix help` lists the commands. Later: calibrate, profile
 //! (development-plan.md §3).
 mod bench;
+mod cache;
 mod chat;
 
 use std::path::PathBuf;
@@ -64,6 +65,8 @@ struct ModelOpt {
     ctx: u32,
     #[command(flatten)]
     ane: AneOpt,
+    #[command(flatten)]
+    cache: cache::CacheOpt,
 }
 
 #[derive(Subcommand)]
@@ -116,6 +119,11 @@ enum Command {
         host: String,
         #[arg(long, default_value_t = 8765)]
         port: u16,
+    },
+    /// Conversations stored by --session-cache.
+    Cache {
+        #[command(subcommand)]
+        action: cache::Action,
     },
     /// Run the GPU smoke kernel.
     Selftest,
@@ -227,6 +235,7 @@ fn main() -> anyhow::Result<()> {
         profile,
         memory_wait_seconds: 0,
         ane: m.ane.into(),
+        cache: m.cache.into(),
     };
     match cli.command {
         Command::Run {
@@ -254,11 +263,13 @@ fn main() -> anyhow::Result<()> {
                     profile,
                     memory_wait_seconds: 600,
                     ane: sydrix::AneWeights::default(),
+                    cache: None,
                 }],
                 (None, false) => anyhow::bail!("give a model or --all"),
             };
             chat::smoke(&models)?;
         }
+        Command::Cache { action } => cache::run(&action)?,
         Command::Serve { model, host, port } => chat::serve(&model_args(model), &host, port)?,
         Command::Info => {
             let rt = sydrix::Runtime::new(&options).context("creating runtime")?;
@@ -371,7 +382,7 @@ fn main() -> anyhow::Result<()> {
         Command::Bench(args) => {
             let mut bench_opts = options;
             bench_opts.memory_wait_seconds = 600;
-            bench::run(&args, &bench_opts)?;
+            bench::run(args, &bench_opts)?;
         }
     }
     Ok(())

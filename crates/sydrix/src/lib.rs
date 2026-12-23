@@ -15,7 +15,7 @@ mod session;
 pub use error::{Error, ErrorKind, Result};
 pub use memory::{MemoryPlan, MemoryPressure, WatchdogLevel};
 pub use model::{AneWeights, LoadOptions, Model, ModelInfo};
-pub use runtime::{DeviceInfo, Pacing, Profile, Runtime, RuntimeOptions, Stats, Units};
+pub use runtime::{DeviceInfo, HostPolicy, Pacing, Profile, Runtime, RuntimeOptions, Stats, Units};
 pub use session::{
     FinishReason, GenerateOptions, Generated, KvDtype, Sampling, Session, SessionOptions,
 };

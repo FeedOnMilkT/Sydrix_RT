@@ -59,6 +59,14 @@ pub struct sdx_device_info {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
+pub struct sdx_host_policy {
+    pub struct_size: u32,
+    pub release_model_on_pressure: u32,
+    pub idle_release_seconds: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct sdx_file_info {
     pub struct_size: u32,
     pub format_version: u32,
@@ -113,6 +121,8 @@ pub struct sdx_model_info {
     pub context_length: u32,
     pub placed_units: u32,
     pub weight_bytes: u64,
+    pub shared_layers: u32,
+    pub reserved: u32,
 }
 
 pub type sdx_kv_dtype = u32;
@@ -286,6 +296,10 @@ unsafe extern "C" {
         runtime: *const sdx_runtime,
         out_info: *mut sdx_device_info,
     ) -> sdx_status;
+    pub fn sdx_runtime_host_policy(
+        runtime: *const sdx_runtime,
+        out_policy: *mut sdx_host_policy,
+    ) -> sdx_status;
     pub fn sdx_runtime_selftest(runtime: *mut sdx_runtime) -> sdx_status;
     pub fn sdx_file_inspect(path: *const c_char, out_info: *mut sdx_file_info) -> sdx_status;
     pub fn sdx_last_error() -> *const c_char;
@@ -333,6 +347,25 @@ unsafe extern "C" {
     pub fn sdx_session_truncate(session: *mut sdx_session, keep_tokens: usize) -> sdx_status;
     pub fn sdx_session_n_tokens(session: *const sdx_session) -> usize;
     pub fn sdx_session_max_context(session: *const sdx_session) -> usize;
+    pub fn sdx_session_state_info(
+        session: *const sdx_session,
+        out_bytes_per_token: *mut u64,
+        out_layout_id: *mut u64,
+    ) -> sdx_status;
+    pub fn sdx_session_state_export(
+        session: *const sdx_session,
+        first: usize,
+        n: usize,
+        dst: *mut c_void,
+        dst_bytes: usize,
+    ) -> sdx_status;
+    pub fn sdx_session_state_import(
+        session: *mut sdx_session,
+        tokens: *const i32,
+        n: usize,
+        src: *const c_void,
+        src_bytes: usize,
+    ) -> sdx_status;
 
     pub fn sdx_memory_plan_init(plan: *mut sdx_memory_plan);
     pub fn sdx_memory_estimate(
@@ -373,9 +406,10 @@ mod tests {
     fn struct_layouts_match_c() {
         assert_eq!(std::mem::size_of::<sdx_runtime_config>(), 32);
         assert_eq!(std::mem::size_of::<sdx_device_info>(), 104);
+        assert_eq!(std::mem::size_of::<sdx_host_policy>(), 12);
         assert_eq!(std::mem::size_of::<sdx_file_info>(), 32);
         assert_eq!(std::mem::size_of::<sdx_load_options>(), 24);
-        assert_eq!(std::mem::size_of::<sdx_model_info>(), 160);
+        assert_eq!(std::mem::size_of::<sdx_model_info>(), 168);
         assert_eq!(std::mem::size_of::<sdx_session_options>(), 16);
         assert_eq!(std::mem::size_of::<sdx_sampling>(), 32);
         assert_eq!(std::mem::size_of::<sdx_memory_plan>(), 96);

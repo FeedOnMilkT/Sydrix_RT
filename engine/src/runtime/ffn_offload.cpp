@@ -10,6 +10,7 @@
 
 namespace sydrix::runtime {
 
+using backends::ane::kSlots;
 using backends::metal::BufView;
 using backends::metal::CommandStream;
 using backends::metal::MetalOps;
@@ -69,43 +70,68 @@ Result<std::unique_ptr<FfnOffload>> FfnOffload::create(backends::metal::MetalDev
   const auto& m = artifact.manifest;
   std::unique_ptr<FfnOffload> o(new FfnOffload());
   o->tokens_ = m.tokens;
+  o->min_tokens_ = m.min_tokens;
+  o->min_tokens_asleep_ = m.min_tokens_asleep;
   o->hidden_ = m.hidden;
-  auto reserved = ledger.reserve(resource::MemCategory::kNeuralEngine, m.weight_bytes,
+  o->graph_flops_ = 2ULL * 3 * m.hidden * m.units * m.tokens;  // the three matrices of a SwiGLU
+  // As many layers as there is memory for. The first ones go without: errors grow on their way
+  // through all the later layers.
+  const uint64_t layer_bytes = m.weight_bytes / m.layers.size();
+  const uint64_t room = ledger.available();
+  size_t fitting = m.layers.size();
+  if (m.weight_bytes > room) {
+    fitting = std::max<size_t>(1, room / layer_bytes);
+  }
+  const auto layers = std::span(m.layers).last(fitting);
+  auto reserved = ledger.reserve(resource::MemCategory::kNeuralEngine,
+                                 fitting == m.layers.size() ? m.weight_bytes : fitting * layer_bytes,
                                  "the Neural Engine's copy of FFN weights");
   if (!reserved.is_ok()) {
     return reserved.status();
   }
   o->reservation_ = std::move(reserved.value());
+  o->layers_ = static_cast<uint32_t>(layers.size());
 
   backends::ane::GraphSetSpec spec{.channels = m.hidden, .tokens = m.tokens};
   o->graph_of_layer_.assign(m.layers.back().layer + 1, kNoGraph);
-  for (const auto& layer : m.layers) {
+  for (const auto& layer : layers) {
     o->graph_of_layer_[layer.layer] = static_cast<uint32_t>(spec.graphs.size());
     spec.graphs.push_back(artifact.dir / layer.file);
   }
-  o->pending_.reserve(spec.graphs.size());
+  o->calls_.reserve(kSlots * spec.graphs.size());
   auto graphs = artifact.framework->load(spec);
   if (!graphs.is_ok()) {
     return graphs.status();
   }
   o->graphs_ = std::move(graphs.value());
-  for (const auto& [surface, buffer] :
-       {std::pair{o->graphs_->input(), &o->input_}, std::pair{o->graphs_->output(), &o->output_}}) {
-    auto wrapped = gpu.wrap_host_memory(surface.data, surface.bytes);
-    if (!wrapped.is_ok()) {
-      return wrapped.status();
+  for (uint32_t slot = 0; slot < kSlots; ++slot) {
+    const auto input = o->graphs_->input(slot);
+    const auto output = o->graphs_->output(slot);
+    for (const auto& [surface, buffer] :
+         {std::pair{input, &o->input_[slot]}, std::pair{output, &o->output_[slot]}}) {
+      auto wrapped = gpu.wrap_host_memory(surface.data, surface.bytes);
+      if (!wrapped.is_ok()) {
+        return wrapped.status();
+      }
+      *buffer = std::move(wrapped.value());
     }
-    *buffer = std::move(wrapped.value());
+    // A new surface may hold anything, also values that overflow.
+    std::memset(input.data, 0, input.bytes);
   }
-  o->event_ = NS::TransferPtr(gpu.device()->newSharedEvent());
-  if (!o->event_) {
+  o->ready_ = NS::TransferPtr(gpu.device()->newSharedEvent());
+  o->done_ = NS::TransferPtr(gpu.device()->newSharedEvent());
+  if (!o->ready_ || !o->done_) {
     return Status(Code::kDevice, "cannot create a Metal shared event");
   }
-  // The first call of a graph is slow and brings its weights into memory. A new surface may hold
-  // anything, also values that overflow.
-  std::memset(o->graphs_->input().data, 0, o->graphs_->input().bytes);
+  // An encoder ends at most at every hand-over, there and back, and with every command buffer.
+  const uint64_t encoders = 2 * kSlots * spec.graphs.size() + backends::metal::kMaxPassCbs;
+  if (auto samples = gpu.new_timestamp_buffer(static_cast<uint32_t>(2 * encoders));
+      samples.is_ok()) {
+    o->encoder_samples_ = std::move(samples.value());
+  }
+  // The first call of a graph is slow and brings its weights into memory.
   for (uint32_t i = 0; i < spec.graphs.size(); ++i) {
-    if (auto st = o->run_graph(i); !st.is_ok()) {
+    if (auto st = o->run_graph({i, 0, m.tokens}); !st.is_ok()) {
       return st;
     }
   }
@@ -113,71 +139,87 @@ Result<std::unique_ptr<FfnOffload>> FfnOffload::create(backends::metal::MetalDev
   return o;
 }
 
-Status FfnOffload::run_graph(uint32_t index) {
-  Status st = graphs_->run(index);
-  if (st.is_ok() && !all_finite(graphs_->output(), hidden_, tokens_)) {
+// Columns past the call's rows hold whatever an earlier pass left there: a token's result depends
+// on nothing but the token, and nobody reads theirs.
+Status FfnOffload::run_graph(const Call& call) {
+  Status st = graphs_->run(call.graph, call.slot);
+  if (st.is_ok() && !all_finite(graphs_->output(call.slot), hidden_, call.rows)) {
     st = {Code::kDevice, "a value left the range of the Neural Engine's arithmetic"};
   }
   if (!st.is_ok()) {
     failed_ = true;
   }
+  last_used_ = core::monotonic_seconds();
   return st;
 }
 
-bool FfnOffload::Pass::covers(uint32_t layer) const {
-  return layer < o_.graph_of_layer_.size() && o_.graph_of_layer_[layer] != kNoGraph;
+bool FfnOffload::Pass::covers(uint32_t layer, uint32_t rows) const {
+  return rows >= o_.min_tokens_ && rows <= o_.tokens_ && layer < o_.graph_of_layer_.size() &&
+         o_.graph_of_layer_[layer] != kNoGraph;
 }
 
-void FfnOffload::Pass::begin(CommandStream& stream, MetalOps& ops, BufView x, uint32_t layer) {
-  ops.to_channel_rows(x, {o_.input_.get()}, o_.tokens_, o_.hidden_, o_.graphs_->input().stride);
-  o_.pending_.push_back(o_.graph_of_layer_[layer]);
+void FfnOffload::Pass::begin(CommandStream& stream, MetalOps& ops, BufView x, uint32_t layer,
+                             uint32_t slot, uint32_t rows) {
+  ops.to_channel_rows(x, {o_.input_[slot].get()}, rows, o_.hidden_,
+                      o_.graphs_->input(slot).stride);
+  open_[slot] = o_.calls_.size();
+  o_.calls_.push_back({o_.graph_of_layer_[layer], slot, rows});
   if (!stepwise_) {
-    stream.signal(o_.event_.get(), ++o_.event_value_);
+    stream.signal(o_.ready_.get(), o_.calls_before_ + o_.calls_.size());
   }
 }
 
-Status FfnOffload::Pass::end(CommandStream& stream, MetalOps& ops, BufView out) {
+Status FfnOffload::Pass::end(CommandStream& stream, MetalOps& ops, BufView out, uint32_t slot,
+                             bool whole) {
+  const Call call = o_.calls_[open_[slot]];
   if (stepwise_) {
     if (auto st = stream.sync(); !st.is_ok()) {
       return st;
     }
-    const uint32_t graph = o_.pending_.back();
-    o_.pending_.pop_back();
-    if (auto st = o_.run_graph(graph); !st.is_ok()) {
+    if (auto st = o_.run_graph(call); !st.is_ok()) {
       return st;
     }
   } else {
-    stream.wait_for(o_.event_.get(), ++o_.event_value_);
+    stream.wait_for(o_.done_.get(), o_.calls_before_ + open_[slot] + 1);
   }
-  ops.add_channel_rows(out, {o_.output_.get()}, o_.tokens_, o_.hidden_,
-                       o_.graphs_->output().stride);
+  const BufView result{o_.output_[slot].get()};
+  const uint32_t stride = o_.graphs_->output(slot).stride;
+  if (whole) {
+    ops.from_channel_rows(out, result, call.rows, o_.hidden_, stride);
+  } else {
+    ops.add_channel_rows(out, result, call.rows, o_.hidden_, stride);
+  }
   return Status::ok();
 }
 
 Status FfnOffload::Pass::run() {
+  if (stepwise_) {
+    return Status::ok();
+  }
   Status st = Status::ok();
   double busy = 0.0;
-  uint64_t value = o_.event_value_ - 2 * o_.pending_.size();
-  for (const uint32_t graph : o_.pending_) {
-    if (st.is_ok()) {
-      if (o_.event_->waitUntilSignaledValue(value + 1, kEventTimeoutMs)) {
-        const double start = core::monotonic_seconds();
-        st = o_.run_graph(graph);
-        busy += core::monotonic_seconds() - start;
-      } else {
-        o_.failed_ = true;
-        st = {Code::kDevice, "the GPU did not reach a layer split with the Neural Engine"};
-      }
+  uint64_t done = o_.calls_before_;
+  o_.calls_before_ += o_.calls_.size();
+  for (const Call& call : o_.calls_) {
+    if (!o_.ready_->waitUntilSignaledValue(done + 1, kEventTimeoutMs)) {
+      o_.failed_ = true;
+      st = {Code::kDevice, "the GPU did not reach a layer split with the Neural Engine"};
+      break;
     }
-    value += 2;
-    if (st.is_ok()) {
-      o_.event_->setSignaledValue(value);
+    const double start = core::monotonic_seconds();
+    st = o_.run_graph(call);
+    const double end = core::monotonic_seconds();
+    busy += end - start;
+    if (!st.is_ok()) {
+      break;
+    }
+    o_.done_->setSignaledValue(++done);
+    if (trace_ != nullptr) {
+      trace_->add({core::TraceUnit::kAne, "graph" + std::to_string(call.graph), start, end, 0,
+                   o_.graph_flops_ * call.rows / o_.tokens_});
     }
   }
-  if (!st.is_ok()) {
-    o_.event_->setSignaledValue(o_.event_value_);  // releases every wait that is left
-  }
-  o_.pending_.clear();
+  o_.done_->setSignaledValue(o_.calls_before_);  // after an error: releases every wait that is left
   o_.busy_seconds_ = o_.busy_seconds_ + busy;
   return st;
 }

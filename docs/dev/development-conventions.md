@@ -3,7 +3,7 @@ title: "Sydrix_RT 开发规范"
 slug: "development-conventions"
 source: "local"
 status: "accepted"
-updated: "2026-12-22"
+updated: "2026-12-23"
 tags: [conventions, repo-layout, file-lifecycle, cpp20, rust, metal, testing, docs]
 summary: "仓库目录分类与归属、持久/临时文件生命周期、命名、C++/Rust/Metal/Python 代码规范、文档规范、测试与基准、版本管理及 AI agent 行为约束。"
 ---
@@ -55,7 +55,8 @@ Sydrix_RT/
 │   ├── sydrix-sys/             #   手写 FFI + build.rs 调用 CMake
 │   ├── sydrix/                 #   安全封装
 │   ├── sydrix-chat/            #   tokenizer、chat template、formats/<family>.rs 工具调用解析
-│   ├── sydrix-server/          #   模型卡、引擎工作线程、OpenAI 兼容 HTTP/SSE、冒烟用例
+│   ├── sydrix-session-store/   #   闲置会话的状态存盘（ADR-009）：只认字节和 token，不链接引擎
+│   ├── sydrix-server/          #   模型卡、引擎工作线程、会话缓存的时机、OpenAI 兼容 HTTP/SSE、冒烟用例
 │   ├── sydrix-format/          #   .sdx 读写与 dtype 表、$SYDRIX_HOME 模型库（纯 Rust，不链接引擎）
 │   ├── sydrix-convert/         #   GGUF → .sdx；src/arch/<family>.rs；testing（test-support 特性）
 │   └── sydrix-cli/             #   `sydrix` 可执行文件
@@ -67,7 +68,8 @@ Sydrix_RT/
 ├── tools/                      # 离线工具（不参与运行期），一个 uv 项目：pyproject.toml + uv.lock
 │   ├── golden/                 #   HF transformers 参考输出导出
 │   ├── ane/                    #   ANE 子图生成（build_ffn）、切分模型（split_model）与校准（calibrate）、ANE 探针
-│   └── bench/                  #   基准脚本；roofline/ 微基准；kernels/ 逐核计时与 tune_gpu；stress/ 防卡死压测；baselines/ 小型回归基线 JSON（持久）
+│   ├── eval/                   #   评测框架（ADR-011）：对话场景、时间线归因、质量，`scripts/dev eval`
+│   └── bench/                  #   基准脚本；roofline/ 微基准；kernels/ 逐核计时与 tune_gpu；stress/ 防卡死压测；profiles/ 前台负载与档位；baselines/ 小型回归基线 JSON（持久）
 │
 ├── tests/                      # 跨语言集成 / 端到端测试
 │   └── golden/                 #   模型级对拍用例定义（不含大数据）
@@ -174,7 +176,7 @@ core ← resource, sampling ←────────────────�
   - 跨 CPU/GPU 共享的结构体用 `static_assert` 校验 `sizeof` 和对齐，并在 `engine/shaders/common/` 中维护对应的定义。
 - **模型无关**：`engine/` 中禁止出现 `if (arch == "qwen3")` 一类按模型名分支的代码。特殊行为必须成为描述符字段或新 Block。
 - 头文件只放声明和必要的内联代码；每个模块对外只暴露一个头文件。
-- **Objective-C++（`.mm`）只允许出现在 `engine/src/backends/ane/`**，用 ARC 编译；其他代码通过纯 C++ 头文件调用它。
+- **Objective-C++（`.mm`）和 Swift 只允许出现在 `engine/src/backends/ane/`**：`.mm` 用 ARC 编译；Swift 只用来桥接没有 C / Objective-C 接口的框架（Core AI），对外是纯 C 函数。其他代码通过纯 C++ 头文件调用它们。
 - metal-cpp 的私有实现宏只在 `backends/metal/metal_impl.cpp` 一个翻译单元里定义。
 - 不使用 RTTI 做分发；Block 分发用 `kind` 枚举加注册表。
 

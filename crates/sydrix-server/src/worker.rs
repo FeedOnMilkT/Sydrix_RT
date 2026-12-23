@@ -4,20 +4,26 @@
 //! Prefix KV reuse: the session's token history is compared with each new prompt; the longest
 //! common prefix stays in the KV cache (`truncate`), only the rest is prefilled (c-abi.md §4.3).
 //! pi resends the whole conversation every turn, so this is what makes multi-turn cheap.
+//!
+//! With a session cache ([`crate::cache`], ADR-009) the state of an idle session also goes to disk,
+//! and a prompt that continues a stored conversation starts from there. All of it happens between
+//! requests: generation does not know about it.
 
 use std::ops::ControlFlow;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::time::Instant;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use sydrix::{
-    ErrorKind, GenerateOptions, LoadOptions, Profile, Runtime, RuntimeOptions, Sampling,
+    ErrorKind, GenerateOptions, HostPolicy, LoadOptions, Runtime, RuntimeOptions, Sampling,
     SessionOptions, WatchdogLevel,
 };
 use sydrix_chat::{ChatModel, Detokenizer, OutputEvent, OutputParser, RenderOptions};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::UnboundedSender;
 
+use crate::cache::{CacheOptions, SessionCache};
 use crate::card::ResolvedModel;
 use crate::stop::StopMatcher;
 
@@ -147,15 +153,17 @@ impl std::fmt::Display for ContextOverflow {
 
 impl std::error::Error for ContextOverflow {}
 
-enum Job {
+pub(crate) enum Job {
     Chat(ChatRequest),
     Raw(RawRequest),
+    /// The memory watchdog changed its level: wakes the engine thread when it is idle.
+    Watchdog,
 }
 
 /// Handle to the worker thread; cheap to clone.
 #[derive(Clone)]
 pub struct Worker {
-    jobs: UnboundedSender<Job>,
+    jobs: Arc<Sender<Job>>,
     pub model: Arc<ResolvedModel>,
     pub max_context: u32,
     /// Compute units in use when the worker became ready.
@@ -163,7 +171,7 @@ pub struct Worker {
     watchdog_level: Arc<AtomicU8>,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct WorkerOptions {
     /// Resource profile of the engine runtime (memory budget, pacing).
     pub profile: sydrix::Profile,
@@ -173,6 +181,10 @@ pub struct WorkerOptions {
     pub memory_wait_seconds: u32,
     /// Sharing prefill with the Neural Engine.
     pub ane: sydrix::AneWeights,
+    /// Keeps the state of idle sessions on disk; `None` creates no files and no thread.
+    pub cache: Option<CacheOptions>,
+    /// Release all memory after this long without a request; `None` = as the profile says.
+    pub idle_release: Option<Duration>,
 }
 
 impl Worker {
@@ -184,7 +196,8 @@ impl Worker {
         } else {
             model.card.profiles.get(options.profile).max_context
         };
-        let (jobs_tx, jobs_rx) = unbounded_channel();
+        let (jobs_tx, jobs_rx) = channel();
+        let jobs_tx = Arc::new(jobs_tx);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let watchdog_level = Arc::new(AtomicU8::new(WatchdogLevel::Normal as u8));
         let model = Arc::new(model);
@@ -205,6 +218,9 @@ impl Worker {
                 ..SessionOptions::default()
             },
             watchdog_level: Arc::clone(&watchdog_level),
+            wake: Arc::downgrade(&jobs_tx),
+            cache: options.cache.clone(),
+            idle_release: options.idle_release,
         };
         std::thread::Builder::new()
             .name("sydrix-engine".into())
@@ -262,11 +278,16 @@ struct EngineThread {
     load: LoadOptions,
     session: SessionOptions,
     watchdog_level: Arc<AtomicU8>,
+    /// Weak: the thread ends when the last `Worker` is gone.
+    wake: Weak<Sender<Job>>,
+    cache: Option<CacheOptions>,
+    idle_release: Option<Duration>,
 }
 
 impl EngineThread {
-    /// The runtime with its watchdog reporting to `watchdog_level`, and the chat side of the model.
-    fn setup(&self) -> anyhow::Result<(Runtime, ChatModel)> {
+    /// The runtime with its watchdog reporting to `watchdog_level`, what its profile asks of us, and
+    /// the chat side of the model.
+    fn setup(&self) -> anyhow::Result<(Runtime, HostPolicy, ChatModel)> {
         let dir = &self.model.dir;
         let chat = ChatModel::load(dir, self.model.card.chat_format()?)
             .with_context(|| format!("loading tokenizer / template from {}", dir.display()))?;
@@ -276,8 +297,12 @@ impl EngineThread {
                 .store(stats.watchdog_level as u8, Ordering::Release);
         }
         let level_out = Arc::clone(&self.watchdog_level);
+        let wake = Weak::clone(&self.wake);
         rt.set_memory_callback(move |level, pressure, reason| {
             level_out.store(level as u8, Ordering::Release);
+            if let Some(jobs) = wake.upgrade() {
+                let _ = jobs.send(Job::Watchdog);
+            }
             if level > WatchdogLevel::Normal {
                 eprintln!(
                     "[memory watchdog] {} (pressure: {}): {}",
@@ -289,16 +314,18 @@ impl EngineThread {
                 eprintln!("[memory watchdog] returned to normal");
             }
         });
-        Ok((rt, chat))
+        let mut policy = rt.host_policy()?;
+        policy.idle_release = self.idle_release.or(policy.idle_release);
+        Ok((rt, policy, chat))
     }
 
     /// Serves jobs until the channel closes; `ready` gets the context size, or why loading failed.
     fn run(
         self,
-        mut jobs: UnboundedReceiver<Job>,
+        jobs: Receiver<Job>,
         ready: std::sync::mpsc::Sender<anyhow::Result<(u32, sydrix::Units)>>,
     ) {
-        let (rt, chat) = match self.setup() {
+        let (rt, policy, chat) = match self.setup() {
             Ok(v) => v,
             Err(e) => {
                 let _ = ready.send(Err(e));
@@ -308,9 +335,10 @@ impl EngineThread {
         let debug_tokens = std::env::var_os("SYDRIX_DEBUG_TOKENS").is_some_and(|v| v == "1");
         let mut ready = Some(ready);
         let mut pending_job: Option<Job> = None;
+        let mut cache: Option<SessionCache> = None;
 
-        // Outer reload loop: on L3 release, Session (and in companion mode, Model too) drop at the end
-        // of the inner scope to hand memory back to macOS immediately (ADR-007 ④).
+        // Outer reload loop: when memory is released, the session (and the model, if the profile says
+        // so) drop at the end of the inner scope and go back to macOS at once (ADR-007 ④).
         loop {
             let engine_model = match rt
                 .load_model(&self.model.sdx, &self.load)
@@ -326,7 +354,7 @@ impl EngineThread {
                         send_job_error(job, format!("{e:#}"));
                     }
                     // Wait for the next job before retrying load.
-                    match jobs.blocking_recv() {
+                    match next_request(&jobs) {
                         Some(job) => {
                             pending_job = Some(job);
                             continue;
@@ -336,7 +364,6 @@ impl EngineThread {
                 }
             };
 
-            // Dedicated keeps Model resident across L3 session releases; companion unloads Model too.
             loop {
                 let session = match engine_model.session(&self.session) {
                     Ok(s) => s,
@@ -349,10 +376,10 @@ impl EngineThread {
                         if let Some(job) = pending_job.take() {
                             send_job_error(job, format!("{err:#}"));
                         }
-                        if self.runtime.profile == Profile::Companion {
+                        if policy.release_model_on_pressure {
                             break;
                         }
-                        match jobs.blocking_recv() {
+                        match next_request(&jobs) {
                             Some(job) => {
                                 pending_job = Some(job);
                                 continue;
@@ -373,24 +400,30 @@ impl EngineThread {
                     max_context: actual_context as usize,
                     debug_tokens,
                 };
+                if let (Some(options), None) = (&self.cache, &cache) {
+                    cache = SessionCache::open(options, &self.model.sdx, &state.session);
+                }
 
-                loop {
+                let idle = loop {
                     let job = match pending_job.take() {
                         Some(j) => j,
-                        None => match jobs.blocking_recv() {
-                            Some(j) => j,
-                            None => return,
+                        None => match self.wait(&jobs, &state, cache.as_mut(), policy.idle_release)
+                        {
+                            Next::Job(j) => j,
+                            Next::Release { idle } => break idle,
+                            Next::Closed => return,
                         },
                     };
                     let (events, result) = match job {
                         Job::Chat(req) => {
                             let events = req.events.clone();
-                            (events, state.chat_job(req))
+                            (events, state.chat_job(req, cache.as_mut()))
                         }
                         Job::Raw(req) => {
                             let events = req.events.clone();
-                            (events, state.raw_job(req))
+                            (events, state.raw_job(req, cache.as_mut()))
                         }
+                        Job::Watchdog => continue,
                     };
                     if let Err(e) = result {
                         let error = GenError::from_anyhow(&e);
@@ -402,30 +435,108 @@ impl EngineThread {
                         }
                         let _ = events.send(GenEvent::Error(error));
                     }
-                    if WatchdogLevel::from_u8(self.watchdog_level.load(Ordering::Acquire))
-                        == WatchdogLevel::Release
-                    {
-                        // Drop Session immediately to release KV cache back to Metal/ledger.
-                        break;
+                    if self.level() == WatchdogLevel::Release {
+                        break false;
                     }
-                }
+                };
                 drop(state);
-                if self.runtime.profile == Profile::Companion {
-                    // Drop engine_model too to release mapped weights.
+                if idle || policy.release_model_on_pressure {
                     break;
                 }
                 // Wait for the next request after pressure subsides (or channel closes).
-                match jobs.blocking_recv() {
+                match next_request(&jobs) {
                     Some(job) => pending_job = Some(job),
                     None => return,
                 }
             }
-            // Companion unloaded Model on L3: unmap weights before waiting for the next job.
+            // Unmap the weights before waiting for the next job.
             drop(engine_model);
-            match jobs.blocking_recv() {
+            match next_request(&jobs) {
                 Some(job) => pending_job = Some(job),
                 None => return,
             }
+        }
+    }
+}
+
+impl EngineThread {
+    fn level(&self) -> WatchdogLevel {
+        WatchdogLevel::from_u8(self.watchdog_level.load(Ordering::Acquire))
+    }
+
+    /// Waits for a request with a session in memory. Meanwhile an idle session goes to the cache:
+    /// after a while, at once under pressure, never at L3.
+    fn wait(
+        &self,
+        jobs: &Receiver<Job>,
+        state: &State<'_, '_>,
+        mut cache: Option<&mut SessionCache>,
+        idle_release: Option<Duration>,
+    ) -> Next {
+        let idle = Instant::now();
+        let mut saved = cache.is_none();
+        loop {
+            // The memory goes back now, not at the next request.
+            if self.level() == WatchdogLevel::Release && !state.history.is_empty() {
+                if let Some(cache) = cache.as_mut() {
+                    cache.free_buffers();
+                }
+                return Next::Release { idle: false };
+            }
+            let save_in = match &cache {
+                Some(_) if !saved && self.level() > WatchdogLevel::Normal => Some(Duration::ZERO),
+                Some(cache) if !saved => Some(cache.idle_delay().saturating_sub(idle.elapsed())),
+                _ => None,
+            };
+            let release_in = idle_release.map(|after| after.saturating_sub(idle.elapsed()));
+            let job = match (save_in, cache.as_mut()) {
+                (Some(Duration::ZERO), Some(cache)) => {
+                    saved = true;
+                    // Interrupted by the first job that comes in.
+                    match cache.save(&state.session, &state.history, jobs) {
+                        Some(job) => job,
+                        None => continue,
+                    }
+                }
+                _ if release_in == Some(Duration::ZERO) => return Next::Release { idle: true },
+                _ => {
+                    let received = match save_in.into_iter().chain(release_in).min() {
+                        Some(left) => jobs.recv_timeout(left),
+                        None => jobs.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                    };
+                    match received {
+                        Ok(job) => job,
+                        Err(RecvTimeoutError::Timeout) => continue,
+                        Err(RecvTimeoutError::Disconnected) => return Next::Closed,
+                    }
+                }
+            };
+            match job {
+                // Pressure interrupts a save like a request does, and then makes it go on at once.
+                Job::Watchdog => saved = cache.as_ref().is_none_or(|c| !c.interrupted()),
+                job => return Next::Job(job),
+            }
+        }
+    }
+}
+
+/// How a wait with a session in memory ends.
+enum Next {
+    Job(Job),
+    /// The session must go: for want of memory, or because nobody has used it for long.
+    Release {
+        idle: bool,
+    },
+    /// The last `Worker` is gone.
+    Closed,
+}
+
+/// The next request while there is no session to look after.
+fn next_request(jobs: &Receiver<Job>) -> Option<Job> {
+    loop {
+        match jobs.recv().ok()? {
+            Job::Watchdog => {}
+            job => return Some(job),
         }
     }
 }
@@ -434,6 +545,7 @@ fn send_job_error(job: Job, message: String) {
     let events = match job {
         Job::Chat(req) => req.events,
         Job::Raw(req) => req.events,
+        Job::Watchdog => return,
     };
     let _ = events.send(GenEvent::Error(GenError::internal(message)));
 }
@@ -451,15 +563,19 @@ impl OutputParser for PassThrough {
 }
 
 impl State<'_, '_> {
-    fn chat_job(&mut self, req: ChatRequest) -> anyhow::Result<()> {
+    fn chat_job(
+        &mut self,
+        req: ChatRequest,
+        cache: Option<&mut SessionCache>,
+    ) -> anyhow::Result<()> {
         let (_, prompt) = self.chat.prompt_tokens(&req.messages, &req.render)?;
         let mut parser = (self.chat.format.parser)();
-        self.generate(&prompt, &req.params, &req.events, parser.as_mut())
+        self.generate(&prompt, &req.params, &req.events, parser.as_mut(), cache)
     }
 
-    fn raw_job(&mut self, req: RawRequest) -> anyhow::Result<()> {
+    fn raw_job(&mut self, req: RawRequest, cache: Option<&mut SessionCache>) -> anyhow::Result<()> {
         let prompt = self.chat.tokenizer.encode(&req.prompt)?;
-        self.generate(&prompt, &req.params, &req.events, &mut PassThrough)
+        self.generate(&prompt, &req.params, &req.events, &mut PassThrough, cache)
     }
 
     /// Prefills `prompt` (reusing the cached prefix) and generates until a stop condition; the
@@ -470,6 +586,7 @@ impl State<'_, '_> {
         params: &GenParams,
         events: &UnboundedSender<GenEvent>,
         parser: &mut dyn OutputParser,
+        mut cache: Option<&mut SessionCache>,
     ) -> anyhow::Result<()> {
         if prompt.is_empty() {
             anyhow::bail!("empty prompt");
@@ -488,10 +605,18 @@ impl State<'_, '_> {
 
         // Prefix reuse. Keeping the whole prompt is fine: generate recomputes the last kept token.
         let t0 = Instant::now();
-        let keep = common_prefix(&self.history, prompt);
+        let mut keep = common_prefix(&self.history, prompt);
         self.session.truncate(keep)?;
         self.history.truncate(keep);
+        if let Some(cache) = cache.as_mut() {
+            // Whatever is not restored is prefilled; under memory pressure that says so itself.
+            if let Err(e) = cache.restore(&mut self.session, &mut self.history, prompt) {
+                eprintln!("[session cache] cannot restore: {e}");
+            }
+            keep = self.history.len();
+        }
         if keep < prompt.len() {
+            let prefill = Instant::now();
             if let Err(e) = self.session.prefill(&prompt[keep..]) {
                 if e.kind == ErrorKind::MemoryPressure {
                     self.history.clear();
@@ -506,6 +631,9 @@ impl State<'_, '_> {
                 return Err(e.into());
             }
             self.history.extend_from_slice(&prompt[keep..]);
+            if let Some(cache) = cache.as_mut() {
+                cache.note_prefill(prompt.len() - keep, prefill.elapsed());
+            }
         }
         usage.cached_tokens = keep as u32;
         usage.prefill_seconds = t0.elapsed().as_secs_f64();

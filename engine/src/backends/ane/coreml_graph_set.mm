@@ -99,11 +99,12 @@ bool runs_on_neural_engine(NSURL* url, MLModelConfiguration* config) {
 class CoreMlGraphSet final : public GraphSet {
  public:
   Status load(const GraphSetSpec& spec) {
-    if (auto st = input_.create(spec.channels, spec.tokens); !st.is_ok()) {
-      return st;
-    }
-    if (auto st = output_.create(spec.channels, spec.tokens); !st.is_ok()) {
-      return st;
+    for (auto& slot : slots_) {
+      for (PixelSurface* surface : {&slot.input, &slot.output}) {
+        if (auto st = surface->create(spec.channels, spec.tokens); !st.is_ok()) {
+          return st;
+        }
+      }
     }
     MLModelConfiguration* config = [[MLModelConfiguration alloc] init];
     config.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
@@ -128,31 +129,35 @@ class CoreMlGraphSet final : public GraphSet {
     if (in == nil || output_name_ == nil) {
       return {Code::kFormat, "Core ML: a graph needs one input and one output"};
     }
-    NSError* error = nil;
-    features_ = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{in : input_.array()}
-                                                                  error:&error];
-    if (features_ == nil) {
-      return failed(Code::kDevice, "input", error);
+    for (auto& slot : slots_) {
+      NSError* error = nil;
+      slot.features = [[MLDictionaryFeatureProvider alloc]
+          initWithDictionary:@{in : slot.input.array()}
+                       error:&error];
+      if (slot.features == nil) {
+        return failed(Code::kDevice, "input", error);
+      }
+      slot.options = [[MLPredictionOptions alloc] init];
+      slot.options.outputBackings = @{output_name_ : slot.output.array()};
     }
-    options_ = [[MLPredictionOptions alloc] init];
-    options_.outputBackings = @{output_name_ : output_.array()};
     return Status::ok();
   }
 
-  [[nodiscard]] Surface input() const override { return input_.view(); }
-  [[nodiscard]] Surface output() const override { return output_.view(); }
+  [[nodiscard]] Surface input(uint32_t slot) const override { return slots_[slot].input.view(); }
+  [[nodiscard]] Surface output(uint32_t slot) const override { return slots_[slot].output.view(); }
 
-  Status run(uint32_t index) override {
+  Status run(uint32_t index, uint32_t slot) override {
     @autoreleasepool {
+      const Slot& s = slots_[slot];
       NSError* error = nil;
-      id<MLFeatureProvider> result = [models_[index] predictionFromFeatures:features_
-                                                                    options:options_
+      id<MLFeatureProvider> result = [models_[index] predictionFromFeatures:s.features
+                                                                    options:s.options
                                                                       error:&error];
       if (result == nil) {
         return failed(Code::kDevice, "prediction failed", error);
       }
       // Core ML may ignore the backing and return its own array; output() would then be stale.
-      if ([result featureValueForName:output_name_].multiArrayValue != output_.array()) {
+      if ([result featureValueForName:output_name_].multiArrayValue != s.output.array()) {
         return {Code::kDevice, "Core ML: the output surface was not used"};
       }
       return Status::ok();
@@ -160,11 +165,14 @@ class CoreMlGraphSet final : public GraphSet {
   }
 
  private:
-  PixelSurface input_, output_;
+  struct Slot {
+    PixelSurface input, output;
+    id<MLFeatureProvider> features = nil;
+    MLPredictionOptions* options = nil;
+  };
+  Slot slots_[kSlots];
   NSMutableArray<MLModel*>* models_ = nil;
   NSString* output_name_ = nil;
-  id<MLFeatureProvider> features_ = nil;
-  MLPredictionOptions* options_ = nil;
 };
 
 }  // namespace

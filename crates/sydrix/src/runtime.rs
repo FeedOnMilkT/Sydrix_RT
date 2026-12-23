@@ -4,6 +4,7 @@ use std::marker::PhantomData;
 use std::os::raw::{c_char, c_void};
 use std::path::Path;
 use std::ptr::NonNull;
+use std::time::Duration;
 
 use sydrix_sys as sys;
 
@@ -115,23 +116,13 @@ pub struct Stats {
     pub cb_gap_seconds: f64,
 }
 
-/// Resource controls. The command buffer length and the memory budget take effect at once; the
-/// duty cycle is only stored until P4.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Resource controls; they take effect at once, and 0 is the profile's value for each of them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Pacing {
     pub max_command_buffer_us: u32,
+    /// Largest share of the time the GPU works for this runtime; 100 = no limit.
     pub gpu_duty_cycle_pct: u32,
     pub memory_budget_bytes: u64,
-}
-
-impl Default for Pacing {
-    fn default() -> Self {
-        Self {
-            max_command_buffer_us: 0,
-            gpu_duty_cycle_pct: 100,
-            memory_budget_bytes: 0,
-        }
-    }
 }
 
 type MemoryCbFn = dyn Fn(WatchdogLevel, MemoryPressure, &str) + Send + Sync;
@@ -162,6 +153,15 @@ unsafe extern "C" fn memory_cb_trampoline(
         MemoryPressure::from_raw(pressure),
         &msg,
     );
+}
+
+/// The part of the resource profile that the owner of models and sessions carries out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostPolicy {
+    /// At `WatchdogLevel::Release` the model goes too, not only the session.
+    pub release_model_on_pressure: bool,
+    /// Release session and model after this long without a request.
+    pub idle_release: Option<Duration>,
 }
 
 /// Owning handle to an engine runtime.
@@ -227,6 +227,18 @@ impl Runtime {
             cpu_efficiency_cores: info.cpu_efficiency_cores,
             ane_cores: info.ane_cores,
             available_units: Units(info.available_units),
+        })
+    }
+
+    /// What the resource profile asks of the program around the engine.
+    pub fn host_policy(&self) -> Result<HostPolicy> {
+        let mut p = sys::sdx_host_policy::default();
+        // SAFETY: self.raw is a live runtime handle; p is writable.
+        check(unsafe { sys::sdx_runtime_host_policy(self.raw.as_ptr(), &mut p) })?;
+        Ok(HostPolicy {
+            release_model_on_pressure: p.release_model_on_pressure != 0,
+            idle_release: (p.idle_release_seconds != 0)
+                .then(|| Duration::from_secs(p.idle_release_seconds.into())),
         })
     }
 

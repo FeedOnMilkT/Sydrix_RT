@@ -1,0 +1,13 @@
+{
+ "version": 1,
+ "scenarios": {
+  "agent": {
+   "about": "A coding agent: a long system prompt, then tool results of all sizes and short replies. Lengths are no multiples of the Neural Engine's chunk on purpose.",
+   "turns": [[1187, 58], [143, 41], [612, 37], [87, 72], [331, 45], [905, 64], [58, 33], [274, 90]]
+  },
+  "chat": {
+   "about": "Short questions, long answers.",
+   "turns": [[96, 180], [41, 140], [67, 220], [33, 120]]
+  }
+ }
+}

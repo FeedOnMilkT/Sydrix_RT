@@ -229,13 +229,20 @@ Result<Reservation> MemoryLedger::reserve(MemCategory c, uint64_t bytes, std::st
 
 Result<Reservation> MemoryLedger::reserve_within(MemCategory c, uint64_t bytes,
                                                  std::string_view what, double max_wait_seconds) {
+  wait_available(bytes, max_wait_seconds);
+  return reserve(c, bytes, what);
+}
+
+bool MemoryLedger::wait_available(uint64_t bytes, double max_wait_seconds) const {
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::duration<double>(max_wait_seconds);
   for (;;) {
-    auto granted = reserve(c, bytes, what);
-    if (granted.is_ok() || bytes > admission_view().profile_remaining ||
-        std::chrono::steady_clock::now() >= deadline) {
-      return granted;
+    const AdmissionView v = admission_view();
+    if (bytes <= v.available) {
+      return true;
+    }
+    if (bytes > v.profile_remaining || std::chrono::steady_clock::now() >= deadline) {
+      return false;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }

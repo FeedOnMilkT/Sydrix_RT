@@ -1,0 +1,16 @@
+[package]
+name = "sydrix-session-store"
+description = "KV state of idle sessions on disk (ADR-009): file format, checks, quota and eviction"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+xxhash-rust.workspace = true
+
+[lints]
+workspace = true

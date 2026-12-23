@@ -85,6 +85,7 @@ class MetalOps {
   // Hand-over to and from the Neural Engine, whose surfaces are f16 with one row of `stride`
   // elements per channel: y[c, t] = x[t, c], and x[t, c] += y[c, t].
   void to_channel_rows(BufView x, BufView y, uint32_t tokens, uint32_t channels, uint32_t stride);
+  void from_channel_rows(BufView x, BufView y, uint32_t tokens, uint32_t channels, uint32_t stride);
   void add_channel_rows(BufView x, BufView y, uint32_t tokens, uint32_t channels, uint32_t stride);
   // Draws one token from the logits row at `logits` on the GPU (ADR-008 ⑤) and writes its id to
   // out_token[0]. `scratch` holds SDX_SAMPLE_GROUPS * SDX_SAMPLE_MAX_K SdxCand.

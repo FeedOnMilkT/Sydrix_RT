@@ -1,6 +1,9 @@
 #include "backends/metal/op_profiler.hpp"
 
 #include <algorithm>
+#include <utility>
+
+#include "core/clock.hpp"
 
 namespace sydrix::backends::metal {
 
@@ -9,45 +12,36 @@ namespace {
 // Metal caps a counter sample buffer at 32 KiB = 4096 timestamps, two per op.
 constexpr uint32_t kMaxOps = 2048;
 
+// What to add to a GPU timestamp (in seconds) to get core::monotonic_seconds().
+double gpu_to_monotonic(MTL::Device* device) {
+  MTL::Timestamp cpu = 0;
+  MTL::Timestamp gpu = 0;
+  const double before = core::monotonic_seconds();
+  device->sampleTimestamps(&cpu, &gpu);
+  return (before + core::monotonic_seconds()) / 2 - static_cast<double>(gpu) * 1e-9;
+}
+
 }  // namespace
 
 Result<std::unique_ptr<OpProfiler>> OpProfiler::create(MetalDevice& gpu) {
-  AutoreleaseScope pool;
-  auto* device = gpu.device();
-  if (!device->supportsCounterSampling(MTL::CounterSamplingPointAtStageBoundary)) {
-    return Status(Code::kUnsupported, "GPU cannot sample timestamps at encoder boundaries");
+  auto samples = gpu.new_timestamp_buffer(2 * kMaxOps);
+  if (!samples.is_ok()) {
+    return samples.status();
   }
-  MTL::CounterSet* timestamps = nullptr;
-  auto* sets = device->counterSets();
-  for (NS::UInteger i = 0; sets != nullptr && i < sets->count(); ++i) {
-    auto* set = sets->object<MTL::CounterSet>(i);
-    if (set->name()->isEqualToString(MTL::CommonCounterSetTimestamp)) {
-      timestamps = set;
-    }
-  }
-  if (timestamps == nullptr) {
-    return Status(Code::kUnsupported, "GPU has no timestamp counter set");
-  }
-  auto desc = NS::TransferPtr(MTL::CounterSampleBufferDescriptor::alloc()->init());
-  desc->setCounterSet(timestamps);
-  desc->setStorageMode(MTL::StorageModeShared);
-  desc->setSampleCount(2 * static_cast<NS::UInteger>(kMaxOps));
-  NS::Error* error = nullptr;
   std::unique_ptr<OpProfiler> self(new OpProfiler());
-  self->samples_ = NS::TransferPtr(device->newCounterSampleBuffer(desc.get(), &error));
-  if (!self->samples_) {
-    return Status(Code::kDevice, "cannot create a counter sample buffer");
-  }
+  self->device_ = gpu.device();
+  self->samples_ = std::move(samples.value());
   return self;
 }
 
-MTL::ComputePassDescriptor* OpProfiler::begin(const std::string& op, uint64_t bytes) {
+MTL::ComputePassDescriptor* OpProfiler::begin(const std::string& op, uint64_t bytes,
+                                              uint64_t flops) {
   if (pending_.size() >= kMaxOps) {
     ++dropped_;
     return nullptr;
   }
   const NS::UInteger first = 2 * pending_.size();
-  pending_.push_back({op, bytes});
+  pending_.push_back({op, bytes, flops});
   auto* pass = MTL::ComputePassDescriptor::computePassDescriptor();
   auto* attachment = pass->sampleBufferAttachments()->object(0);
   attachment->setSampleBuffer(samples_.get());
@@ -67,6 +61,7 @@ void OpProfiler::resolve() {
     return;
   }
   const auto* t = static_cast<const MTL::CounterResultTimestamp*>(data->bytes());
+  const double offset = trace_ != nullptr ? gpu_to_monotonic(device_) : 0.0;
   for (size_t i = 0; i < pending_.size(); ++i) {
     const uint64_t start = t[2 * i].timestamp;
     const uint64_t end = t[2 * i + 1].timestamp;
@@ -82,7 +77,12 @@ void OpProfiler::resolve() {
     }
     it->seconds += static_cast<double>(end - start) * 1e-9;  // ns on Apple GPUs
     it->bytes += p.bytes;
+    it->flops += p.flops;
     it->count += 1;
+    if (trace_ != nullptr) {
+      trace_->add({core::TraceUnit::kGpu, p.op, static_cast<double>(start) * 1e-9 + offset,
+                   static_cast<double>(end) * 1e-9 + offset, p.bytes, p.flops});
+    }
   }
   pending_.clear();
 }

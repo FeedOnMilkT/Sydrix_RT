@@ -18,12 +18,13 @@ std::vector<std::pair<uint64_t, MTL::Buffer**>> activation_buffers(const Executi
                                                                    GpuState& st) {
   const uint64_t rows = s.max_rows;
   const uint64_t residual = rows * plan.arch.hidden * sizeof(float);
+  const uint64_t pass_residual = kPassChunks * residual;
   return {
-      {rows * sizeof(int32_t), &st.tokens},
-      {residual, &st.x},
+      {kPassChunks * rows * sizeof(int32_t), &st.tokens},
+      {pass_residual, &st.x},
       {residual, &st.xn},
       {residual, &st.mix_out},
-      {residual, &st.ffn_out},
+      {pass_residual, &st.ffn_out},
       {rows * plan.scratch_bytes_per_row, &st.scratch},
       {static_cast<uint64_t>(s.max_logit_rows) * plan.arch.vocab_size * sizeof(float), &st.logits},
       // generate(): a second logits row, the token slots, the GPU sampler's candidate lists
@@ -50,7 +51,7 @@ uint64_t StatePool::fixed_bytes(const ExecutionPlan& plan, const Shape& shape) {
 }
 
 uint64_t StatePool::state_bytes(const ExecutionPlan& plan, uint32_t max_ctx) {
-  return plan.state_bytes_per_position * max_ctx;
+  return plan.state_bytes_per_position * capacity(max_ctx);
 }
 
 uint32_t StatePool::fit_context(const ExecutionPlan& plan, const Shape& shape, uint64_t available) {
@@ -62,8 +63,8 @@ uint32_t StatePool::fit_context(const ExecutionPlan& plan, const Shape& shape, u
   if (plan.state_bytes_per_position == 0) {
     return static_cast<uint32_t>(limit);
   }
-  return static_cast<uint32_t>(
-      std::min(limit, (available - fixed) / plan.state_bytes_per_position));
+  const uint64_t positions = (available - fixed) / plan.state_bytes_per_position;
+  return static_cast<uint32_t>(std::min(limit, positions / 8 * 8));
 }
 
 Result<StatePool::Sizing> StatePool::size(const ExecutionPlan& plan, const Shape& wanted,
@@ -125,7 +126,7 @@ Result<std::unique_ptr<StatePool>> StatePool::create(backends::metal::MetalDevic
   pool->state_reservation_ = std::move(state.value());
 
   auto& st = pool->state_;
-  st.max_ctx = shape.max_ctx;
+  st.max_ctx = capacity(shape.max_ctx);
   st.max_rows = shape.max_rows;
   st.max_logit_rows = shape.max_logit_rows;
 
@@ -146,7 +147,7 @@ Result<std::unique_ptr<StatePool>> StatePool::create(backends::metal::MetalDevic
   pool->layer_state_.reserve(plan.layers.size());
   for (const auto& layer : plan.layers) {
     MTL::Buffer* buf = nullptr;
-    if (const uint64_t bytes = layer.state_bytes_per_position * shape.max_ctx; bytes != 0) {
+    if (const uint64_t bytes = layer.state_bytes_per_position * st.max_ctx; bytes != 0) {
       auto added = pool->add(gpu, bytes);
       if (!added.is_ok()) {
         return added.status();

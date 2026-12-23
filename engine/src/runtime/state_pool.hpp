@@ -28,7 +28,10 @@ class StatePool {
   // Bytes of everything but the per-position state: activations, Block scratch, logits, RoPE
   // table (independent of max_ctx).
   static uint64_t fixed_bytes(const ExecutionPlan& plan, const Shape& shape);
-  // Per-position state of every layer for max_ctx positions.
+  // Positions allocated for a context of max_ctx: whole groups of 8, as the matrix attention kernel
+  // reads the keys. Without this a prefill into the last, partial group needs the slow kernel.
+  static uint32_t capacity(uint32_t max_ctx) { return (max_ctx + 7) / 8 * 8; }
+  // Per-position state of every layer for a context of max_ctx positions.
   static uint64_t state_bytes(const ExecutionPlan& plan, uint32_t max_ctx);
   // Largest max_ctx (<= the model's context_length) whose pool fits in `available` bytes; 0 when
   // not even the fixed part fits. The one place that sizes a context (ADR-007 ③).

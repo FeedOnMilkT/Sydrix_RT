@@ -59,7 +59,7 @@ typedef struct sdx_device_info {
   uint64_t gpu_recommended_working_set_bytes;
   uint32_t cpu_performance_cores;
   uint32_t cpu_efficiency_cores;
-  uint32_t ane_cores;       /* 0 if the Neural Engine is not reachable through Core ML */
+  uint32_t ane_cores;       /* 0 if the Neural Engine is not reachable */
   uint32_t available_units; /* SDX_UNIT_* mask, intersected with allowed_units */
 } sdx_device_info;
 
@@ -138,6 +138,8 @@ typedef struct sdx_model_info {
   uint32_t context_length; /* trained maximum, from the ArchDescriptor */
   uint32_t placed_units;   /* SDX_UNIT_* actually used by the loaded PlacementPlan */
   uint64_t weight_bytes;   /* mapped weight bytes */
+  uint32_t shared_layers;  /* whose FFN the Neural Engine takes part in now, during prefill */
+  uint32_t reserved;
 } sdx_model_info;
 
 void sdx_load_options_init(sdx_load_options* options);
@@ -235,6 +237,21 @@ sdx_status sdx_session_truncate(sdx_session* session, size_t keep_tokens);
 size_t sdx_session_n_tokens(const sdx_session* session);
 size_t sdx_session_max_context(const sdx_session* session);
 
+/* The state of tokens as bytes, to keep a conversation outside of the session (ADR-009). The engine
+ * only copies: it knows nothing of files, and none of this runs during generation.
+ * layout_id changes whenever dtype or layout does; bytes with another id must not be imported. Only
+ * meaningful together with the same model file. */
+sdx_status sdx_session_state_info(const sdx_session* session, uint64_t* out_bytes_per_token,
+                                  uint64_t* out_layout_id);
+/* Copies the state of tokens [first, first + n) to dst; dst_bytes == n * bytes_per_token. */
+sdx_status sdx_session_state_export(const sdx_session* session, size_t first, size_t n, void* dst,
+                                    size_t dst_bytes);
+/* Appends n tokens whose state was exported in one call, for the same n tokens after the same
+ * context. No forward pass runs; as after sdx_session_truncate, the next decode recomputes the last
+ * token. SDX_ERR_CONTEXT_FULL leaves the session unchanged. */
+sdx_status sdx_session_state_import(sdx_session* session, const int32_t* tokens, size_t n,
+                                    const void* src, size_t src_bytes);
+
 /* ---- Resource control, memory awareness and statistics (c-abi.md §4.5, ADR-007) ---------- */
 
 typedef enum sdx_memory_pressure {
@@ -278,7 +295,7 @@ sdx_status sdx_memory_estimate(const sdx_runtime* runtime, const char* sdx_path,
 typedef struct sdx_pacing {
   uint32_t struct_size;
   uint32_t max_command_buffer_us; /* 0 = profile default (dedicated 50000, companion 4000) */
-  uint32_t gpu_duty_cycle_pct;    /* 100 = no throttling */
+  uint32_t gpu_duty_cycle_pct;    /* 0 = profile default, 100 = no limit */
   uint64_t memory_budget_bytes;   /* 0 = profile default */
 } sdx_pacing;
 
@@ -311,6 +328,15 @@ typedef struct sdx_stats {
 void sdx_pacing_init(sdx_pacing* pacing);
 sdx_status sdx_runtime_set_pacing(sdx_runtime* runtime, const sdx_pacing* pacing);
 sdx_status sdx_runtime_stats(const sdx_runtime* runtime, sdx_stats* out_stats, int reset);
+
+/* What the resource profile asks of the program that owns the models and sessions. */
+typedef struct sdx_host_policy {
+  uint32_t struct_size;
+  uint32_t release_model_on_pressure; /* at SDX_WATCHDOG_L3_RELEASE free the model as well */
+  uint32_t idle_release_seconds;      /* free session and model after this long idle, 0 = never */
+} sdx_host_policy;
+
+sdx_status sdx_runtime_host_policy(const sdx_runtime* runtime, sdx_host_policy* out_policy);
 
 /* Called from the watchdog thread when the watchdog tier changes (ADR-007 ④). Must be
  * thread-safe; NULL clears the callback. */

@@ -111,23 +111,37 @@ Status Session::check_tokens(std::span<const int32_t> tokens) const {
   return Status::ok();
 }
 
-uint32_t Session::layers_per_cb(uint32_t rows) const {
-  return pacer_.layers_per_cb(rows, model_.runtime().max_command_buffer_us() * 1e-6);
+std::shared_ptr<FfnOffload> Session::sharing(size_t remaining) const {
+  auto offload = model_.offload();
+  if (offload == nullptr || !pacer_.may_share()) {
+    return nullptr;
+  }
+  const bool fits = std::min<size_t>(remaining, offload->tokens()) <= pool_->gpu_state().max_rows;
+  return fits && offload->pays(remaining, core::monotonic_seconds()) ? offload : nullptr;
 }
 
-void Session::record_timing(uint32_t rows, const backends::metal::GpuTiming& timing) {
+uint32_t Session::layers_per_cb(const GpuPacer::Pass& pass) const {
+  return pacer_.layers_per_cb(pass, model_.runtime().max_command_buffer_us() * 1e-6);
+}
+
+void Session::record_timing(const GpuPacer::Pass& pass,
+                            const backends::metal::GpuTiming& timing) {
   auto& rt = model_.runtime();
   auto& stats = rt.stats();
-  stats.gpu_seconds += timing.gpu_seconds;
+  stats.gpu_seconds += timing.gpu_seconds - timing.event_wait_seconds;
+  stats.gpu_wait_seconds += timing.event_wait_seconds;
+  duty_.note(timing.gpu_seconds - timing.event_wait_seconds);
   stats.max_cb_gpu_seconds = std::max(stats.max_cb_gpu_seconds, timing.max_cb_gpu_seconds);
   stats.cb_gap_seconds += timing.cb_gap_seconds;
   stats.command_buffer_count += timing.cb_count;
-  if (pacer_.observe(rows, timing, rt.max_command_buffer_us() * 1e-6)) {
+  if (pacer_.observe(pass, timing, rt.max_command_buffer_us() * 1e-6)) {
     log::warn("GPU watchdog: command buffer took " +
               std::to_string(static_cast<uint64_t>(timing.max_cb_gpu_seconds * 1e3)) +
               " ms (limit " + std::to_string(rt.max_command_buffer_us() / 1000) + " ms" +
               (timing.impacting_interactivity ? ", ImpactingInteractivity" : "") +
-              "); halving prefill chunk to " + std::to_string(pacer_.prefill_chunk()));
+              "); " + (pass.kind == GpuPacer::Kind::kShared
+                           ? "prefill runs on the GPU alone for a while"
+                           : "prefill chunk is now " + std::to_string(pacer_.prefill_chunk())));
   }
 }
 
@@ -143,41 +157,51 @@ Status Session::pressure_error(const char* what) const {
           std::string(what) + ": " + std::string(model_.runtime().watchdog().state().reason)};
 }
 
-Status Session::forward(std::span<const int32_t> tokens, bool all_logits) {
+Status Session::forward(std::span<const int32_t> tokens, Logits logits,
+                        const std::shared_ptr<FfnOffload>& offload) {
   const auto& st = pool_->gpu_state();
   const auto rows = static_cast<uint32_t>(tokens.size());
   std::memcpy(st.tokens->contents(), tokens.data(), tokens.size_bytes());
   logits_valid_ = false;
   const auto pos0 = static_cast<uint32_t>(history_.size());
-  RunOptions options{.all_logits = all_logits,
-                     .tap = tap_,
-                     .layers_per_cb = layers_per_cb(rows),
-                     .profiler = profiler_};
-  const auto offload = rows > 1 ? model_.offload() : nullptr;
-  if (offload != nullptr && offload->tokens() == rows) {
+  RunOptions options{.logits = logits, .tap = tap_, .profiler = profiler_};
+  const GpuPacer::Pass alone{
+      .kind = rows == 1 ? GpuPacer::Kind::kDecode : GpuPacer::Kind::kPrefill,
+      .rows = rows,
+      .chunk = rows};
+  GpuPacer::Pass pass = alone;
+  if (offload != nullptr) {
     options.offload = offload.get();
+    options.chunk_rows = offload->tokens();
+    pass = {.kind = GpuPacer::Kind::kShared,
+            .rows = rows,
+            .chunk = std::min(rows, offload->tokens())};
   }
+  options.layers_per_cb = layers_per_cb(pass);
+  duty_.wait_turn(model_.runtime().gpu_duty_cycle_pct());
   backends::metal::GpuTiming timing;
   Status s = model_.forward().run(st, rows, pos0, options, timing);
   if (!s.is_ok() && options.offload != nullptr && offload->failed()) {
     // Nothing of the failed pass is kept: the same tokens overwrite the same positions.
     model_.drop_offload(s.message());
+    pass = alone;
     options.offload = nullptr;
+    options.layers_per_cb = layers_per_cb(pass);
     timing = {};
     s = model_.forward().run(st, rows, pos0, options, timing);
   }
   if (offload != nullptr) {
     model_.runtime().stats().ane_seconds += offload->take_busy_seconds();
   }
-  record_timing(rows, timing);
+  record_timing(pass, timing);
   if (!s.is_ok()) {
     return s;
   }
   model_.note_weights_used();
   history_.insert(history_.end(), tokens.begin(), tokens.end());
-  logits_valid_ = true;
+  logits_valid_ = logits != Logits::kNone;
   logits_in_alt_ = false;
-  logits_row_ = all_logits ? rows - 1 : 0;
+  logits_row_ = logits == Logits::kAll ? rows - 1 : 0;
   return Status::ok();
 }
 
@@ -204,11 +228,15 @@ Status Session::wait_out_pressure() {
   return Status::ok();
 }
 
-size_t Session::next_chunk(size_t remaining) const {
-  const size_t allowed = std::min<size_t>(pacer_.prefill_chunk(), remaining);
-  const auto offload = model_.offload();
-  // The Neural Engine takes one chunk size only; smaller chunks run on the GPU alone.
-  return offload != nullptr && offload->tokens() <= allowed ? offload->tokens() : allowed;
+Session::Step Session::next_pass(size_t remaining) const {
+  auto offload = sharing(remaining);
+  if (offload == nullptr) {
+    return {.tokens = std::min<size_t>(pacer_.prefill_chunk(), remaining)};
+  }
+  // Chunks as the Neural Engine is best at, side by side so that it does not wait for the GPU.
+  const size_t chunks = tap_ != nullptr ? 1 : kPassChunks;
+  const size_t tokens = std::min<size_t>(chunks * offload->tokens(), remaining);
+  return {.tokens = tokens, .offload = std::move(offload)};
 }
 
 Status Session::prefill(std::span<const int32_t> tokens) {
@@ -224,11 +252,12 @@ Status Session::prefill(std::span<const int32_t> tokens) {
     if (auto s = wait_out_pressure(); !s.is_ok()) {
       return s;
     }
-    const size_t step = next_chunk(tokens.size() - i);
-    if (auto s = forward(tokens.subspan(i, step), false); !s.is_ok()) {
+    const Step step = next_pass(tokens.size() - i);
+    const Logits logits = i + step.tokens == tokens.size() ? Logits::kLast : Logits::kNone;
+    if (auto s = forward(tokens.subspan(i, step.tokens), logits, step.offload); !s.is_ok()) {
       return s;
     }
-    i += step;
+    i += step.tokens;
   }
   auto& stats = rt.stats();
   stats.prefill_tokens += tokens.size();
@@ -244,13 +273,16 @@ Status Session::prefill_all_logits(std::span<const int32_t> tokens, const Logits
     return s;
   }
   const auto& st = pool_->gpu_state();
-  const size_t chunk = st.max_logit_rows;
-  for (size_t i = 0; i < tokens.size(); i += chunk) {
-    const auto part = tokens.subspan(i, std::min(chunk, tokens.size() - i));
-    if (auto s = forward(part, true); !s.is_ok()) {
+  for (size_t i = 0; i < tokens.size();) {
+    const auto offload = sharing(tokens.size() - i);
+    const uint32_t chunk =
+        offload != nullptr ? std::min(st.max_logit_rows, offload->tokens()) : st.max_logit_rows;
+    const auto part = tokens.subspan(i, std::min<size_t>(chunk, tokens.size() - i));
+    if (auto s = forward(part, Logits::kAll, offload); !s.is_ok()) {
       return s;
     }
     fn(i, static_cast<uint32_t>(part.size()), static_cast<const float*>(st.logits->contents()));
+    i += part.size();
   }
   return Status::ok();
 }
@@ -266,7 +298,7 @@ Status Session::ensure_logits() {
   // rewritten with identical values).
   const int32_t last = history_.back();
   history_.pop_back();
-  return forward(std::span<const int32_t>(&last, 1), false);
+  return forward(std::span<const int32_t>(&last, 1), Logits::kLast);
 }
 
 float* Session::logits_row() const {
@@ -341,7 +373,7 @@ Result<int32_t> Session::decode_step(const sampling::SamplingParams& params,
     return token;
   }
   const int32_t t = token.value();
-  if (auto s = forward(std::span<const int32_t>(&t, 1), false); !s.is_ok()) {
+  if (auto s = forward(std::span<const int32_t>(&t, 1), Logits::kLast); !s.is_ok()) {
     return s;
   }
   return t;

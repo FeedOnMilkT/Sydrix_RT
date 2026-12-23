@@ -121,6 +121,8 @@ typedef struct sdx_model_info {
   uint32_t context_length; /* trained maximum, from the ArchDescriptor */
   uint32_t placed_units;   /* SDX_UNIT_* actually used by the loaded PlacementPlan */
   uint64_t weight_bytes;   /* mapped weight bytes */
+  uint32_t shared_layers;  /* whose FFN the Neural Engine takes part in now, during prefill */
+  uint32_t reserved;
 } sdx_model_info;
 
 void sdx_load_options_init(sdx_load_options* options);
@@ -170,6 +172,22 @@ size_t sdx_session_max_context(const sdx_session* session);
 - 每次 `decode` 只出一个 token：约束解码的 mask 每一步都变（mask 也只能走 `decode`）。要一次生成多个 token 用 §4.3.1 的 `sdx_session_generate`。
 - `decode` 路径上的停止条件（EOS、停止串、最大长度）完全由前端判断；取消就是不再调用。`generate` 路径见 §4.3.1。
 - 前缀复用：前端比较新请求与 session 里已有的 token 序列，求最长公共前缀后 `truncate`，再 `prefill` 剩余部分。
+
+### 4.3.0 状态的导出与导入（ADR-009，v3 内追加）
+
+```c
+sdx_status sdx_session_state_info(const sdx_session* session, uint64_t* out_bytes_per_token,
+                                  uint64_t* out_layout_id);
+sdx_status sdx_session_state_export(const sdx_session* session, size_t first, size_t n, void* dst,
+                                    size_t dst_bytes);
+sdx_status sdx_session_state_import(sdx_session* session, const int32_t* tokens, size_t n,
+                                    const void* src, size_t src_bytes);
+```
+
+- 把 token 区间 `[first, first + n)` 的状态复制成一段连续字节，或把这样一段接到上下文末尾。引擎只复制，不知道文件、配额和闲置；策略在 `sydrix-session-store` 和服务端。
+- 缓冲大小必须等于 `n * bytes_per_token`。一段只能按导出时的 `n` 整段导入，前面的上下文也必须相同；换了模型文件或 `layout_id` 不同都不能导入（由调用方检查）。
+- 导入不跑前向，之后没有待用 logits：下一次 `decode` 重算最后一个 token，和 `truncate` 之后一样。上下文放不下时返回 `SDX_ERR_CONTEXT_FULL`，session 不变。
+- 只能在两次调用之间使用（session 本来就不能并发），生成循环里没有与它有关的代码。
 
 ### 4.3.1 多 token 生成（ABI v3，ADR-008 ⑤）
 
@@ -255,7 +273,7 @@ sdx_status sdx_memory_estimate(const sdx_runtime* runtime, const char* sdx_path,
 typedef struct sdx_pacing {
   uint32_t struct_size;
   uint32_t max_command_buffer_us;  /* 0 = profile default (dedicated 50000, companion 4000) */
-  uint32_t gpu_duty_cycle_pct;     /* 100 = no throttling */
+  uint32_t gpu_duty_cycle_pct;     /* 0 = profile default, 100 = no limit */
   uint64_t memory_budget_bytes;    /* 0 = profile default */
 } sdx_pacing;
 
@@ -280,6 +298,13 @@ void sdx_pacing_init(sdx_pacing* pacing);
 sdx_status sdx_runtime_set_pacing(sdx_runtime* runtime, const sdx_pacing* pacing);
 sdx_status sdx_runtime_stats(const sdx_runtime* runtime, sdx_stats* out_stats, int reset);
 
+typedef struct sdx_host_policy {
+  uint32_t struct_size;
+  uint32_t release_model_on_pressure; /* at SDX_WATCHDOG_L3_RELEASE free the model as well */
+  uint32_t idle_release_seconds;      /* free session and model after this long idle, 0 = never */
+} sdx_host_policy;
+sdx_status sdx_runtime_host_policy(const sdx_runtime* runtime, sdx_host_policy* out_policy);
+
 typedef void (*sdx_memory_fn)(sdx_watchdog_level level, sdx_memory_pressure pressure,
                               const char* reason, void* user);
 void sdx_set_memory_callback(sdx_runtime* runtime, sdx_memory_fn fn, void* user);
@@ -297,13 +322,14 @@ void sdx_set_memory_callback(sdx_runtime* runtime, sdx_memory_fn fn, void* user)
 
 | 项 | 现状 |
 | :--- | :--- |
-| 放置 | Decode 只用 GPU。`calib_dir` 里有所选位数的 ANE 图（[ane-artifacts.md](ane-artifacts.md)）且第一个会话的状态分配完后还放得下时，prefill 的 256 token 整块由 GPU + ANE 分担 FFN，`placed_units` 从那时起含 `SDX_UNIT_ANE`；没有图、图不匹配、ANE 出错、内存不够放下所要的上下文、或 L3 释放之后，都退回纯 GPU，`placed_units` 随之改变。用哪个框架驱动 ANE 不经过 ABI |
+| 放置 | Decode 只用 GPU。`calib_dir` 里有所选位数的 ANE 图（[ane-artifacts.md](ane-artifacts.md)）时，第一个会话的状态分配完后，剩下的内存放得下几层就由 GPU + ANE 分担几层的 FFN（先舍弃靠前的层），`placed_units` 从那时起含 `SDX_UNIT_ANE`，`shared_layers` 是层数；之后创建会话时若内存够放全部层，会重新加载；没有图、图不匹配、ANE 出错、内存不够放下所要的上下文、或 L3 释放之后，都退回纯 GPU，`placed_units` 随之改变。用哪个框架驱动 ANE 不经过 ABI |
 | 权重 | 2-D 张量支持 `f16`、`q8_0`、`q4_k`、`q6_k`（后三种来自 GGUF，P1.6），其他 dtype 返回 `UNSUPPORTED`；同一模型里各张量可以不同，融合矩阵可以按行分段（[arch-descriptor.md](arch-descriptor.md) §5）；整个 `.sdx` 文件 mmap 后零拷贝包成一个 Metal buffer |
 | 激活 / KV | 激活 f32，KV cache f16；`SDX_KV_Q8` 返回 `UNSUPPORTED`，`SDX_KV_DEFAULT` 在两个档位都是 f16 |
 | 内存预算 | dedicated 为 GPU 推荐工作集的 90%，companion 为物理内存的 7/16（16 GB 机器上是 7 GiB），`sdx_pacing.memory_budget_bytes` 可覆盖；模型或 KV 超预算返回 `OUT_OF_MEMORY` |
 | `max_context = 0` | 取 `min(context_length, 预算扣除已驻留字节和 scratch 后能放下的 token 数)`；显式值大于 `context_length` 返回 `INVALID_ARGUMENT` |
 | `truncate` | 截断后待用 logits 失效；下一次 `decode` 会先重算最后一个保留 token（KV 写入相同值） |
-| `sdx_pacing` | 校验后保存；节流与命令缓冲时长上限从 P4 起生效 |
+| `sdx_pacing` | 命令缓冲时长上限和 GPU 占空比都已生效，0 用档位默认值（[ADR-012](../kb/decisions/adr-012-resource-profiles.md)） |
+| `sdx_host_policy` | 档位里引擎自己做不了的部分：模型和会话归调用方所有，由调用方释放。引擎只给数字，不检查是否照做 |
 | `sdx_stats` | `unit_busy_fraction`：GPU 为命令缓冲的 GPU 时间 / 墙钟时间，ANE 为图调用时间 / 墙钟时间；CPU 为 0 |
 | `generate` | 每步一个 GPU 采样前向，两步在飞；GPU 采样内核 `engine/shaders/sampling/k_sample.metal`；`logits` 为 `generate` 多留一份交替用的缓冲，另有 token 槽和候选暂存，都由 StatePool 分配并计入 `fixed_bytes()`；在 GPU 上采样但没有挂 tap / profiler 时不逐步同步 |
 | 零分配 | 解码路径（`decode`、`generate` 的两条路径）上引擎自身不做堆分配（测试按调用方镜像区分统计）；Metal 驱动内部每个命令缓冲仍有少量分配，不在我们控制内 |

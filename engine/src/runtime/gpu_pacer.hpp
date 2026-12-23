@@ -13,21 +13,52 @@ class GpuPacer {
  public:
   GpuPacer(uint32_t n_layers, uint32_t max_rows);
 
-  // Layers per command buffer of a pass over `rows` tokens; 0 = the whole pass in one.
-  // `budget_s`: the duration limit of a command buffer, 0 = none.
-  [[nodiscard]] uint32_t layers_per_cb(uint32_t rows, double budget_s) const;
-  // Learns from a finished pass over `rows` tokens. True when a command buffer ran so far over
-  // the limit that the prefill chunk was halved.
-  bool observe(uint32_t rows, const backends::metal::GpuTiming& timing, double budget_s);
-  // Tokens of the next prefill chunk.
+  // What a layer costs the GPU is learned for each kind by itself.
+  enum class Kind : uint8_t { kDecode, kPrefill, kShared };  // kShared: with the Neural Engine
+  struct Pass {
+    Kind kind = Kind::kDecode;
+    uint32_t rows = 1;   // tokens
+    uint32_t chunk = 1;  // tokens that go through a layer at once
+  };
+
+  // Layers per command buffer of a pass; 0 = the whole pass in one. `budget_s`: the duration limit
+  // of a command buffer, 0 = none.
+  [[nodiscard]] uint32_t layers_per_cb(const Pass& pass, double budget_s) const;
+  // Learns from a finished pass. True when a command buffer ran so far over the limit that prefill
+  // got smaller chunks, or is not shared for a while.
+  bool observe(const Pass& pass, const backends::metal::GpuTiming& timing, double budget_s);
+  // Tokens of the next prefill chunk on the GPU alone.
   [[nodiscard]] uint32_t prefill_chunk() const { return prefill_chunk_; }
+  // Whether the next chunk may be shared with the Neural Engine. The graphs fix its size, so when
+  // the GPU's part runs too long the alternative is smaller chunks without them. That is tried
+  // again after some of those: another program on the GPU makes a pass look longer than it is.
+  [[nodiscard]] bool may_share() const { return passes_alone_ == 0; }
 
  private:
+  [[nodiscard]] double layer_seconds(const Pass& pass) const;
+  void pause_sharing();
+
   uint32_t n_layers_;
   uint32_t max_rows_;
   uint32_t prefill_chunk_;  // starts conservative, adapts from GPU timing
+  uint32_t passes_alone_ = 0;  // prefill passes to go until sharing is tried again
   double prefill_layer_tok_s_ = 0.0;
+  double shared_layer_tok_s_ = 0.0;
   double decode_layer_s_ = 0.0;
+};
+
+// Keeps the GPU's share of the time under a limit by spacing out the starts of the passes. Pausing
+// after a pass would not do: decode always has a second one queued, which fills the pause.
+class DutyCycle {
+ public:
+  // Sleeps until the next pass may start; `pct` of 100 never does.
+  void wait_turn(uint32_t pct);
+  // A pass took this long on the GPU.
+  void note(double gpu_seconds) { gpu_s_ = gpu_seconds; }
+
+ private:
+  double gpu_s_ = 0.0;
+  double last_start_ = 0.0;
 };
 
 }  // namespace sydrix::runtime

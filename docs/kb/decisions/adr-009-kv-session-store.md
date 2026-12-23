@@ -3,14 +3,14 @@ title: "ADR-009: 闲置会话的 KV 存到 SSD（与推理运行时解耦）"
 slug: "adr-009-kv-session-store"
 source: "local"
 status: "accepted"
-updated: "2026-12-22"
+updated: "2026-12-23"
 tags: [adr, p4, kv-cache, ssd, session-persistence, memory-pressure, privacy]
-summary: "P4 实现。只在请求之间存取整段 KV，生成 token 时不做任何判断；引擎只提供两个无策略的原语（导出 / 导入一段 KV），何时存、存多少、淘汰谁由 Rust 侧的独立模块在单独线程上决定；早写晚丢；默认关闭。含文件格式、接口草案、分步和验收。"
+summary: "已实现（2026-12-23）。只在请求之间存取整段 KV，生成 token 时不做任何判断；引擎只提供两个无策略的原语（导出 / 导入一段 KV），何时存、存多少、淘汰谁由 Rust 侧的独立模块在单独线程上决定；早写晚丢；默认关闭。含文件格式、接口、实现时的改动和验收结果。"
 ---
 
 # ADR-009：闲置会话的 KV 存到 SSD
 
-> 设计已定，**代码在 P4 实现**。依据见调研 [`kv-cache-ssd-offload.md`](../thesis/notes/kv-cache-ssd-offload.md)。标「估算」的数字尚未在引擎里实测。
+> 已在 P4 实现，与设计不同的地方和实测见文末「实现记录」。依据见调研 [`kv-cache-ssd-offload.md`](../thesis/notes/kv-cache-ssd-offload.md)。标「估算」的数字尚未在引擎里实测。
 
 ## 背景
 
@@ -55,7 +55,7 @@ libsydrix       两个无策略原语：导出 / 导入 [first, first + n) 的 K
 - 不启用时不创建 I/O 线程，也不打开任何文件。
 - 换策略、换存储位置（如外接盘），或整个去掉，都不改引擎。
 
-C ABI 草案（P4 落地时写入 `docs/specs/c-abi.md`）：
+C ABI（以 [`c-abi.md`](../../specs/c-abi.md) §4.3.0 为准）：
 
 ```c
 /* Bytes of one token's state; layout_id changes whenever dtype or layout does. */
@@ -92,7 +92,7 @@ sdx_status sdx_session_state_import(sdx_session*, const int32_t* tokens, size_t 
 
 - 预计重算不到 1 s 的会话不写（4B 约 460 token）。判断依据是本机最近测得的 prefill 速度，不写死 token 数，换机器自动适应。
 - 只写整段（32 token），尾巴留给重算。
-- 配额默认 8 GB，超过后按最近使用淘汰。磁盘剩余不足 20 GB 时不写。
+- 配额默认 8 GB，超过后按最近使用淘汰。磁盘剩余不足 20 GB 时不写，并在日志里提示一次。
 - 估算写入量：每天新增 20 万 token ≈ 29 GB，一年约 11 TB。上线后在 `stats` 里给出累计写入量，由实测决定要不要再收紧。
 
 ### ⑥ 隐私
@@ -135,3 +135,36 @@ KV 能近似还原对话内容，**落盘等同于保存聊天记录**：
 
 - 实测恢复时间 > 0.5 s，或开启后解码变慢超过 1%。
 - 单个会话的 KV 就放不进内存（比如长上下文 + 12B MoE），此时再评估解码中换出。
+
+## 实现记录（2026-12-23）
+
+代码：引擎 `engine/src/runtime/session_state.cpp`；存储 `crates/sydrix-session-store`；时机与恢复 `crates/sydrix-server/src/cache.rs` 和 `worker.rs`；命令行 `--session-cache`、`--session-cache-size`、`sydrix cache list|clear`。
+
+与上文设计不同的地方：
+
+| 设计 | 实现 | 原因 |
+| :--- | :--- | :--- |
+| 写盘期间把会话借给 I/O 线程 | 引擎线程自己导出一段到缓冲，I/O 线程只写盘 | 新请求不用等会话还回来，最多等一次内存复制 |
+| （未提到）看门狗升级时引擎线程可能正在空等 | 等级变化时唤醒引擎线程（`Job::Watchdog`） | 否则闲置时的 L1 不会提前写，L3 要等下一个请求才释放 |
+| （未提到）何时续写旧条目 | 公共前缀 ≥ 该条目的一半就续写，否则新建 | 避免一个很短的共同开头（系统提示）毁掉另一段长对话 |
+| `stats` 里给出累计写入量 | 记在存储目录里，由 `sydrix cache list` 显示 | 引擎不知道有 SSD，`sdx_stats` 不该出现它 |
+| 额外内存计入 `MemoryLedger` | 不计入：最多两段缓冲（4B 约 9.4 MB），写完即释放 | 缓冲在 Rust 侧，低于 16 MB 的验收线 |
+| 每段的 xxh64 只算状态 | 链式：每段的哈希还包含本段 token 和前一段的哈希 | 索引里的 token 坏了一位仍是合法 JSON，会把别的 token 的状态当成自己的（随机损坏测试发现） |
+| Time Machine 排除 | 直接设置扩展属性，不调用 `tmutil` | `tmutil` 在繁忙时一次要 11 s |
+
+实测（M2 Pro 16 GB，macOS 27.3.1，机器上有系统后台任务，时间偏保守）：
+
+| 项 | 标准 | 结果 |
+| :--- | :--- | :--- |
+| 正确性 | 0.6B 两种量化逐 token 一致 | 通过（`crates/sydrix-server/tests/session_cache.rs`，新进程从盘上恢复） |
+| 恢复 | 4B、4K < 0.5 s | 4192 token 用 266 ms（同一段首次 prefill 约 10.5 s） |
+| 新请求被写盘拖延 | < 20 ms | 写盘中 180 ms，闲置后同一请求 199 ms，单次对比看不出拖延 |
+| 健壮性 | 截断或损坏时退回重算 | 通过：10 类随机损坏共 1000 例，0 次错误状态、0 次崩溃（`crates/sydrix-session-store/src/tests.rs`，约 2 s）；真实模型中段翻转一位，答案不变 |
+| 写入量 | — | 4224 token 写 0.58 GiB |
+| 生成零开销 | tg128 变化 < 1% | 0.6B +0.14% ± 0.18%，4B +0.26% ± 0.55%（±为标准误） |
+| 内存 | 额外 ≤ 16 MB | 写盘期间的占用没有高于写盘前（4B） |
+| L3 释放 | 1 s（系统收回 1.5 s） | 生成途中触发：0.30 s / 1.08 s |
+| 关闭时 | 不产生文件和线程 | `cache: None` 时不创建存储对象；代码检查，没有单独测 |
+
+已知限制，出现前不加机制：磁盘读取挂死（如拔掉外置盘）时恢复会一直等；一次写失败后，本进程不再写盘，重启后恢复。
+

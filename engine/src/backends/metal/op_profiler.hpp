@@ -7,6 +7,7 @@
 
 #include "backends/metal/metal_device.hpp"
 #include "core/status.hpp"
+#include "core/trace.hpp"
 
 namespace sydrix::backends::metal {
 
@@ -20,6 +21,7 @@ class OpProfiler {
     std::string op;
     double seconds = 0.0;
     uint64_t bytes = 0;  // weights / KV the op has to read, 0 when not tracked
+    uint64_t flops = 0;  // of matrix products, 0 for other ops
     uint64_t count = 0;
   };
 
@@ -28,7 +30,10 @@ class OpProfiler {
 
   // Pass descriptor of the encoder for the next op; null once the sample buffer is full (the op
   // then runs untimed and dropped() counts it).
-  MTL::ComputePassDescriptor* begin(const std::string& op, uint64_t bytes);
+  MTL::ComputePassDescriptor* begin(const std::string& op, uint64_t bytes, uint64_t flops);
+  // Also records every op, with its place in time; null to stop.
+  void set_trace(core::Trace* trace) { trace_ = trace; }
+  [[nodiscard]] core::Trace* trace() const { return trace_; }
   // Adds every op begun since the last call to the totals. The GPU must have finished them.
   void resolve();
 
@@ -40,10 +45,13 @@ class OpProfiler {
   struct Pending {
     std::string op;
     uint64_t bytes = 0;
+    uint64_t flops = 0;
   };
 
   OpProfiler() = default;
 
+  MTL::Device* device_ = nullptr;
+  core::Trace* trace_ = nullptr;
   NS::SharedPtr<MTL::CounterSampleBuffer> samples_;
   std::vector<Pending> pending_;
   std::vector<Total> totals_;

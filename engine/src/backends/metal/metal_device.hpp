@@ -27,7 +27,7 @@ class AutoreleaseScope {
 // Command buffers of the queue that may be unfinished at a time; opening one more blocks. A pass
 // split with the Neural Engine is encoded completely before the same thread lets the GPU go on, so
 // it must fit as a whole, next to a pass that is still running. Metal's default is 64.
-inline constexpr uint32_t kMaxOpenCbs = 256;
+inline constexpr uint32_t kMaxOpenCbs = 512;
 
 // Owns the GPU device, its command queue and (optionally) the engine's metallib.
 class MetalDevice {
@@ -66,6 +66,10 @@ class MetalDevice {
   // Wraps page-aligned host memory (e.g. an mmap) without copying; the memory must outlive the
   // buffer and must not be freed by Metal.
   Result<NS::SharedPtr<MTL::Buffer>> wrap_host_memory(const void* data, uint64_t bytes);
+
+  // Room for `count` GPU timestamps taken at encoder boundaries. kUnsupported when the device
+  // cannot do that (Apple GPUs can).
+  Result<NS::SharedPtr<MTL::CounterSampleBuffer>> new_timestamp_buffer(uint32_t count);
 
   // Runs k_add_f32 from engine/shaders/common/k_selftest.metal and verifies the output.
   Status selftest();

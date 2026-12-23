@@ -4,6 +4,7 @@
 #include <optional>
 #include <utility>
 
+#include "core/clock.hpp"
 #include "core/home.hpp"
 #include "core/log.hpp"
 #include "core/xxh64.hpp"
@@ -87,8 +88,10 @@ Result<std::unique_ptr<Model>> Model::load(Runtime& runtime, const std::filesyst
   // Counted in full: the GPU wires whatever it reads (ADR-007 ②).
   // A caller that queues for the slot gets it the moment the previous holder exits, before the
   // system has reclaimed that process's weights, so it also waits for the memory to come back.
+  // So do the Neural Engine graphs, until the same moment.
   const double settle =
       std::min(static_cast<double>(runtime.memory_wait_seconds()), kReclaimSettleSeconds);
+  model->reclaimed_by_ = core::monotonic_seconds() + settle;
   auto reserved =
       runtime.memory().reserve_within(resource::MemCategory::kWeights, model->weight_bytes_,
                                       "weights of " + model->model_id_, settle);
@@ -133,6 +136,17 @@ void Model::load_offload() {
   if (!split_) {
     return;
   }
+  const auto& m = split_->manifest;
+  if (const auto part = offload(); part != nullptr) {
+    // Some layers are shared already; it takes room for all of them to start over.
+    if (runtime_.memory().available() + part->bytes() < m.weight_bytes) {
+      return;
+    }
+    std::lock_guard lock(offload_mutex_);
+    offload_.reset();
+  }
+  runtime_.memory().wait_available(m.weight_bytes,
+                                   std::max(0.0, reclaimed_by_ - core::monotonic_seconds()));
   auto offload = FfnOffload::create(*runtime_.gpu(), runtime_.memory(), *split_);
   if (!offload.is_ok()) {
     log::warn("prefill runs on the GPU alone: " + offload.status().message());
@@ -141,14 +155,18 @@ void Model::load_offload() {
     }
     return;
   }
-  const auto& m = split_->manifest;
-  log::info("prefill shares its FFNs with the Neural Engine (" + m.framework + ", " +
-            std::to_string(m.weight_bits) + "-bit weights, " +
-            resource::format_bytes(offload.value()->bytes()) + ")");
-  split_.reset();
+  const uint32_t layers = offload.value()->layers();
+  const bool all = layers == m.layers.size();
+  log::info("prefill shares the FFNs of " + std::to_string(layers) + " layers with the Neural Engine (" +
+            m.framework + ", " + std::to_string(m.weight_bits) + "-bit weights, " +
+            resource::format_bytes(offload.value()->bytes()) +
+            (all ? ")" : "; no memory for all " + std::to_string(m.layers.size()) + ")"));
   {
     std::lock_guard lock(offload_mutex_);
     offload_ = std::move(offload.value());
+  }
+  if (all) {
+    split_.reset();
   }
   runtime_.coordinator().update_usage(runtime_.memory().usage().total, 0);
 }

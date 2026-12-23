@@ -5,6 +5,7 @@
 ## 1. Project Overview
 
 - **Project**: `Sydrix_RT` — a lightweight, native Apple Silicon Metal inference engine (C++20 + `metal-cpp`, targeting Apple M2 Pro with 16 GB unified memory / 200 GB/s bandwidth).
+- **What "fast" means here**: the goal is the highest possible *heterogeneous* inference efficiency on unified memory, measured over a stretch of real inference (many turns, prefill and decode mixed, growing context) with the bubbles that GPU + ANE cooperation creates. Peak tok/s and the ideal rate or occupancy of a single unit are diagnostics, never goals ([ADR-011](docs/kb/decisions/adr-011-evaluation-framework.md) ⑥).
 - **Knowledge Base Root**: `docs/kb/`
 - **Primary Google Drive Source**: `本地推理引擎研发资料` (`1lTLFEP6lAkLHRUUQgHMHPXjDmONOUlPw`)
   - `docs/` folder ID: `1-EEdcP0NPmVq8WnrLhKsRItV_LY5HQ5v` → maps to `docs/kb/docs/`

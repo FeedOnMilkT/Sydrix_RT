@@ -27,6 +27,10 @@ struct AneManifest {
   std::string framework;
   uint32_t weight_bits = 0;
   uint32_t tokens = 0;  // tokens per call; the graphs have this one shape
+  // Fewer tokens than this are faster on the GPU alone; a call computes all `tokens` anyway.
+  uint32_t min_tokens = 0;
+  // The same for a prompt that comes after a pause: the Neural Engine has to wake up first.
+  uint32_t min_tokens_asleep = 0;
   uint32_t hidden = 0;
   uint32_t units = 0;  // the last `units` intermediate units of every FFN are in the graphs
   uint64_t weight_bytes = 0;

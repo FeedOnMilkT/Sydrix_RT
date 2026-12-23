@@ -78,6 +78,17 @@ Result<AneManifest> read_ane_manifest(const std::filesystem::path& path) {
       m.tokens < 2 || m.hidden == 0 || m.units == 0) {
     return bad(path, "missing or invalid field");
   }
+  m.min_tokens = m.tokens;  // unless it was measured
+  if (j.contains("min_tokens") && (!read_uint(j, "min_tokens", m.min_tokens) ||
+                                   m.min_tokens < 2 || m.min_tokens > m.tokens)) {
+    return bad(path, "invalid min_tokens");
+  }
+  m.min_tokens_asleep = 2 * m.tokens;
+  if (j.contains("min_tokens_asleep") &&
+      (!read_uint(j, "min_tokens_asleep", m.min_tokens_asleep) ||
+       m.min_tokens_asleep < m.min_tokens)) {
+    return bad(path, "invalid min_tokens_asleep");
+  }
   const auto layers = j.find("layers");
   if (layers == j.end() || !layers->is_array() || layers->empty()) {
     return bad(path, "no layers");

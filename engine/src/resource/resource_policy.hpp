@@ -14,8 +14,12 @@ struct ResourcePolicy {
   uint64_t memory_budget_bytes = 0;    // what models and sessions may hold
   uint64_t headroom_bytes = 0;         // reclaimable memory left to the rest of the system
   uint32_t max_command_buffer_us = 0;  // longest single command buffer (ADR-007 ⑤)
+  uint32_t gpu_duty_cycle_pct = 100;   // largest share of the time on the GPU
   uint32_t l1_step_pause_ms = 0;       // pause between decode steps at watchdog L1
   uint32_t l2_step_pause_ms = 0;       // and at L2
+  // For the program around the engine, which owns models and sessions (sdx_host_policy):
+  bool release_model_on_pressure = false;  // at L3 the weights go too, not only the session
+  uint32_t idle_release_s = 0;             // release everything after this long idle, 0 = never
 };
 
 // `gpu_working_set_bytes`: Metal's recommended maximum, 0 when there is no GPU.

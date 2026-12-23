@@ -125,7 +125,7 @@ Runtime 里有一个 `MemoryWatchdog` 线程，每 250 ms 采样一次，同时�
 - **登记文件：** `$SYDRIX_HOME/run/memory.json`，读写时用 `flock` 加锁。每个持有 Runtime 的进程在其中登记一行 `{pid, 命令, 预留字节, 是否持有 GPU 重任务槽, 时间}`。读取时用 `kill(pid, 0)` 剔除已死进程的行；已退出但父进程还没回收的僵尸进程也算已死（`kill` 对它仍返回成功，2026-12-22 曾因此让排队的进程一直等到超时）。
 - **GPU 重任务槽：** 全机同时只发一个。加载模型和 prefill 前先拿槽；拿不到时，按等待策略排队或报错。
 - **等待模式：** 由 `SYDRIX_MEMORY_WAIT=<秒>` 或 `RuntimeOptions.memory_wait` 开启。引擎测试、`smoke`、`bench` 默认等待 600 秒；server 和交互式 `run` 默认不等待。
-- **拿到槽后等系统回收：** 前一个进程刚退出时，它的 wired 内存还没还给系统，紧接着的准入会误拒。等待模式下，如果只差系统余量（没有超出档位预算），最多重试 5 秒（`MemoryLedger::reserve_within`，2026-12-22 由 two-procs 场景发现）。
+- **拿到槽后等系统回收：** 前一个进程刚退出时，它的 wired 内存还没还给系统，紧接着的准入会误拒。等待模式下，如果只差系统余量（没有超出档位预算），最多重试 5 秒（`MemoryLedger::reserve_within`，2026-12-22 由 two-procs 场景发现）。ANE 图等到同一时刻为止（2026-12-23）：权重一等到够用就开始加载，图若不等，就只装得下几层，而且要到下一个会话才会重试。
 - **一键停止：** `scripts/dev gpu-stop` 读取登记文件，给登记的 Sydrix 进程发 SIGTERM。卡顿时，开发者和 agent 都用这一条命令止损。
 - **只是建议性的。** 非 Sydrix 进程（llama-bench、mlx）不登记，由 ② 的系统余量兜住。用它们做对照时，由 bench 脚本先拿槽，再启动它们。
 

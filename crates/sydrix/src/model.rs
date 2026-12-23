@@ -50,6 +50,8 @@ pub struct ModelInfo {
     pub context_length: u32,
     pub placed_units: Units,
     pub weight_bytes: u64,
+    /// Layers whose FFN the Neural Engine takes part in now, during prefill.
+    pub shared_layers: u32,
 }
 
 /// A loaded model. Borrows the runtime; sessions borrow the model, so the compiler enforces the
@@ -74,6 +76,7 @@ impl Model<'_> {
             context_length: info.context_length,
             placed_units: Units(info.placed_units),
             weight_bytes: info.weight_bytes,
+            shared_layers: info.shared_layers,
         })
     }
 

@@ -28,10 +28,14 @@ usage: scripts/dev <command> [args]
   bench ..     sydrix vs llama.cpp on one model: pp/tg tables in
                .scratch/bench/<date>-<topic>/; --baseline writes tools/bench/baselines/,
                --check fails on a >5% tg128/pp512 regression (tools/bench/run_bench.py)
+  eval ..      speed, hardware use, idle time by cause and quality of the engine in one record;
+               --quick, --against last (tools/eval/run_eval.py, ADR-011)
   profile-ops ..  GPU time and bandwidth per kernel of one .sdx (tools/bench/kernels)
   tune-gpu ..  measure the ChipProfile row of this Mac's GPU (tools/bench/kernels/tune_gpu.py)
   bench-deps   clone and build the pinned llama.cpp llama-bench under $SYDRIX_HOME/tools
   stress ..    run ADR-007 anti-freeze acceptance suite (tools/bench/stress/run_stress.py)
+  profiles ..  what each resource profile costs the app in front
+               (tools/bench/profiles/run_profiles.py, ADR-012)
   gpu-status   list live Sydrix processes registered in $SYDRIX_HOME/run/memory.json
   gpu-stop     send SIGTERM to all registered Sydrix GPU processes (ADR-007 ⑥)
   info         print detected compute units (sydrix info)
@@ -53,6 +57,7 @@ case "$cmd" in
     ctest --preset dev
     cargo test --workspace
     uv run --project tools python -m unittest discover -s tools/ane
+    uv run --project tools python -m unittest discover -s tools/eval
     ;;
   fmt)
     cargo fmt --all
@@ -84,7 +89,7 @@ case "$cmd" in
   ane-calibrate)
     cargo build --release -p sydrix-cli
     cmake --preset release >/dev/null
-    cmake --build --preset release --target sydrix_roofline >/dev/null
+    cmake --build --preset release --target sydrix_roofline sydrix_eval_probe >/dev/null
     uv run --project tools python tools/ane/calibrate.py "$@"
     ;;
   roofline)
@@ -94,6 +99,9 @@ case "$cmd" in
     ;;
   bench)
     uv run --project tools python tools/bench/run_bench.py "$@"
+    ;;
+  eval)
+    uv run --project tools python tools/eval/run_eval.py "$@"
     ;;
   profile-ops)
     cmake --preset release >/dev/null
@@ -111,6 +119,7 @@ case "$cmd" in
     cmake --build --preset dev --target sydrix_stress_probe
     uv run --project tools python tools/bench/stress/run_stress.py "$@"
     ;;
+  profiles) uv run --project tools python tools/bench/profiles/run_profiles.py "$@" ;;
   gpu-status) python3 tools/bench/gpu_slot.py status "$@" ;;
   gpu-stop) python3 tools/bench/gpu_slot.py stop "$@" ;;
   info) cargo run -q -p sydrix-cli -- info "$@" ;;

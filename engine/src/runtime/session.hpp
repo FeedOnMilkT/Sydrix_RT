@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "core/status.hpp"
+#include "core/trace.hpp"
 #include "runtime/gpu_forward.hpp"
 #include "runtime/gpu_pacer.hpp"
 #include "runtime/model.hpp"
@@ -116,6 +117,18 @@ class Session {
   Status generate(const GenerateOptions& options, TokenCallback on_token, GenerateResult& result);
 
   Status truncate(size_t keep_tokens);
+  // The state of tokens as bytes, so that it can outlive the session (ADR-009). A policy-free copy:
+  // when, where and how much is the caller's business.
+  struct StateInfo {
+    uint64_t bytes_per_token = 0;
+    uint64_t layout_id = 0;  // changes whenever the exported bytes mean something else
+  };
+  [[nodiscard]] StateInfo state_info() const;
+  // Copies the state of tokens [first, first + n) to `dst` (n * bytes_per_token bytes).
+  Status export_state(size_t first, size_t n, std::span<std::byte> dst) const;
+  // Appends `tokens`, whose state export_state() wrote for exactly this many tokens at this
+  // position. No forward pass runs, so no logits are pending afterwards, as after truncate().
+  Status import_state(std::span<const int32_t> tokens, std::span<const std::byte> src);
   // Immediately frees StatePool buffers back to Metal and MemoryLedger (ADR-007 ④ L3).
   void release_state();
   [[nodiscard]] bool state_released() const { return pool_ == nullptr; }
@@ -131,23 +144,37 @@ class Session {
   [[nodiscard]] uint32_t adaptive_prefill_chunk() const { return pacer_.prefill_chunk(); }
   void set_tap(ForwardTap* tap) { tap_ = tap; }
   void set_profiler(backends::metal::OpProfiler* profiler) { profiler_ = profiler; }
+  // The pipeline of generate(): one event per command buffer, per encoded step and per callback.
+  // Unlike a profiler it leaves the pipeline as it is.
+  void set_pipeline_trace(core::Trace* trace) { pipeline_trace_ = trace; }
 
  private:
   Session(Model& model, std::unique_ptr<StatePool> pool, const StatePool::Shape& shape);
 
+  // Calls fn(array, run_bytes) for every array [max_ctx, run_bytes] of the state, in export order.
+  template <typename Fn>
+  void for_each_state_array(Fn&& fn) const;
   Status check_tokens(std::span<const int32_t> tokens) const;
   // kMemoryPressure once the state has been released.
   [[nodiscard]] Status check_state() const;
   // kMemoryPressure with `what` and the watchdog's reason.
   [[nodiscard]] Status pressure_error(const char* what) const;
   Status wait_out_pressure();
-  [[nodiscard]] uint32_t layers_per_cb(uint32_t rows) const;
+  // The graphs that share the next pass when `remaining` tokens are left; null = the GPU alone.
+  // Asked once per pass: the answer depends on the time.
+  [[nodiscard]] std::shared_ptr<FfnOffload> sharing(size_t remaining) const;
+  [[nodiscard]] uint32_t layers_per_cb(const GpuPacer::Pass& pass) const;
   // Adds a finished pass to the statistics and lets the pacer learn from it.
-  void record_timing(uint32_t rows, const backends::metal::GpuTiming& timing);
-  // One forward chunk (rows <= max_rows; <= max_logit_rows when all_logits).
-  Status forward(std::span<const int32_t> tokens, bool all_logits);
-  // Tokens of the next prefill chunk when `remaining` are left.
-  [[nodiscard]] size_t next_chunk(size_t remaining) const;
+  void record_timing(const GpuPacer::Pass& pass, const backends::metal::GpuTiming& timing);
+  // The next pass of a prefill with `remaining` tokens left, and what shares it.
+  struct Step {
+    size_t tokens = 0;
+    std::shared_ptr<FfnOffload> offload;
+  };
+  [[nodiscard]] Step next_pass(size_t remaining) const;
+  // One pass over all `tokens`, shared with `offload` unless that is null.
+  Status forward(std::span<const int32_t> tokens, Logits logits,
+                 const std::shared_ptr<FfnOffload>& offload = nullptr);
   Status ensure_logits();
   // Applied between two steps (ADR-007 ④): pauses at L1 and L2 as long as the resource policy
   // says; true at L3, when the caller must release the state.
@@ -173,12 +200,14 @@ class Session {
   std::vector<int32_t> history_;  // capacity max_ctx_, reserved up front
   uint32_t max_ctx_ = 0;
   GpuPacer pacer_;
+  DutyCycle duty_;
   bool logits_valid_ = false;
   uint32_t logits_row_ = 0;
   bool logits_in_alt_ = false;  // pending logits are in GpuState::logits_alt (after generate())
   std::array<backends::metal::PendingCbs, kGenSlots> pending_;  // generate()
   ForwardTap* tap_ = nullptr;
   backends::metal::OpProfiler* profiler_ = nullptr;
+  core::Trace* pipeline_trace_ = nullptr;
 };
 
 }  // namespace sydrix::runtime

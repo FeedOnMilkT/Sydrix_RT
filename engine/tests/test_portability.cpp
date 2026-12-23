@@ -109,6 +109,10 @@ TEST_CASE("policy: budgets and headroom scale with the machine") {
   CHECK(dedicated.headroom_bytes == 2 * kGiB);
   CHECK(companion.headroom_bytes == 4 * kGiB);
   CHECK(companion.memory_budget_bytes == 7 * kGiB);
+  // The companion gives way: to the foreground all the time, and altogether when nobody uses it.
+  CHECK(dedicated.gpu_duty_cycle_pct == 100 && companion.gpu_duty_cycle_pct <= 50);
+  CHECK(!dedicated.release_model_on_pressure && companion.release_model_on_pressure);
+  CHECK(dedicated.idle_release_s == 0 && companion.idle_release_s > 0);
   CHECK(resource_policy(Profile::kDedicated, 64 * kGiB, 0).headroom_bytes == 64 * kGiB * 12 / 100);
   CHECK(resource_policy(Profile::kCompanion, 64 * kGiB, 0).headroom_bytes == 16 * kGiB);
 }

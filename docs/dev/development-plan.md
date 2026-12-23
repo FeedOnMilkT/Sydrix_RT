@@ -3,7 +3,7 @@ title: "Sydrix_RT 正式开发计划"
 slug: "development-plan"
 source: "local"
 status: "accepted"
-updated: "2026-12-22"
+updated: "2026-12-23"
 tags: [plan, architecture, baseRT, heterogeneous, ane, roofline, resource-profile, rust, cpp20, pi-agent, roadmap]
 summary: "以 BaseRT 为蓝本、面向 CPU+GPU+ANE 极致异构计算的 C++20 推理后端 + Rust 前端：整体架构、异构放置设计、双资源档位、模型解耦、P0–P7 里程碑与验收标准。"
 ---
@@ -228,7 +228,7 @@ const char* sdx_last_error(void);
 
 ### 6.2 两个档位
 
-> 两档的预算、保底线、命令缓冲上限和压力下的停顿集中在 `resource_policy()`（`resource/resource_policy.cpp`），按本机内存缩放。P4 做调控器时再决定要不要配置文件；在那之前不放没人读的 TOML。
+> 下表是最初的设想。**实际取值和取舍见 [ADR-012](../kb/decisions/adr-012-resource-profiles.md)（2026-12-23）**：数字集中在 `resource_policy()`，按本机内存缩放，没有配置文件；companion 的 GPU 占空比为 40%；QoS、Q8 KV 和把 decode 算子放到 ANE 都没有做，理由在 ADR 里。
 
 | 维度 | `dedicated`（整机） | `companion`（日常） |
 | :--- | :--- | :--- |
@@ -294,9 +294,11 @@ const char* sdx_last_error(void);
 - `hetero/`：代价表采集（`sydrix calibrate`）、RooflineModel、DP Planner、PlacementPlan；Scheduler 跨单元依赖和 Prefill 因果流水。
 - **退出标准**：Qwen3（0.6B–4B）Prefill **比 P2 的 GPU 基线快 ≥ 1.3×**（目标值在 roofline 实测后修正写入 ADR），Decode 不退化；数值对拍仍然通过。
 
-### P4 评测、资源档位与调控器
+### P4 评测、资源档位与调控器（已完成 2026-12-23）
 
-> 顺序（用户 2026-12-22 确认，见 [ADR-011](../kb/decisions/adr-011-evaluation-framework.md)）：恢复 macOS 27 环境 → 评测框架 v1 → Core AI 试做（与 Core ML 对比后决定去留） → KV 存 SSD → 资源档位。之后进入 P5。
+> 验收：companion 下前台 CPU 损失最大 12.5%、帧率损失最大 3.8%，GPU 占空比 40%（[ADR-012](../kb/decisions/adr-012-resource-profiles.md)）；内存释放 0.29 s；压测 6 个场景通过。整段对话的速度和全部数据见 [P4 报告](../kb/decisions/bench-p4-hetero-m2pro.md)，OKR 打分 0.63，遗留项见[交接](handoffs/2026-12-23-p4-complete.md)。
+>
+> 顺序（用户 2026-12-22 确认，见 [ADR-011](../kb/decisions/adr-011-evaluation-framework.md)）：恢复 macOS 27 环境 → 评测框架 v1 → Core AI 后端（保留，与 Core ML 并存；对比只决定默认用哪个，用户 2026-12-23 决定） → KV 存 SSD → 资源档位。之后进入 P5。努力方向见 [P4 OKR](p4-okr.md)，是否结束只看下面的退出标准。
 
 - **闲置会话的 KV 存到 SSD**（设计见 [ADR-009](../kb/decisions/adr-009-kv-session-store.md)）：只在请求之间存取，生成循环不加任何判断；引擎给导出 / 导入两个原语，策略在独立的 Rust 模块；早写晚丢，默认关闭。在 P5 之前完成。
 - dedicated / companion 两档：每个档位的 Planner 目标函数、内存预算、KV 精度、节流、QoS、内存压力响应、空闲释放。
@@ -334,7 +336,7 @@ const char* sdx_last_error(void);
 | D5 | 约束解码：前端算 token mask，后端在 GPU 采样时应用 |
 | D6 | 内核参考 llama.cpp / MLX Steel / llm.c / Apple MPP 指南 |
 | D7 | 放置方法：本机 roofline + 离线 profiling 代价表 + DP Planner（+ 可选的 trace 引导搜索），加载期固定，运行期不搜索。P3 先只选一个切分比例，DP 推迟到 P5 / P6（ADR-010） |
-| D8 | ANE 只通过公开框架使用：Core ML 已实现，Core AI 在同一接口后预留（ADR-010）；Objective-C++ 只允许出现在 `engine/src/backends/ane/` |
+| D8 | ANE 只通过公开框架使用：Core ML 与 Core AI 在同一接口后并存（ADR-010；用户 2026-12-23 决定 Core AI 一直保留）；Objective-C++ 和 Swift 只允许出现在 `engine/src/backends/ane/` |
 | ADR-002 | 量化模型以 HF 上的 GGUF 为主输入；`.sdx` 无损保留源量化（只重排不改数值），首批 `q8_0` / `q4_k` / `q6_k` |
 | ADR-003 | 正确性验证分档（全局标准）：每个模型只做固定问题冒烟测试；新量化类型、新架构第一次出现时用小模型（或截断层数的模型）与 HF 对拍一次 |
 | ADR-004 | 只接入量化模型：转换器只接受量化 GGUF，不再有 safetensors / f16 模型的转换、对拍和测试 |

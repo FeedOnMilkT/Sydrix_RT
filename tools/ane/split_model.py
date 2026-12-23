@@ -1,11 +1,15 @@
 """How many FFN units the Neural Engine should take: an extended roofline fitted to this machine.
 
-After HeteroMosaic (docs/kb/thesis/notes/heterogeneous-papers.md §2). A prefill chunk with `n` of an
-FFN's `inter` units on the Neural Engine takes
+After HeteroMosaic (docs/kb/thesis/notes/heterogeneous-papers.md §2). Two chunks of a prompt take
+turns in every layer: while the GPU computes the attention of one, the Neural Engine has the FFN of
+the other. Neither unit waits as long as it has less to do than the other one, so a chunk with `n`
+of an FFN's `inter` units on the Neural Engine takes as long as the busier unit:
 
-    fixed + layers * max(gpu(inter - n), ane(n), bytes(n) / shared bandwidth)
+    max(fixed + layers * gpu(inter - n),
+        unsplit + layers * max(ane(n), bytes(n) / shared bandwidth))
 
-where a unit's time is overhead + max(flops / (efficiency * peak), bytes / bandwidth). Peaks,
+where a unit's time is overhead + max(flops / (efficiency * peak), bytes / bandwidth), `fixed` is
+the rest of the GPU's work and `unsplit` the part of it in the layers that are not split. Peaks,
 bandwidths and overheads come from the machine's roofline.json; the two efficiencies and `fixed` are
 fitted to chunks timed in the engine. Nothing here touches hardware or names a chip.
 """
@@ -47,11 +51,12 @@ class Machine:
 
 @dataclass(frozen=True)
 class Ffn:
-    """The split part of a model: `layers` SwiGLU FFNs over chunks of `tokens`."""
+    """The FFNs of a model: SwiGLU over chunks of `tokens`, split in `layers` of `all_layers`."""
 
     hidden: int
     inter: int
     layers: int
+    all_layers: int
     tokens: int
     gpu_bytes_per_weight: float
     ane_bytes_per_weight: float
@@ -98,17 +103,26 @@ class SplitModel:
         moved = self.ffn.tokens * self.ffn.hidden * (4 + 2 + 2 + 4 + 4)
         return self.machine.submit_s + moved / self.machine.gpu_bandwidth
 
-    def chunk_s(self, units: int) -> float:
+    def gpu_total_s(self, units: int) -> float:
+        """All the GPU has to do for one chunk."""
         f = self.ffn
-        gpu_units = f.inter - units
+        handover = self.handover_s() if units != 0 else 0.0
+        return self.fixed_s + f.layers * (self.gpu_s(f.inter - units) + handover)
+
+    def ane_total_s(self, units: int) -> float:
+        """The graphs of one chunk, after the layers in which the Neural Engine has no part."""
+        f = self.ffn
         read = (
-            f.weights(gpu_units) * f.gpu_bytes_per_weight
+            f.weights(f.inter - units) * f.gpu_bytes_per_weight
             + f.weights(units) * f.ane_bytes_per_weight
         )
-        layer = max(self.gpu_s(gpu_units), self.ane_s(units), read / self.machine.shared_bandwidth)
-        if units != 0:
-            layer += self.handover_s()
-        return self.fixed_s + f.layers * layer
+        graphs = f.layers * max(self.ane_s(units), read / self.machine.shared_bandwidth)
+        return self.gpu_total_s(0) * (1 - f.layers / f.all_layers) + graphs
+
+    def chunk_s(self, units: int) -> float:
+        if units == 0:
+            return self.gpu_total_s(0)
+        return max(self.gpu_total_s(units), self.ane_total_s(units))
 
     def best_units(self, candidates: list[int]) -> int:
         return min(candidates, key=self.chunk_s)
@@ -151,12 +165,16 @@ class Choice:
     samples: list[Sample]
 
 
+def neighbour_step(candidates: list[int]) -> int:
+    return max(1, round(len(candidates) / 16))
+
+
 def next_to(fastest: Sample, model: SplitModel, candidates: list[int]) -> list[int]:
     """The shares on both sides of the fastest one; first the one that relieves the slower unit."""
     if fastest.units == 0:
         return candidates[:1]
-    step = max(1, round(len(candidates) / 16))
-    waits_for_gpu = model.gpu_s(model.ffn.inter - fastest.units) > fastest.ane_call_s
+    step = neighbour_step(candidates)
+    waits_for_gpu = model.gpu_total_s(fastest.units) > model.ane_total_s(fastest.units)
     here = candidates.index(fastest.units)
     sides = [here + step, here - step] if waits_for_gpu else [here - step, here + step]
     return [candidates[i] for i in sides if 0 <= i < len(candidates)]
@@ -167,13 +185,17 @@ def choose(
     ffn: Ffn,
     candidates: list[int],
     measure: Callable[[int], Sample],
+    accurate: Callable[[int], bool],
     max_builds: int = 6,
 ) -> Choice:
     """Measures where the model predicts the optimum, refits, and repeats until it has nothing
     better to offer; then steps from the fastest share to its neighbours until neither is faster,
     because the Neural Engine's efficiency is not quite the same for every shape. Only
     measured speeds decide: the result is the smallest share (least memory)
-    within 2% of the fastest, and 0 unless that beats the GPU alone by 3%."""
+    within 2% of the fastest, and 0 unless that beats the GPU alone by 3%.
+
+    A share that is not `accurate` (asked after it was measured) gives way to the next smaller one:
+    the error grows with the share, so the first one that passes is the fastest that does."""
     samples = [measure(0)]
     model = fit(machine, ffn, samples)
     while len(samples) <= max_builds:
@@ -191,5 +213,13 @@ def choose(
         model = fit(machine, ffn, samples)
     fastest = min(s.chunk_s for s in samples)
     good = min((s for s in samples if s.chunk_s <= 1.02 * fastest), key=lambda s: s.units)
-    alone = samples[0].chunk_s
-    return Choice(good.units if good.chunk_s < 0.97 * alone else 0, model, samples)
+    pays = 0.97 * samples[0].chunk_s
+    while good.chunk_s < pays and not accurate(good.units):
+        smaller = candidates.index(good.units) - neighbour_step(candidates)
+        if smaller < 0:
+            return Choice(0, model, samples)
+        known = {s.units: s for s in samples}
+        good = known.get(candidates[smaller]) or measure(candidates[smaller])
+        if good.units not in known:
+            samples.append(good)
+    return Choice(good.units if good.chunk_s < pays else 0, model, samples)

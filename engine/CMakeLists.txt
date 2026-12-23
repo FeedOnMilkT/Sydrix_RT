@@ -22,8 +22,27 @@ target_compile_definitions(sydrix_nlohmann_json INTERFACE JSON_USE_IMPLICIT_CONV
 # ---------------------------------------------------------------------------
 # libsydrix (static) — the engine
 # ---------------------------------------------------------------------------
+# Core AI has a Swift interface only: its bridge becomes one object of the library, which names the
+# frameworks it needs itself. An SDK without Core AI (before macOS 27) gets a stand-in.
+execute_process(COMMAND xcrun --sdk macosx --show-sdk-path
+  OUTPUT_VARIABLE sydrix_sdk OUTPUT_STRIP_TRAILING_WHITESPACE)
+if(EXISTS "${sydrix_sdk}/System/Library/Frameworks/CoreAI.framework")
+  set(sydrix_coreai "${CMAKE_CURRENT_BINARY_DIR}/coreai_bridge.o")
+  set(sydrix_coreai_src "${CMAKE_CURRENT_SOURCE_DIR}/src/backends/ane/coreai_bridge.swift")
+  add_custom_command(OUTPUT "${sydrix_coreai}"
+    COMMAND xcrun --sdk macosx swiftc -c -parse-as-library -swift-version 5 -O
+            -target "arm64-apple-macos${CMAKE_OSX_DEPLOYMENT_TARGET}" -module-name sydrix_coreai
+            "${sydrix_coreai_src}" -o "${sydrix_coreai}"
+    DEPENDS "${sydrix_coreai_src}" VERBATIM)
+  set_source_files_properties("${sydrix_coreai}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+else()
+  set(sydrix_coreai src/backends/ane/coreai_stub.cpp)
+endif()
+
 add_library(sydrix STATIC
+  ${sydrix_coreai}
   src/backends/ane/ane_probe.mm
+  src/backends/ane/coreai_graph_set.cpp
   src/backends/ane/coreml_graph_set.mm
   src/backends/ane/frameworks.cpp
   src/backends/cpu/cpu_info.cpp
@@ -58,6 +77,7 @@ add_library(sydrix STATIC
   src/runtime/runtime.cpp
   src/runtime/session.cpp
   src/runtime/session_generate.cpp
+  src/runtime/session_state.cpp
   src/runtime/state_pool.cpp
   src/sampling/sampler.cpp)
 add_dependencies(sydrix sydrix_metallib)
@@ -99,6 +119,7 @@ if(SYDRIX_BUILD_TESTS)
     tests/test_sampler.cpp
     tests/test_sampler_gpu.cpp
     tests/test_sdx_file.cpp
+    tests/test_session_state.cpp
     tests/test_watchdog.cpp
     tests/reference/dtype_codec.cpp
     tests/reference/ref_forward.cpp

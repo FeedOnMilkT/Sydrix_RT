@@ -32,14 +32,18 @@ class ForwardTap {
 inline constexpr uint32_t kGenSlots = 2;
 inline constexpr uint32_t kGenSlotWords = 4;
 
-// Per-session GPU buffers, all allocated once by StatePool. Activation buffers hold up
-// to max_rows tokens; logits hold max_logit_rows rows of vocab_size.
+// Chunks one pass can take through the layers side by side (RunOptions::chunk_rows).
+inline constexpr uint32_t kPassChunks = backends::ane::kSlots;
+
+// Per-session GPU buffers, all allocated once by StatePool. What outlives the work on one chunk in
+// a layer holds the rows of a whole pass (pass_rows = kPassChunks * max_rows), the other
+// activations those of one chunk; logits hold max_logit_rows rows of vocab_size.
 struct GpuState {
-  MTL::Buffer* tokens = nullptr;          // int32 [max_rows]
-  MTL::Buffer* x = nullptr;               // residual [max_rows, hidden]
+  MTL::Buffer* tokens = nullptr;          // int32 [pass_rows]
+  MTL::Buffer* x = nullptr;               // residual [pass_rows, hidden]
   MTL::Buffer* xn = nullptr;              // normed [max_rows, hidden]
   MTL::Buffer* mix_out = nullptr;         // mixer output [max_rows, hidden]
-  MTL::Buffer* ffn_out = nullptr;         // ffn output [max_rows, hidden]
+  MTL::Buffer* ffn_out = nullptr;         // ffn output [pass_rows, hidden]
   MTL::Buffer* scratch = nullptr;         // Block scratch, max_rows * plan.scratch_bytes_per_row
   MTL::Buffer* logits = nullptr;          // [max_logit_rows, vocab]
   MTL::Buffer* logits_alt = nullptr;      // [vocab]: generate() alternates with logits row 0
@@ -47,19 +51,25 @@ struct GpuState {
   MTL::Buffer* sample_scratch = nullptr;  // SdxCand [SDX_SAMPLE_GROUPS * SDX_SAMPLE_MAX_K]
   MTL::Buffer* rope_inv_freq = nullptr;   // f32 [plan.rotary_dim / 2]
   std::span<MTL::Buffer* const> layer_state;  // per layer; null when its Blocks keep no state
-  uint32_t max_ctx = 0;
-  uint32_t max_rows = 0;
+  uint32_t max_ctx = 0;   // allocated positions, at least the context of the session
+  uint32_t max_rows = 0;  // of one chunk
   uint32_t max_logit_rows = 0;
 };
 
+enum class Logits : uint8_t { kNone, kLast, kAll };
+
 // How one GpuForward::run() call executes; only `offload` changes the results.
 struct RunOptions {
-  bool all_logits = false;     // logits of every token instead of the last one
+  Logits logits = Logits::kLast;
+  // Rows per chunk, 0 = all in one. The chunks of a pass take turns in every layer, which gives the
+  // Neural Engine work for one of them while the GPU computes the attention of the other. A tap or
+  // Logits::kAll needs a single chunk.
+  uint32_t chunk_rows = 0;
   ForwardTap* tap = nullptr;   // disables command buffer splitting
   uint32_t layers_per_cb = 0;  // commit every N layers (0 = one command buffer)
   backends::metal::OpProfiler* profiler = nullptr;
-  // Shares the FFNs with the Neural Engine; the pass must then have offload->tokens() rows. The
-  // results differ slightly (f16 and re-quantized weights).
+  // Shares the FFNs of the chunks it takes with the Neural Engine. The results differ slightly
+  // (f16 and re-quantized weights).
   FfnOffload* offload = nullptr;
 };
 
@@ -81,9 +91,8 @@ class GpuForward {
                                                     const backends::metal::ChipProfile& profile);
 
   // Runs `rows` tokens (already written to state.tokens) at positions pos0 ... and writes the
-  // logits of the last token to state.logits row 0, or of every token when
-  // options.all_logits (rows must then be <= max_logit_rows). Blocks until the GPU is done;
-  // adds the pass to `timing`.
+  // wanted logits to state.logits: of the last token to row 0, or of every token (rows must then
+  // be <= max_logit_rows). Blocks until the GPU is done; adds the pass to `timing`.
   Status run(const GpuState& state, uint32_t rows, uint32_t pos0, const RunOptions& options,
              backends::metal::GpuTiming& timing) const;
 
@@ -102,7 +111,7 @@ class GpuForward {
   // Encodes the whole pass reading its tokens from `tokens` and writing logits to `logits`. The
   // caller ends the stream; only a tap syncs it in between.
   Status encode(backends::metal::CommandStream& stream, backends::metal::MetalOps& ops,
-                const GpuState& s, uint32_t rows, uint32_t pos0, bool all_logits, ForwardTap* tap,
+                const GpuState& s, uint32_t rows, uint32_t pos0, const RunOptions& options,
                 FfnOffload::Pass* split, backends::metal::BufView tokens,
                 backends::metal::BufView logits) const;
 

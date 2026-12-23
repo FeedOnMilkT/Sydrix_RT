@@ -21,6 +21,13 @@ using sydrix::test::write_tiny_model;
 
 namespace {
 
+using Pass = GpuPacer::Pass;
+using Kind = GpuPacer::Kind;
+
+constexpr Pass kDecode{};
+
+Pass prefill(uint32_t rows) { return {.kind = Kind::kPrefill, .rows = rows, .chunk = rows}; }
+
 GpuTiming pass(double seconds, double max_cb_seconds = 0.0) {
   GpuTiming t;
   t.gpu_seconds = seconds;
@@ -33,41 +40,80 @@ GpuTiming pass(double seconds, double max_cb_seconds = 0.0) {
 TEST_CASE("pacer: splits conservatively before anything is measured") {
   const GpuPacer p(36, 512);
   CHECK(p.prefill_chunk() == 64);
-  CHECK(p.layers_per_cb(64, 0.050) == 1);
-  CHECK(p.layers_per_cb(1, 0.050) == 0);  // a decode step fits the dedicated limit
-  CHECK(p.layers_per_cb(1, 0.004) == 2);  // but not the companion one
-  CHECK(p.layers_per_cb(64, 0.0) == 0);   // no limit, no split
+  CHECK(p.layers_per_cb(prefill(64), 0.050) == 1);
+  CHECK(p.layers_per_cb(kDecode, 0.050) == 0);  // a decode step fits the dedicated limit
+  CHECK(p.layers_per_cb(kDecode, 0.004) == 2);  // but not the companion one
+  CHECK(p.layers_per_cb(prefill(64), 0.0) == 0);   // no limit, no split
   CHECK(GpuPacer(2, 16).prefill_chunk() == 16);
 }
 
 TEST_CASE("pacer: learns the layer cost and grows the chunk up to the limit") {
   GpuPacer p(10, 512);
   // 10 us per layer and token: 40 ms (80% of the limit) hold 4000 tokens of one layer.
-  CHECK(!p.observe(64, pass(10 * 64 * 10e-6), 0.050));
+  CHECK(!p.observe(prefill(64), pass(10 * 64 * 10e-6), 0.050));
   CHECK(p.prefill_chunk() == 128);  // at most doubles
-  CHECK(p.layers_per_cb(1000, 0.050) == 4 || p.layers_per_cb(1000, 0.050) == 3);
-  CHECK(p.layers_per_cb(100, 0.050) == 0);
+  CHECK(p.layers_per_cb(prefill(1000), 0.050) == 4 || p.layers_per_cb(prefill(1000), 0.050) == 3);
+  CHECK(p.layers_per_cb(prefill(100), 0.050) == 0);
   for (int i = 0; i < 4; ++i) {
-    CHECK(!p.observe(p.prefill_chunk(), pass(10 * p.prefill_chunk() * 10e-6), 0.050));
+    CHECK(!p.observe(prefill(p.prefill_chunk()), pass(10 * p.prefill_chunk() * 10e-6), 0.050));
   }
   CHECK(p.prefill_chunk() == 512);  // max_rows
   // Decode is learned separately: 1 ms per layer allows 3 layers in 80% of 4 ms.
-  CHECK(!p.observe(1, pass(10e-3), 0.004));
-  CHECK(p.layers_per_cb(1, 0.004) == 3);
+  CHECK(!p.observe(kDecode, pass(10e-3), 0.004));
+  CHECK(p.layers_per_cb(kDecode, 0.004) == 3);
 }
 
 TEST_CASE("pacer: a command buffer far over the limit halves the chunk") {
   GpuPacer p(10, 512);
-  CHECK(!p.observe(1, pass(0.0, 0.040), 0.004));  // exactly 10x is still tolerated
+  CHECK(!p.observe(kDecode, pass(0.0, 0.040), 0.004));  // exactly 10x is still tolerated
   CHECK(p.prefill_chunk() == 64);
-  CHECK(p.observe(1, pass(0.0, 0.041), 0.004));
+  CHECK(p.observe(kDecode, pass(0.0, 0.041), 0.004));
   CHECK(p.prefill_chunk() == 32);
   GpuTiming t;
   t.impacting_interactivity = true;
   for (int i = 0; i < 10; ++i) {
-    CHECK(p.observe(1, t, 0.0));
+    CHECK(p.observe(kDecode, t, 0.0));
   }
   CHECK(p.prefill_chunk() == 1);
+}
+
+TEST_CASE("pacer: a shared chunk is judged by its own cost, without the waits") {
+  GpuPacer p(10, 512);
+  const Pass shared{.kind = Kind::kShared, .rows = 512, .chunk = 256};
+  CHECK(p.may_share());  // tried before anything is known
+  CHECK(p.layers_per_cb(shared, 0.004) == 1);
+  // A chunk that costs the GPU alone 15 ms per layer says nothing about shared ones.
+  CHECK(!p.observe(prefill(64), pass(10 * 64 * 60e-6), 0.004));
+  CHECK(p.may_share());
+  // 30 ms for two chunks of 10 layers, half of it waiting: 0.75 ms per layer and chunk.
+  GpuTiming t = pass(30e-3);
+  t.event_wait_seconds = 15e-3;
+  CHECK(!p.observe(shared, t, 0.004));
+  CHECK(p.may_share());
+  CHECK(p.layers_per_cb(shared, 0.004) == 4);
+}
+
+TEST_CASE("pacer: shared chunks may take twice the limit, and are tried again after a pause") {
+  const Pass shared{.kind = Kind::kShared, .rows = 512, .chunk = 256};
+  GpuPacer p(10, 512);
+  CHECK(!p.observe(shared, pass(20 * 7e-3), 0.004));  // 7 ms per layer and chunk
+  CHECK(p.may_share());
+  CHECK(!p.observe(shared, pass(20 * 60e-3), 0.0));  // no limit, no pause
+  CHECK(p.may_share());
+
+  GpuPacer slow(10, 512);
+  CHECK(!slow.observe(shared, pass(20 * 9e-3), 0.004));
+  GpuPacer blocked(10, 512);  // one command buffer far over the limit
+  CHECK(blocked.observe(shared, pass(0.0, 0.041), 0.004));
+  for (GpuPacer* q : {&slow, &blocked}) {
+    int passes = 0;
+    for (; !q->may_share() && passes < 100; ++passes) {
+      q->observe(kDecode, pass(1e-3), 0.004);  // decode does not count
+      q->observe(prefill(64), pass(10 * 64 * 10e-6), 0.004);
+    }
+    CHECK(passes == 16);
+    CHECK(q->layers_per_cb(shared, 0.004) == 1);  // what made it stop is forgotten
+  }
 }
 
 TEST_CASE("gpu_pacing: split_point splits CBs bit-identically and adapts prefill chunk") {

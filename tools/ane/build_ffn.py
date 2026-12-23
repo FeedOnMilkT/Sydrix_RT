@@ -1,8 +1,8 @@
 """Builds the Neural Engine graphs of a model's FFNs (ADR-010, docs/specs/ane-artifacts.md).
 
-The last `units` intermediate units of the FFNs of split_layers() become one Core ML graph per
-layer; the engine computes the other units on the GPU at the same time. The weights are read from
-the .sdx, so the graphs belong to exactly that file. How many units: calibrate.py.
+The last `units` intermediate units of the FFNs of split_layers() become one graph per layer, for
+Core ML or Core AI; the engine computes the other units on the GPU at the same time. The weights
+are read from the .sdx, so the graphs belong to exactly that file. How many units: calibrate.py.
 """
 
 from __future__ import annotations
@@ -13,15 +13,17 @@ import os
 import struct
 import tempfile
 import warnings
+from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass
 from multiprocessing import get_context
 from pathlib import Path
 
+import coreai_ffn
 import numpy as np
 from weight_table import tabulate
 
-FRAMEWORK = "coreml"
-VERSION = 2  # of the manifest and of what convert() builds
+VERSION = 2  # of the manifest and of the arithmetic in the graphs
 TOKENS = 256  # the one chunk size worth a graph (bench-p3-ane-feasibility-m2pro.md)
 UNIT_STEP = 256  # a K-quant super-block: the GPU's share must end on one
 
@@ -93,8 +95,10 @@ def unit_scale(gate: np.ndarray, up: np.ndarray, norm: np.ndarray) -> float:
     return min(1.0, 2.0 ** np.floor(np.log2(UNIT_LIMIT / bound)))
 
 
-def convert(gate: np.ndarray, up: np.ndarray, down: np.ndarray, bits: int, scale: float):
-    """y = down(silu(gate(x)) * up(x)) as 1x1 convolutions over [1, hidden, 1, TOKENS] f16.
+def convert_coreml(
+    gate: np.ndarray, up: np.ndarray, down: np.ndarray, bits: int, scale: float, tokens: int
+):
+    """y = down(silu(gate(x)) * up(x)) as 1x1 convolutions over [1, hidden, 1, tokens] f16.
 
     The product is formed `scale` times as large (unit_scale()); `down` makes up for it.
     """
@@ -112,7 +116,7 @@ def convert(gate: np.ndarray, up: np.ndarray, down: np.ndarray, bits: int, scale
         )
 
     @mb.program(
-        input_specs=[mb.TensorSpec(shape=(1, gate.shape[1], 1, TOKENS), dtype=types.fp16)],
+        input_specs=[mb.TensorSpec(shape=(1, gate.shape[1], 1, tokens), dtype=types.fp16)],
         opset_version=ct.target.macOS15,
     )
     def ffn(x):
@@ -129,13 +133,38 @@ def convert(gate: np.ndarray, up: np.ndarray, down: np.ndarray, bits: int, scale
     )
 
 
-def build_layer(sdx_path: Path, out: Path, layer: int, units: int, bits: int) -> dict:
-    """Writes out/l<layer>.mlmodelc and returns its manifest entry."""
+def write_coreml(gate, up, down, bits: int, scale: float, tokens: int, out: Path) -> None:
+    """The compiled graph of one layer at `out`."""
     warnings.filterwarnings("ignore")
     logging.getLogger("coremltools").setLevel(logging.ERROR)
     os.environ["TQDM_DISABLE"] = "1"
     from coremltools.models.utils import compile_model
 
+    with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
+        package = Path(tmp) / f"{out.stem}.mlpackage"
+        convert_coreml(gate, up, down, bits, scale, tokens).save(str(package))
+        compile_model(str(package), str(out))
+
+
+@dataclass(frozen=True)
+class Framework:
+    """What differs between the ways to reach the Neural Engine; the graphs compute the same."""
+
+    suffix: str  # of a compiled graph
+    weights: str  # the files in it that hold the weights
+    write: Callable[..., None]  # (gate, up, down, bits, scale, tokens, out)
+
+
+FRAMEWORKS = {
+    "coreml": Framework("mlmodelc", "weight.bin", write_coreml),
+    "coreai": Framework("aimodelc", "*.weights", coreai_ffn.write),
+}
+
+
+def build_layer(
+    sdx_path: Path, out: Path, layer: int, units: int, bits: int, framework: str
+) -> dict:
+    """Writes the graph of one layer into `out` and returns its manifest entry."""
     sdx = Sdx(sdx_path)
     gate_up_parts = sdx.parts(f"layers.{layer}.ffn.gate_up")
     down_parts = sdx.parts(f"layers.{layer}.ffn.down")
@@ -145,12 +174,9 @@ def build_layer(sdx_path: Path, out: Path, layer: int, units: int, bits: int) ->
     inter = down.shape[1]
     gate, up = gate_up[inter - units : inter], gate_up[-units:]
     scale = unit_scale(gate, up, sdx.load(norm))
-    name = f"l{layer}.mlmodelc"
-    with tempfile.TemporaryDirectory(dir=out) as tmp:
-        package = Path(tmp) / f"l{layer}.mlpackage"
-        model = convert(gate, up, down[:, -units:], bits, scale)
-        model.save(str(package))
-        compile_model(str(package), str(out / name))
+    fw = FRAMEWORKS[framework]
+    name = f"l{layer}.{fw.suffix}"
+    fw.write(gate, up, down[:, -units:], bits, scale, TOKENS, out / name)
     sources = {t["name"]: t["xxh64"] for t in [*gate_up_parts, *down_parts, norm]}
     return {"layer": layer, "file": name, "sources": sources}
 
@@ -172,38 +198,45 @@ def split_layers(sdx: Sdx) -> range:
 
 
 def candidate_units(inter: int) -> list[int]:
-    """Shares that leave the GPU whole super-blocks."""
-    return list(range(inter % UNIT_STEP or UNIT_STEP, inter, UNIT_STEP))
+    """Shares that leave the GPU whole super-blocks, or nothing."""
+    return list(range(inter % UNIT_STEP or UNIT_STEP, inter + 1, UNIT_STEP))
 
 
-def artifact_dir(calib_dir: Path, sdx_path: Path, bits: int) -> Path:
+def artifact_dir(calib_dir: Path, sdx_path: Path, bits: int, framework: str = "coreml") -> Path:
     """Where the engine looks for the graphs."""
-    return calib_dir / "ane" / sdx_path.stem / f"{FRAMEWORK}-{bits}bit"
+    return calib_dir / "ane" / sdx_path.stem / f"{framework}-{bits}bit"
 
 
-def build(sdx_path: Path, units: int, bits: int, calib_dir: Path, jobs: int = 4) -> Path:
+def build(
+    sdx_path: Path,
+    units: int,
+    bits: int,
+    calib_dir: Path,
+    framework: str = "coreml",
+    jobs: int = 4,
+) -> Path:
     """Writes the graphs and their manifest under `calib_dir`; returns the artifact directory."""
     sdx = Sdx(sdx_path)
     hidden, inter = ffn_shape(sdx)
     if units not in candidate_units(inter):
         raise SystemExit(f"units must leave the GPU a multiple of {UNIT_STEP} of the {inter} units")
-    out = artifact_dir(calib_dir, sdx_path, bits)
+    out = artifact_dir(calib_dir, sdx_path, bits, framework)
     out.mkdir(parents=True)
     with ProcessPoolExecutor(jobs, mp_context=get_context("spawn")) as pool:
         tasks = [
-            pool.submit(build_layer, sdx_path, out, layer, units, bits)
+            pool.submit(build_layer, sdx_path, out, layer, units, bits, framework)
             for layer in split_layers(sdx)
         ]
         layers = [task.result() for task in tasks]
     manifest = {
         "format": "sydrix-ane-ffn",
         "version": VERSION,
-        "framework": FRAMEWORK,
+        "framework": framework,
         "weight_bits": bits,
         "tokens": TOKENS,
         "hidden": hidden,
         "units": units,
-        "weight_bytes": sum(f.stat().st_size for f in out.rglob("weight.bin")),
+        "weight_bytes": sum(f.stat().st_size for f in out.rglob(FRAMEWORKS[framework].weights)),
         "layers": layers,
     }
     (out / "manifest.json").write_text(json.dumps(manifest, indent=1) + "\n")

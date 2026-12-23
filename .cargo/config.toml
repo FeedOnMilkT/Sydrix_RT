@@ -1,3 +1,7 @@
 # Keep every build artifact under build/ (development-conventions.md §3).
 [build]
 target-dir = "build/cargo"
+
+# The minimum macOS, as in CMakeLists.txt.
+[env]
+MACOSX_DEPLOYMENT_TARGET = "14.0"

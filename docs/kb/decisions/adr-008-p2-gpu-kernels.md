@@ -3,7 +3,7 @@ title: "ADR-008: P2.4 GPU 性能设计（逐核计时、按 M 选核、decode / 
 slug: "adr-008-p2-gpu-kernels"
 source: "local"
 status: "accepted"
-updated: "2026-12-22"
+updated: "2026-12-23"
 tags: [adr, p2, performance, metal, gemv, gemm, attention, sampling, c-abi]
 summary: "P2.4 的落地设计：先用 encoder 级时间戳逐核计时；matmul 按行数 M 选 GEMV 或 GEMM，线程组形状进 ChipProfile；decode 注意力在线程组内沿 KV 加宽；prefill 用 simdgroup_matrix GEMM 与分块注意力；sdx_session_generate 用 GPU 采样做两级流水线；融合最后做。含工作拆分、文件归属和验收。"
 ---
@@ -61,9 +61,11 @@ P1 内核在 4B q4_k_m 上 decode 14.5 tok/s。只加单 token GEMV 之后（202
 
 `k_attention_prefill`（已完成）：一个线程组（4 个 SIMD 组）处理一个头的 32 个 query，key 每步 128 个；每个 SIMD 组先算 32 个 key 的 QKᵀ，再算 32 个输出维度的 PV，都用 simdgroup_matrix。在线 softmax 在 threadgroup 内存里做，块之后的 key 整块跳过。
 
-- 只支持 head_dim 128（全部 Qwen3）；其他头宽，以及最后一组 8 个 key 会越过缓存末尾时，用 `k_attention`。
+- 只支持 head_dim 128（全部 Qwen3）；其他头宽用 `k_attention`，它慢约 8 倍。
+- key 按 8 个一组读，最后一组不能越过缓存末尾。所以会话的 KV 容量总是向上取整到 8 的倍数（`StatePool::capacity`，2026-12-23）；之前容量不是 8 的倍数时，写到末尾的那一块会退回慢内核（0.6B 224 token：648 ms，应为 106 ms）。
 - 9 个 query 起使用。浅上下文下 48 行以内比 `k_attention` 慢 2–3%，但每个 key 的开销低数倍，「长上下文 + 短追加」更划算。
 - pp512 注意力耗时：0.6B 148 → 24 ms，4B 364 → 62 ms。
+- **softmax 改为一个 lane 管一行（2026-12-23，P4）**：原来 32 个 lane 横着扫一行的 32 个 key，每行要做一次 `simd_max` 和一次 `simd_sum`；现在每个 lane 用 `float4` 处理自己那一行，不再跨 lane 归约。再给「32 个 key 都有效」单独一条没有判断的路径。单个 dispatch（16 头、256 行）：深度 2048 从 2.67 降到 1.63 ms，深度 0 从 0.29 降到 0.20 ms，结果最多差 3e-7。
 
 ### ⑤ `sdx_session_generate` 与 GPU 采样
 

@@ -247,6 +247,9 @@ TEST_CASE("memory: reserve_within waits for memory being reclaimed, not for the 
       },
       2 * kGiB);
   CHECK(ledger.reserve_within(MemCategory::kWeights, 4 * kGiB, "w", 5.0).is_ok());
+  probes = 0;
+  CHECK(!ledger.wait_available(2 * kGiB, 0.0));
+  CHECK(ledger.wait_available(2 * kGiB, 5.0));
 
   // No wait allowed: a single attempt, as reserve().
   low_probes = 1000000;

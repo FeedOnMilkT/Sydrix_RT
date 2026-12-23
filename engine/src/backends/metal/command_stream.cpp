@@ -5,14 +5,18 @@
 #include <string>
 #include <utility>
 
+#include "core/clock.hpp"
+
 namespace sydrix::backends::metal {
 
 namespace {
 
 // Checks the command buffers (all waited for, in commit order) and adds their GPU timing.
-Status reap(std::span<MTL::CommandBuffer* const> cbs, GpuTiming& timing) {
+Status reap(std::span<MTL::CommandBuffer* const> cbs, GpuTiming& timing,
+            core::Trace* trace = nullptr) {
   Status err_status = Status::ok();
   double prev_end = 0.0;
+  const double offset = trace != nullptr ? core::uptime_to_monotonic() : 0.0;
   for (size_t i = 0; i < cbs.size(); ++i) {
     auto* cb = cbs[i];
     ++timing.cb_count;
@@ -46,6 +50,9 @@ Status reap(std::span<MTL::CommandBuffer* const> cbs, GpuTiming& timing) {
       timing.cb_gap_seconds += (start - prev_end);
     }
     prev_end = end;
+    if (trace != nullptr) {
+      trace->add({core::TraceUnit::kGpu, "command_buffer", start + offset, end + offset});
+    }
   }
   return err_status;
 }
@@ -58,12 +65,23 @@ CommandStream::~CommandStream() {
   }
 }
 
-MTL::ComputeCommandEncoder* CommandStream::begin(const char* op, uint64_t bytes) {
+MTL::ComputeCommandEncoder* CommandStream::begin(const char* op, uint64_t bytes, uint64_t flops) {
   if (cmd_ == nullptr) {
     cmd_ = queue_->commandBuffer();
   }
   if (profiler_ == nullptr) {
-    if (enc_ == nullptr) {
+    if (enc_ == nullptr && samples_ != nullptr) {
+      auto* pass = MTL::ComputePassDescriptor::computePassDescriptor();
+      auto* attachment = pass->sampleBufferAttachments()->object(0);
+      // Past the end of the buffer an encoder goes untimed and counts as waiting.
+      if (2 * (encoders_ + 1) <= samples_->sampleCount()) {
+        attachment->setSampleBuffer(samples_);
+        attachment->setStartOfEncoderSampleIndex(2 * encoders_);
+        attachment->setEndOfEncoderSampleIndex(2 * encoders_ + 1);
+        ++encoders_;
+      }
+      enc_ = cmd_->computeCommandEncoder(pass);
+    } else if (enc_ == nullptr) {
       enc_ = cmd_->computeCommandEncoder();
     }
     return enc_;
@@ -71,7 +89,7 @@ MTL::ComputeCommandEncoder* CommandStream::begin(const char* op, uint64_t bytes)
   if (enc_ != nullptr) {
     enc_->endEncoding();
   }
-  auto* pass = profiler_->begin(op, bytes);
+  auto* pass = profiler_->begin(op, bytes, flops);
   enc_ = pass != nullptr ? cmd_->computeCommandEncoder(pass) : cmd_->computeCommandEncoder();
   return enc_;
 }
@@ -132,8 +150,28 @@ Status CommandStream::sync() {
   committed_count_ = 0;
   if (profiler_ != nullptr) {
     profiler_->resolve();
+  } else if (samples_ != nullptr && status.is_ok()) {
+    timing_.event_wait_seconds = std::max(0.0, timing_.gpu_seconds - encoder_seconds());
   }
   return status;
+}
+
+double CommandStream::encoder_seconds() const {
+  const auto* data = samples_->resolveCounterRange(NS::Range(0, 2ULL * encoders_));
+  if (data == nullptr) {
+    return timing_.gpu_seconds;  // unknown: no waiting is claimed
+  }
+  const auto* t =
+      static_cast<const MTL::CounterResultTimestamp*>(const_cast<NS::Data*>(data)->bytes());
+  double total = 0.0;
+  for (uint32_t i = 0; i < encoders_; ++i) {
+    const uint64_t from = t[2 * i].timestamp;
+    const uint64_t to = t[2 * i + 1].timestamp;
+    if (from != MTL::CounterErrorValue && to != MTL::CounterErrorValue && to > from) {
+      total += static_cast<double>(to - from) * 1e-9;
+    }
+  }
+  return total;
 }
 
 void CommandStream::submit(PendingCbs& out) {
@@ -146,12 +184,12 @@ void CommandStream::submit(PendingCbs& out) {
   committed_count_ = 0;
 }
 
-Status CommandStream::wait(PendingCbs& pending, GpuTiming& timing) {
+Status CommandStream::wait(PendingCbs& pending, GpuTiming& timing, core::Trace* trace) {
   if (pending.count == 0) {
     return Status::ok();
   }
   pending.raw[pending.count - 1]->waitUntilCompleted();
-  Status status = reap({pending.raw, pending.count}, timing);
+  Status status = reap({pending.raw, pending.count}, timing, trace);
   for (uint32_t i = 0; i < pending.count; ++i) {
     pending.owned[i].reset();
     pending.raw[i] = nullptr;

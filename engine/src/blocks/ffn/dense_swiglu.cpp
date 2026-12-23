@@ -57,7 +57,10 @@ void DenseSwigluBlock::encode(backends::metal::MetalOps& ops, const BlockIo& io)
 Result<std::unique_ptr<Block>> DenseSwigluBlock::without_last_units(uint32_t units,
                                                                     WeightBinder& binder) const {
   const uint32_t inter = p_.intermediate;
-  if (units == 0 || units >= inter) {
+  if (units == inter) {
+    return std::unique_ptr<Block>();
+  }
+  if (units == 0 || units > inter) {
     return Status(Code::kInvalidArgument, "dense_swiglu: cannot give away " +
                                               std::to_string(units) + " of " +
                                               std::to_string(inter) + " units");

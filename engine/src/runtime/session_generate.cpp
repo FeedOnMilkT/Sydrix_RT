@@ -12,6 +12,29 @@ using backends::metal::AutoreleaseScope;
 using backends::metal::CommandStream;
 using backends::metal::GpuTiming;
 
+namespace {
+
+// Adds a CPU event from construction to destruction when there is a trace.
+class CpuSpan {
+ public:
+  CpuSpan(core::Trace* trace, const char* name)
+      : trace_(trace), name_(name), start_(trace != nullptr ? core::monotonic_seconds() : 0.0) {}
+  CpuSpan(const CpuSpan&) = delete;
+  CpuSpan& operator=(const CpuSpan&) = delete;
+  ~CpuSpan() {
+    if (trace_ != nullptr) {
+      trace_->add({core::TraceUnit::kCpu, name_, start_, core::monotonic_seconds()});
+    }
+  }
+
+ private:
+  core::Trace* trace_;
+  const char* name_;
+  double start_;
+};
+
+}  // namespace
+
 bool Session::accept_token(int32_t token, const GenerateOptions& options,
                            const TokenCallback& on_token, GenerateResult& result) {
   ++result.n_tokens;
@@ -124,6 +147,8 @@ Status Session::generate_pipelined(const GenerateOptions& options, const TokenCa
           break;
         }
       }
+      duty_.wait_turn(model_.runtime().gpu_duty_cycle_pct());
+      const CpuSpan span(pipeline_trace_, "encode");
       const uint32_t i = submitted++;
       const size_t position = n0 + i;
       if (sampled) {
@@ -136,7 +161,7 @@ Status Session::generate_pipelined(const GenerateOptions& options, const TokenCa
           .logits_out = logits_of(i),
           .sample = sample};
       error = model_.forward().submit_sampled(st, step, static_cast<uint32_t>(position),
-                                              layers_per_cb(1), pending_[i % kGenSlots]);
+                                              layers_per_cb({}), pending_[i % kGenSlots]);
       if (!error.is_ok()) {
         break;
       }
@@ -148,8 +173,8 @@ Status Session::generate_pipelined(const GenerateOptions& options, const TokenCa
     const uint32_t slot = retired % kGenSlots;
     AutoreleaseScope scope;
     GpuTiming timing;
-    const Status waited = CommandStream::wait(pending_[slot], timing);
-    record_timing(1, timing);
+    const Status waited = CommandStream::wait(pending_[slot], timing, pipeline_trace_);
+    record_timing({}, timing);
     ++retired;
     if (!waited.is_ok()) {
       error = waited;
@@ -158,6 +183,7 @@ Status Session::generate_pipelined(const GenerateOptions& options, const TokenCa
     const int32_t token =
         static_cast<const int32_t*>(st.gen_tokens->contents())[slot * kGenSlotWords];
     history_.push_back(token);
+    const CpuSpan span(pipeline_trace_, "callback");
     done = accept_token(token, options, on_token, result);
   }
 
@@ -167,7 +193,7 @@ Status Session::generate_pipelined(const GenerateOptions& options, const TokenCa
     AutoreleaseScope scope;
     GpuTiming timing;
     const Status waited = CommandStream::wait(pending_[retired % kGenSlots], timing);
-    record_timing(1, timing);
+    record_timing({}, timing);
     ++result.discarded_steps;
     if (error.is_ok() && !waited.is_ok()) {
       error = waited;
