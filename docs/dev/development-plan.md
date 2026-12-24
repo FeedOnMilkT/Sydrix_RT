@@ -325,7 +325,9 @@ const char* sdx_last_error(void);
 - **退出标准**：Golden 对拍通过；ANE-MoE 让 Prefill 比纯 GPU 更快，且不丢 token；pi 终端排障场景工具调用稳定。~~MTP 让 Decode 提速 ≥ 1.4×~~（搁置，见下）。
 - **MTP 搁置（用户 2026-12-23 决定）**：完整 Mellum q4_k_m 上，单 token 一步 11.80 ms，两 token 一步 19.47 ms（1.65 倍）。相邻两个 token 选中的专家大多不同（每层平均 11–12 个，共 16 个名额），权重读取几乎不能共享。加上约 1.5 ms 的草稿计算（估计值），按实测命中率 0.93 / 0.85 / 0.74，代码约快 8%、agent 约快 4%、中文约慢 2%。转换器仍保留 MTP 层的权重；引擎不执行，也不映射，不占内存。
 
-### P6 线性注意力：Ling-3.0-tiny
+### P6 线性注意力：Ling-3.0-tiny（已完成 2026-12-25）
+
+> 对拍通过，另加了按请求加载模型。实测、OKR 打分和遗留项见[交接](handoffs/2026-12-25-p6-ling-and-models-on-demand.md)。
 
 - Ling-3.0-tiny：KDA、Gated MLA、细粒度 MoE + 共享专家（sigmoid 路由，先选 8 组里的 4 组，再在组内选 8 个专家）。目标和试验见 [P6 OKR](p6-okr.md)，接入步骤见[扩展指南 §2.1](extending.md)。
 - 固定大小的循环状态第一次在这里出现。它不能按位置截断，多轮对话的回退靠保留在几个槽里的旧状态（[ADR-018](../kb/decisions/adr-018-recurrent-state.md)）。
