@@ -136,6 +136,10 @@ const char* sdx_last_error(void);
 - 启动服务：`sydrix serve <model>`（默认 `127.0.0.1:8765`，如 `sydrix serve qwen3-4b`）。
 - 把 `configs/pi/models.json` 复制为 `~/.pi/agent/models.json`（已有文件时合并 `providers.sydrix`），然后 `pi --model sydrix/qwen3-4b`。模板里的 `compat` 是实测确定的：`thinkingFormat: "qwen-chat-template"`（思考开关走 `chat_template_kwargs.enable_thinking`）、不用 `developer` 角色、`max_tokens` 字段。
 - 服务端已实现（`crates/sydrix-server/src/api.rs`）：SSE 流式输出、`tools` / `tool_calls`、`finish_reason`、`stream_options.include_usage`（`prompt_tokens_details.cached_tokens` = 前缀复用的 token 数）、思考内容放在 `reasoning_content`。
+- 模型写坏的工具调用（`crates/sydrix-chat/src/formats/qwen3.rs`），两种都在 Mellum Thinking 上见过：
+  - 调用已闭合、但 JSON 不合法：仍作为 `tool_calls` 发出，`arguments` 是模型的原文。由客户端校验并让模型重写（OpenAI 的约定；pi 会这样做，不会执行）。当成正文的话，pi 会以为模型说完了。
+  - 没有写 `</think>`，就在思考里以完整的调用结束：算作调用。后面还有别的文字的，仍是思考内容。
+  - 被 token 上限截断的调用一律当正文，免得执行半截命令。
 - **前缀 KV 复用是第一优先级**：pi 每轮重发整段历史（arXiv:2610.31479 在 M2 Pro 上测得多轮加速 33%–57%）。这也意味着 pi 场景的 **Prefill 占比高**，正是异构计算最能发挥作用的阶段。
 
 ---
