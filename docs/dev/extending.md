@@ -33,30 +33,30 @@ summary: "每种扩展只改一处表 + 一份实现；接一个新架构模型�
 
 P6 接 Ling-3.0-tiny 时走的顺序。引擎里不出现模型名；每一步都能单独验证。
 
-**动手前先问一遍。** `sydrix check <repo> --gguf <文件>` 读 GGUF 的元数据和张量表（文件只下了开头也行），一次列出：架构是否认识、没有位置的张量、缺的 dtype、引擎缺的 Block、对话模板和工具格式认不认得、大约要多少内存。`sydrix convert --dry-run` 是其中不碰引擎的那一半。每一项都带“下一步做什么”，对应下面的步骤。转换完之后，`sydrix check <id>` 再查一遍卡、对话格式、停止符、上下文上限、pi 条目、黄金数据和校准，哪一步还没做会标 `todo`。
+**动手前先问一遍。** `sydrix check <repo> --gguf <文件>` 读 GGUF 的元数据和张量表（文件只下了开头也行），一次列出：架构是否认识、没有位置的张量、缺的 dtype、引擎缺的 Block、对话模板和工具格式认不认得、大约要多少内存。`sydrix convert --dry-run` 是其中不碰引擎的那一半。每一项都带“下一步做什么”，对应下面的步骤。转换完之后，`sydrix check <id>` 再查一遍卡、对话格式、停止符、上下文上限、pi 条目、黄金数据和校准，哪一步还没做会标 `todo`。`memory` 一项分两种：此刻装不下、关掉程序可能就够的是 `todo`（`SHORT BY …`）；权重加激活本身就超过引擎允许一个模型占用的预算（`ResourcePolicy::memory_budget_bytes`，`CANNOT FIT`）的是 `FAIL`，没有办法，不要去下载。预算以下、但超出日常用法的，引擎照样收，`check` 不替它再定一条线。
 
-1. **先写规格**：在 [arch-descriptor](../specs/arch-descriptor.md) 登记新的 `kind`、它的公式和规范张量名。
-2. **转换器**：`arch/<family>.rs` 把 config 变成描述符，把张量名对应过来。能融合的矩阵在这里融合（`with_tail` 让量化类型不同的部分放在最后），按头交错存放的用 `interleaved`。config 里写了每层类型的模型还要给 `pin_layers`，这样 `--layers N` 切出来的小模型才合法。
+1. **先写规格**：在 [arch-descriptor](../specs/arch-descriptor.md) 登记新的 `kind`、它的公式、规范张量名和每个参数的缺省值。引擎对不认识的参数拒绝加载（见第 4 步），所以转换器多写一个键，规格和 Block 的已知键表都要加。
+2. **转换器**：`arch/<family>.rs` 把 config 变成描述符，把张量名对应过来。能融合的矩阵在这里融合（`with_tail` 让量化类型不同的部分放在最后），按头交错存放的用 `interleaved`。config 里写了每层类型的模型还要给 `pin_layers`，这样 `--layers N` 切出来的小模型才合法。检查点的排列或偏置和规格不同时，在这里改回规格的样子（头的次序、`1 + w` 折进权重）；规格里有对应参数的（`gated_delta_net.qk_layout`、`kda` / `gated_delta_net` / `mamba2` 的 `o_norm_offset`）就如实写出来，不借用顶层的 `norm.offset`。
 3. **参考实现**：`engine/tests/reference/` 里用最直白的 f32 循环照公式写一遍。之后每个内核都和它比。
-4. **Block**：`footprint()` 说明需要什么，`bind()` 绑定权重，`encode()` 只调 `MetalOps`。
+4. **Block**：`footprint()` 说明需要什么，`bind()` 绑定权重，`encode()` 只调 `MetalOps`。解析参数时先调 `blocks/params.hpp` 的 `check_keys(obj, 已知键, where)`：写错或多写的键返回 `kUnsupported`，不会悄悄取缺省值。
 
    | Block 需要 | 声明 |
    | :--- | :--- |
    | 每个位置一份的缓存 | `state_bytes_per_position`、`state_run_bytes`；只看最近几个位置的再加 `state_window` |
    | 大小固定的循环状态 | `carry_bytes`；从 `carry_in` 读、写到 `carry_out`，不原地改（[ADR-018](../kb/decisions/adr-018-recurrent-state.md)） |
-   | 临时空间 | `scratch_bytes(rows)`；用一个布局函数和 `Regions` 切分，`encode()` 切真的缓冲、`scratch_bytes()` 只计数，所以不会有第二份公式；各 Block 轮流用同一块，大小取要得最多的那一个 |
+   | 临时空间 | `scratch_bytes(rows)`；用一个布局函数和 `Regions` 切分，`encode()` 切真的缓冲、`scratch_bytes()` 只计数（`counted_bytes()`），所以不会有第二份公式；各 Block 轮流用同一块，大小取要得最多的那一个。随行数增长的部分按组算（每组有上限，如 delta net 的 `kGroupBytes`），一次预填充分几组做，不随上下文线性长大 |
    | 把 token 分给专家 | `routes()` 说明选择结果放在哪里，校准和评测由此知道哪些专家最忙 |
    | 更大的分块才能填满矩阵瓦片 | `full_speed_rows` |
    | 专用内核 | `bind()` 里调 `binder.uses(OpSet::…)`；没有 Block 用到的内核不编译 |
    | 每个头各乘一块的矩阵 | `binder.grouped()` 和 `MetalOps::grouped_matmul()` |
 
    大矩阵一律经 `product()` 交出去：ANE 能不能分担由它决定，Block 不用管。
-5. **黄金数据**：`scripts/dev golden` 对切片模型导出每层输出，写进 `tests/golden/`。
+5. **黄金数据**：新模型只加 `tests/golden/<id>.toml`（`qwen3-cases.toml` 这类 `-cases` 文件不是模型），`engine/tests/test_golden.cpp` 自己找出来，源码里没有模型列表。`<id>` 以量化结尾，`<模型目录>-<量化>`（从最后一个 `-` 切开）：整个模型的 .sdx 在 `$SYDRIX_HOME/models/<模型目录>/<量化>.sdx`，切片模型（`gguf.layers`）的在 `.scratch/golden/<id>/<量化>.sdx`。有哪些用例、哪个是逐 token 对拍、是不是切片，读 `scripts/dev golden` 导出时写的 `.scratch/golden/<id>/meta.json`，所以旧的导出不用重做。还没导出的模型在引擎测试里显示为一条跳过，说明要跑的命令，不会不见。
 6. **对话格式**：`formats/<family>.rs`。解析器从 `ReplyContext` 得到请求里的工具定义，因此能按参数的类型还原文本里的值。工具调用写在标签里的格式（Ling、`function_xml`）共用 `formats/calls.rs`（思考块、不完整的调用、写坏的调用）：新格式只实现 `CallBody`（一个 `<tool_call>` 里面怎么读）和 `Layout`（模板在块之间写什么空白）。模板和格式要一起测：`tests/golden/chat-<名字>.json` 对拍 transformers 的文本和 token（文件里写 `chat_format` 和一个必须能停住回复的 `stop_token`，用例可以用 `kwargs` 设任意模板变量；`scripts/dev chat-golden`；`template_parity.rs` 自己找出所有这样的文件，新模型只加文件，没有用例的格式或没有格式的文件都会让测试失败），`crates/sydrix-chat/tests/*_template.rs` 查「解析 → 放回助手消息 → 渲染」是否得到生成的原文——引擎只复用到下一轮提示与已生成文本第一个不同的 token，循环状态又不能便宜地回退。模板自己做不到的（历史里的思考被丢掉、空白被改写）写在测试里。
-7. **评测与校准**：`scripts/dev eval --quick --models <id>/<quant>`，然后 `scripts/dev ane-calibrate <id>`。校准自己从权重表里找值得分担的矩阵。
-8. **接入 pi**：在 `configs/pi/models.json` 加窗口和回复上限，在 `configs/pi/settings.json` 加压缩阈值（[规则](development-plan.md)，3.3 节）。漏了任何一个，`tools/eval/test_pi_settings.py` 会失败。
+7. **评测与校准**：`scripts/dev eval --quick --models <id>/<quant>`，然后 `scripts/dev ane-calibrate <id>`。校准自己从权重表里找值得分担的矩阵。要和 llama.cpp 比答案，`scripts/dev tasks <网址>` 把 `eval` 的任务题问给任何兼容 OpenAI 的服务（`sydrix serve` 或 `llama-server`），结果可以互相对照。
+8. **模型卡与接入 pi**：模型卡 `configs/models/<id>.toml`（上下文按内存定，不按模型支持的上限；`sydrix check <id>` 会查）。再在 `configs/pi/models.json` 加窗口和回复上限，在 `configs/pi/settings.json` 加压缩阈值（[规则](development-plan.md)，3.3 节）。漏了任何一个，`tools/eval/test_pi_settings.py` 会失败。
 
-**检查旧常数。** 在原来的模型上调出来的数，换一个形状就可能不成立。Ling 查出的几个：按专家排序的门槛（`ChipProfile::moe_sort_min_rows`）、每块 512 个 token、评测文本一定会经过 ANE。能由形状推出来的就推；取决于模型内容的（哪些专家忙、激活有多大）由校准在真实文本上量；取决于芯片的放进 `ChipProfile`。`tune-gpu` 还不会量按专家排序的门槛，要用 `sydrix_kernel_profile --moe-sort-min-rows` 手动比较。
+**检查旧常数。** 在原来的模型上调出来的数，换一个形状就可能不成立。Ling 查出的几个：按专家排序的门槛（`ChipProfile::moe_sort_min_rows`）、每块 512 个 token、评测文本一定会经过 ANE。能由形状推出来的就推；取决于模型内容的（哪些专家忙、激活有多大）由校准在真实文本上量；取决于芯片的放进 `ChipProfile`。`tune-gpu` 还不会量按专家排序的门槛，要用 `sydrix_kernel_profile --moe-sort-min-rows` 手动比较。窄矩阵（列数不超过 `SDX_GEMV_NARROW`，如线性注意力的小投影）每行的活不够一轮，所以 `GemvShape::narrow_rows_per_sg` 单独设；`tune-gpu` 看模型里哪种 dtype 的字节多半在窄矩阵里，才去量它。
 
 ## 3. 换一台 Mac
 
@@ -81,7 +81,7 @@ P6 接 Ling-3.0-tiny 时走的顺序。引擎里不出现模型名；每一步�
 | | 在哪里 | 换芯片时 |
 | :--- | :--- | :--- |
 | **契约**：SIMD 组宽 32、GEMM 瓦片的三种形状、注意力瓦片等 | `engine/shaders/common/sdx_shared.h` | 不改。加载时检查（`Kernels::load`） |
-| **可调**：GEMV 形状、GEMV / GEMM 切换行数、按专家排序的最少行数、注意力加宽 | `ChipProfile` | `tune-gpu` |
+| **可调**：GEMV 形状（宽矩阵 `rows_per_sg`、窄矩阵 `narrow_rows_per_sg`、`sgs_per_tg`）、GEMV / GEMM 切换行数、按专家排序的最少行数、注意力加宽 | `ChipProfile` | `tune-gpu` |
 | **策略**：预算、命令缓冲时长、GPU 占空比、压力下的停顿、空闲释放 | `ResourcePolicy` | 按内存自动缩放 |
 
 新芯片有全新硬件能力（如 M5 的 GPU 神经加速器）时，调参数不够，需要新内核：在 `engine/shaders/` 加内核，在 `Kernels::load` 里按设备能力选用。`MetalOps` 以上的代码不用动。
