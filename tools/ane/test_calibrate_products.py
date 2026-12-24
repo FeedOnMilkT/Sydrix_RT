@@ -176,8 +176,9 @@ class Dense(unittest.TestCase):
         self.assertEqual({g["kind"] for g in found["graphs"]}, {"product"})
         self.assertEqual((found["experts_head"], doc["version"]), (0, 4))
 
-    def measured(self, slower_than_alone: float) -> list[Variant]:
-        """What is timed when one matrix is faster than the GPU alone and two take so much of it."""
+    def measured(self, of_two: float, most_tokens: int = 1024) -> list[Variant]:
+        """What is timed when one matrix takes 0.9 of the time of the GPU alone, two take `of_two`,
+        and there is memory for chunks of `most_tokens`."""
         run, timed = calibration(), []
         run.shapes = DENSE
         run.alone_runs, run.engine, run.ratios = [], SimpleNamespace(seconds=lambda *_: [{}]), {}
@@ -185,20 +186,26 @@ class Dense(unittest.TestCase):
         def time(variants):
             timed.extend(variants)
             for v in variants:
-                pair = 0.9 if v.products == 1 else slower_than_alone
-                run.ratios[v] = {v.tokens: 1.5, 2 * v.tokens: pair}
+                pair = 0.9 if v.products == 1 else of_two
+                if v.tokens <= most_tokens:
+                    run.ratios[v] = {v.tokens: 1.5, 2 * v.tokens: pair}
 
         run.time, run.choose = time, lambda *_: []
         run.measure([256, 512, 1024], [512], 0)
         return timed
 
     def test_how_many_matrices_is_found_on_one_size(self):
-        for of_two, best in ((0.6, 2), (1.2, 1)):
+        for of_two, best in ((0.6, 2), (1.2, 1), (0.895, 1)):  # the last: no gain worth a graph
             timed = self.measured(of_two)
             self.assertEqual({(v.calls, v.head) for v in timed}, {(0, 0)})
             self.assertEqual({v.products for v in timed if v.tokens == 512}, {1, 2})
             others = [(v.tokens, v.products) for v in timed if v.tokens != 512]
             self.assertEqual(others, [(256, best), (1024, best)])
+
+    def test_without_memory_for_a_size_another_one_tells(self):
+        timed = [(v.tokens, v.products) for v in self.measured(0.6, most_tokens=256)]
+        self.assertEqual(timed, [(512, 1), (512, 2), (256, 1), (256, 2), (1024, 2)])
+        self.assertEqual(len(self.measured(0.6, most_tokens=0)), 6)  # nowhere: no more is tried
 
     def test_a_model_with_nothing_to_hand_over_is_refused(self):
         with self.assertRaises(SystemExit):

@@ -394,23 +394,24 @@ class Calibration:
     def balance(self, size: int) -> int:
         """How many matrices of a model without experts to hand over, by a pass of two chunks: with
         all of them the GPU waits for the Neural Engine. This hardly depends on the chunk's size,
-        while a size that is only tried with too many never looks worth it."""
+        while a size that is only tried with too many never looks worth it. 0: no memory."""
         tried = [Variant(size, 0, 0, n) for n in range(1, len(self.shapes.products) + 1)]
         self.time(tried)
-        known = [v for v in tried if v in self.ratios]  # there was memory for these
-        if not known:
-            return len(self.shapes.products)
-        return min(known, key=lambda v: self.ratios[v][max(self.ratios[v])]).products
+        pair = {v.products: self.ratios[v][max(self.ratios[v])] for v in tried if v in self.ratios}
+        # The fewest of those that are as fast: every graph takes memory.
+        return min((n for n, r in pair.items() if r <= min(pair.values()) + NOISE), default=0)
 
     def measure(self, sizes: Sequence[int], prompts: list[int], memory: int) -> list[Timed]:
         long = 2 * max(sizes)
         self.alone_runs.append(self.engine.seconds([*SHORT, long, 2 * long], [[]], None, ROUNDS)[0])
         if not self.shapes.experts:
-            first = sizes[len(sizes) // 2]
-            products = self.balance(first)
-            for size in sizes:
-                if size != first:
-                    self.time([Variant(size, 0, 0, products)])
+            left = list(sizes)
+            at, products = len(left) // 2, 0
+            while left and not products:  # smaller chunks need less memory
+                products = self.balance(left.pop(at))
+                at = max(0, at - 1)
+            for size in left:
+                self.time([Variant(size, 0, 0, products)])
             return self.choose(prompts, memory)
         for size in sizes:
             self.time([Variant(size, calls, HEAD, len(self.shapes.products))
@@ -568,6 +569,9 @@ def calibrate(sdx_path: Path, calib_dir: Path, memory: int | None, sizes: Sequen
                 shutil.rmtree(old) if old.is_dir() else old.unlink(missing_ok=True)
         if not fits:
             run.say("no graphs installed: the system locks more memory for them than there is")
+            return
+        if not run.ratios:
+            run.say("no graphs installed: there was no memory to try any")
             return
         if not found["faster"]:
             run.say("the GPU alone is as fast: no graphs installed")
