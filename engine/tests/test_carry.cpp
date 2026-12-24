@@ -30,6 +30,17 @@ TinyConfig hybrid() {
   return c;
 }
 
+// Layers of a mixer only and of an FFN only: the recurrent state of the mixers has to be found in
+// the right layer's slots, which a layer without state does not have.
+TinyConfig hybrid_parts() {
+  TinyConfig c = hybrid();
+  c.n_layers = 5;
+  c.mixers = {"kda", "gated_mla", "gqa"};
+  c.layer_parts = {"mixer", "ffn", "mixer", "mixer", "both"};
+  c.seed = 52;
+  return c;
+}
+
 std::vector<int32_t> generate(Session& s, uint32_t n) {
   std::vector<int32_t> out;
   GenerateResult result;
@@ -108,8 +119,8 @@ TEST_CASE("carry: the ends of the last prompts are still held after long replies
   }
 }
 
-TEST_CASE("carry: a session goes back and continues like one that never went on") {
-  auto fx = load_tiny(hybrid(), "carry_back.sdx");
+static void check_goes_back(const TinyConfig& c, const std::string& file_name) {
+  auto fx = load_tiny(c, file_name);
   if (!fx) {
     SKIP("GPU runtime / metallib unavailable");
   }
@@ -142,6 +153,11 @@ TEST_CASE("carry: a session goes back and continues like one that never went on"
   REQUIRE(a->truncate(0).is_ok());
   REQUIRE(a->prefill(prompt).is_ok());
   CHECK(generate(*a, 90) == reply);
+}
+
+TEST_CASE("carry: a session goes back and continues like one that never went on") {
+  check_goes_back(hybrid(), "carry_back.sdx");
+  check_goes_back(hybrid_parts(), "carry_back_parts.sdx");
 }
 
 TEST_CASE("carry: a session with recurrent state says that it cannot be exported") {
@@ -177,8 +193,8 @@ TEST_CASE("carry: different mixers share scratch as large as the needier one nee
   }
 }
 
-TEST_CASE("carry: replies that end early leave the state of their last token") {
-  auto fx = load_tiny(hybrid(), "carry_stop.sdx");
+static void check_early_end(const TinyConfig& c, const std::string& file_name) {
+  auto fx = load_tiny(c, file_name);
   if (!fx) {
     SKIP("GPU runtime / metallib unavailable");
   }
@@ -207,4 +223,9 @@ TEST_CASE("carry: replies that end early leave the state of their last token") {
     }
     CHECK(got == want);
   }
+}
+
+TEST_CASE("carry: replies that end early leave the state of their last token") {
+  check_early_end(hybrid(), "carry_stop.sdx");
+  check_early_end(hybrid_parts(), "carry_stop_parts.sdx");
 }

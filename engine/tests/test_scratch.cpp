@@ -100,6 +100,14 @@ TinyConfig softmax_moe_tiny() {
   return c;
 }
 
+// Layers with a mixer only, with an FFN only, and with both.
+TinyConfig partial_tiny() {
+  TinyConfig c = hybrid_tiny();
+  c.n_layers = 5;
+  c.layer_parts = {"mixer", "ffn", "mixer", "mixer", "both"};
+  return c;
+}
+
 // Every kind of Block, with the shapes of the tiny models of the tests.
 std::vector<std::pair<std::string, TinyConfig>> tiny_configs() {
   std::vector<std::pair<std::string, TinyConfig>> out;
@@ -122,6 +130,7 @@ std::vector<std::pair<std::string, TinyConfig>> tiny_configs() {
   out.emplace_back("tiny swa, yarn", window);
   out.emplace_back("tiny hybrid with experts", hybrid_tiny());
   out.emplace_back("tiny softmax experts", softmax_moe_tiny());
+  out.emplace_back("tiny layers with one Block", partial_tiny());
   return out;
 }
 
@@ -199,8 +208,12 @@ std::vector<Named> blocks_of(const std::string& what, const json& arch_json) {
   };
   for (size_t i = 0; i < arch.value().layers.size(); ++i) {
     const auto& layer = arch.value().layers[i];
-    add("mixer", i, sydrix::blocks::make_mixer(layer.mixer, arch.value()));
-    add("ffn", i, sydrix::blocks::make_ffn(layer.ffn, arch.value()));
+    if (layer.mixer.present()) {
+      add("mixer", i, sydrix::blocks::make_mixer(layer.mixer, arch.value()));
+    }
+    if (layer.ffn.present()) {
+      add("ffn", i, sydrix::blocks::make_ffn(layer.ffn, arch.value()));
+    }
   }
   return out;
 }
@@ -324,7 +337,8 @@ TEST_CASE("scratch: a plan asks for as much as the neediest Block") {
   for (const uint32_t rows : {1U, 7U, 64U, kMaxRows}) {
     uint64_t most = 0;
     for (const auto& layer : plan.value().layers) {
-      most = std::max({most, layer.mixer->scratch_bytes(rows), layer.ffn->scratch_bytes(rows)});
+      layer.each_block(
+          [&](const Block& block) { most = std::max(most, block.scratch_bytes(rows)); });
     }
     CHECK(plan.value().scratch_bytes(rows) == most);
     CHECK(most > 0);
@@ -407,6 +421,9 @@ bool canary(Rig& rig, size_t layer, bool ffn, const Chunk& chunk) {
   AutoreleaseScope pool;
   auto* gpu = rig.runtime->gpu();
   const auto& plan_layer = rig.plan.layers[layer];
+  if ((ffn ? plan_layer.ffn : plan_layer.mixer) == nullptr) {
+    return true;  // the layer has no such Block
+  }
   const Block& block = ffn ? *plan_layer.ffn : *plan_layer.mixer;
   const auto fp = block.footprint();
   const uint32_t hidden = rig.plan.arch.hidden;
@@ -604,4 +621,11 @@ TEST_CASE("scratch canary: every kind of Block in one model") {
   c.n_heads = 16;
   c.context_length = 4096;
   canary_model(c, "scratch_hybrid.sdx", latent_chunks(c));
+}
+
+TEST_CASE("scratch canary: layers with only a mixer or only an FFN") {
+  TinyConfig c = partial_tiny();
+  c.n_heads = 16;
+  c.context_length = 4096;
+  canary_model(c, "scratch_partial.sdx", latent_chunks(c));
 }

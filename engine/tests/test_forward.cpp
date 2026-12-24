@@ -47,12 +47,15 @@ std::vector<double> closest_choices(const sydrix::runtime::ExecutionPlan& plan,
                                     const sydrix::test::RefOutput& ref, size_t n_tokens) {
   std::vector<double> closest(n_tokens, std::numeric_limits<double>::infinity());
   for (size_t li = 0; li < plan.layers.size(); ++li) {
-    if (plan.layers[li].ffn->kind() != sydrix::blocks::BlockKind::kMoe) {
+    if (plan.layers[li].ffn == nullptr ||
+        plan.layers[li].ffn->kind() != sydrix::blocks::BlockKind::kMoe) {
       continue;
     }
     auto x = ref.taps.at(li == 0 ? "embd" : "layers." + std::to_string(li - 1) + ".out");
-    std::ranges::transform(x, ref.taps.at("layers." + std::to_string(li) + ".attn_out"), x.begin(),
-                           std::plus<>());
+    if (plan.layers[li].mixer != nullptr) {  // else the FFN reads what the layer before left
+      std::ranges::transform(x, ref.taps.at("layers." + std::to_string(li) + ".attn_out"),
+                             x.begin(), std::plus<>());
+    }
     std::ranges::transform(sydrix::test::route_margins(plan, file.data(), li, x), closest,
                            closest.begin(), [](double a, double b) { return std::min(a, b); });
   }
@@ -366,6 +369,65 @@ TEST_CASE("forward: recurrent, latent and ordinary attention in one model vs CPU
   c.intermediate = 256;
   c.seed = 48;
   check_against_reference(c, "fwd_hybrid.sdx");
+}
+
+// Mixers and FFNs in any order, as in a model whose layers hold one of the two: two mixers or two
+// FFNs in a row, an FFN first, a mixer last (nothing then trims the last FFN to one row).
+TEST_CASE("forward: layers with only a mixer or only an FFN vs CPU reference") {
+  using Parts = std::vector<std::string>;
+  struct Case {
+    const char* name;
+    Parts parts;
+    std::vector<std::string> mixers;
+    uint32_t n_experts;
+  };
+  const Parts mixer_first = {"mixer", "ffn", "mixer", "mixer", "both"};
+  const Parts ffn_first = {"ffn", "mixer", "ffn", "ffn", "mixer"};
+  uint32_t seed = 60;
+  for (const auto& k : {Case{"gqa", mixer_first, {"gqa"}, 0}, Case{"gqa_ffn_first", ffn_first, {"gqa"}, 0},
+                        Case{"kda", mixer_first, {"kda", "gqa"}, 0},
+                        Case{"kda_ffn_first", ffn_first, {"gqa", "kda"}, 0},
+                        Case{"moe", ffn_first, {"gqa", "kda"}, 8}}) {
+    TinyConfig c;
+    c.n_layers = 5;
+    c.layer_parts = k.parts;
+    c.mixers = k.mixers;
+    c.n_experts = k.n_experts;
+    c.seed = seed++;
+    check_against_reference(c, std::string("fwd_parts_") + k.name + ".sdx");
+  }
+}
+
+// What the last FFN skips (all rows but the one the head reads) is not what a last mixer may skip.
+TEST_CASE("forward: prefill logits of layers with one Block match all-row evaluation") {
+  for (const char* last : {"ffn", "mixer"}) {
+    TinyConfig c;
+    c.n_layers = 4;
+    c.mixers = {"kda", "gqa"};
+    c.layer_parts = {"mixer", "ffn", "both", last};
+    c.seed = 70;
+    auto fx = load_tiny(c, std::string("last_row_") + last + ".sdx");
+    if (!fx) {
+      SKIP("GPU runtime / metallib unavailable");
+    }
+    const auto tokens = token_seq(40, c.vocab, 29);
+    const std::span<const int32_t> all(tokens);
+    for (const size_t n : {1, 9, 40}) {
+      auto one = make_session(*fx->model, 64);
+      auto every = make_session(*fx->model, 64, 512, 64);
+      REQUIRE(one != nullptr && every != nullptr);
+      CHECK(one->prefill(all.first(n)).is_ok());
+      std::vector<float> want;
+      CHECK(every
+                ->prefill_all_logits(all.first(n),
+                                     [&](size_t, uint32_t rows, const float* l) {
+                                       want.assign(l + static_cast<size_t>(rows - 1) * c.vocab,
+                                                   l + static_cast<size_t>(rows) * c.vocab);
+                                     })
+                .is_ok());
+      CHECK(sydrix::test::max_abs_diff(one->pending_logits(), want) < 5e-3F);
+    }
+  }
 }
 
 TEST_CASE("forward: a tap sees which experts a mixture chose") {

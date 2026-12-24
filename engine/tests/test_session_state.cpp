@@ -75,9 +75,8 @@ std::vector<float> all_logits(Session& s, std::span<const int32_t> tokens) {
 
 }  // namespace
 
-TEST_CASE("session state: export and import continue token for token") {
-  TinyConfig c;
-  auto fx = load_tiny(c, "state_roundtrip.sdx");
+static void check_roundtrip(const TinyConfig& c, const std::string& file_name) {
+  auto fx = load_tiny(c, file_name);
   if (!fx) {
     SKIP("GPU runtime / metallib unavailable");
   }
@@ -104,6 +103,31 @@ TEST_CASE("session state: export and import continue token for token") {
   const auto rest = std::vector<int32_t>(c2->tokens().begin() + 64, c2->tokens().end());
   REQUIRE(a->prefill(rest).is_ok());
   CHECK(generate(*a, 40) == generate(*c2, 40));
+}
+
+TEST_CASE("session state: export and import continue token for token") {
+  check_roundtrip(TinyConfig{}, "state_roundtrip.sdx");
+}
+
+// A layer without a mixer keeps no state, and the layout id and the bytes per token follow from
+// the Blocks that there are, so a model of such layers moves through the same export and import.
+TEST_CASE("session state: layers with one Block export and import like the others") {
+  TinyConfig c;
+  c.n_layers = 5;
+  c.layer_parts = {"mixer", "ffn", "mixer", "mixer", "both"};
+  check_roundtrip(c, "state_roundtrip_parts.sdx");
+  // Fewer bytes per token than a model with a mixer in every layer, and a layout of its own.
+  const auto fx = load_tiny(c, "state_parts_info.sdx");
+  const auto all = load_tiny(TinyConfig{.n_layers = 5}, "state_parts_all.sdx");
+  if (!fx || !all) {
+    SKIP("GPU runtime / metallib unavailable");
+  }
+  auto s = make_session(*fx->model, 64);
+  auto t = make_session(*all->model, 64);
+  REQUIRE(s != nullptr && t != nullptr);
+  const auto per_token = t->state_info().value().bytes_per_token / 5;
+  CHECK(s->state_info().value().bytes_per_token == 4 * per_token);
+  CHECK(s->state_info().value().layout_id != t->state_info().value().layout_id);
 }
 
 // The matrix kernel reads keys in groups of 8. It has to be used up to the last position, whatever

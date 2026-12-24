@@ -47,6 +47,9 @@ struct TinyConfig {
   // Mixers of the layers, repeated as needed: "gqa", "kda" or "gated_mla". The latter two take
   // n_heads and nothing else from the attention fields above but the kind of rope.
   std::vector<std::string> mixers = {"gqa"};
+  // What each layer has, repeated as needed: "both", "mixer" or "ffn". A layer without one has
+  // neither its Block, its norm nor its tensors; "ffn" layers leave the key out, the others null.
+  std::vector<std::string> layer_parts = {"both"};
   // Positions seen by every layer but the last (0 = all). The last layer then gets a YaRN rope of
   // its own, like Mellum2.
   uint32_t window = 0;

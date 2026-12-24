@@ -208,24 +208,31 @@ void check_prefill_case(const Variant& v, const char* name) {
     const std::string prefix = "layers." + std::to_string(li) + ".";
     const std::string before = li == 0 ? "embd" : "layers." + std::to_string(li - 1) + ".out";
     std::vector<double> margins(T, 1.0);
-    if (layers[li].ffn->kind() == sydrix::blocks::BlockKind::kMoe) {
+    const bool has_mixer = layers[li].mixer != nullptr;
+    const bool has_ffn = layers[li].ffn != nullptr;
+    if (has_ffn && layers[li].ffn->kind() == sydrix::blocks::BlockKind::kMoe) {
       const auto x = npz->at(before).f32();
-      const auto mixed = npz->at(prefix + "attn_out").f32();
       std::vector<float> sum(x.begin(), x.end());
-      std::ranges::transform(sum, mixed, sum.begin(), std::plus<>());
+      if (has_mixer) {
+        std::ranges::transform(sum, npz->at(prefix + "attn_out").f32(), sum.begin(), std::plus<>());
+      }
       margins = sydrix::test::route_margins(fx->model->plan(), fx->file->data(), li, sum);
     }
     const size_t agreed = agreeing;
     for (size_t t = 0; t < T; ++t) {
-      judge(prefix + "attn_out", t, t < agreed);
-      const bool same_input =
-          cosines.at(before)[t] >= kSameCosine && cosines.at(prefix + "attn_out")[t] >= kSameCosine;
+      if (has_mixer) {
+        judge(prefix + "attn_out", t, t < agreed);
+      }
+      const bool same_input = cosines.at(before)[t] >= kSameCosine &&
+                              (!has_mixer || cosines.at(prefix + "attn_out")[t] >= kSameCosine);
       const bool tie = margins[t] < kRouteTie;
-      const double c = judge(prefix + "ffn_out", t, same_input && !tie);
-      if (c < kLayerCosineMin) {
-        rerouted += 1;
-        clearest = std::max(clearest, same_input ? margins[t] : 0.0);
-        agreeing = std::min(agreeing, t);
+      if (has_ffn) {
+        const double c = judge(prefix + "ffn_out", t, same_input && !tie);
+        if (c < kLayerCosineMin) {
+          rerouted += 1;
+          clearest = std::max(clearest, same_input ? margins[t] : 0.0);
+          agreeing = std::min(agreeing, t);
+        }
       }
       judge(prefix + "out", t, t < agreeing);
     }

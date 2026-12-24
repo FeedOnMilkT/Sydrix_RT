@@ -4,10 +4,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <optional>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "blocks/block.hpp"
 #include "common/sdx_shared.h"
 #include "format/sdx_file.hpp"
 #include "runtime/execution_plan.hpp"
@@ -87,13 +89,33 @@ TinyConfig mixed() {
   return c;
 }
 
+// Mixers alone, an FFN alone, and both: the layers that keep nothing have no state at all.
+TinyConfig partial() {
+  TinyConfig c;
+  c.n_layers = 5;
+  c.mixers = {"gqa", "kda"};
+  c.layer_parts = {"mixer", "ffn", "mixer", "mixer", "both"};
+  c.context_length = 1024;
+  c.seed = 51;
+  return c;
+}
+
+// What a layer's Block declares; all zeros for one that the layer lacks.
+sydrix::blocks::BlockFootprint footprint_of(const std::unique_ptr<sydrix::blocks::Block>& block) {
+  return block != nullptr ? block->footprint() : sydrix::blocks::BlockFootprint{};
+}
+
 struct Case {
   const char* name;
   TinyConfig config;
 };
 
 std::vector<Case> cases() {
-  return {{"plain", plain()}, {"ring", ring()}, {"recurrent", recurrent()}, {"mixed", mixed()}};
+  return {{"plain", plain()},
+          {"ring", ring()},
+          {"recurrent", recurrent()},
+          {"mixed", mixed()},
+          {"partial", partial()}};
 }
 
 std::vector<StateShape> shapes() {
@@ -125,13 +147,14 @@ TEST_CASE("state layout: the regions of a layer tile its buffer and end at its s
   bool saw_ring = false;
   bool saw_carry = false;
   bool saw_cache = false;
+  bool saw_empty = false;
   for (const auto& [name, config] : cases()) {
     const auto plan = plan_of(config, std::string("layout_tiles_") + name + ".sdx");
     REQUIRE(plan.has_value());
     for (const auto& shape : shapes()) {
       for (const auto& layer : plan->layers) {
-        const auto mixer = layer.mixer->footprint();
-        const auto ffn = layer.ffn->footprint();
+        const auto mixer = footprint_of(layer.mixer);
+        const auto ffn = footprint_of(layer.ffn);
         const auto l = state_layout(layer, shape);
 
         // What the Blocks declare is what the layout holds.
@@ -185,13 +208,15 @@ TEST_CASE("state layout: the regions of a layer tile its buffer and end at its s
         saw_ring = saw_ring || mixer.state_window != 0;
         saw_carry = saw_carry || l.carry_stride != 0;
         saw_cache = saw_cache || mixer.state_bytes_per_position != 0;
+        saw_empty = saw_empty || l.bytes == 0;
       }
     }
   }
-  // The cases above would prove little without all three kinds of state.
+  // The cases above would prove little without all three kinds of state, and a layer with none.
   CHECK(saw_ring);
   CHECK(saw_carry);
   CHECK(saw_cache);
+  CHECK(saw_empty);
 }
 
 TEST_CASE("state layout: a cache that reads all positions holds the whole context") {
@@ -257,7 +282,7 @@ TEST_CASE("state layout: slots of recurrent state are aligned and as many as the
   for (const uint32_t slots : {2U, 3U, 4U, 8U}) {
     const StateShape shape{.max_ctx = 500, .max_rows = 64, .carry_slots = slots};
     for (const auto& layer : plan->layers) {
-      const auto mixer = layer.mixer->footprint();
+      const auto mixer = footprint_of(layer.mixer);
       const auto l = state_layout(layer, shape);
       if (mixer.carry_bytes == 0) {
         CHECK(l.carry_stride == 0);

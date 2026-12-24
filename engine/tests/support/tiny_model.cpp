@@ -19,6 +19,30 @@ std::filesystem::path test_tmp_dir() {
   return dir;
 }
 
+namespace {
+
+const std::string& layer_parts_of(const TinyConfig& c, uint32_t layer) {
+  static const std::string kBoth = "both";
+  return c.layer_parts.empty() ? kBoth : c.layer_parts[layer % c.layer_parts.size()];
+}
+
+// Drops the tensors of the sub-blocks that the layers lack.
+void drop_missing_parts(const TinyConfig& c, std::vector<TinyTensor>& tensors) {
+  std::erase_if(tensors, [&](const TinyTensor& t) {
+    if (!t.name.starts_with("layers.")) {
+      return false;
+    }
+    const auto dot = t.name.find('.', 7);
+    const auto layer = static_cast<uint32_t>(std::stoul(t.name.substr(7, dot - 7)));
+    const std::string rest = t.name.substr(dot + 1);
+    const auto& parts = layer_parts_of(c, layer);
+    const bool mixer_tensor = rest.starts_with("attn");
+    return mixer_tensor ? parts == "ffn" : parts == "mixer";
+  });
+}
+
+}  // namespace
+
 json tiny_arch(const TinyConfig& c) {
   json rope = {
       {"kind", c.rope}, {"theta", 10000.0}, {"rotary_dim", c.rotary_dim}, {"scaling", nullptr}};
@@ -75,7 +99,13 @@ json tiny_arch(const TinyConfig& c) {
                                   {"beta_fast", 32.0},
                                   {"beta_slow", 1.0}};
     }
-    pattern.push_back({{"mixer", mixer}, {"ffn", ffn}});
+    json layer = {{"mixer", mixer}, {"ffn", ffn}};
+    if (const auto& parts = layer_parts_of(c, i); parts == "ffn") {
+      layer.erase("mixer");
+    } else if (parts == "mixer") {
+      layer["ffn"] = nullptr;
+    }
+    pattern.push_back(layer);
   }
   return json{
       {"arch_version", 1},
@@ -187,6 +217,7 @@ std::vector<TinyTensor> tiny_tensors(const TinyConfig& c) {
   if (!c.tie_embeddings) {
     add("lm_head", {c.vocab, H}, -0.3F, 0.3F, c.head_dtype);
   }
+  drop_missing_parts(c, out);
   return out;
 }
 

@@ -146,8 +146,12 @@ std::vector<float> mixer_forward(const blocks::Block& block, const std::vector<f
       return kda_forward(block_as<blocks::KdaBlock>(block), x, T, a, base);
     case blocks::BlockKind::kGatedMla:
       return gated_mla_forward(block_as<blocks::GatedMlaBlock>(block), x, T, a, base);
-    default:
+    case blocks::BlockKind::kGqa:
       return gqa_forward(block_as<blocks::GqaBlock>(block), x, T, a, base);
+    default:  // an FFN, or a kind that has no reference yet: never the attention one
+      std::fprintf(stderr, "ref_forward: Block kind %d is no mixer with a CPU reference\n",
+                   static_cast<int>(block.kind()));
+      std::abort();
   }
 }
 
@@ -204,23 +208,31 @@ RefOutput ref_forward(const runtime::ExecutionPlan& plan, const uint8_t* base,
 
   for (size_t li = 0; li < plan.layers.size(); ++li) {
     const auto& L = plan.layers[li];
-    std::vector<float> xn = x;
-    ref::rmsnorm_rows(xn, T, H, H, load(base, L.attn_norm), a.norm.eps, a.norm.offset);
-    const auto mix = mixer_forward(*L.mixer, xn, T, a, base);
-    for (size_t i = 0; i < x.size(); ++i) {
-      x[i] += mix[i];
+    const std::string prefix = "layers." + std::to_string(li) + ".";
+    // x += block(norm(x)) for each sub-block the layer has.
+    const auto step = [&](const blocks::Block& block, const WeightRef& norm, const char* tap,
+                          const auto& forward) {
+      std::vector<float> xn = x;
+      ref::rmsnorm_rows(xn, T, H, H, load(base, norm), a.norm.eps, a.norm.offset);
+      const auto delta = forward(block, xn);
+      for (size_t i = 0; i < x.size(); ++i) {
+        x[i] += delta[i];
+      }
+      if (want_taps) {
+        out.taps[prefix + tap] = delta;
+      }
+    };
+    if (L.mixer != nullptr) {
+      step(*L.mixer, L.attn_norm, "attn_out", [&](const blocks::Block& b, const auto& xn) {
+        return mixer_forward(b, xn, T, a, base);
+      });
     }
-
-    xn = x;
-    ref::rmsnorm_rows(xn, T, H, H, load(base, L.ffn_norm), a.norm.eps, a.norm.offset);
-    const auto ffn = ffn_forward(*L.ffn, xn, T, H, base);
-    for (size_t i = 0; i < x.size(); ++i) {
-      x[i] += ffn[i];
+    if (L.ffn != nullptr) {
+      step(*L.ffn, L.ffn_norm, "ffn_out", [&](const blocks::Block& b, const auto& xn) {
+        return ffn_forward(b, xn, T, H, base);
+      });
     }
     if (want_taps) {
-      const std::string prefix = "layers." + std::to_string(li) + ".";
-      out.taps[prefix + "attn_out"] = mix;
-      out.taps[prefix + "ffn_out"] = ffn;
       out.taps[prefix + "out"] = x;
     }
   }
