@@ -20,12 +20,14 @@ class Variant:
     """What a set of graphs hands over: chunks of up to `tokens`, the `products` largest matrices
     of the Blocks and, for a mixture of experts, the busiest experts in `calls` calls and `head`
     eighths of the others' first product before the GPU turns to the other chunk (a model without
-    experts has 0 of both)."""
+    experts has 0 of both). Of the matrices it hands over the first `eighths` of the rows, and the
+    GPU multiplies with the others meanwhile."""
 
     tokens: int
     calls: int
     head: int
     products: int
+    eighths: int = 8
 
 
 @dataclass(frozen=True)

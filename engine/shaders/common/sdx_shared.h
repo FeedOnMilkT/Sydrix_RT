@@ -374,7 +374,7 @@ struct SdxUnpackParams {
 };
 
 struct SdxChannelRowsParams {
-  uint32_t channels;
+  uint32_t x_stride;  // values from one token to the next
   uint32_t stride;
 };
 

@@ -89,9 +89,9 @@ uint64_t surface_bytes(const backends::ane::ProductGraphSpec& s, bool lent) {
 
 // Whether `a` has room for the weights of `b`, as graphs for chunks of different sizes have.
 bool lends_weights(const AneProduct& a, const AneProduct& b) {
-  return a.kind == b.kind && a.rows == b.rows && a.cols == b.cols && a.groups == b.groups &&
-         a.experts == b.experts && a.hidden == b.hidden && a.inter == b.inter &&
-         a.calls >= b.calls;
+  return a.kind == b.kind && a.rows == b.rows && a.cols == b.cols && a.of == b.of &&
+         a.groups == b.groups && a.experts == b.experts && a.hidden == b.hidden &&
+         a.inter == b.inter && a.calls >= b.calls;
 }
 // Whether `b` is the same graph, with no more calls per layer.
 bool covers(const AneProduct& a, const AneProduct& b) {
@@ -155,6 +155,14 @@ uint64_t residual_bytes(const ExecutionPlan& plan, uint32_t rows) {
 }
 
 bool quantized(const format::WeightRef& w) { return format::planes_of(w.dtype).count != 0; }
+
+// Rows [first, first + rows) of a matrix that is no window of another one, where they are.
+format::MatrixRef rows_of(const format::MatrixRef& w, uint32_t cols, uint32_t first,
+                          uint32_t rows) {
+  format::MatrixRef out;
+  format::append_rows(w, cols, first, rows, first, out);
+  return out;
+}
 
 }  // namespace
 
@@ -282,9 +290,9 @@ Status AneProducts::load(backends::metal::MetalDevice& gpu, const ExecutionPlan&
     Graph& graph = graphs_.emplace_back();
     graph.spec = g;
     const uint64_t product = uint64_t{g.groups} * block_rows(g) * g.cols;
-    graph.flops = 2ULL * g.tokens *
-                  (g.kind == AneProduct::Kind::kProduct ? product
-                                                        : 3ULL * g.experts * g.hidden * g.inter);
+    graph.flops =
+        2ULL * g.tokens *
+        (g.kind == AneProduct::Kind::kProduct ? product : 3ULL * g.experts * g.hidden * g.inter);
     auto loaded = artifact.framework->load_product(spec);
     if (!loaded.is_ok()) {
       return loaded.status();
@@ -386,12 +394,17 @@ class AneProducts::Pass::Lane final : public blocks::ProductUnit {
   bool product(MetalOps& ops, BufView in, const format::MatrixRef& w, BufView out, uint32_t rows,
                uint32_t n, uint32_t k) override {
     const auto it = std::ranges::find_if(pass_.graphs_, [&](const Graph& g) {
-      return g.spec.kind == AneProduct::Kind::kProduct && g.spec.rows == n && g.spec.cols == k &&
+      return g.spec.kind == AneProduct::Kind::kProduct && g.spec.of == n && g.spec.cols == k &&
              rows <= g.spec.tokens;
     });
     if (it == pass_.graphs_.end() ||
         !std::ranges::all_of(w.parts, [](const auto& p) { return quantized(p.w); })) {
       return false;
+    }
+    const uint32_t share = it->spec.rows;
+    if (share != n &&
+        std::ranges::any_of(w.parts, [](const auto& p) { return p.stored_rows != 0; })) {
+      return false;  // a window of matrices: append_rows() cannot cut it again
     }
     const Instance& s = it->instances[index_];
     if (index_ == 0) {
@@ -399,7 +412,7 @@ class AneProducts::Pass::Lane final : public blocks::ProductUnit {
         return false;  // the second lane still needs the matrix that is there
       }
       stream_.start_after(it->used_place);
-      ops.unpack(w, k,
+      ops.unpack(share == n ? w : rows_of(w, k, 0, share), k,
                  {{s.in[kW].get()}, {s.in[kWScale].get()}, s.in_stride[kW], s.in_stride[kWScale]});
       it->unpacked = pass_.lane_count_ > 1 ? &w : nullptr;
       it->unpacked_place = stream_.place();
@@ -416,12 +429,15 @@ class AneProducts::Pass::Lane final : public blocks::ProductUnit {
     }
     add_call({.graph = &*it, .instance = index_, .rows = rows});
     hand_over();
+    if (share != n) {
+      ops.matmul(in, rows_of(w, k, share, n - share), out, rows, n, k);
+    }
     stream_.yield();
     collect(o_.calls_[index_].size());
     if (index_ != 0) {
       it->used_place = stream_.place();
     }
-    ops.from_channel_rows(out, {s.out.get()}, rows, n, s.out_stride);
+    ops.from_channel_rows(out, {s.out.get()}, rows, share, s.out_stride, n);
     return true;
   }
 

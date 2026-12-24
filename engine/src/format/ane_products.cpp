@@ -47,6 +47,10 @@ bool read_graph(const json& j, AneProduct& g) {
     if (!read_size(j, "rows", g.rows) || !read_size(j, "cols", g.cols)) {
       return false;
     }
+    g.of = g.rows;
+    if (j.contains("of") && (!read_size(j, "of", g.of) || g.of < g.rows)) {
+      return false;
+    }
     // Every block needs a row at least.
     return !j.contains("groups") || (read_size(j, "groups", g.groups) && g.groups <= g.rows);
   }

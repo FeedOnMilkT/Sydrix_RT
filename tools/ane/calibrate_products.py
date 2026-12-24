@@ -56,7 +56,9 @@ CALLS = (1, 2, 3)  # of the experts; a model without a mixture has none (Variant
 # Channels in one tensor of the Neural Engine. A matrix with more rows is cut into blocks.
 MAX_CHANNELS = 16384
 HEAD = 6  # eighths
+ROWS_TILE = 64  # of a matrix: what the two units get of one is a multiple of this
 OTHER_HEADS = (4, 8)
+EIGHTHS = 6  # of the matrices' rows, while it is found out how many matrices are best
 EXPERTS = 4  # in one call
 ROWS_STEP = 64  # of the tokens that each of them gets
 SHARES = (1.0, 1.5, 2.0)  # of a chunk: the passes that a set is timed on
@@ -107,6 +109,11 @@ def expert_rows(busiest: dict[int, list[float]], tokens: int, experts: int) -> i
     return min(tokens, max(1, round(mean / ROWS_STEP)) * ROWS_STEP)
 
 
+def rows_for(rows: int, eighths: int) -> int:
+    """How many of a matrix's `rows` the Neural Engine gets."""
+    return min(rows, -(-rows * eighths // (8 * ROWS_TILE)) * ROWS_TILE)
+
+
 def groups_of(rows: int) -> int:
     """The blocks that a matrix of `rows` rows is cut into: a graph has no tensor with more rows
     than the Neural Engine has channels."""
@@ -128,12 +135,13 @@ def big_products(sdx: Sdx) -> list[tuple[int, int]]:
 def graphs_of(v: Variant, shapes: Shapes, graph_bytes: int = GRAPH_BYTES) -> list[Json]:
     """The manifest's entries for a set of graphs."""
     out: list[Json] = []
-    for rows, cols in shapes.products[: v.products]:
+    for of, cols in shapes.products[: v.products]:
+        rows = rows_for(of, v.eighths)
         groups = groups_of(rows)
         out.append(
             {"kind": "product", "rows": rows, "cols": cols, "tokens": v.tokens,
              "bytes": graph_bytes, "file": f"product-{rows}x{cols}x{v.tokens}.mlmodelc",
-             **({"groups": groups} if groups > 1 else {})}
+             **({"of": of} if rows < of else {}), **({"groups": groups} if groups > 1 else {})}
         )  # fmt: skip
     if shapes.experts:
         hidden, inter = shapes.experts
@@ -171,7 +179,7 @@ def manifest(sets: Sequence[Json], alone: dict[int, float], context_ms: float, w
              about: Json) -> Json:  # fmt: skip
     return {
         "format": "sydrix-ane-products",
-        "version": 4,
+        "version": 5,
         "framework": "coreml",
         "about": about,
         "alone_ms": [[n, round(ms, 3)] for n, ms in sorted(alone.items())],
@@ -196,6 +204,10 @@ def set_entry(s: Timed, graphs: list[Json]) -> Json:
 def always(v: Variant) -> Timed:
     """Made up times with which the engine shares every pass that the set can take."""
     return Timed(v, {1: 0.001, 2 * v.tokens: 0.002})
+
+
+def matrices_of(v: Variant) -> str:
+    return f"{v.products} matrices" + (f" ({v.eighths}/8 of the rows)" if v.eighths < 8 else "")
 
 
 def prompts_of(scenarios: Json) -> list[int]:
@@ -291,7 +303,7 @@ class Calibration:
         for v in sorted(variants, key=lambda v: (v.tokens, v.calls), reverse=True):
             for g in graphs_of(v, self.shapes):
                 calls = g.get("calls", 1)
-                shape = (g["kind"], g.get("rows"), g.get("cols"))
+                shape = (g["kind"], g.get("rows"), g.get("cols"), g.get("of"))
                 if any(f == g["file"] and c >= calls for f, _, c in loaded):
                     continue
                 weights, rest = surfaces_of(g)
@@ -368,7 +380,7 @@ class Calibration:
             self.ratios[v] = ratios
             self.record["timed"].append({"variant": asdict(v), "alone": alone, "shared": shared})
             experts = f", {v.calls} calls, head {v.head}" if self.shapes.experts else ""
-            self.say(f"{size} tokens, {v.products} matrices{experts}: "
+            self.say(f"{size} tokens, {matrices_of(v)}{experts}: "
                      + ", ".join(f"{n}: {alone[n]['s'] * 1e3:.0f} -> {alone[n]['s'] * r * 1e3:.0f}"
                                  for n, r in ratios.items()) + " ms")  # fmt: skip
 
@@ -384,34 +396,46 @@ class Calibration:
         chosen = choose(alone, candidates, around(prompts), self.bytes_of, memory, WORTH)
         plans, nothing = Plans(alone, chosen), Plans(alone, [])
         self.say("best: " + (", ".join(f"{s.variant.tokens} tokens x{s.variant.calls} head "
-                                       f"{s.variant.head}, {s.variant.products} matrices"
+                                       f"{s.variant.head}, {matrices_of(s.variant)}"
                                        for s in chosen) or "the GPU alone")
                  + f"; {self.bytes_of([s.variant for s in chosen]) / 2**20:.0f} MiB; the prompts "
                  f"in {sum(map(plans.ms, prompts)):.0f} instead of "
                  f"{sum(map(nothing.ms, prompts)):.0f} ms")  # fmt: skip
         return chosen
 
-    def balance(self, size: int) -> int:
-        """How many matrices of a model without experts to hand over, by a pass of two chunks: with
-        all of them the GPU waits for the Neural Engine. This hardly depends on the chunk's size,
-        while a size that is only tried with too many never looks worth it. 0: no memory."""
-        tried = [Variant(size, 0, 0, n) for n in range(1, len(self.shapes.products) + 1)]
-        self.time(tried)
-        pair = {v.products: self.ratios[v][max(self.ratios[v])] for v in tried if v in self.ratios}
-        # The fewest of those that are as fast: every graph takes memory.
-        return min((n for n, r in pair.items() if r <= min(pair.values()) + NOISE), default=0)
+    def balance(self, size: int) -> list[Variant]:
+        """How many matrices of a model without experts to hand over, and how much of them: what is
+        best for a pass of one chunk and what is best for one of two. The GPU waits for the Neural
+        Engine if that has more, and in a pass of one chunk it has nothing to do meanwhile but the
+        other rows. The best hardly depends on the chunk's size, while a size that is only tried
+        with too much never looks worth it. Empty: no memory."""
+
+        def best(chunks: int) -> Variant | None:
+            ratio = {v: r[chunks * size] for v, r in self.ratios.items() if v.tokens == size}
+            # The least of those that are as fast: a graph takes memory for every row.
+            return min((v for v, r in ratio.items() if r <= min(ratio.values()) + NOISE),
+                       key=lambda v: (v.products, v.eighths), default=None)  # fmt: skip
+
+        matrices = range(1, len(self.shapes.products) + 1)
+        self.time([Variant(size, 0, 0, n, EIGHTHS) for n in matrices])
+        one, two = best(1), best(2)
+        if one is None or two is None:
+            return []
+        self.time([replace(one, eighths=n) for n in range(4, EIGHTHS)]
+                  + [replace(two, eighths=n) for n in range(EIGHTHS + 1, 9)])  # fmt: skip
+        return list(dict.fromkeys(v for v in (best(1), best(2)) if v is not None))
 
     def measure(self, sizes: Sequence[int], prompts: list[int], memory: int) -> list[Timed]:
         long = 2 * max(sizes)
         self.alone_runs.append(self.engine.seconds([*SHORT, long, 2 * long], [[]], None, ROUNDS)[0])
         if not self.shapes.experts:
             left = list(sizes)
-            at, products = len(left) // 2, 0
-            while left and not products:  # smaller chunks need less memory
-                products = self.balance(left.pop(at))
+            at, best = len(left) // 2, []
+            while left and not best:  # smaller chunks need less memory
+                best = self.balance(left.pop(at))
                 at = max(0, at - 1)
-            for size in left:
-                self.time([Variant(size, 0, 0, products)])
+            for size in left if best else ():
+                self.time([replace(v, tokens=size) for v in best])
             return self.choose(prompts, memory)
         for size in sizes:
             self.time([Variant(size, calls, HEAD, len(self.shapes.products))

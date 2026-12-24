@@ -255,7 +255,7 @@ Status AneOffload::Pass::end(CommandStream& stream, MetalOps& ops, BufView out, 
   const BufView result{s.output[slot].get()};
   const uint32_t stride = s.graphs->output(slot).stride;
   if (whole) {
-    ops.from_channel_rows(out, result, call.rows, s.spec.outputs, stride);
+    ops.from_channel_rows(out, result, call.rows, s.spec.outputs, stride, s.spec.outputs);
   } else {
     ops.add_channel_rows(out, result, call.rows, s.spec.outputs, stride);
   }

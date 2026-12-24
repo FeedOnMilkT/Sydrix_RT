@@ -59,6 +59,16 @@ class Memory(unittest.TestCase):
         weights = c.surface(2, 8193, 64, 1) + c.surface(2, 8193, 1, 2)
         self.assertEqual(c.surfaces_of(odd)[0], weights)
 
+    def test_a_graph_may_have_the_first_rows_only(self):
+        products = [(18432, 2560), (100, 9216)]
+        shapes = SimpleNamespace(**vars(DENSE) | {"products": products})
+        big, small = c.graphs_of(Variant(256, 0, 0, 2, 5), shapes)
+        self.assertEqual((big["rows"], big["of"]), (11520, 18432))
+        self.assertNotIn("groups", big)  # these fit one tensor
+        self.assertEqual((small["rows"], small["of"]), (64, 100))  # whole tiles
+        self.assertNotIn("of", c.graphs_of(Variant(256, 0, 0, 2), shapes)[0])
+        self.assertEqual([c.rows_for(100, n) for n in (4, 6, 8)], [64, 100, 100])
+
     def test_sets_share_weights_but_not_activations(self):
         run = calibration()
         small, large = Variant(256, 1, 6, 2), Variant(512, 2, 6, 2)
@@ -151,7 +161,7 @@ class Artifact(unittest.TestCase):
         for g in found["graphs"]:
             self.assertTrue((folder / g["file"]).is_dir())
         self.assertEqual({g["kind"] for g in found["graphs"]}, {"product", "experts"})
-        self.assertEqual((doc["version"], doc["context_ms"], found["context_ms"]), (4, 0.0, 0.0))
+        self.assertEqual((doc["version"], doc["context_ms"], found["context_ms"]), (5, 0.0, 0.0))
 
 
 class Graph(unittest.TestCase):
@@ -174,11 +184,12 @@ class Dense(unittest.TestCase):
         doc = json.loads((folder / "products.json").read_text())
         found = doc["sets"][0]
         self.assertEqual({g["kind"] for g in found["graphs"]}, {"product"})
-        self.assertEqual((found["experts_head"], doc["version"]), (0, 4))
+        self.assertEqual((found["experts_head"], doc["version"]), (0, 5))
 
-    def measured(self, of_two: float, most_tokens: int = 1024) -> list[Variant]:
-        """What is timed when one matrix takes 0.9 of the time of the GPU alone, two take `of_two`,
-        and there is memory for chunks of `most_tokens`."""
+    def measured(self, two_matrices: float, most_tokens: int = 1024) -> list[Variant]:
+        """What is timed when one matrix takes a pass of two chunks 0.9 of the time of the GPU
+        alone, two take `two_matrices`, 7/8 of the rows are best for it, but 5/8 for one chunk, and
+        there is memory for chunks of `most_tokens`."""
         run, timed = calibration(), []
         run.shapes = DENSE
         run.alone_runs, run.engine, run.ratios = [], SimpleNamespace(seconds=lambda *_: [{}]), {}
@@ -186,25 +197,28 @@ class Dense(unittest.TestCase):
         def time(variants):
             timed.extend(variants)
             for v in variants:
-                pair = 0.9 if v.products == 1 else of_two
+                pair = 0.9 if v.products == 1 else two_matrices
                 if v.tokens <= most_tokens:
-                    run.ratios[v] = {v.tokens: 1.5, 2 * v.tokens: pair}
+                    run.ratios[v] = {v.tokens: 0.8 + 0.1 * abs(v.eighths - 5),
+                                     2 * v.tokens: pair + 0.1 * abs(v.eighths - 7)}  # fmt: skip
 
         run.time, run.choose = time, lambda *_: []
         run.measure([256, 512, 1024], [512], 0)
         return timed
 
-    def test_how_many_matrices_is_found_on_one_size(self):
-        for of_two, best in ((0.6, 2), (1.2, 1), (0.895, 1)):  # the last: no gain worth a graph
-            timed = self.measured(of_two)
+    def test_what_to_hand_over_is_found_on_one_size(self):
+        for two_matrices, best in ((0.6, 2), (1.2, 1), (0.895, 1)):  # the last: not worth a graph
+            timed = self.measured(two_matrices)
             self.assertEqual({(v.calls, v.head) for v in timed}, {(0, 0)})
-            self.assertEqual({v.products for v in timed if v.tokens == 512}, {1, 2})
-            others = [(v.tokens, v.products) for v in timed if v.tokens != 512]
-            self.assertEqual(others, [(256, best), (1024, best)])
+            found = [(v.products, v.eighths) for v in timed if v.tokens == 512]
+            # How many matrices, then how much of them: less for one chunk, more for two.
+            self.assertEqual(found, [(1, 6), (2, 6), (1, 4), (1, 5), (best, 7), (best, 8)])
+            others = [(v.tokens, v.products, v.eighths) for v in timed if v.tokens != 512]
+            self.assertEqual(others, [(256, 1, 5), (256, best, 7), (1024, 1, 5), (1024, best, 7)])
 
     def test_without_memory_for_a_size_another_one_tells(self):
-        timed = [(v.tokens, v.products) for v in self.measured(0.6, most_tokens=256)]
-        self.assertEqual(timed, [(512, 1), (512, 2), (256, 1), (256, 2), (1024, 2)])
+        timed = self.measured(0.6, most_tokens=256)
+        self.assertEqual([v.tokens for v in timed], [512] * 2 + [256] * 6 + [1024] * 2)
         self.assertEqual(len(self.measured(0.6, most_tokens=0)), 6)  # nowhere: no more is tried
 
     def test_a_model_with_nothing_to_hand_over_is_refused(self):

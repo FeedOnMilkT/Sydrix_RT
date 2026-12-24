@@ -302,6 +302,45 @@ std::vector<float> prefill(sydrix::runtime::Model& model, std::span<const int32_
   return {l.begin(), l.end()};
 }
 
+// Compares prefills of many lengths, shared by the graphs of `m`, with those of the GPU alone.
+// False without GPU or metallib.
+bool matches_alone(const TinyConfig& c, const std::string& stem, const json& m) {
+  auto fx = load_pair(c, stem, m);
+  if (!fx) {
+    return false;
+  }
+  CHECK(fx->shared->products() != nullptr);
+  const auto tokens = token_seq(2 * kTokens + 9, c.vocab, 5);
+  for (const uint32_t n : {kMinTokens, kTokens, kTokens + 1, 2 * kTokens, 2 * kTokens + 9}) {
+    const auto part = std::span(tokens).first(n);
+    const auto want = prefill(*fx->plain, part);
+    g_runs = 0;
+    const double cos = sydrix::test::cosine(prefill(*fx->shared, part), want);
+    std::fprintf(stderr, "  [%s] %u tokens: cosine %.6f, %d calls\n", stem.c_str(), n, cos, g_runs);
+    CHECK(cos >= 0.99);  // random weights let int8's rounding grow from layer to layer
+    CHECK(g_runs > 0);
+  }
+
+  // Before it has grown: the first layer, stopping between layers.
+  std::map<std::string, std::vector<float>> taps[2];
+  for (int i = 0; i < 2; ++i) {
+    auto session = make_session(i == 0 ? *fx->plain : *fx->shared, 512);
+    CHECK(session != nullptr);
+    sydrix::test::CollectTap tap;
+    session->set_tap(&tap);
+    g_runs = 0;
+    CHECK(session->prefill(std::span(tokens).first(kTokens)).is_ok());
+    CHECK((g_runs > 0) == (i == 1));
+    taps[i] = std::move(tap.taps);
+  }
+  for (const char* name : {"layers.0.attn_out", "layers.0.ffn_out"}) {
+    const double first = sydrix::test::cosine(taps[1][name], taps[0][name]);
+    std::fprintf(stderr, "  %s: cosine %.6f\n", name, first);
+    CHECK(first >= 0.9998);
+  }
+  return true;
+}
+
 }  // namespace
 
 TEST_CASE("ane products: a shared prefill matches the GPU alone") {
@@ -313,40 +352,25 @@ TEST_CASE("ane products: a shared prefill matches the GPU alone") {
     c.top_k = c.n_experts;
     const std::string stem = "products_" + std::string(sydrix::format::traits(matrices).name) +
                              "_" + std::string(sydrix::format::traits(down).name);
-    auto fx = load_pair(c, stem, manifest({product_set(c, kTokens, kTokens, kMinTokens, 2)}));
-    if (!fx) {
+    if (!matches_alone(c, stem, manifest({product_set(c, kTokens, kTokens, kMinTokens, 2)}))) {
       SKIP("GPU runtime / metallib / Neural Engine unavailable");
     }
-    REQUIRE(fx->shared->products() != nullptr);
-    const auto tokens = token_seq(2 * kTokens + 9, c.vocab, 5);
-    for (const uint32_t n : {kMinTokens, kTokens, kTokens + 1, 2 * kTokens, 2 * kTokens + 9}) {
-      const auto part = std::span(tokens).first(n);
-      const auto want = prefill(*fx->plain, part);
-      g_runs = 0;
-      const double cos = sydrix::test::cosine(prefill(*fx->shared, part), want);
-      std::fprintf(stderr, "  [%s] %u tokens: cosine %.6f, %d calls\n", stem.c_str(), n, cos,
-                   g_runs);
-      CHECK(cos >= 0.99);  // random weights let int8's rounding grow from layer to layer
-      CHECK(g_runs > 0);
-    }
+  }
+}
 
-    // Before it has grown: the first layer, stopping between layers.
-    std::map<std::string, std::vector<float>> taps[2];
-    for (int i = 0; i < 2; ++i) {
-      auto s = make_session(i == 0 ? *fx->plain : *fx->shared, 512);
-      REQUIRE(s != nullptr);
-      sydrix::test::CollectTap tap;
-      s->set_tap(&tap);
-      g_runs = 0;
-      CHECK(s->prefill(std::span(tokens).first(kTokens)).is_ok());
-      CHECK((g_runs > 0) == (i == 1));
-      taps[i] = std::move(tap.taps);
-    }
-    for (const char* name : {"layers.0.attn_out", "layers.0.ffn_out"}) {
-      const double first = sydrix::test::cosine(taps[1][name], taps[0][name]);
-      std::fprintf(stderr, "  %s: cosine %.6f\n", name, first);
-      CHECK(first >= 0.9998);
-    }
+TEST_CASE("ane products: a graph takes the first rows of a matrix, the GPU the others") {
+  const TinyConfig c = mixture(SdxDtype::kQ4K, SdxDtype::kQ8_0);
+  json m = manifest({product_set(c, kTokens, kTokens, kMinTokens, 0)});
+  m["version"] = 5;
+  auto& graphs = m["sets"][0]["graphs"];
+  for (auto& [rows, groups] : {std::pair{200, 3}, std::pair{33, 1}}) {
+    json& g = graphs[groups == 1 ? 1 : 0];
+    g["of"] = g["rows"];
+    g["rows"] = rows;
+    g["groups"] = groups;
+  }
+  if (!matches_alone(c, "products_rows", m)) {
+    SKIP("GPU runtime / metallib / Neural Engine unavailable");
   }
 }
 
@@ -650,6 +674,19 @@ TEST_CASE("ane products: a product is cut into groups of rows, as far as it has 
   REQUIRE(r.is_ok());
   CHECK(r.value().sets[0].graphs[0].groups == 1);
 
+  // Version 5 says of how many rows the graph has the first ones; the others have all of them.
+  const auto of = [&](const json& value) {
+    return [value](json& m) { m["sets"][0]["graphs"][0]["of"] = value; };
+  };
+  r = read(5, of(qkv_rows + 1));
+  REQUIRE(r.is_ok());
+  CHECK(r.value().sets[0].graphs[0].rows == qkv_rows);
+  CHECK(r.value().sets[0].graphs[0].of == qkv_rows + 1);
+  CHECK(r.value().sets[0].graphs[1].of == r.value().sets[0].graphs[1].rows);
+  CHECK(!read(5, of(qkv_rows - 1)).is_ok());
+  CHECK(!read(5, of(0)).is_ok());
+  CHECK(!read(5, of("all")).is_ok());
+
   // No block without a row, and no zero or other number of them that is not one.
   CHECK(!read(4, groups(qkv_rows + 1)).is_ok());
   CHECK(!read(4, groups(0)).is_ok());
@@ -657,7 +694,7 @@ TEST_CASE("ane products: a product is cut into groups of rows, as far as it has 
   CHECK(!read(4, groups(2.5)).is_ok());
   CHECK(!read(4, groups("2")).is_ok());
   CHECK(!read(4, groups(nullptr)).is_ok());
-  CHECK(!read(5, none).is_ok());  // newer than the reader
+  CHECK(!read(6, none).is_ok());  // newer than the reader
   CHECK(!read(2, none).is_ok());  // older than it reads
 }
 

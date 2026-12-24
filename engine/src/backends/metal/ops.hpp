@@ -315,9 +315,11 @@ class MetalOps {
   // x[n] += y[n]
   void add(BufView x, BufView y, uint32_t n);
   // Hand-over to and from the Neural Engine, whose surfaces are f16 with one row of `stride`
-  // elements per channel: y[c, t] = x[t, c], and x[t, c] += y[c, t].
+  // elements per channel: y[c, t] = x[t, c], and x[t, c] += y[c, t]. from_channel_rows() writes the
+  // first `channels` values of tokens that are `x_stride` values apart.
   void to_channel_rows(BufView x, BufView y, uint32_t tokens, uint32_t channels, uint32_t stride);
-  void from_channel_rows(BufView x, BufView y, uint32_t tokens, uint32_t channels, uint32_t stride);
+  void from_channel_rows(BufView x, BufView y, uint32_t tokens, uint32_t channels, uint32_t stride,
+                         uint32_t x_stride);
   void add_channel_rows(BufView x, BufView y, uint32_t tokens, uint32_t channels, uint32_t stride);
   // Draws one token from the logits row at `logits` on the GPU (ADR-008 ⑤) and writes its id to
   // out_token[0]. `scratch` holds SDX_SAMPLE_GROUPS * SDX_SAMPLE_MAX_K SdxCand.
@@ -333,7 +335,7 @@ class MetalOps {
                       uint32_t heads);
   MTL::ComputeCommandEncoder* begin_unpack(const format::WeightRef& w, uint64_t bytes);
   void channel_rows(MTL::ComputePipelineState* pso, const char* name, BufView x, BufView y,
-                    uint32_t tokens, uint32_t channels, uint32_t stride);
+                    uint32_t tokens, uint32_t channels, uint32_t stride, uint32_t x_stride);
   // `first`: the weight to start at, the beginning of a row.
   void bind_weight(MTL::ComputeCommandEncoder* e, const format::WeightRef& w, uint64_t elements,
                    uint64_t first = 0);
