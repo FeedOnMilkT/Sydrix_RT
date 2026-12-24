@@ -27,7 +27,7 @@ summary: "以 BaseRT 为蓝本、面向 CPU+GPU+ANE 极致异构计算的 C++20 
 - 单机、单用户、以单会话为主的推理（pi agent 场景）。
 - 文本生成全链路：Prefill、Decode、采样、工具调用、结构化输出约束。
 - **三个计算单元的一等支持**：GPU（Metal）、ANE（Core ML）、CPU（Accelerate/NEON/AMX），以及基于 roofline 和离线 profiling 的算子放置。
-- 模型：Qwen3 小模型系列、Mellum2.1-12B-A2.5B、Ling-3.0-tiny、Qwen3.5-4B、Nemotron-3-Nano-4B、Gemma 4 E4B，逐步接入。Qwen3 从 P5 起只留作正确性的回归测试（用户 2026-12-23 决定）；性能工作先针对 Mellum 和备选的 MoE，Qwen3.5、Nemotron、Gemma 排在 Ling 之后（用户 2026-12-24 决定）。
+- 模型：Qwen3 小模型系列、Mellum2.1-12B-A2.5B、Ling-3.0-tiny、Qwen3.5-4B、Nemotron-3-Nano-4B，逐步接入。Qwen3 从 P5 起只留作正确性的回归测试（用户 2026-12-23 决定）；性能工作先针对 Mellum 和备选的 MoE，Qwen3.5、Nemotron 排在 Ling 之后（用户 2026-12-24 决定）。
 - 自有权重格式 `.sdx`、Rust 转换工具；ANE 子图由离线 Python 工具编译。
 - 资源档位与资源调控器。
 
@@ -320,16 +320,15 @@ const char* sdx_last_error(void);
 - 循环状态在各单元之间的放置纳入 Planner（参考 Empowering Hybrid Attention on NPUs，arXiv:2609.32114）。
 - **退出标准**：对拍通过（新 Block 用小模型或截断层数的模型，按 ADR-003）。
 
-### P7 Qwen3.5-4B、Nemotron-3-Nano-4B、Gemma 4 E4B
+### P7 Qwen3.5-4B、Nemotron-3-Nano-4B
 
-用户 2026-12-24 决定加入，排在 Ling 之后。三者之间的先后是建议，按可复用的程度排。
+用户 2026-12-24 决定加入，排在 Ling 之后。两者之间的先后是建议，按可复用的程度排。Gemma 4 E4B 同日移出范围（agent 任务上的公开分数明显偏低）。
 
 - Qwen3.5-4B：Gated DeltaNet（与 KDA 同族，复用 P6 的循环状态和快照）、注意力输出门控。
 - Nemotron-3-Nano-4B：Mamba-2 Selective Scan、1D 因果卷积、无 RoPE 的 GQA；一层只有 mixer 或只有 FFN；不带门控的 ReLU² FFN；SSM 状态用 fp32。
-- Gemma 4 E4B：逐层嵌入（Per-Layer Embedding）、跨层共享 KV、各层不同的旋转维度、额外的 norm、GELU、输出限幅。
-- **退出标准**：三个模型对拍通过；Nemotron 在 64K 上下文下内存基本不增长。
+- **退出标准**：两个模型对拍通过；Nemotron 在 64K 上下文下内存基本不增长。
 
-> 模型顺序：Qwen3 → Mellum → Ling → Qwen3.5 → Nemotron → Gemma。Qwen3 放在最前面，作为快速实验和对标基线。
+> 模型顺序：Qwen3 → Mellum → Ling → Qwen3.5 → Nemotron。Qwen3 放在最前面，作为快速实验和对标基线。
 
 ---
 

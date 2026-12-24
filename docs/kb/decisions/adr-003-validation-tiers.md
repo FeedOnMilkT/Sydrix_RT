@@ -42,7 +42,7 @@ summary: "2026-12-10 决定（全局标准）：每个新模型只做固定问�
 - P1 退出标准调整：量化路径在 Qwen3-0.6B 的 Q8_0 与 Q4_K_M 上与 HF 对拍（档位 2、3 已完成）；Qwen3-4B 的 Q8_0 与 Q4_K_M 只需通过冒烟测试（档位 1）。取代 ADR-002 Q8 中"以 Qwen3-4B 的 Q8_0 与 Q4_K_M 对拍"的表述。
 - `tests/golden/` 只保留需要 HF 对拍的用例：`qwen3-0.6b-q8_0`、`qwen3-0.6b-q4_k_m`（f16 变体已由 [ADR-004](adr-004-quantized-models-only.md) 删除；用例定义在共享的 `qwen3-cases.toml`）。
 - `tools/golden/gguf_reference.py` 的内存映射加载保留，供档位 3 的截断模型和排查使用。
-- 后续阶段（P5 Mellum、P6 Nemotron / Ling、P7 Gemma）的"对拍通过"按本 ADR 理解：新 Block 用小模型或截断模型对拍，其余模型冒烟。
+- 后续阶段（P5 Mellum、P6 Ling、P7 Qwen3.5 / Nemotron）的"对拍通过"按本 ADR 理解：新 Block 用小模型或截断模型对拍，其余模型冒烟。
 
 ## 关联
 
