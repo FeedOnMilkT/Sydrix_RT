@@ -90,12 +90,15 @@ const MatmulKernel& MetalOps::few_rows(const MatmulKernels& kernels, uint32_t ro
   return half_inputs_ ? kernels.gemv_half[rows - 1] : kernels.gemv;
 }
 
-// Every row part of W writes its own output columns.
+// Every row part of W writes its own output columns, so the parts need not wait for each other.
 void MetalOps::matmul(BufView x, const format::MatrixRef& w, BufView y, uint32_t rows, uint32_t n,
                       uint32_t k, Input input) {
+  bool beside = false;
   for (const auto& part : w.parts) {
     const uint32_t stored_cols = part.stored_rows != 0 ? part.stored_cols : k;
-    product(x, part, y.f32_at(part.row0), {rows, part.rows, k, k, n, stored_cols, 1, k}, input);
+    product(x, part, y.f32_at(part.row0), {rows, part.rows, k, k, n, stored_cols, 1, k}, input,
+            beside);
+    beside = true;
   }
 }
 
@@ -108,7 +111,7 @@ void MetalOps::grouped_matmul(BufView x, const format::MatrixPart& w, const form
 }
 
 void MetalOps::product(BufView x, const format::MatrixPart& w, BufView y, const SdxMatmulParams& p,
-                       Input input) {
+                       Input input, bool beside) {
   const auto& kernels =
       w.shape < k_.shaped.size() ? k_.shaped[w.shape] : k_.generic[format::index_of(w.w.dtype)];
   const bool half = half_inputs_ && input == Input::kMatmul;
@@ -120,7 +123,7 @@ void MetalOps::product(BufView x, const format::MatrixPart& w, BufView y, const 
   const uint64_t read_bytes = w.w.bytes * used / (stored_rows * std::max(p.w_stride, 1U));
   const auto& single = half ? kernels.gemv_half[p.rows - 1] : kernels.gemv;
   auto* e = stream_.begin(tiled ? kernels.gemm[0].name.c_str() : single.name.c_str(),
-                          passes * read_bytes, 2 * p.rows * used);
+                          passes * read_bytes, 2 * p.rows * used, beside);
   bind_weight(e, w.w, stored_rows * p.w_stride, uint64_t{w.first_row} * p.w_stride);
   set_params(e, p, 3);
   const auto dispatch = [&](const MatmulKernel& kernel, uint64_t first, MTL::Size grid) {

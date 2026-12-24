@@ -126,40 +126,51 @@ CommandStream::~CommandStream() {
   }
 }
 
-MTL::ComputeCommandEncoder* CommandStream::begin(const char* op, uint64_t bytes, uint64_t flops) {
+// Dispatches of an encoder overlap unless a barrier is between them: begin() sets those.
+MTL::ComputeCommandEncoder* CommandStream::new_encoder(MTL::ComputePassDescriptor* pass) {
+  if (pass == nullptr) {
+    return cmd_->computeCommandEncoder(MTL::DispatchTypeConcurrent);
+  }
+  pass->setDispatchType(MTL::DispatchTypeConcurrent);
+  return cmd_->computeCommandEncoder(pass);
+}
+
+MTL::ComputeCommandEncoder* CommandStream::begin(const char* op, uint64_t bytes, uint64_t flops,
+                                                 bool beside) {
   if (cmd_ == nullptr) {
     cmd_ = open();
   }
-  if (encoder_per_op_ && enc_ != nullptr) {
+  if (enc_ != nullptr && (profiler_ != nullptr || (encoder_per_op_ && !beside))) {
     enc_->endEncoding();
     enc_ = nullptr;
   }
-  if (profiler_ == nullptr) {
-    if (enc_ == nullptr && samples_ != nullptr) {
-      auto* pass = MTL::ComputePassDescriptor::computePassDescriptor();
-      auto* attachment = pass->sampleBufferAttachments()->object(0);
-      // Past the end of the buffer an encoder goes untimed and counts as waiting.
-      const auto room = static_cast<uint32_t>(samples_->sampleCount() / 2);
-      if (!waits_ && encoders_ == room) {
-        encoders_ = 0;
-      }
-      if (encoders_ < room) {
-        attachment->setSampleBuffer(samples_);
-        attachment->setStartOfEncoderSampleIndex(2 * encoders_);
-        attachment->setEndOfEncoderSampleIndex(2 * encoders_ + 1);
-        ++encoders_;
-      }
-      enc_ = cmd_->computeCommandEncoder(pass);
-    } else if (enc_ == nullptr) {
-      enc_ = cmd_->computeCommandEncoder();
-    }
+  if (profiler_ != nullptr) {
+    enc_ = new_encoder(profiler_->begin(op, bytes, flops));
     return enc_;
   }
   if (enc_ != nullptr) {
-    enc_->endEncoding();
+    if (!beside) {
+      enc_->memoryBarrier(MTL::BarrierScopeBuffers);
+    }
+    return enc_;
   }
-  auto* pass = profiler_->begin(op, bytes, flops);
-  enc_ = pass != nullptr ? cmd_->computeCommandEncoder(pass) : cmd_->computeCommandEncoder();
+  MTL::ComputePassDescriptor* pass = nullptr;
+  if (samples_ != nullptr) {
+    pass = MTL::ComputePassDescriptor::computePassDescriptor();
+    auto* attachment = pass->sampleBufferAttachments()->object(0);
+    // Past the end of the buffer an encoder goes untimed and counts as waiting.
+    const auto room = static_cast<uint32_t>(samples_->sampleCount() / 2);
+    if (!waits_ && encoders_ == room) {
+      encoders_ = 0;
+    }
+    if (encoders_ < room) {
+      attachment->setSampleBuffer(samples_);
+      attachment->setStartOfEncoderSampleIndex(2 * encoders_);
+      attachment->setEndOfEncoderSampleIndex(2 * encoders_ + 1);
+      ++encoders_;
+    }
+  }
+  enc_ = new_encoder(pass);
   return enc_;
 }
 

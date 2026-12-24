@@ -313,8 +313,9 @@ class MetalOps {
 
  private:
   // The product with one stored matrix, or stack of them: y starts at its first output column.
+  // `beside`: as in CommandStream::begin().
   void product(BufView x, const format::MatrixPart& w, BufView y, const SdxMatmulParams& p,
-               Input input);
+               Input input, bool beside = false);
   // Dequantizes the matrix of every head.
   void latent_weights(const format::MatrixPart& w, BufView y, const SdxLatentWeightsParams& p,
                       uint32_t heads);

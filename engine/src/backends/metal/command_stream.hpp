@@ -109,8 +109,11 @@ class CommandStream {
   CommandStream& operator=(const CommandStream&) = delete;
 
   // Encoder for the next op, valid until the next call on this object. `bytes`: weights / state
-  // the op reads, `flops`: of a matrix product; both for the profiler.
-  MTL::ComputeCommandEncoder* begin(const char* op, uint64_t bytes = 0, uint64_t flops = 0);
+  // the op reads, `flops`: of a matrix product; both for the profiler. The op starts when those
+  // before it have finished, unless it runs `beside` the last one because neither reads what the
+  // other writes. The dispatches of one op run in any order, and at the same time.
+  MTL::ComputeCommandEncoder* begin(const char* op, uint64_t bytes = 0, uint64_t flops = 0,
+                                    bool beside = false);
 
   // Layer-boundary split hook (ADR-007 ⑤): commits the current command buffer without waiting
   // once `layers_per_cb` layers have been encoded, so the GPU can interleave WindowServer work.
@@ -168,6 +171,7 @@ class CommandStream {
  private:
   MTL::CommandBuffer* open();
   void end_encoder();
+  MTL::ComputeCommandEncoder* new_encoder(MTL::ComputePassDescriptor* pass);
   void commit_current();
   [[nodiscard]] double encoder_seconds() const;
 
