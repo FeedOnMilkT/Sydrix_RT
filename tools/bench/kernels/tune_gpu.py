@@ -1,12 +1,13 @@
 """Measures the ChipProfile row of this Mac's GPU (docs/dev/extending.md).
 
-For every model given, sweeps the launch shape of each matrix dtype's GEMV, the row count from
-which the GEMM wins, and the simdgroups of the decode attention, then prints the values to put in
-this chip's row in engine/src/backends/metal/chip_profile.cpp. A shape only replaces the current one
+For every model given, sweeps for each dtype of its matrices the launch shape of the GEMV and the row
+count from which the GEMM wins, then the simdgroups of the decode attention, and prints the values to
+put in this chip's row in engine/src/backends/metal/chip_profile.cpp. A shape only replaces the current one
 when it is more than 1% faster, so noise does not change the table. Runs one model at a time.
 
 Take the largest model that fits comfortably: small ones hide the matmuls behind fixed costs.
-A q8_0 file tunes q8_0, a q4_k_m file q4_k and q6_k.
+A file tunes the dtypes that make up most of what a token reads; those below MIN_SHARE are left out,
+because their time drowns in the noise. Which ones they are is up to the file, not to its name.
 
 Usage: scripts/dev tune-gpu ~/.sydrix/models/qwen3-4b/q8_0.sdx ~/.sydrix/models/qwen3-4b/q4_k_m.sdx
 """
@@ -20,8 +21,10 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # tools/bench
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ane"))
 
 from common import REPO_ROOT  # noqa: E402
+from sdx_file import PLANES, Sdx  # noqa: E402
 
 PROFILER = REPO_ROOT / "build/release/tools/bench/kernels/sydrix_kernel_profile"
 CHIP_RE = re.compile(r"^chip (\S+), parameters of (\S+)", re.MULTILINE)
@@ -29,7 +32,7 @@ DECODE_RE = re.compile(
     r"^decode at depth \d+, 1 per pass: [\d.]+ tok/s, ([\d.]+) ms/pass", re.MULTILINE
 )
 PREFILL_RE = re.compile(r"^prefill (\d+) tokens: ([\d.]+) tok/s", re.MULTILINE)
-DTYPES = {"q8_0": ["q8_0"], "q4_k_m": ["q4_k", "q6_k"]}
+MIN_SHARE = 0.08  # of the bytes of all matrices
 GEMV_SHAPES = ["2x1", "2x2", "2x4", "4x1", "4x2", "4x4", "8x1", "8x2"]
 KEYS_PER_SG = [8, 16, 32]
 MAX_GEMM_ROWS = 8
@@ -70,17 +73,28 @@ def sweep(title: str, model: Path, depth: int, flag: str, values: list[str]) -> 
     return best if times[best] < current * (1 - MIN_GAIN) else None
 
 
-def gemm_threshold(model: Path, dtypes: list[str]) -> int:
+def matrix_dtypes(model: Path) -> list[str]:
+    """The dtypes worth tuning on this file, the one with the most bytes first."""
+    total = dict.fromkeys(PLANES, 0)
+    for t in Sdx(model).header["tensors"]:
+        if t["dtype"] in total and t["name"].startswith("layers."):
+            group, planes, _, _ = PLANES[t["dtype"]]
+            total[t["dtype"]] += t["shape"][0] * t["shape"][1] // group * sum(planes)
+    least = MIN_SHARE * sum(total.values())
+    return sorted((d for d, n in total.items() if n > least), key=lambda d: -total[d])
+
+
+def gemm_threshold(model: Path, dtype: str) -> int:
     """Smallest row count from which the GEMM stays faster than one GEMV per row."""
 
     def forced(rows: int) -> list[str]:
-        return [arg for d in dtypes for arg in ("--gemm-min-rows", f"{d}={rows}")]
+        return ["--gemm-min-rows", f"{dtype}={rows}"]
 
     threshold = MAX_GEMM_ROWS + 1
     for rows in range(MAX_GEMM_ROWS, 1, -1):
         gemv = prefill_ms(model, rows, *forced(1000))
         gemm = prefill_ms(model, rows, *forced(2))
-        print(f"  {rows} rows: gemv {gemv:.1f} ms, gemm {gemm:.1f} ms", flush=True)
+        print(f"  {dtype}, {rows} rows: gemv {gemv:.1f} ms, gemm {gemm:.1f} ms", flush=True)
         if gemm >= gemv:
             break
         threshold = rows
@@ -91,14 +105,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("models", nargs="+", type=Path, help=".sdx files named <quant>.sdx")
+    parser.add_argument("models", nargs="+", type=Path, help=".sdx files")
     args = parser.parse_args()
     changes: list[str] = []
     for model in args.models:
-        dtypes = DTYPES.get(model.stem)
-        if dtypes is None:
-            raise SystemExit(f"{model}: expected one of {', '.join(f'{q}.sdx' for q in DTYPES)}")
-        print(f"{model}", flush=True)
+        dtypes = matrix_dtypes(model)
+        print(f"{model}: {', '.join(dtypes)}", flush=True)
         for dtype in dtypes:
             best = sweep(f"gemv {dtype}", model, 0, "--gemv", [f"{dtype}={s}" for s in GEMV_SHAPES])
             if best is not None:
@@ -108,9 +120,8 @@ def main() -> int:
             "attention keys/sg", model, 1024, "--attn-keys-per-sg", [str(k) for k in KEYS_PER_SG]
         )
         if keys is not None:
-            changes.append(f"attention_decode_keys_per_sg = {keys}  ({model.stem})")
-        threshold = gemm_threshold(model, dtypes)
-        changes += [f"gemm_min_rows[{d}] = {threshold}" for d in dtypes]
+            changes.append(f"attention_decode_keys_per_sg = {keys}  ({model.parent.name})")
+        changes += [f"gemm_min_rows[{d}] = {gemm_threshold(model, d)}" for d in dtypes]
     chip = CHIP_RE.search(profile(args.models[0], "--tokens", "1", "--reps", "1"))
     assert chip is not None
     print(f"\nchip {chip.group(1)} (currently using the row of {chip.group(2)}); measured:")
