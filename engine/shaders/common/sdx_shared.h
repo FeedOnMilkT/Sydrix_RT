@@ -10,16 +10,19 @@
 #endif
 
 // Launch geometry constants (host dispatch code and kernels must agree).
-#define SDX_GEMV_MAX_ROWS 8          // upper bound of ChipProfile::gemv rows_per_sg
-#define SDX_NORM_THREADS 256         // upper bound of threads per row in k_rmsnorm
-#define SDX_ATTN_MERGE_FLOATS 4096   // threadgroup floats k_attention_decode merges through
-#define SDX_ATTN_TOKEN_HEAD_DIM 128  // the only head width of k_attention_token
-#define SDX_ATTN_TOKEN_SGS 28        // and its simdgroups per threadgroup, at most
+#define SDX_GEMV_MAX_ROWS 8         // upper bound of ChipProfile::gemv rows_per_sg
+#define SDX_NORM_THREADS 256        // upper bound of threads per row in k_rmsnorm
+#define SDX_ATTN_MERGE_FLOATS 4096  // threadgroup floats k_attention_decode merges through
+// k_attention_token: heads of 128 or 256 dims, of which the first SDX_ATTN_TOKEN_ROTARY at most
+// rotate; and its simdgroups per threadgroup, at most.
+#define SDX_ATTN_TOKEN_ROTARY 128
+#define SDX_ATTN_TOKEN_SGS(head_dim) (3584 / (head_dim))
 // Query heads that share one read of their KV head there.
 #define SDX_ATTN_TOKEN_SHARE(heads, kv_heads) ((heads) / (kv_heads) % 2 == 0 ? 2 : 1)
-#define SDX_ATTN_MMA_HEAD_DIM 128  // the only head width of k_attention_prefill
-#define SDX_ATTN_MMA_ROWS 32       // query tokens per threadgroup of k_attention_prefill
-#define SDX_ATTN_MMA_THREADS 128   // and its threads (4 simdgroups)
+// k_attention_prefill_128, _256: heads of so many dims; the query tokens per threadgroup, which
+// share its memory with the width of the heads, and its threads (4 simdgroups).
+#define SDX_ATTN_MMA_ROWS(head_dim) (4096 / (head_dim))
+#define SDX_ATTN_MMA_THREADS 128
 #define SDX_ATTN_MMA_KEY_BLOCK 32  // keys it reads as one piece of the cache
 #define SDX_CHANNEL_ROWS_SIDE 32   // k_*_channel_rows: threadgroup of side x side threads
 #define SDX_MAX_HEAD_DIM 256       // k_attention keeps head_dim / 32 values per lane
@@ -59,7 +62,7 @@
 #define SDX_FC_MATMUL_N 1   // matmul kernels: geometry of one matrix shape, all or none
 #define SDX_FC_MATMUL_K 2   // (sdx_specialize.h)
 #define SDX_FC_MATMUL_Y_STRIDE 3
-#define SDX_FC_ATTN_HEADS 4  // k_attention_decode: head geometry, always set
+#define SDX_FC_ATTN_HEADS 4  // k_attention_decode, _token: head geometry, always set
 #define SDX_FC_ATTN_KV_HEADS 5
 #define SDX_FC_ATTN_HEAD_DIM 6
 #define SDX_FC_MATMUL_W_STRIDE 7   // with the other SDX_FC_MATMUL_*
@@ -68,6 +71,7 @@
 #define SDX_FC_GEMM_SHAPE 10       // *_gemm_*: tile shape, default 0
 #define SDX_FC_MATMUL_X_STRIDE 11  // with the other SDX_FC_MATMUL_*
 #define SDX_FC_MATMUL_GROUPS 12
+#define SDX_FC_DELTA_GATED 13  // k_delta_*: the kind of layer, default 0
 
 #define SDX_HALF_INPUT_SCALE 32.0f  // half matmul inputs are stored divided by this
 
@@ -132,13 +136,13 @@ struct SdxAttentionParams {
   uint32_t window;
 };
 
-// k_attention_token: QK norm, rotation (of the whole head), KV store and attention of the token at
-// `pos`. Flags are 0 or 1; the rest as in the two structs above.
+// k_attention_token: QK norm, rotation, KV store and attention of the token at `pos`. qk_norm and
+// neox are 0 or 1; the rest as in the two structs above.
 struct SdxAttentionTokenParams {
   uint32_t pos;
   uint32_t capacity;
   uint32_t window;
-  uint32_t rotary;
+  uint32_t rotary_dim;  // 0: no rotation
   uint32_t neox;
   uint32_t qk_norm;
   float eps;
@@ -149,43 +153,63 @@ struct SdxAttentionTokenParams {
 // The angles of one position, for every pair of dims. All layers and simdgroups need the same ones,
 // so the host works them out once per token.
 struct SdxRotation {
-  float cosines[SDX_ATTN_TOKEN_HEAD_DIM / 2];
-  float sines[SDX_ATTN_TOKEN_HEAD_DIM / 2];
+  float cosines[SDX_ATTN_TOKEN_ROTARY / 2];
+  float sines[SDX_ATTN_TOKEN_ROTARY / 2];
 };
 
-// Kimi delta attention (k_kda.metal, arch-descriptor.md §4.2). A projected row is q, k, f, g, b, v:
-// n_heads * SDX_KDA_HEAD_DIM values each, b only n_heads.
-#define SDX_KDA_HEAD_DIM 128
-#define SDX_KDA_COLUMNS 8  // value dims per simdgroup
-#define SDX_KDA_MAX_TAPS 8
-#define SDX_KDA_BLOCK 8  // tokens that go through S together
-#define SDX_KDA_WIDE 2   // k_kda_recur: times 8 value dims per simdgroup
-#define SDX_KDA_ROW(heads) (5 * (heads) * SDX_KDA_HEAD_DIM + (heads))
-struct SdxKdaParams {
+// Linear attention with the delta rule (k_delta_net.metal). SDX_FC_DELTA_GATED tells the two kinds
+// apart: "kda" (0, arch-descriptor.md §4.2) and "gated_delta_net" (1, §4.5).
+#define SDX_DELTA_HEAD_DIM 128
+#define SDX_DELTA_COLUMNS 8  // value dims per simdgroup
+#define SDX_DELTA_MAX_TAPS 8
+#define SDX_DELTA_BLOCK 8  // tokens that go through S together
+#define SDX_DELTA_WIDE 2   // k_delta_recur: times 8 value dims per simdgroup
+struct SdxDeltaParams {
   uint32_t rows;
   uint32_t n_heads;
-  uint32_t taps;   // of the convolution
-  uint32_t fresh;  // 1: no token came before, whatever the carry holds
-  float decay_floor;
-  float eps;  // of the output norm
+  uint32_t n_qk_heads;  // head h of the values uses number h % n_qk_heads of these
+  uint32_t taps;        // of the convolution
+  uint32_t fresh;       // 1: no token came before, whatever the carry holds
+  float decay_floor;    // "kda" only
+  float eps;            // of the output norm
   float offset;
 };
 
-// What SDX_KDA_BLOCK tokens do to S, for one head. Token t (counted from 0) scales S by D_t, a
+// What SDX_DELTA_BLOCK tokens do to S, for one head. Token t (counted from 0) scales S by D_t, a
 // factor per key dim, and adds k_t e_t^T. With P_t = D_0 ... D_t:
 //   e_t = beta_t (v_t - (P_t k_t)^T S - sum over i < t of k_t^T (P_t / P_i) k_i e_i)
 //       = sum over i <= t of solve[i][t] (v_i - (P_i k_i)^T S)
 //   q_t^T S_t = (P_t q_t)^T S + sum over i <= t of now[i][t] e_i,  now[i][t] = q_t^T (P_t / P_i)
 //   k_i S after the block = kept S + sum over i of faded_i e_i^T,  kept = P_7, faded_i = (P_7 /
 //   P_i) k_i
-struct SdxKdaBlock {
-  float carried_k[SDX_KDA_HEAD_DIM][SDX_KDA_BLOCK];  // P_t k_t
-  float carried_q[SDX_KDA_HEAD_DIM][SDX_KDA_BLOCK];
-  float faded[SDX_KDA_BLOCK][SDX_KDA_HEAD_DIM];
-  float v[SDX_KDA_BLOCK][SDX_KDA_HEAD_DIM];
-  float kept[SDX_KDA_HEAD_DIM];
-  float solve[SDX_KDA_BLOCK][SDX_KDA_BLOCK];
-  float now[SDX_KDA_BLOCK][SDX_KDA_BLOCK];
+struct SdxDeltaBlock {
+  float carried_k[SDX_DELTA_HEAD_DIM][SDX_DELTA_BLOCK];  // P_t k_t
+  float carried_q[SDX_DELTA_HEAD_DIM][SDX_DELTA_BLOCK];
+  float faded[SDX_DELTA_BLOCK][SDX_DELTA_HEAD_DIM];
+  float v[SDX_DELTA_BLOCK][SDX_DELTA_HEAD_DIM];
+  float kept[SDX_DELTA_HEAD_DIM];
+  float solve[SDX_DELTA_BLOCK][SDX_DELTA_BLOCK];
+  float now[SDX_DELTA_BLOCK][SDX_DELTA_BLOCK];
+};
+
+// Mamba-2 (k_mamba2.metal, arch-descriptor.md §4.6). A projected row is z, x, B, C, dt: twice
+// n_heads * head_dim values, twice n_groups * SDX_MAMBA_STATE, and n_heads.
+#define SDX_MAMBA_STATE 128      // values of the state per value of x
+#define SDX_MAMBA_BLOCK 8        // tokens that go through the state together
+#define SDX_MAMBA_STEP_DIMS 8    // values of x per simdgroup of k_mamba2_step
+#define SDX_MAMBA_RECUR_DIMS 16  // and of k_mamba2_recur
+#define SDX_MAMBA_MAX_TAPS 8
+#define SDX_MAMBA_MAX_HEAD_DIM 256
+struct SdxMambaParams {
+  uint32_t rows;
+  uint32_t n_heads;
+  uint32_t head_dim;
+  uint32_t n_groups;  // head h reads B and C number h / (n_heads / n_groups)
+  uint32_t taps;      // of the convolution
+  uint32_t fresh;     // 1: no token came before, whatever the carry holds
+  uint32_t biased;    // 1: the convolution has a bias
+  float eps;          // of the output norm
+  float offset;
 };
 
 // Gated multi-head latent attention (k_latent.metal, arch-descriptor.md §4.3). A `row` of the
@@ -331,6 +355,12 @@ struct SdxBiasParams {
   uint32_t stride;
 };
 
+// x[t, i] *= sigmoid(gate[t, i]), rows of `width`; those of the gate are gate_stride apart.
+struct SdxGateParams {
+  uint32_t width;
+  uint32_t gate_stride;
+};
+
 // Activations [tokens, channels] <-> a surface of `channels` rows, `stride` elements apart.
 // Weight rows as int8 (k_unpack.metal).
 struct SdxUnpackParams {
@@ -376,7 +406,8 @@ static_assert(sizeof(SdxQkPrepParams) == 48, "SdxQkPrepParams layout changed");
 static_assert(sizeof(SdxAttentionParams) == 40, "SdxAttentionParams layout changed");
 static_assert(sizeof(SdxAttentionTokenParams) == 36, "SdxAttentionTokenParams layout changed");
 static_assert(sizeof(SdxRotation) == 512, "SdxRotation layout changed");
-static_assert(sizeof(SdxKdaParams) == 28, "SdxKdaParams layout changed");
+static_assert(sizeof(SdxDeltaParams) == 32, "SdxDeltaParams layout changed");
+static_assert(sizeof(SdxMambaParams) == 36, "SdxMambaParams layout changed");
 static_assert(sizeof(SdxLatentParams) == 68, "SdxLatentParams layout changed");
 static_assert(sizeof(SdxLatentWeightsParams) == 24, "SdxLatentWeightsParams layout changed");
 static_assert(sizeof(SdxEmbedParams) == 8, "SdxEmbedParams layout changed");
@@ -387,6 +418,7 @@ static_assert(sizeof(SdxMoeChannelRowsParams) == 8, "SdxMoeChannelRowsParams lay
 static_assert(sizeof(SdxMoeTile) == 12, "SdxMoeTile layout changed");
 static_assert(sizeof(SdxBiasParams) == 12, "SdxBiasParams layout changed");
 static_assert(sizeof(SdxUnpackParams) == 24, "SdxUnpackParams layout changed");
+static_assert(sizeof(SdxGateParams) == 8, "SdxGateParams layout changed");
 static_assert(sizeof(SdxChannelRowsParams) == 8, "SdxChannelRowsParams layout changed");
 static_assert(sizeof(SdxCand) == 8, "SdxCand layout changed");
 static_assert(sizeof(SdxSampleParams) == 28, "SdxSampleParams layout changed");

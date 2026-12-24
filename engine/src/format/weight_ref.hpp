@@ -47,16 +47,18 @@ struct GroupedShape {
   uint32_t in_part = 0;
 };
 
-// Attention heads of a fused QKV row: Q heads, then K heads, then V heads.
+// Attention heads of a fused QKV row: Q heads, then K heads, then V heads, all behind `lead` values
+// that are something else.
 struct HeadShape {
   uint32_t n_heads = 0;
   uint32_t n_kv_heads = 0;
   uint32_t head_dim = 0;
   uint32_t shape = 0;  // index into ExecutionPlan::head_shapes, set when the Block is bound
+  uint32_t lead = 0;
 
   [[nodiscard]] uint32_t q_width() const { return n_heads * head_dim; }
   [[nodiscard]] uint32_t kv_width() const { return n_kv_heads * head_dim; }
-  [[nodiscard]] uint32_t qkv_width() const { return q_width() + 2 * kv_width(); }
+  [[nodiscard]] uint32_t row_width() const { return lead + q_width() + 2 * kv_width(); }
 };
 
 // Rows [row0, row0 + rows) of a matrix, read from one stored tensor: all of it, or a window of it

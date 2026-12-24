@@ -24,6 +24,7 @@ struct TinyConfig {
   bool tie_embeddings = false;
   bool bias = true;
   bool qk_norm = true;
+  bool output_gate = false;
   std::string rope = "gptj";  // "neox" | "gptj" | "none"
   uint32_t rotary_dim = 16;
   float norm_offset = 0.0F;
@@ -36,6 +37,7 @@ struct TinyConfig {
   std::optional<format::SdxDtype> head_dtype;
   std::optional<format::SdxDtype> v_dtype;
   std::optional<format::SdxDtype> down_dtype;
+  bool ffn_gate = true;  // of the dense FFN: "dense_swiglu", else "dense" with relu2
   // Experts per layer (0 = a dense FFN), each with `intermediate` units.
   uint32_t n_experts = 0;
   uint32_t top_k = 2;
@@ -44,8 +46,10 @@ struct TinyConfig {
   // groups, and `n_shared` experts for every token.
   uint32_t expert_groups = 0;
   uint32_t n_shared = 0;
-  // Mixers of the layers, repeated as needed: "gqa", "kda" or "gated_mla". The latter two take
-  // n_heads and nothing else from the attention fields above but the kind of rope.
+  // Mixers of the layers, repeated as needed: "gqa", "kda", "gated_delta_net", "mamba2" or
+  // "gated_mla". All but the first take n_heads and nothing else from the attention fields above
+  // but the kind of rope. "gated_delta_net" has half as many query and key heads, "mamba2" half as
+  // many groups.
   std::vector<std::string> mixers = {"gqa"};
   // What each layer has, repeated as needed: "both", "mixer" or "ffn". A layer without one has
   // neither its Block, its norm nor its tensors; "ffn" layers leave the key out, the others null.
@@ -63,9 +67,11 @@ struct TinyTensor {
   format::SdxDtype dtype = format::SdxDtype::kF16;  // of 2-D tensors; 1-D tensors are always f32
 };
 
-// Sizes of the "kda" and "gated_mla" layers; cols of whole quantization groups in every matrix.
-inline constexpr uint32_t kTinyKdaTaps = 4;
-inline constexpr uint32_t kTinyKdaHeadDim = 128;
+// Sizes of the layers that are not "gqa"; cols of whole quantization groups in every matrix.
+inline constexpr uint32_t kTinyTaps = 4;
+inline constexpr uint32_t kTinyDeltaHeadDim = 128;
+inline constexpr uint32_t kTinyMambaHeadDim = 64;
+inline constexpr uint32_t kTinyMambaState = 128;
 inline constexpr uint32_t kTinyQRank = 256;
 inline constexpr uint32_t kTinyKvRank = 256;
 inline constexpr uint32_t kTinyNopeDim = 32;

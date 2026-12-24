@@ -195,7 +195,7 @@ void MetalOps::qk_prep(BufView qkv, const format::HeadShape& h, const QkSpec& sp
                           spec.neox ? 1U : 0U,
                           spec.q_norm.present ? 1U : 0U,
                           kv.capacity,
-                          h.qkv_width(),
+                          h.row_width(),
                           spec.norm.eps,
                           spec.norm.offset};
   set_params(e, p, 6);
@@ -210,7 +210,7 @@ uint32_t MetalOps::attention_decode_sgs(uint32_t keys, uint32_t most) const {
   return std::min({wanted, profile_.attention_decode_max_sgs, most});
 }
 
-const SdxRotation& MetalOps::rotation(BufView inv_freq, uint32_t pos) {
+const SdxRotation& MetalOps::rotation(BufView inv_freq, uint32_t n, uint32_t pos) {
   for (const auto& r : rotations_) {
     if (r.buf == inv_freq.buf && r.offset == inv_freq.offset && r.pos == pos) {
       return r.values;
@@ -222,7 +222,7 @@ const SdxRotation& MetalOps::rotation(BufView inv_freq, uint32_t pos) {
   r.pos = pos;
   const auto* f = reinterpret_cast<const float*>(
       static_cast<const std::byte*>(inv_freq.buf->contents()) + inv_freq.offset);
-  for (uint32_t i = 0; i < SDX_ATTN_TOKEN_HEAD_DIM / 2; ++i) {
+  for (uint32_t i = 0; i < n / 2; ++i) {
     const float angle = static_cast<float>(pos) * f[i];
     r.values.cosines[i] = std::cos(angle);
     r.values.sines[i] = std::sin(angle);
@@ -234,7 +234,8 @@ bool MetalOps::attention_token(BufView qkv, const format::HeadShape& h, const Qk
                                BufView inv_freq, const KvView& kv, BufView out, uint32_t pos,
                                float scale, uint32_t window) {
   auto* pso = half_inputs_ ? k_.attention_token[h.shape] : nullptr;
-  if (pso == nullptr || (spec.rotary_dim != 0 && spec.rotary_dim != h.head_dim)) {
+  if (pso == nullptr || spec.rotary_dim > SDX_ATTN_TOKEN_ROTARY ||
+      (spec.rotary_dim != 0 && !std::has_single_bit(spec.rotary_dim))) {
     return false;
   }
   const uint32_t keys = std::min(pos + 1, window);
@@ -244,18 +245,19 @@ bool MetalOps::attention_token(BufView qkv, const format::HeadShape& h, const Qk
   // Without QK norm the offsets are 0: bound, never read.
   e->setBuffer(weights_, spec.q_norm.offset, 1);
   e->setBuffer(weights_, spec.k_norm.offset, 2);
-  set_params(e, spec.rotary_dim != 0 ? rotation(inv_freq, pos) : SdxRotation{}, 3);
+  set_params(e, spec.rotary_dim != 0 ? rotation(inv_freq, spec.rotary_dim, pos) : SdxRotation{}, 3);
   set(e, kv.k, 4);
   set(e, kv.v, 5);
   set(e, out, 6);
   set_params(e,
-             SdxAttentionTokenParams{pos, kv.capacity, window, spec.rotary_dim != 0 ? 1U : 0U,
-                                     spec.neox ? 1U : 0U, spec.q_norm.present ? 1U : 0U,
-                                     spec.norm.eps, spec.norm.offset, scale},
+             SdxAttentionTokenParams{pos, kv.capacity, window, spec.rotary_dim, spec.neox ? 1U : 0U,
+                                     spec.q_norm.present ? 1U : 0U, spec.norm.eps, spec.norm.offset,
+                                     scale},
              7);
   e->setComputePipelineState(pso);
   const auto pso_sgs = static_cast<uint32_t>(pso->maxTotalThreadsPerThreadgroup()) / kSimdWidth;
-  const uint32_t sgs = attention_decode_sgs(keys, std::min(pso_sgs, uint32_t{SDX_ATTN_TOKEN_SGS}));
+  const uint32_t sgs =
+      attention_decode_sgs(keys, std::min(pso_sgs, uint32_t{SDX_ATTN_TOKEN_SGS(h.head_dim)}));
   e->dispatchThreadgroups(
       MTL::Size(h.n_heads / SDX_ATTN_TOKEN_SHARE(h.n_heads, h.n_kv_heads), 1, 1),
       MTL::Size(sgs * kSimdWidth, 1, 1));
@@ -269,8 +271,9 @@ void MetalOps::attention(BufView qkv, const format::HeadShape& h, const KvView& 
   // ring in blocks of 32.
   const bool whole_groups =
       kv.capacity % SDX_ATTN_MMA_KEY_BLOCK == 0 || ceil_div(pos0 + rows, 8) * 8 <= kv.capacity;
-  const bool many = !few && rows >= profile_.attention_prefill_min_rows &&
-                    h.head_dim == SDX_ATTN_MMA_HEAD_DIM && whole_groups;
+  auto* prefill = k_.attention_prefill_for(h.head_dim);
+  const bool many =
+      !few && rows >= profile_.attention_prefill_min_rows && prefill != nullptr && whole_groups;
   // Keys that all queries together attend: the query at position t has min(t + 1, window). Each
   // costs q.k and p.v, 2 * head_dim flops per head.
   const uint64_t growing = std::min<uint64_t>(rows, window - std::min(window, pos0));
@@ -286,7 +289,7 @@ void MetalOps::attention(BufView qkv, const format::HeadShape& h, const KvView& 
   set(e, kv.v, 2);
   set(e, out, 3);
   const SdxAttentionParams p{rows,        pos0,          h.n_heads,   h.n_kv_heads, h.head_dim,
-                             kv.capacity, h.qkv_width(), h.q_width(), scale,        window};
+                             kv.capacity, h.row_width(), h.q_width(), scale,        window};
   set_params(e, p, 4);
   if (few) {
     auto* pso = k_.attention_decode[h.shape].get(half_inputs_);
@@ -299,8 +302,8 @@ void MetalOps::attention(BufView qkv, const format::HeadShape& h, const KvView& 
     return;
   }
   if (many) {
-    e->setComputePipelineState(k_.attention_prefill);
-    e->dispatchThreadgroups(MTL::Size(h.n_heads, ceil_div(rows, SDX_ATTN_MMA_ROWS), 1),
+    e->setComputePipelineState(prefill);
+    e->dispatchThreadgroups(MTL::Size(h.n_heads, ceil_div(rows, SDX_ATTN_MMA_ROWS(h.head_dim)), 1),
                             MTL::Size(SDX_ATTN_MMA_THREADS, 1, 1));
     return;
   }
@@ -315,6 +318,24 @@ void MetalOps::swiglu(BufView gate_up, BufView out, uint32_t rows, uint32_t widt
   set(e, out, 1);
   set_params(e, SdxSwigluParams{rows, width, 2 * width, width}, 2);
   e->setComputePipelineState(k_.swiglu.get(half_inputs_));
+  e->dispatchThreads(MTL::Size(width, rows, 1), line(width));
+}
+
+void MetalOps::relu2(BufView x, BufView out, uint32_t rows, uint32_t width) {
+  auto* e = stream_.begin("relu2");
+  set(e, x, 0);
+  set(e, out, 1);
+  e->setComputePipelineState(k_.relu2.get(half_inputs_));
+  e->dispatchThreads(MTL::Size(width, rows, 1), line(width));
+}
+
+void MetalOps::sigmoid_gate(BufView x, BufView gate, uint32_t rows, uint32_t width,
+                            uint32_t gate_stride) {
+  auto* e = stream_.begin("sigmoid_gate");
+  set(e, x, 0);
+  set(e, gate, 1);
+  set_params(e, SdxGateParams{width, gate_stride}, 2);
+  e->setComputePipelineState(k_.sigmoid_gate.get(half_inputs_));
   e->dispatchThreads(MTL::Size(width, rows, 1), line(width));
 }
 

@@ -3,8 +3,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
-#include <optional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -89,6 +89,16 @@ TinyConfig mixed() {
   return c;
 }
 
+// The recurrent mixers whose states have other shapes.
+TinyConfig states() {
+  TinyConfig c;
+  c.n_layers = 3;
+  c.mixers = {"gated_delta_net", "mamba2", "gqa"};
+  c.context_length = 1024;
+  c.seed = 53;
+  return c;
+}
+
 // Mixers alone, an FFN alone, and both: the layers that keep nothing have no state at all.
 TinyConfig partial() {
   TinyConfig c;
@@ -111,11 +121,8 @@ struct Case {
 };
 
 std::vector<Case> cases() {
-  return {{"plain", plain()},
-          {"ring", ring()},
-          {"recurrent", recurrent()},
-          {"mixed", mixed()},
-          {"partial", partial()}};
+  return {{"plain", plain()}, {"ring", ring()},     {"recurrent", recurrent()},
+          {"mixed", mixed()}, {"states", states()}, {"partial", partial()}};
 }
 
 std::vector<StateShape> shapes() {
@@ -200,9 +207,12 @@ TEST_CASE("state layout: the regions of a layer tile its buffer and end at its s
         CHECK(all >= shape.max_ctx);
         CHECK(all % 8 == 0);
         CHECK(all - shape.max_ctx < 8);
-        for (const BlockState* b : {&l.mixer, &l.ffn}) {
+        const std::pair<const BlockState*, bool> parts[] = {{&l.mixer, layer.mixer != nullptr},
+                                                            {&l.ffn, layer.ffn != nullptr}};
+        for (const auto& [b, present] : parts) {
+          CHECK(present || (b->capacity == 0 && b->bytes_per_position == 0));
           CHECK(b->capacity <= all);
-          CHECK(b->window != 0 || b->capacity == all);
+          CHECK(!present || b->window != 0 || b->capacity == all);
           CHECK(b->window == 0 || b->capacity >= std::min<uint32_t>(b->window, all));
         }
         saw_ring = saw_ring || mixer.state_window != 0;

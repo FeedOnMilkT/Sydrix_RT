@@ -298,6 +298,57 @@ TEST_CASE("forward: Kimi delta attention vs CPU reference") {
   check_against_reference(k, "fwd_kda_q4k.sdx", {}, 300);
 }
 
+TEST_CASE("forward: gated delta nets and Mamba-2 vs CPU reference") {
+  uint32_t seed = 80;
+  for (const char* mixer : {"gated_delta_net", "mamba2"}) {
+    TinyConfig c;
+    c.mixers = {mixer};
+    c.seed = seed++;
+    check_against_reference(c, std::string("fwd_") + mixer + ".sdx");
+    TinyConfig k = k_quant_config();
+    k.matrix_dtype = SdxDtype::kQ5K;
+    k.mixers = {mixer};
+    k.bias = !c.bias;  // of the convolutions of Mamba-2
+    k.norm_offset = 1.0F;
+    k.n_heads = 8;
+    k.context_length = 512;
+    k.seed = seed++;
+    check_against_reference(k, std::string("fwd_") + mixer + "_q5k.sdx", {}, 300);
+  }
+}
+
+TEST_CASE("forward: attention with an output gate vs CPU reference") {
+  // Wide heads of which a quarter rotates, with and without a bias, which the gate has, too.
+  for (const bool bias : {false, true}) {
+    TinyConfig c = k_quant_config();
+    c.output_gate = true;
+    c.rope = "neox";
+    c.head_dim = 256;
+    c.rotary_dim = 64;
+    c.bias = bias;
+    c.seed = 90;
+    check_against_reference(c, bias ? "fwd_gate_bias.sdx" : "fwd_gate.sdx");
+  }
+}
+
+TEST_CASE("forward: FFNs without a gate vs CPU reference") {
+  TinyConfig c;
+  c.ffn_gate = false;
+  c.seed = 92;
+  check_against_reference(c, "fwd_relu2.sdx");
+}
+
+TEST_CASE("forward: a hybrid with a sub-block per layer vs CPU reference") {
+  TinyConfig c = k_quant_config();
+  c.mixers = {"mamba2", "gqa", "gated_delta_net"};
+  c.layer_parts = {"mixer", "ffn", "mixer", "mixer", "ffn"};
+  c.n_layers = 7;
+  c.rope = "none";
+  c.ffn_gate = false;
+  c.seed = 93;
+  check_against_reference(c, "fwd_hybrid_parts.sdx");
+}
+
 TEST_CASE("forward: gated latent attention vs CPU reference") {
   for (const char* rope : {"gptj", "neox"}) {
     // 4 and 16 heads: one token fills a part of a tile, or a whole one. Enough tokens for several
@@ -384,11 +435,11 @@ TEST_CASE("forward: layers with only a mixer or only an FFN vs CPU reference") {
   const Parts mixer_first = {"mixer", "ffn", "mixer", "mixer", "both"};
   const Parts ffn_first = {"ffn", "mixer", "ffn", "ffn", "mixer"};
   uint32_t seed = 60;
-  for (const auto& k : {Case{"gqa", mixer_first, {"gqa"}, 0},
-                        Case{"gqa_ffn_first", ffn_first, {"gqa"}, 0},
-                        Case{"kda", mixer_first, {"kda", "gqa"}, 0},
-                        Case{"kda_ffn_first", ffn_first, {"gqa", "kda"}, 0},
-                        Case{"moe", ffn_first, {"gqa", "kda"}, 8}}) {
+  for (const auto& k :
+       {Case{"gqa", mixer_first, {"gqa"}, 0}, Case{"gqa_ffn_first", ffn_first, {"gqa"}, 0},
+        Case{"kda", mixer_first, {"kda", "gqa"}, 0},
+        Case{"kda_ffn_first", ffn_first, {"gqa", "kda"}, 0},
+        Case{"moe", ffn_first, {"gqa", "kda"}, 8}}) {
     TinyConfig c;
     c.n_layers = 5;
     c.layer_parts = k.parts;

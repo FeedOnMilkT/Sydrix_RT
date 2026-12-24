@@ -50,6 +50,9 @@ json tiny_arch(const TinyConfig& c) {
     rope = {{"kind", "none"}};
   }
   json ffn = {{"kind", "dense_swiglu"}, {"intermediate", c.intermediate}};
+  if (!c.ffn_gate) {
+    ffn = {{"kind", "dense"}, {"intermediate", c.intermediate}, {"activation", "relu2"}};
+  }
   if (c.n_experts != 0) {
     ffn = {{"kind", "moe"},
            {"n_experts", c.n_experts},
@@ -69,13 +72,30 @@ json tiny_arch(const TinyConfig& c) {
   for (uint32_t i = 0; i < c.n_layers; ++i) {
     json mixer = {{"kind", "gqa"},          {"n_heads", c.n_heads}, {"n_kv_heads", c.n_kv_heads},
                   {"head_dim", c.head_dim}, {"qk_norm", c.qk_norm}, {"bias", c.bias}};
+    if (c.output_gate) {
+      mixer["output_gate"] = true;
+    }
     const std::string& kind = c.mixers[i % c.mixers.size()];
     if (kind == "kda") {
       mixer = {{"kind", kind},
                {"n_heads", c.n_heads},
-               {"head_dim", kTinyKdaHeadDim},
-               {"conv_kernel", kTinyKdaTaps},
+               {"head_dim", kTinyDeltaHeadDim},
+               {"conv_kernel", kTinyTaps},
                {"decay_floor", -5.0}};
+    } else if (kind == "gated_delta_net") {
+      mixer = {{"kind", kind},
+               {"n_heads", c.n_heads},
+               {"n_qk_heads", c.n_heads / 2},
+               {"head_dim", kTinyDeltaHeadDim},
+               {"conv_kernel", kTinyTaps}};
+    } else if (kind == "mamba2") {
+      mixer = {{"kind", kind},
+               {"n_heads", c.n_heads},
+               {"head_dim", kTinyMambaHeadDim},
+               {"d_state", kTinyMambaState},
+               {"n_groups", c.n_heads / 2},
+               {"conv_kernel", kTinyTaps},
+               {"conv_bias", c.bias}};
     } else if (kind == "gated_mla") {
       mixer = {{"kind", kind},
                {"n_heads", c.n_heads},
@@ -138,8 +158,9 @@ std::vector<TinyTensor> tiny_tensors(const TinyConfig& c) {
     return v;
   };
   const uint64_t H = c.hidden;
-  const uint64_t qkv = static_cast<uint64_t>(c.n_heads + 2 * c.n_kv_heads) * c.head_dim;
   const uint64_t q = static_cast<uint64_t>(c.n_heads) * c.head_dim;
+  const uint64_t qkv =
+      (c.output_gate ? q : 0) + static_cast<uint64_t>(c.n_heads + 2 * c.n_kv_heads) * c.head_dim;
   std::vector<TinyTensor> out;
   auto add = [&](const std::string& name, std::vector<uint64_t> shape, float lo, float hi,
                  std::optional<format::SdxDtype> dtype = std::nullopt) {
@@ -152,12 +173,33 @@ std::vector<TinyTensor> tiny_tensors(const TinyConfig& c) {
     if (const std::string& kind = c.mixers[i % c.mixers.size()]; kind != "gqa") {
       const uint64_t n = c.n_heads;
       if (kind == "kda") {
-        const uint64_t width = n * kTinyKdaHeadDim;
+        const uint64_t width = n * kTinyDeltaHeadDim;
         add(p + "attn.proj", {5 * width + n, H}, -0.25F, 0.25F);
-        add(p + "attn.conv", {3 * width, kTinyKdaTaps}, -0.6F, 0.8F, format::SdxDtype::kF32);
+        add(p + "attn.conv", {3 * width, kTinyTaps}, -0.6F, 0.8F, format::SdxDtype::kF32);
         add(p + "attn.decay_bias", {width}, -6.0F, 1.0F);
         add(p + "attn.decay_scale", {n}, 0.5F, 1.5F);
-        add(p + "attn.o_norm", {kTinyKdaHeadDim}, 0.8F, 1.2F);
+        add(p + "attn.o_norm", {kTinyDeltaHeadDim}, 0.8F, 1.2F);
+        add(p + "attn.o", {H, width}, -0.15F, 0.15F);
+      } else if (kind == "gated_delta_net") {
+        const uint64_t width = n * kTinyDeltaHeadDim;  // the queries and the keys have half of it
+        add(p + "attn.proj", {3 * width + 2 * n, H}, -0.25F, 0.25F);
+        add(p + "attn.conv", {2 * width, kTinyTaps}, -0.6F, 0.8F, format::SdxDtype::kF32);
+        add(p + "attn.decay_bias", {n}, -4.0F, 1.0F);
+        add(p + "attn.decay_scale", {n}, -1.5F, -0.05F);
+        add(p + "attn.o_norm", {kTinyDeltaHeadDim}, 0.8F, 1.2F);
+        add(p + "attn.o", {H, width}, -0.15F, 0.15F);
+      } else if (kind == "mamba2") {
+        const uint64_t width = n * kTinyMambaHeadDim;
+        const uint64_t channels = width + n * kTinyMambaState;  // B and C of n / 2 groups
+        add(p + "attn.proj", {width + channels + n, H}, -0.25F, 0.25F);
+        add(p + "attn.conv", {channels, kTinyTaps}, -0.6F, 0.8F, format::SdxDtype::kF32);
+        if (c.bias) {
+          add(p + "attn.conv_bias", {channels}, -0.2F, 0.2F);
+        }
+        add(p + "attn.decay_scale", {n}, -8.0F, -0.5F);
+        add(p + "attn.dt_bias", {n}, -4.0F, 0.0F);
+        add(p + "attn.skip", {n}, -1.0F, 1.0F);
+        add(p + "attn.o_norm", {width}, 0.8F, 1.2F);
         add(p + "attn.o", {H, width}, -0.15F, 0.15F);
       } else {
         const bool k_quant = c.matrix_dtype == format::SdxDtype::kQ4K;
@@ -199,7 +241,10 @@ std::vector<TinyTensor> tiny_tensors(const TinyConfig& c) {
       add(p + "attn.o", {H, q}, -0.15F, 0.15F);
     }
     add(p + "ffn_norm", {H}, 0.8F, 1.2F);
-    if (c.n_experts == 0) {
+    if (c.n_experts == 0 && !c.ffn_gate) {
+      add(p + "ffn.up", {c.intermediate, H}, -0.25F, 0.25F);
+      add(p + "ffn.down", {H, c.intermediate}, -0.15F, 0.15F, c.down_dtype);
+    } else if (c.n_experts == 0) {
       add(p + "ffn.gate_up", {2ULL * c.intermediate, H}, -0.25F, 0.25F);
       add(p + "ffn.down", {H, c.intermediate}, -0.15F, 0.15F, c.down_dtype);
     } else {

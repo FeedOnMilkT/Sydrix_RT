@@ -23,8 +23,7 @@ constant uint kHeads [[function_constant(SDX_FC_ATTN_HEADS)]];
 constant uint kKvHeads [[function_constant(SDX_FC_ATTN_KV_HEADS)]];
 constant uint kHeadDim [[function_constant(SDX_FC_ATTN_HEAD_DIM)]];
 constant uint kQueriesPerKv = kHeads / kKvHeads;
-constant uint kOutStride = kHeads * kHeadDim;                   // row of attention outputs
-constant uint kQkvStride = (kHeads + 2 * kKvHeads) * kHeadDim;  // fused QKV row
+constant uint kOutStride = kHeads * kHeadDim;  // row of attention outputs
 
 inline float dot_lane(float a, float b) { return a * b; }
 inline float dot_lane(float4 a, float4 b) { return dot(a, b); }
@@ -48,7 +47,7 @@ void attend(device const float* qkv, device const half* k_cache, device const ha
   F q[MaxN];
   F acc[MaxN];
   device const F* qr =
-      (device const F*)(qkv + (ulong)t * kQkvStride + (ulong)h * kHeadDim + first_dim);
+      (device const F*)(qkv + (ulong)t * p.q_stride + (ulong)h * kHeadDim + first_dim);
   for (uint d = 0; d < n; ++d) {
     q[d] = qr[d] * p.scale;
     acc[d] = F(0.0f);

@@ -7,9 +7,11 @@
 
 #include "blocks/attention/gated_mla.hpp"
 #include "blocks/attention/gqa.hpp"
+#include "blocks/ffn/dense.hpp"
 #include "blocks/ffn/dense_swiglu.hpp"
 #include "blocks/ffn/moe.hpp"
-#include "blocks/linear_attn/kda.hpp"
+#include "blocks/linear_attn/delta_net.hpp"
+#include "blocks/linear_attn/mamba2.hpp"
 #include "reference/dtype_codec.hpp"
 #include "reference/ref_ops.hpp"
 
@@ -57,15 +59,16 @@ std::vector<float> gqa_forward(const blocks::GqaBlock& gqa, const std::vector<fl
   const auto& w = gqa.weights();
   const size_t H = a.hidden;
   const size_t hd = g.head_dim;
-  const size_t qkv_w = g.heads().qkv_width();
+  const size_t row_w = g.heads().row_width();
   const size_t q_w = g.heads().q_width();
   const size_t kv_w = g.heads().kv_width();
-  auto qkv = matmul(x, T, H, base, w.qkv, qkv_w);
+  auto row = matmul(x, T, H, base, w.qkv, row_w);  // (gate |) Q | K | V
   if (g.bias) {
-    ref::add_bias(qkv, T, qkv_w, load(base, w.bias));
+    ref::add_bias(row, T, row_w, load(base, w.bias));
   }
+  const auto qkv = std::span<float>(row).subspan(g.heads().lead);
   if (g.qk_norm) {
-    ref::qk_norm(qkv, T, qkv_w, g.n_heads, g.n_kv_heads, hd, load(base, w.q_norm),
+    ref::qk_norm(qkv, T, row_w, g.n_heads, g.n_kv_heads, hd, load(base, w.q_norm),
                  load(base, w.k_norm), a.norm.eps, a.norm.offset);
   }
   double scale = 1.0 / std::sqrt(static_cast<double>(hd));
@@ -74,37 +77,68 @@ std::vector<float> gqa_forward(const blocks::GqaBlock& gqa, const std::vector<fl
         r.yarn ? ref::yarn_freqs(r.rotary_dim, r.theta, r.yarn->factor, r.yarn->original_context,
                                  r.yarn->beta_fast, r.yarn->beta_slow)
                : ref::rope_freqs(r.rotary_dim, static_cast<float>(r.theta));
-    ref::rope(qkv, T, qkv_w, g.n_heads + g.n_kv_heads, hd, freqs, pairing(r));
+    ref::rope(qkv, T, row_w, g.n_heads + g.n_kv_heads, hd, freqs, pairing(r));
     if (r.yarn) {  // cos and sin are multiplied by it, so Q and K both are
       scale *= r.yarn->attention_factor * r.yarn->attention_factor;
     }
   }
-  const std::span<const float> qkv_view(qkv);
-  const auto attn = ref::causal_attention(
-      qkv_view, qkv_w, qkv_view.subspan(q_w), qkv_view.subspan(q_w + kv_w), qkv_w, T, g.n_heads,
-      g.n_kv_heads, hd, static_cast<float>(scale), g.window == SDX_ATTN_NO_WINDOW ? 0 : g.window);
+  auto attn = ref::causal_attention(qkv, row_w, qkv.subspan(q_w), qkv.subspan(q_w + kv_w), row_w, T,
+                                    g.n_heads, g.n_kv_heads, hd, static_cast<float>(scale),
+                                    g.window == SDX_ATTN_NO_WINDOW ? 0 : g.window);
+  if (g.output_gate) {
+    ref::sigmoid_gate(attn, row, T, q_w, row_w);
+  }
   return matmul(attn, T, q_w, base, w.o, H);
 }
 
-std::vector<float> kda_forward(const blocks::KdaBlock& kda, const std::vector<float>& x, size_t T,
-                               const core::ArchDescriptor& a, const uint8_t* base) {
-  const auto& p = kda.params();
-  const auto& w = kda.weights();
+std::vector<float> delta_net_forward(const blocks::DeltaNetBlock& net, const std::vector<float>& x,
+                                     size_t T, const core::ArchDescriptor& a, const uint8_t* base) {
+  const auto& p = net.params();
+  const auto& w = net.weights();
   const auto conv = load(base, w.state.conv);
   const auto decay_bias = load(base, w.state.decay_bias);
   const auto decay_scale = load(base, w.state.decay_scale);
   const auto o_norm = load(base, w.state.o_norm);
-  const auto y = ref::kda(matmul(x, T, a.hidden, base, w.proj, p.proj_width()), T,
-                          {.heads = p.n_heads,
-                           .dim = p.head_dim,
-                           .taps = p.conv_kernel,
-                           .decay_floor = p.decay_floor,
-                           .conv = conv,
-                           .decay_bias = decay_bias,
-                           .decay_scale = decay_scale,
-                           .o_norm = o_norm,
-                           .eps = a.norm.eps,
-                           .offset = a.norm.offset});
+  const auto y = ref::delta_net(matmul(x, T, a.hidden, base, w.proj, p.proj_width()), T,
+                                {.gated = p.gated,
+                                 .heads = p.n_heads,
+                                 .qk_heads = p.n_qk_heads,
+                                 .dim = p.head_dim,
+                                 .taps = p.conv_kernel,
+                                 .decay_floor = p.decay_floor,
+                                 .conv = conv,
+                                 .decay_bias = decay_bias,
+                                 .decay_scale = decay_scale,
+                                 .o_norm = o_norm,
+                                 .eps = a.norm.eps,
+                                 .offset = a.norm.offset});
+  return matmul(y, T, p.width(), base, w.o, a.hidden);
+}
+
+std::vector<float> mamba2_forward(const blocks::Mamba2Block& mamba, const std::vector<float>& x,
+                                  size_t T, const core::ArchDescriptor& a, const uint8_t* base) {
+  const auto& p = mamba.params();
+  const auto& w = mamba.weights();
+  const auto conv = load(base, w.state.conv);
+  const auto conv_bias = p.conv_bias ? load(base, w.state.conv_bias) : std::vector<float>{};
+  const auto decay_scale = load(base, w.state.decay_scale);
+  const auto dt_bias = load(base, w.state.dt_bias);
+  const auto skip = load(base, w.state.skip);
+  const auto o_norm = load(base, w.state.o_norm);
+  const auto y = ref::mamba2(matmul(x, T, a.hidden, base, w.proj, p.proj_width()), T,
+                             {.heads = p.n_heads,
+                              .dim = p.head_dim,
+                              .state = p.d_state,
+                              .groups = p.n_groups,
+                              .taps = p.conv_kernel,
+                              .conv = conv,
+                              .conv_bias = conv_bias,
+                              .decay_scale = decay_scale,
+                              .dt_bias = dt_bias,
+                              .skip = skip,
+                              .o_norm = o_norm,
+                              .eps = a.norm.eps,
+                              .offset = a.norm.offset});
   return matmul(y, T, p.width(), base, w.o, a.hidden);
 }
 
@@ -142,8 +176,10 @@ std::vector<float> gated_mla_forward(const blocks::GatedMlaBlock& mla, const std
 std::vector<float> mixer_forward(const blocks::Block& block, const std::vector<float>& x, size_t T,
                                  const core::ArchDescriptor& a, const uint8_t* base) {
   switch (block.kind()) {
-    case blocks::BlockKind::kKda:
-      return kda_forward(block_as<blocks::KdaBlock>(block), x, T, a, base);
+    case blocks::BlockKind::kDeltaNet:
+      return delta_net_forward(block_as<blocks::DeltaNetBlock>(block), x, T, a, base);
+    case blocks::BlockKind::kMamba2:
+      return mamba2_forward(block_as<blocks::Mamba2Block>(block), x, T, a, base);
     case blocks::BlockKind::kGatedMla:
       return gated_mla_forward(block_as<blocks::GatedMlaBlock>(block), x, T, a, base);
     case blocks::BlockKind::kGqa:
@@ -177,6 +213,12 @@ std::vector<float> ffn_forward(const blocks::Block& block, const std::vector<flo
     const auto router = router_of(p, bias);
     return ref::moe(x, load(base, w.router), load(base, w.gate_up.w, 2 * n),
                     load(base, w.down.w, n), T, H, I, p.n_experts, router, p.n_shared);
+  }
+  if (block.kind() == blocks::BlockKind::kDense) {
+    const auto& dense = block_as<blocks::DenseBlock>(block);
+    const size_t I = dense.params().intermediate;
+    return matmul(ref::relu2(matmul(x, T, H, base, dense.weights().up, I)), T, I, base,
+                  dense.weights().down, H);
   }
   const auto& dense = block_as<blocks::DenseSwigluBlock>(block);
   const size_t I = dense.params().intermediate;
@@ -228,9 +270,8 @@ RefOutput ref_forward(const runtime::ExecutionPlan& plan, const uint8_t* base,
       });
     }
     if (L.ffn != nullptr) {
-      step(*L.ffn, L.ffn_norm, "ffn_out", [&](const blocks::Block& b, const auto& xn) {
-        return ffn_forward(b, xn, T, H, base);
-      });
+      step(*L.ffn, L.ffn_norm, "ffn_out",
+           [&](const blocks::Block& b, const auto& xn) { return ffn_forward(b, xn, T, H, base); });
     }
     if (want_taps) {
       out.taps[prefix + "out"] = x;

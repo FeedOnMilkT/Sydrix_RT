@@ -116,16 +116,18 @@ Result<Kernels> Kernels::load(MetalDevice& gpu, const backends::metal::ChipProfi
     uint32_t threads_per_tg;
   };
   const uint32_t line = profile.elementwise_threads;
-  std::vector<Wanted> wanted = {{"k_add_bias_f32", &k.bias, line},
-                                {"k_qk_prep", &k.qk_prep, kSimdWidth},
-                                {"k_attention", &k.attention, kSimdWidth},
-                                {"k_attention_prefill", &k.attention_prefill, SDX_ATTN_MMA_THREADS},
-                                {"k_add_inplace_f32", &k.add, line},
-                                {"k_to_channel_rows", &k.to_channel_rows, kChannelRowsThreads},
-                                {"k_from_channel_rows", &k.from_channel_rows, kChannelRowsThreads},
-                                {"k_add_channel_rows", &k.add_channel_rows, kChannelRowsThreads},
-                                {"k_sample_topk", &k.sample_topk, SDX_SAMPLE_THREADS},
-                                {"k_sample_merge", &k.sample_merge, SDX_SAMPLE_THREADS}};
+  std::vector<Wanted> wanted = {
+      {"k_add_bias_f32", &k.bias, line},
+      {"k_qk_prep", &k.qk_prep, kSimdWidth},
+      {"k_attention", &k.attention, kSimdWidth},
+      {"k_attention_prefill_128", &k.attention_prefill[0], SDX_ATTN_MMA_THREADS},
+      {"k_attention_prefill_256", &k.attention_prefill[1], SDX_ATTN_MMA_THREADS},
+      {"k_add_inplace_f32", &k.add, line},
+      {"k_to_channel_rows", &k.to_channel_rows, kChannelRowsThreads},
+      {"k_from_channel_rows", &k.from_channel_rows, kChannelRowsThreads},
+      {"k_add_channel_rows", &k.add_channel_rows, kChannelRowsThreads},
+      {"k_sample_topk", &k.sample_topk, SDX_SAMPLE_THREADS},
+      {"k_sample_merge", &k.sample_merge, SDX_SAMPLE_THREADS}};
   for (const auto& t : format::kDtypes) {  // matrix kernels per dtype (ADR-005 A)
     if (t.matrix_kernels) {
       wanted.push_back({"k_embed_" + std::string(t.name), &k.embed[format::index_of(t.id)], line});
@@ -136,10 +138,11 @@ Result<Kernels> Kernels::load(MetalDevice& gpu, const backends::metal::ChipProfi
     }
   }
   const auto has = [op_sets](OpSet set) { return (op_sets & bit(set)) != 0; };
-  if (has(OpSet::kKda)) {
-    wanted.push_back({"k_kda_blocks", &k.kda_blocks, SDX_KDA_BLOCK * kSimdWidth});
-    wanted.push_back({"k_kda_recur", &k.kda_recur, kSimdWidth});
-    wanted.push_back({"k_kda_out", &k.kda_out, kSimdWidth});
+  if (has(OpSet::kMamba2)) {
+    wanted.push_back({"k_mamba2_conv", &k.mamba2_conv, kSimdWidth});
+    wanted.push_back({"k_mamba2_step", &k.mamba2_step, kSimdWidth});
+    wanted.push_back({"k_mamba2_mix", &k.mamba2_mix, kSimdWidth});
+    wanted.push_back({"k_mamba2_recur", &k.mamba2_recur, kSimdWidth});
   }
   if (has(OpSet::kLatentAttention)) {
     wanted.push_back({"k_latent_queries", &k.latent_queries, line});
@@ -197,12 +200,14 @@ Result<Kernels> Kernels::load(MetalDevice& gpu, const backends::metal::ChipProfi
   };
   std::vector<WantedInput> inputs = {{"k_rmsnorm", &k.rmsnorm, SDX_NORM_THREADS},
                                      {"k_add_rmsnorm", &k.add_rmsnorm, SDX_NORM_THREADS},
-                                     {"k_swiglu_f32", &k.swiglu, line}};
+                                     {"k_swiglu_f32", &k.swiglu, line},
+                                     {"k_relu2", &k.relu2, line},
+                                     {"k_sigmoid_gate", &k.sigmoid_gate, line}};
   if (has(OpSet::kMoe)) {
     inputs.push_back({"k_moe_logits", &k.moe_logits, line});
   }
-  if (has(OpSet::kKda)) {
-    inputs.push_back({"k_kda", &k.kda, SDX_KDA_HEAD_DIM / SDX_KDA_COLUMNS * kSimdWidth});
+  if (has(OpSet::kMamba2)) {
+    inputs.push_back({"k_mamba2_out", &k.mamba2_out, kSimdWidth});
   }
   if (has(OpSet::kLatentAttention)) {
     inputs.push_back({"k_latent_prep", &k.latent_prep, kSimdWidth});
@@ -211,6 +216,26 @@ Result<Kernels> Kernels::load(MetalDevice& gpu, const backends::metal::ChipProfi
   for (const auto& [name, slot, threads] : inputs) {
     if (auto s = get_input_kernel(name, {}, threads, *slot); !s.is_ok()) {
       return s;
+    }
+  }
+  for (const uint32_t gated : {0U, 1U}) {
+    if (!has(gated != 0 ? OpSet::kGatedDeltaNet : OpSet::kKda)) {
+      continue;
+    }
+    const std::vector<MetalDevice::Constant> kind = {{SDX_FC_DELTA_GATED, gated}};
+    auto& set = k.delta_net[gated];
+    if (auto s = get_input_kernel("k_delta_net", kind,
+                                  SDX_DELTA_HEAD_DIM / SDX_DELTA_COLUMNS * kSimdWidth, set.few);
+        !s.is_ok()) {
+      return s;
+    }
+    for (const auto& [name, slot, threads] :
+         {std::tuple{"k_delta_blocks", &set.blocks, SDX_DELTA_BLOCK * kSimdWidth},
+          std::tuple{"k_delta_recur", &set.recur, kSimdWidth},
+          std::tuple{"k_delta_out", &set.out, kSimdWidth}}) {
+      if (auto s = get(name, kind, threads, *slot); !s.is_ok()) {
+        return s;
+      }
     }
   }
   for (const auto& t : format::kDtypes) {
@@ -240,11 +265,12 @@ Result<Kernels> Kernels::load(MetalDevice& gpu, const backends::metal::ChipProfi
       return s;
     }
     auto*& token = k.attention_token.emplace_back(nullptr);
-    if (h.head_dim != SDX_ATTN_TOKEN_HEAD_DIM) {
+    if (h.head_dim != 128 && h.head_dim != 256) {
       continue;
     }
     const std::vector<MetalDevice::Constant> heads = {{SDX_FC_ATTN_HEADS, h.n_heads},
                                                       {SDX_FC_ATTN_KV_HEADS, h.n_kv_heads},
+                                                      {SDX_FC_ATTN_HEAD_DIM, h.head_dim},
                                                       {SDX_FC_HALF_INPUT, 1}};
     if (auto s = get("k_attention_token", heads, kSimdWidth, token); !s.is_ok()) {
       return s;

@@ -59,9 +59,11 @@ add_library(sydrix STATIC
   src/backends/metal/residency.cpp
   src/blocks/attention/gated_mla.cpp
   src/blocks/attention/gqa.cpp
+  src/blocks/ffn/dense.cpp
   src/blocks/ffn/dense_swiglu.cpp
   src/blocks/ffn/moe.cpp
-  src/blocks/linear_attn/kda.cpp
+  src/blocks/linear_attn/delta_net.cpp
+  src/blocks/linear_attn/mamba2.cpp
   src/blocks/registry.cpp
   src/capi/sydrix_capi.cpp
   src/core/arch_descriptor.cpp

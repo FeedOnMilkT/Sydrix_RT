@@ -156,23 +156,41 @@ std::vector<float> causal_attention(std::span<const float> q, size_t q_stride,
   return attn;
 }
 
-std::vector<float> kda(std::span<const float> proj, size_t T, const Kda& p) {
+namespace {
+
+double sigmoid(double x) { return 1.0 / (1.0 + std::exp(-x)); }
+double silu(double x) { return x * sigmoid(x); }
+double softplus(double x) { return std::log1p(std::exp(-std::abs(x))) + std::max(x, 0.0); }
+
+// Causal convolution of one channel at token t: `x` is its value at token 0, `stride` apart from
+// token to token; the last of the `taps` weights is that of token t.
+double convolve(const float* x, size_t stride, const float* w, size_t taps, size_t t) {
+  double sum = 0.0;
+  for (size_t back = 0; back < taps && back <= t; ++back) {
+    sum += static_cast<double>(w[taps - 1 - back]) * x[(t - back) * stride];
+  }
+  return sum;
+}
+
+}  // namespace
+
+std::vector<float> delta_net(std::span<const float> proj, size_t T, const DeltaNet& p) {
   const size_t D = p.dim;
   const size_t width = p.heads * D;
-  const size_t stride = 5 * width + p.heads;
-  const auto sigmoid = [](double x) { return 1.0 / (1.0 + std::exp(-x)); };
-  // Value `i` of stream s (q, k, v) at token t after the convolution.
-  const auto convolved = [&](size_t s, size_t t, size_t i) {
-    const size_t at = (s < 2 ? s * width : 4 * width + p.heads) + i;
-    double sum = 0.0;
-    for (size_t back = 0; back < p.taps && back <= t; ++back) {
-      sum += static_cast<double>(p.conv[(s * width + i) * p.taps + p.taps - 1 - back]) *
-             proj[(t - back) * stride + at];
-    }
-    return sum * sigmoid(sum);
+  const size_t qk = p.qk_heads * D;
+  // Where the parts of a row start; q is the first one.
+  const size_t v_at = p.gated ? 2 * qk : 4 * width + p.heads;
+  const size_t gate_at = p.gated ? 2 * qk + width : 3 * width;
+  const size_t beta_at = p.gated ? 2 * qk + 2 * width : 4 * width;
+  const size_t decay_at = p.gated ? beta_at + p.heads : 2 * width;
+  const size_t stride = p.gated ? decay_at + p.heads : 5 * width + p.heads;
+  // Channel `i` of those with a convolution, which starts at `at` in a row, at token t.
+  const auto convolved = [&](size_t i, size_t at, size_t t) {
+    return silu(convolve(proj.data() + at, stride, p.conv.data() + i * p.taps, p.taps, t));
   };
   std::vector<float> out(T * width);
   for (size_t h = 0; h < p.heads; ++h) {
+    const size_t shared = h % p.qk_heads * D;
     std::vector<double> S(D * D, 0.0);  // [key dim, value dim]
     for (size_t t = 0; t < T; ++t) {
       const float* row = proj.data() + t * stride;
@@ -182,25 +200,32 @@ std::vector<float> kda(std::span<const float> proj, size_t T, const Kda& p) {
       double qq = 1e-6;
       double kk = 1e-6;
       for (size_t i = 0; i < D; ++i) {
-        q[i] = convolved(0, t, h * D + i);
-        k[i] = convolved(1, t, h * D + i);
+        q[i] = convolved(shared + i, shared + i, t);
+        k[i] = convolved(qk + shared + i, qk + shared + i, t);
         qq += q[i] * q[i];
         kk += k[i] * k[i];
       }
       for (size_t i = 0; i < D; ++i) {
         q[i] /= std::sqrt(qq);
         k[i] /= std::sqrt(kk);
-        const double f = row[2 * width + h * D + i] + static_cast<double>(p.decay_bias[h * D + i]);
-        const double decay = std::exp(p.decay_floor * sigmoid(p.decay_scale[h] * f));
+        double decay = 0.0;
+        if (p.gated) {
+          decay = std::exp(p.decay_scale[h] *
+                           softplus(row[decay_at + h] + static_cast<double>(p.decay_bias[h])));
+        } else {
+          const double f = row[decay_at + h * D + i] + static_cast<double>(p.decay_bias[h * D + i]);
+          decay = std::exp(p.decay_floor * sigmoid(p.decay_scale[h] * f));
+        }
         for (size_t j = 0; j < D; ++j) {
           S[i * D + j] *= decay;
           recalled[j] += k[i] * S[i * D + j];
         }
       }
-      const double beta = sigmoid(row[4 * width + h]);
+      const double beta = sigmoid(row[beta_at + h]);
       std::vector<double> o(D, 0.0);
       for (size_t j = 0; j < D; ++j) {
-        const double change = beta * (convolved(2, t, h * D + j) - recalled[j]);
+        const double v = convolved(2 * qk + h * D + j, v_at + h * D + j, t);
+        const double change = beta * (v - recalled[j]);
         for (size_t i = 0; i < D; ++i) {
           S[i * D + j] += k[i] * change;
           o[j] += q[i] * S[i * D + j];
@@ -213,12 +238,83 @@ std::vector<float> kda(std::span<const float> proj, size_t T, const Kda& p) {
       }
       const double inv = 1.0 / std::sqrt(squares / static_cast<double>(D) + p.eps);
       for (size_t j = 0; j < D; ++j) {
+        const double gate = row[gate_at + h * D + j];
         out[t * width + h * D + j] = static_cast<float>(o[j] * inv * (p.o_norm[j] + p.offset) *
-                                                        sigmoid(row[3 * width + h * D + j]));
+                                                        (p.gated ? silu(gate) : sigmoid(gate)));
       }
     }
   }
   return out;
+}
+
+std::vector<float> mamba2(std::span<const float> proj, size_t T, const Mamba2& p) {
+  const size_t N = p.state;
+  const size_t width = p.heads * p.dim;
+  const size_t dt_at = 2 * (width + p.groups * N);
+  const size_t stride = dt_at + p.heads;
+  // Channel `i` of x, B and C, which come after z.
+  const auto input = [&](size_t i, size_t t) {
+    const double bias = p.conv_bias.empty() ? 0.0 : p.conv_bias[i];
+    return silu(bias +
+                convolve(proj.data() + width + i, stride, p.conv.data() + i * p.taps, p.taps, t));
+  };
+  std::vector<double> y(T * width);
+  for (size_t h = 0; h < p.heads; ++h) {
+    const size_t b_at = width + h / (p.heads / p.groups) * N;
+    const size_t c_at = b_at + p.groups * N;
+    std::vector<double> S(p.dim * N, 0.0);
+    for (size_t t = 0; t < T; ++t) {
+      const double dt = softplus(proj[t * stride + dt_at + h] + static_cast<double>(p.dt_bias[h]));
+      const double fade = std::exp(dt * p.decay_scale[h]);
+      std::vector<double> b(N);
+      std::vector<double> c(N);
+      for (size_t n = 0; n < N; ++n) {
+        b[n] = input(b_at + n, t);
+        c[n] = input(c_at + n, t);
+      }
+      for (size_t d = 0; d < p.dim; ++d) {
+        const double x = input(h * p.dim + d, t);
+        double read = 0.0;
+        for (size_t n = 0; n < N; ++n) {
+          auto& s = S[d * N + n];
+          s = fade * s + dt * x * b[n];
+          read += s * c[n];
+        }
+        y[t * width + h * p.dim + d] = read + p.skip[h] * x;
+      }
+    }
+  }
+  std::vector<float> out(T * width);
+  const size_t group = width / p.groups;
+  for (size_t first = 0; first < T * width; first += group) {
+    const float* z = proj.data() + first / width * stride + first % width;
+    double squares = 0.0;
+    for (size_t i = 0; i < group; ++i) {
+      y[first + i] *= silu(z[i]);
+      squares += y[first + i] * y[first + i];
+    }
+    const double inv = 1.0 / std::sqrt(squares / static_cast<double>(group) + p.eps);
+    for (size_t i = 0; i < group; ++i) {
+      out[first + i] =
+          static_cast<float>(y[first + i] * inv * (p.o_norm[first % width + i] + p.offset));
+    }
+  }
+  return out;
+}
+
+std::vector<float> relu2(std::span<const float> x) {
+  std::vector<float> out(x.size());
+  std::ranges::transform(x, out.begin(), [](float v) { return v > 0.0F ? v * v : 0.0F; });
+  return out;
+}
+
+void sigmoid_gate(std::span<float> x, std::span<const float> gate, size_t T, size_t width,
+                  size_t gate_stride) {
+  for (size_t t = 0; t < T; ++t) {
+    for (size_t i = 0; i < width; ++i) {
+      x[t * width + i] = static_cast<float>(x[t * width + i] * sigmoid(gate[t * gate_stride + i]));
+    }
+  }
 }
 
 std::vector<float> gated_mla(std::span<const float> down, std::span<const float> q, size_t T,

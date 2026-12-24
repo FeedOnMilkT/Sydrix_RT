@@ -22,8 +22,9 @@ Result<GqaParams> parse_gqa(const core::SubBlockDesc& mixer, const core::ArchDes
       !read_u32(j, "head_dim", p.head_dim)) {
     return bad("n_heads, n_kv_heads and head_dim must be positive integers");
   }
-  if (!read_bool(j, "qk_norm", false, p.qk_norm) || !read_bool(j, "bias", false, p.bias)) {
-    return bad("qk_norm and bias must be booleans");
+  if (!read_bool(j, "qk_norm", false, p.qk_norm) || !read_bool(j, "bias", false, p.bias) ||
+      !read_bool(j, "output_gate", false, p.output_gate)) {
+    return bad("qk_norm, bias and output_gate must be booleans");
   }
   if (p.n_heads % p.n_kv_heads != 0) {
     return bad("n_heads (" + std::to_string(p.n_heads) + ") is not a multiple of n_kv_heads (" +
@@ -89,13 +90,13 @@ BlockFootprint GqaBlock::footprint() const {
 }
 
 struct GqaBlock::Layout {
-  backends::metal::BufView qkv;   // [rows, qkv_width], the first region: the projection's output
+  backends::metal::BufView qkv;   // [rows, row_width], the first region: the projection's output
   backends::metal::BufView attn;  // [rows, q_width]
 };
 
 GqaBlock::Layout GqaBlock::layout(uint32_t rows, Regions& scratch) const {
   Layout l;
-  l.qkv = scratch.take_f32(uint64_t{rows} * heads_.qkv_width());
+  l.qkv = scratch.take_f32(uint64_t{rows} * heads_.row_width());
   l.attn = scratch.take_f32(uint64_t{rows} * heads_.q_width());
   return l;
 }
@@ -110,11 +111,11 @@ Status GqaBlock::bind(WeightBinder& binder, const std::string& layer) {
   const std::string prefix = layer + "attn.";
   binder.heads(heads_);
   const auto& h = heads_;
-  if (auto st = binder.matrix(prefix + "qkv", h.qkv_width(), hidden_, w_.qkv); !st.is_ok()) {
+  if (auto st = binder.matrix(prefix + "qkv", h.row_width(), hidden_, w_.qkv); !st.is_ok()) {
     return st;
   }
   if (p_.bias) {
-    if (auto st = binder.vector(prefix + "qkv_bias", h.qkv_width(), w_.bias); !st.is_ok()) {
+    if (auto st = binder.vector(prefix + "qkv_bias", h.row_width(), w_.bias); !st.is_ok()) {
       return st;
     }
   }
@@ -132,7 +133,8 @@ Status GqaBlock::bind(WeightBinder& binder, const std::string& layer) {
 void GqaBlock::encode(backends::metal::MetalOps& ops, const BlockIo& io) const {
   const auto& h = heads_;
   Regions scratch(io.scratch);
-  const auto [qkv, attn] = layout(io.rows, scratch);
+  const auto [projected, attn] = layout(io.rows, scratch);
+  const auto qkv = projected.f32_at(h.lead);
   // State layout: the K cache, then the V cache.
   const backends::metal::KvView kv{
       io.state,
@@ -140,10 +142,10 @@ void GqaBlock::encode(backends::metal::MetalOps& ops, const BlockIo& io) const {
       io.state_capacity};
 
   if (!io.projected) {
-    product(ops, io, io.in, w_.qkv, qkv, h.qkv_width(), hidden_);
+    product(ops, io, io.in, w_.qkv, projected, h.row_width(), hidden_);
   }
   if (p_.bias) {
-    ops.add_bias(qkv, w_.bias, io.rows, h.qkv_width());
+    ops.add_bias(projected, w_.bias, io.rows, h.row_width());
   }
   // Absent norm weights (no QK norm) and rotary_dim 0 (no RoPE) switch those steps off.
   const backends::metal::QkSpec spec{w_.q_norm, w_.k_norm, norm_, p_.rope.rotary_dim,
@@ -158,6 +160,9 @@ void GqaBlock::encode(backends::metal::MetalOps& ops, const BlockIo& io) const {
   }
   if (io.unit != nullptr) {
     io.unit->end_state();
+  }
+  if (p_.output_gate) {
+    ops.sigmoid_gate(attn, projected, io.rows, h.q_width(), h.row_width());
   }
   product(ops, io, attn, w_.o, io.out, hidden_, h.q_width());
 }

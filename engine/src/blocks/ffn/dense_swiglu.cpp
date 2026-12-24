@@ -64,9 +64,9 @@ void DenseSwigluBlock::encode(backends::metal::MetalOps& ops, const BlockIo& io)
   const uint32_t inter = p_.intermediate;
   Regions scratch(io.scratch);
   const auto [gate_up, act] = layout(io.rows, scratch);
-  ops.matmul(io.in, w_.gate_up, gate_up, io.rows, 2 * inter, hidden_);
+  product(ops, io, io.in, w_.gate_up, gate_up, 2 * inter, hidden_);
   ops.swiglu(gate_up, act, io.rows, inter);
-  ops.matmul(act, w_.down, io.out, io.rows, hidden_, inter);
+  product(ops, io, act, w_.down, io.out, hidden_, inter);
 }
 
 Result<std::unique_ptr<Block>> DenseSwigluBlock::without_last_units(uint32_t units,

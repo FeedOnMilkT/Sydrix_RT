@@ -14,7 +14,15 @@ namespace sydrix::blocks {
 
 // Every Block kind the engine implements; the registry (registry.cpp) maps descriptor kinds to
 // them. A test-side CPU reference may switch on this to reach a Block's parameters.
-enum class BlockKind : uint8_t { kGqa, kDenseSwiglu, kMoe, kKda, kGatedMla };
+enum class BlockKind : uint8_t {
+  kGqa,
+  kDenseSwiglu,
+  kMoe,
+  kDeltaNet,
+  kGatedMla,
+  kDense,
+  kMamba2,
+};
 
 // What a Block needs from the rest of the engine, declared once at load (ADR-006 decision 7 ①).
 // StatePool allocates from the sum / max over all Blocks; the Block lays out its own regions.

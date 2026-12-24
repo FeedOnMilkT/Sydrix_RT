@@ -43,9 +43,17 @@ struct InputKernel {
 
 // Ops that only some models have. Their kernels are compiled for a plan that says so
 // (Block::bind(), WeightBinder::uses()).
-enum class OpSet : uint8_t { kMoe, kKda, kLatentAttention };
+enum class OpSet : uint8_t { kMoe, kKda, kGatedDeltaNet, kMamba2, kLatentAttention };
 using OpSets = uint32_t;  // a bit for each
 constexpr OpSets bit(OpSet set) { return 1U << static_cast<uint32_t>(set); }
+
+// The kernels of linear attention with the delta rule, for one of its kinds.
+struct DeltaNetKernels {
+  InputKernel few;  // for less than SDX_DELTA_BLOCK tokens, the next three for more
+  MTL::ComputePipelineState* blocks = nullptr;
+  MTL::ComputePipelineState* recur = nullptr;
+  MTL::ComputePipelineState* out = nullptr;
+};
 
 // Compute pipelines of every kernel the ops dispatch, resolved once per model.
 struct Kernels {
@@ -65,17 +73,26 @@ struct Kernels {
   std::vector<InputKernel> attention_decode;
   // k_attention_token for the same shapes, null where the head is not one it knows.
   std::vector<MTL::ComputePipelineState*> attention_token;
-  MTL::ComputePipelineState* attention_prefill = nullptr;
+  std::array<MTL::ComputePipelineState*, 2> attention_prefill{};  // for heads of 128, 256 dims
+  [[nodiscard]] MTL::ComputePipelineState* attention_prefill_for(uint32_t head_dim) const {
+    return head_dim == 128   ? attention_prefill[0]
+           : head_dim == 256 ? attention_prefill[1]
+                             : nullptr;
+  }
   MTL::ComputePipelineState* add = nullptr;
   InputKernel swiglu;
+  InputKernel relu2;
+  InputKernel sigmoid_gate;
   MTL::ComputePipelineState* to_channel_rows = nullptr;
   MTL::ComputePipelineState* from_channel_rows = nullptr;
   MTL::ComputePipelineState* add_channel_rows = nullptr;
-  // OpSet::kKda
-  InputKernel kda;  // for less than SDX_KDA_BLOCK tokens, the next three for more
-  MTL::ComputePipelineState* kda_blocks = nullptr;
-  MTL::ComputePipelineState* kda_recur = nullptr;
-  MTL::ComputePipelineState* kda_out = nullptr;
+  std::array<DeltaNetKernels, 2> delta_net;  // OpSet::kKda, OpSet::kGatedDeltaNet
+  // OpSet::kMamba2
+  MTL::ComputePipelineState* mamba2_conv = nullptr;
+  MTL::ComputePipelineState* mamba2_step = nullptr;  // for less than SDX_MAMBA_BLOCK tokens
+  MTL::ComputePipelineState* mamba2_mix = nullptr;   // these two for more
+  MTL::ComputePipelineState* mamba2_recur = nullptr;
+  InputKernel mamba2_out;
   // OpSet::kLatentAttention
   InputKernel latent_prep;
   MTL::ComputePipelineState* latent_queries = nullptr;

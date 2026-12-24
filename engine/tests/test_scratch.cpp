@@ -56,8 +56,12 @@ const char* name_of(BlockKind kind) {
       return "dense_swiglu";
     case BlockKind::kMoe:
       return "moe";
-    case BlockKind::kKda:
-      return "kda";
+    case BlockKind::kDense:
+      return "dense";
+    case BlockKind::kDeltaNet:
+      return "delta_net";
+    case BlockKind::kMamba2:
+      return "mamba2";
     case BlockKind::kGatedMla:
       return "gated_mla";
   }
@@ -88,6 +92,18 @@ TinyConfig hybrid_tiny() {
   c.expert_groups = 4;
   c.n_shared = 1;
   c.intermediate = 256;
+  c.context_length = 1024;
+  return c;
+}
+
+// Two kinds of recurrent mixers and attention with an output gate, with FFNs that have no gate.
+TinyConfig gated_tiny() {
+  TinyConfig c = wide_tiny();
+  c.matrix_dtype = SdxDtype::kQ5K;
+  c.mixers = {"gated_delta_net", "mamba2", "gqa"};
+  c.n_layers = 3;
+  c.output_gate = true;
+  c.ffn_gate = false;
   c.context_length = 1024;
   return c;
 }
@@ -129,13 +145,14 @@ std::vector<std::pair<std::string, TinyConfig>> tiny_configs() {
   window.rope = "neox";
   out.emplace_back("tiny swa, yarn", window);
   out.emplace_back("tiny hybrid with experts", hybrid_tiny());
+  out.emplace_back("tiny gated mixers, dense", gated_tiny());
   out.emplace_back("tiny softmax experts", softmax_moe_tiny());
   out.emplace_back("tiny layers with one Block", partial_tiny());
   return out;
 }
 
-// The shapes of Ling-3.0-tiny (one layer of each kind, as in the header of its .sdx), and of a
-// model with wide ordinary attention.
+// The shapes of Ling-3.0-tiny, Qwen3.5-4B and Nemotron-3-Nano-4B (one layer of each kind, as in the
+// headers of their .sdx), and of a model with wide ordinary attention.
 json real_arch(const std::string& which) {
   json j = sydrix::test::tiny_arch(TinyConfig{});
   const json rope = {
@@ -166,6 +183,30 @@ json real_arch(const std::string& which) {
     pattern.push_back({{"mixer", kda}, {"ffn", dense}});
     pattern.push_back({{"mixer", kda}, {"ffn", moe}});
     pattern.push_back({{"mixer", mla}, {"ffn", moe}});
+  } else if (which == "qwen35") {
+    j["hidden"] = 2560;
+    const json net = {{"kind", "gated_delta_net"},
+                      {"n_heads", 32},
+                      {"n_qk_heads", 16},
+                      {"head_dim", 128},
+                      {"conv_kernel", 4}};
+    const json gqa = {{"kind", "gqa"},   {"n_heads", 16}, {"n_kv_heads", 4},     {"head_dim", 256},
+                      {"qk_norm", true}, {"bias", false}, {"output_gate", true}, {"rope", rope}};
+    const json dense = {{"kind", "dense_swiglu"}, {"intermediate", 9216}};
+    pattern.push_back({{"mixer", net}, {"ffn", dense}});
+    pattern.push_back({{"mixer", gqa}, {"ffn", dense}});
+  } else if (which == "nemotron_h") {
+    j["hidden"] = 3136;
+    const json mamba = {{"kind", "mamba2"}, {"n_heads", 96}, {"head_dim", 80},
+                        {"d_state", 128},   {"n_groups", 8}, {"conv_kernel", 4},
+                        {"conv_bias", true}};
+    const json gqa = {
+        {"kind", "gqa"},    {"n_heads", 40}, {"n_kv_heads", 8},           {"head_dim", 128},
+        {"qk_norm", false}, {"bias", false}, {"rope", {{"kind", "none"}}}};
+    const json dense = {{"kind", "dense"}, {"intermediate", 12544}, {"activation", "relu2"}};
+    pattern.push_back({{"mixer", mamba}});
+    pattern.push_back({{"ffn", dense}});
+    pattern.push_back({{"mixer", gqa}});
   } else {
     j["hidden"] = 2048;
     const json gqa = {{"kind", "gqa"},   {"n_heads", 32}, {"n_kv_heads", 8}, {"head_dim", 128},
@@ -227,6 +268,8 @@ std::vector<Named> all_blocks() {
     append(blocks_of(name, sydrix::test::tiny_arch(c)));
   }
   append(blocks_of("ling-like", real_arch("ling")));
+  append(blocks_of("qwen3.5-like", real_arch("qwen35")));
+  append(blocks_of("nemotron-h-like", real_arch("nemotron_h")));
   append(blocks_of("wide gqa", real_arch("gqa")));
   return out;
 }
@@ -580,12 +623,19 @@ TEST_CASE("scratch canary: ordinary attention and a dense FFN, one token and man
   canary_model(window, "scratch_swa.sdx");
 }
 
-TEST_CASE("scratch canary: Kimi delta attention, whole and partial blocks of tokens") {
-  TinyConfig c;
-  c.mixers = {"kda"};
-  c.seed = 41;
-  // 8 tokens make a block: below it, on it, and a block and a part.
-  canary_model(c, "scratch_kda.sdx", {{5, 0, 8}, {8, 0, 8}, {9, 0, 16}, {16, 0, 16}, {23, 0, 24}});
+TEST_CASE("scratch canary: recurrent mixers, whole and partial blocks of tokens") {
+  for (const char* mixer : {"kda", "gated_delta_net", "mamba2"}) {
+    TinyConfig c;
+    c.mixers = {mixer};
+    c.seed = 41;
+    // 8 tokens make a block: below it, on it, and a block and a part.
+    canary_model(c, std::string("scratch_") + mixer + ".sdx",
+                 {{5, 0, 8}, {8, 0, 8}, {9, 0, 16}, {16, 0, 16}, {23, 0, 24}});
+  }
+}
+
+TEST_CASE("scratch canary: attention with an output gate, FFNs without a gate") {
+  canary_model(gated_tiny(), "scratch_gated.sdx");
 }
 
 TEST_CASE("scratch canary: mixture of experts, on both sides of moe_sort_min_rows") {

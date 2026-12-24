@@ -41,14 +41,14 @@ Sydrix_RT/
 │   │   ├── resource/           #   防卡死：内存记账、压力看门狗、跨进程 GPU 排队、ResourcePolicy（不认识模型和后端）
 │   │   ├── runtime/            #   Runtime、Model、Session、ExecutionPlan、GpuForward（层循环）、GpuPacer、StatePool、内存预估、WeightStore（权重的映射、预读、保温）、AneShare（ANE 分担的加载与让出）、ModelSource（文件头、计划、ANE 图的来源）、state_layout（每层状态的偏移与大小）
 │   │   ├── hetero/             #   （P3 新建）RooflineModel、CostTable、Planner、PlacementPlan
-│   │   ├── blocks/             #   attention/ linear_attn/ ssm/ ffn/ moe/ mtp/（每种 Block 一个子目录）
+│   │   ├── blocks/             #   attention/ linear_attn/（线性注意力和状态空间模型）ffn/（含 MoE）
 │   │   ├── sampling/
 │   │   ├── backends/
 │   │   │   ├── metal/          #     Metal 设备、内核加载、命令缓冲、算子编码、芯片识别与 ChipProfile 表（metal-cpp）
 │   │   │   ├── ane/            #     ANE 框架（Core ML；Core AI 预留）与统一接口 graph_set.hpp（唯一允许 Objective-C++ .mm 的目录）
 │   │   │   └── cpu/            #     Accelerate / NEON / sysctl
 │   │   └── capi/               #   C ABI 实现
-│   ├── shaders/                #   .metal，按类别分子目录：common/ gemv/ gemm/ attention/ norm/ rope/ moe/ ssm/ linear_attn/ sampling/
+│   ├── shaders/                #   .metal，按类别分子目录：common/ gemv/ gemm/ attention/ linear_attn/ moe/ norm/ sampling/
 │   └── tests/                  #   C++ 单元测试和 kernel 对拍（CPU 参考实现放 tests/reference/，npz 读取与合成模型等共用夹具放 tests/support/）
 │
 ├── crates/                     # Rust 前端（Cargo workspace members）

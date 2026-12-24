@@ -59,20 +59,49 @@ struct MoeSpec {
   uint32_t head = 0;  // eighths of the product with gate | up before a CommandStream::yield()
 };
 
-// Kimi delta attention (k_kda.metal), see SdxKdaParams. The weights are f32.
-struct KdaSpec {
+// Linear attention with the delta rule (k_delta_net.metal), see SdxDeltaParams. The weights are
+// f32.
+struct DeltaNetSpec {
+  bool gated = false;  // "gated_delta_net", else "kda"
   uint32_t n_heads = 0;
-  uint32_t taps = 0;  // of the convolutions
-  float decay_floor = 0.0F;
-  NormSpec norm;  // of the output
+  uint32_t n_qk_heads = 0;
+  uint32_t taps = 0;         // of the convolutions
+  float decay_floor = 0.0F;  // "kda" only
+  NormSpec norm;             // of the output
 
-  [[nodiscard]] uint64_t block_bytes() const { return n_heads * sizeof(SdxKdaBlock); }
+  [[nodiscard]] uint64_t block_bytes() const { return n_heads * sizeof(SdxDeltaBlock); }
 };
-struct KdaWeightRefs {
-  format::WeightRef conv;         // [3 heads * dim, taps]
-  format::WeightRef decay_bias;   // [heads * dim]
+struct DeltaNetWeightRefs {
+  format::WeightRef conv;         // [(2 qk_heads + heads) * dim, taps]
+  format::WeightRef decay_bias;   // [heads * dim], gated: [heads]
   format::WeightRef decay_scale;  // [heads]
   format::WeightRef o_norm;       // [dim]
+};
+
+// Mamba-2 (k_mamba2.metal), see SdxMambaParams. The weights are f32.
+struct Mamba2Spec {
+  uint32_t n_heads = 0;
+  uint32_t head_dim = 0;
+  uint32_t n_groups = 0;
+  uint32_t taps = 0;  // of the convolutions
+  NormSpec norm;      // of the output, over the heads of a group
+
+  [[nodiscard]] uint32_t width() const { return n_heads * head_dim; }
+  // Channels with a convolution: x, B and C.
+  [[nodiscard]] uint32_t channels() const { return width() + 2 * n_groups * SDX_MAMBA_STATE; }
+  // Scratch per started block of SDX_MAMBA_BLOCK tokens, or per token of less than a block.
+  [[nodiscard]] uint64_t block_bytes() const {
+    return uint64_t{n_groups} * SDX_MAMBA_BLOCK * SDX_MAMBA_BLOCK * sizeof(float);
+  }
+  [[nodiscard]] uint64_t token_bytes() const { return width() * sizeof(float); }
+};
+struct Mamba2WeightRefs {
+  format::WeightRef conv;         // [channels, taps]
+  format::WeightRef conv_bias;    // [channels], may be absent
+  format::WeightRef decay_scale;  // [heads]
+  format::WeightRef dt_bias;      // [heads]
+  format::WeightRef skip;         // [heads]
+  format::WeightRef o_norm;       // [width]
 };
 
 // Gated multi-head latent attention (k_latent.metal), see SdxLatentParams.
@@ -189,7 +218,8 @@ class MetalOps {
   void add_bias(BufView x, const format::WeightRef& b, uint32_t rows, uint32_t width);
   // Fused QKV rows at positions pos0 ... -> what attention needs: QK norm (when `spec` has the
   // weights) and RoPE of every Q and K head; Q in place, K and V into the cache. The K rows of
-  // `qkv` keep their projected values.
+  // `qkv` keep their projected values. Here and below `qkv` starts at the first Q head, behind
+  // HeadShape::lead.
   void qk_prep(BufView qkv, const format::HeadShape& h, const QkSpec& spec, BufView inv_freq,
                const KvView& kv, uint32_t rows, uint32_t pos0);
   // qk_prep() and attention() of a single token in one dispatch, from the same arguments. False,
@@ -201,12 +231,19 @@ class MetalOps {
   // cache (SDX_ATTN_NO_WINDOW = all); scores are multiplied by `scale`; out [rows, q_width].
   void attention(BufView qkv, const format::HeadShape& h, const KvView& kv, BufView out,
                  uint32_t rows, uint32_t pos0, float scale, uint32_t window);
-  // Kimi delta attention from `proj` rows (SDX_KDA_ROW) to y[rows, heads * dim], a matmul input.
-  // The carry is the state before and after these tokens, and may be the same twice. fresh: no
-  // token came before. scratch: KdaSpec::block_bytes() per started block of SDX_KDA_BLOCK tokens;
-  // y has room for whole blocks, too.
-  void kda(BufView proj, const KdaWeightRefs& w, BufView carry_in, BufView carry_out,
-           BufView scratch, BufView y, const KdaSpec& spec, uint32_t rows, bool fresh);
+  // x[rows, width] *= sigmoid(gate), whose rows are gate_stride apart. x: a matmul input.
+  void sigmoid_gate(BufView x, BufView gate, uint32_t rows, uint32_t width, uint32_t gate_stride);
+  // Linear attention from `proj` rows (arch-descriptor.md §4.2, §4.5) to y[rows, heads * dim], a
+  // matmul input. The carry is the state before and after these tokens, and may be the same twice.
+  // fresh: no token came before. scratch: DeltaNetSpec::block_bytes() per started block of
+  // SDX_DELTA_BLOCK tokens; y has room for whole blocks, too.
+  void delta_net(BufView proj, const DeltaNetWeightRefs& w, BufView carry_in, BufView carry_out,
+                 BufView scratch, BufView y, const DeltaNetSpec& spec, uint32_t rows, bool fresh);
+  // Mamba-2 from `proj` rows (§4.6), which it overwrites, to y[rows, width], a matmul input. The
+  // carry as in delta_net(). proj and y have room for whole blocks of SDX_MAMBA_BLOCK tokens;
+  // scratch: Mamba2Spec::block_bytes() for each, or token_bytes() per token of less than one.
+  void mamba2(BufView proj, const Mamba2WeightRefs& w, BufView carry_in, BufView carry_out,
+              BufView scratch, BufView y, const Mamba2Spec& spec, uint32_t rows, bool fresh);
   // Gated multi-head latent attention of `rows` tokens at pos0 ..., whose `down` rows are query
   // latent, key latent, rotary key and gates. latent_prep(): normalizes the first into q_latent
   // [rows, q_rank], a matmul input, and the second into the cache, f16 [positions, kv_rank +
@@ -230,6 +267,8 @@ class MetalOps {
                                  uint32_t rows, uint32_t pos0);
   // out[rows, width] = silu(gate) * up, with gate_up rows [gate | up] of 2 * width
   void swiglu(BufView gate_up, BufView out, uint32_t rows, uint32_t width);
+  // out[rows, width] = max(x, 0)^2, a matmul input: x == out only with more than kHalfInputRows.
+  void relu2(BufView x, BufView out, uint32_t rows, uint32_t width);
   // Mixture of experts. route() fills `r` for x[rows, hidden]; `router` is f32 [n_experts -
   // n_shared, hidden], `bias` (which may be absent) one value for each of its rows.
   void moe_route(BufView x, const format::WeightRef& router, const format::WeightRef& bias,
@@ -286,7 +325,7 @@ class MetalOps {
   void bind_weight(MTL::ComputeCommandEncoder* e, const format::WeightRef& w, uint64_t elements,
                    uint64_t first = 0);
   // cos and sin of every angle at `pos`, kept for the layers to come.
-  const SdxRotation& rotation(BufView inv_freq, uint32_t pos);
+  const SdxRotation& rotation(BufView inv_freq, uint32_t n, uint32_t pos);
   // Simdgroups per threadgroup that scan `keys` cached keys, not more than `most`.
   [[nodiscard]] uint32_t attention_decode_sgs(uint32_t keys, uint32_t most) const;
   // The kernel for rows that are too few for `gemm`.

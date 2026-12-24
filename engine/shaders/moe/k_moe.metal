@@ -30,11 +30,6 @@ using namespace metal;
 
 constant constexpr float kNegLarge = -1.0e30f;  // finite "-inf": fast-math leaves inf undefined
 
-template <typename T>
-static inline T silu(T g) {
-  return g / (1.0f + exp(min(-g, 80.0f)));  // clamp: no inf under fast-math
-}
-
 // logits[t, e] = x[t] . router[e], SDX_MOE_ROUTE_EXPERTS experts per threadgroup, whose simdgroups
 // (at most SDX_MOE_ROUTE_SGS) share the columns: a single token has too little work for the GPU
 // cores otherwise. E = the experts to choose from. Grid (E / SDX_MOE_ROUTE_EXPERTS, tokens).
@@ -626,11 +621,12 @@ SDX_MOE_KERNELS(q4_k, SDX_PLANES_Q4K,
                 (GemvQ4K{(device const ushort*)qs, (device const ushort*)scales, dm, p.w_stride}),
                 (GemmQ4K{qs, scales, dm, p.w_stride}))
 
-#define SDX_PLANES_Q5K                                                            \
-  device const uchar *qs [[buffer(1)]], device const uchar *qh [[buffer(4)]],     \
+#define SDX_PLANES_Q5K                                                        \
+  device const uchar *qs [[buffer(1)]], device const uchar *qh [[buffer(4)]], \
       device const uchar *scales [[buffer(5)]], device const half *dm [[buffer(6)]]
 SDX_MOE_KERNELS(q5_k, SDX_PLANES_Q5K,
-                (GemvQ5K{(device const ushort*)qs, qh, (device const ushort*)scales, dm, p.w_stride}),
+                (GemvQ5K{(device const ushort*)qs, qh, (device const ushort*)scales, dm,
+                         p.w_stride}),
                 (GemmQ5K{qs, qh, scales, dm, p.w_stride}))
 
 #define SDX_PLANES_Q6K                                                        \

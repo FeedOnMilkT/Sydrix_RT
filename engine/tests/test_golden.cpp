@@ -11,6 +11,10 @@
 //   ling-3.0-tiny-4l  q4_k_m  inclusionAI Ling-3.0-tiny Q4_K_M cut likewise (3 layers of Kimi
 //                     delta attention + 1 of gated latent attention), with a longer prefill for
 //                     its recurrent state
+//   qwen3.5-4b-4l     q4_k_m  unsloth's Qwen3.5-4B Q4_K_M cut likewise (3 gated delta nets + 1
+//                     attention with an output gate)
+//   nemotron-3-nano-4b-14l  q4_k_m  NVIDIA's Nemotron-3-Nano-4B Q4_K_M cut likewise (one sub-block
+//                     per layer: 7 of Mamba-2, 6 FFNs, 1 of attention)
 // Other Qwen3 sizes / quant files only get the smoke test (ADR-003): they run the same code.
 // Prefill shared with the Neural Engine is checked for every Qwen3 size, against the GPU alone
 // (ADR-010). Each variant is skipped when its .sdx ($SYDRIX_HOME/models/<model>/<file>, or the
@@ -72,6 +76,9 @@ constexpr Variant kVariants[] = {
     {"qwen3-0.6b", "q4_k_m", "qwen3-0.6b-q4_k_m"},  // keep one variant per line
     {"mellum2.1-12b-4l", "q4_k_m", "mellum2.1-12b-4l-q4_k_m", "tf-long", true},
     {"ling-3.0-tiny-4l", "q4_k_m", "ling-3.0-tiny-4l-q4_k_m", "tf-long", true, "prefill-long"},
+    {"qwen3.5-4b-4l", "q4_k_m", "qwen3.5-4b-4l-q4_k_m", "tf-long", true, "prefill-long"},
+    {"nemotron-3-nano-4b-14l", "q4_k_m", "nemotron-3-nano-4b-14l-q4_k_m", "tf-long", true,
+     "prefill-long"},
 };
 // The texts the split is judged on, taken together: one text of 1024 tokens passes or fails by a
 // token or two.
@@ -255,7 +262,11 @@ void check_prefill_case(const Variant& v, const char* name) {
                "%zu/%zu\n",
                tag(v).c_str(), name, tokens.size(), worst, worst_name.c_str(), logit_cos, agree,
                tokens.size());
-  CHECK(tap.taps.size() == 2 + 3 * fx->model->plan().layers.size());
+  size_t expected_taps = 2;  // the embeddings and the final norm
+  for (const auto& layer : fx->model->plan().layers) {
+    expected_taps += 1 + (layer.mixer != nullptr ? 1 : 0) + (layer.ffn != nullptr ? 1 : 0);
+  }
+  CHECK(tap.taps.size() == expected_taps);
   CHECK(worst >= kLayerCosineMin);
   CHECK(close_share >= kTop1Min);
   CHECK(rerouted != 0 || logit_cos >= kLayerCosineMin);
