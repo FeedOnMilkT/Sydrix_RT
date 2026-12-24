@@ -46,14 +46,29 @@ def _times(q, x, scale, **name):
     return mb.mul(x=mb.mul(x=y, y=scale), y=largest, **name)
 
 
-def product_graph(rows: int, cols: int, tokens: int):
-    """y [rows, tokens] = w x"""
+def product_shapes(rows: int, cols: int, tokens: int, groups: int = 1) -> dict[str, tuple]:
+    """The shapes of a product graph's inputs and output. One tensor of the Neural Engine has at
+    most 16384 channels; a matrix with more rows is `groups` blocks of ceil(rows / groups) rows,
+    one below the other, that each multiply their own copy of x. What the matrix lacks of the last
+    block is rows of zeros, which the engine never writes."""
+    block = -(-rows // groups)
+    return {
+        "x": (1, groups, cols, tokens),
+        "w": (1, groups, block, cols),
+        "w_scale": (1, groups, block, 1),
+        "y": (1, groups, block, tokens),
+    }
+
+
+def product_graph(rows: int, cols: int, tokens: int, groups: int = 1):
+    """y [rows, tokens] = w x, or with `groups` blocks of rows, y [groups, block, tokens]."""
     from coremltools.converters.mil.mil import types
 
+    shape = product_shapes(rows, cols, tokens, groups)
     inputs = {
-        "x": ((1, 1, cols, tokens), types.fp16),
-        "w": ((1, 1, rows, cols), types.int8),
-        "w_scale": ((1, 1, rows, 1), types.fp16),
+        "x": (shape["x"], types.fp16),
+        "w": (shape["w"], types.int8),
+        "w_scale": (shape["w_scale"], types.fp16),
     }
 
     def build(x, w, w_scale):

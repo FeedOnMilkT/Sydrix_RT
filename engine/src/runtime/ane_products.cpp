@@ -43,13 +43,18 @@ constexpr auto kReadyPoll = std::chrono::microseconds(50);
 enum ProductInput : uint8_t { kX, kW, kWScale };
 enum ExpertsInput : uint8_t { kExpertsX, kGateUp, kGateUpScale, kDown, kDownScale };
 
+// The rows of each block of a product graph; the rows of block c are the matrix's rows
+// [c * block, (c + 1) * block), so that the unpacked weights and the results are as one matrix.
+uint32_t block_rows(const AneProduct& g) { return (g.rows + g.groups - 1) / g.groups; }
+
 backends::ane::ProductGraphSpec graph_spec(const AneProduct& g, const std::filesystem::path& dir) {
   backends::ane::ProductGraphSpec s{.path = dir / g.file};
   if (g.kind == AneProduct::Kind::kProduct) {
-    s.inputs = {{"x", Element::kF16, 1, g.cols, g.tokens},
-                {"w", Element::kInt8, 1, g.rows, g.cols, /*shared=*/true, /*weights=*/true},
-                {"w_scale", Element::kF16, 1, g.rows, 1, /*shared=*/true, /*weights=*/true}};
-    s.output = {"y", Element::kF16, 1, g.rows, g.tokens};
+    const uint32_t block = block_rows(g);
+    s.inputs = {{"x", Element::kF16, g.groups, g.cols, g.tokens},
+                {"w", Element::kInt8, g.groups, block, g.cols, /*shared=*/true, /*weights=*/true},
+                {"w_scale", Element::kF16, g.groups, block, 1, /*shared=*/true, /*weights=*/true}};
+    s.output = {"y", Element::kF16, g.groups, block, g.tokens};
     s.instances = kLanes;
   } else {
     s.inputs = {{"x", Element::kF16, g.experts, g.hidden, g.tokens},
@@ -84,8 +89,9 @@ uint64_t surface_bytes(const backends::ane::ProductGraphSpec& s, bool lent) {
 
 // Whether `a` has room for the weights of `b`, as graphs for chunks of different sizes have.
 bool lends_weights(const AneProduct& a, const AneProduct& b) {
-  return a.kind == b.kind && a.rows == b.rows && a.cols == b.cols && a.experts == b.experts &&
-         a.hidden == b.hidden && a.inter == b.inter && a.calls >= b.calls;
+  return a.kind == b.kind && a.rows == b.rows && a.cols == b.cols && a.groups == b.groups &&
+         a.experts == b.experts && a.hidden == b.hidden && a.inter == b.inter &&
+         a.calls >= b.calls;
 }
 // Whether `b` is the same graph, with no more calls per layer.
 bool covers(const AneProduct& a, const AneProduct& b) {
@@ -275,8 +281,9 @@ Status AneProducts::load(backends::metal::MetalDevice& gpu, const ExecutionPlan&
     }
     Graph& graph = graphs_.emplace_back();
     graph.spec = g;
+    const uint64_t product = uint64_t{g.groups} * block_rows(g) * g.cols;
     graph.flops = 2ULL * g.tokens *
-                  (g.kind == AneProduct::Kind::kProduct ? uint64_t{g.rows} * g.cols
+                  (g.kind == AneProduct::Kind::kProduct ? product
                                                         : 3ULL * g.experts * g.hidden * g.inter);
     auto loaded = artifact.framework->load_product(spec);
     if (!loaded.is_ok()) {
@@ -401,7 +408,12 @@ class AneProducts::Pass::Lane final : public blocks::ProductUnit {
     } else {
       return false;
     }
-    ops.to_channel_rows(in, {s.in[kX].get()}, rows, k, s.in_stride[kX]);
+    // Every block multiplies its own copy of the input.
+    const BufView x{s.in[kX].get()};
+    for (uint32_t block = 0; block < it->spec.groups; ++block) {
+      ops.to_channel_rows(in, x.bytes_at(uint64_t{block} * k * s.in_stride[kX] * sizeof(uint16_t)),
+                          rows, k, s.in_stride[kX]);
+    }
     add_call({.graph = &*it, .instance = index_, .rows = rows});
     hand_over();
     stream_.yield();

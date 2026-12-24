@@ -9,15 +9,21 @@
 
 namespace sydrix::format {
 
-inline constexpr uint32_t kAneProductsVersion = 3;
+// 4: kProduct has `groups`. Version 3 manifests are read as they are.
+inline constexpr uint32_t kAneProductsVersion = 4;
+inline constexpr uint32_t kOldestAneProductsVersion = 3;
 
 // A Neural Engine graph without weights (ADR-015).
 struct AneProduct {
-  // kProduct: y [rows, tokens] = w [rows, cols] x. kExperts: SwiGLU FFNs [hidden, inter] of
-  // `experts` experts, each on `tokens` tokens of its own; `calls` of them per chunk and layer.
+  // kProduct: y [rows, tokens] = w [rows, cols] x. A matrix with more rows than one tensor of the
+  // Neural Engine has is cut into `groups` blocks of ceil(rows / groups) rows, each multiplying its
+  // own copy of x; the last block is padded with rows that stay zero.
+  // kExperts: SwiGLU FFNs [hidden, inter] of `experts` experts, each on `tokens` tokens of its
+  // own; `calls` of them per chunk and layer.
   enum class Kind : uint8_t { kProduct, kExperts };
   Kind kind = Kind::kProduct;
   uint32_t rows = 0, cols = 0;
+  uint32_t groups = 1;
   uint32_t experts = 0, hidden = 0, inter = 0, calls = 0;
   uint32_t shrink = 1;  // the experts' results are divided by this, to stay in the range of f16
   uint32_t tokens = 0;

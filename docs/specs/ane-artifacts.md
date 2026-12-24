@@ -3,9 +3,9 @@ title: "ANE 子图与校准结果的磁盘格式 v3"
 slug: "ane-artifacts"
 source: "local"
 status: "accepted"
-updated: "2026-12-24"
+updated: "2026-12-25"
 tags: [spec, ane, calibration, core-ml, core-ai, prefill, moe]
-summary: "prefill 时交给 ANE 的三类子图（QKV 投影、稠密 FFN 的一部分、MoE 的热专家）的离线产物：目录布局、manifest.json v3 字段、图的输入输出与数值约定、与 .sdx 的对应规则、校准记录 plan-<bits>bit.json。由 scripts/dev ane-calibrate 生成，引擎只读。另有 products.json：MoE 用的、权重在运行时传入的图。"
+summary: "prefill 时交给 ANE 的三类子图（QKV 投影、稠密 FFN 的一部分、MoE 的热专家）的离线产物：目录布局、manifest.json v3 字段、图的输入输出与数值约定、与 .sdx 的对应规则、校准记录 plan-<bits>bit.json。由 scripts/dev ane-calibrate 生成，引擎只读。另有 products.json（v4）：权重在运行时传入的图，任何模型都用它；行数超过一张张量的矩阵切成几块（groups）。"
 ---
 
 # ANE 子图与校准结果的磁盘格式 v3
@@ -108,13 +108,13 @@ summary: "prefill 时交给 ANE 的三类子图（QKV 投影、稠密 FFN 的一
 
 ## 6. `products.json`：权重在运行时传入的图
 
-> 设计理由见 [ADR-015](../kb/decisions/adr-015-run-time-weights.md)。校准过程见 [ADR-014 ⑧](../kb/decisions/adr-014-calibration-v2.md)。写入 `tools/ane/calibrate_products.py`（图的算式在 `weightless.py`），读取 `engine/src/format/ane_products.cpp`；`engine/src/runtime/pass_planner.cpp` 用其中的时间规划每次 prefill，`engine/src/runtime/ane_products.cpp` 运行图。
+> 设计理由见 [ADR-015](../kb/decisions/adr-015-run-time-weights.md)。校准过程见 [ADR-014 ⑧](../kb/decisions/adr-014-calibration-v2.md)。写入 `tools/ane/calibrate_products.py`（图的算式在 `weightless.py`），读取 `engine/src/format/ane_products.cpp`；`engine/src/runtime/pass_planner.cpp` 用其中的时间规划每次 prefill，`engine/src/runtime/ane_products.cpp` 运行图。任何模型都用这一种：候选矩阵由 `Sdx.products()` 从 .sdx 的张量表找出（各层 `attn.*`，以及不是 MoE 的层的 `ffn.*`），不看架构的名字；没有专家的模型只有 `product`。
 
 与 `manifest.json` 同在 `<framework>-<weight_bits>bit/`；两者都有时只用 `products.json`。目前只有 Core ML、8 bit。图不含权重，所以不记录来源张量，换一个形状相同的模型也能用。
 
 | 字段 | 含义 |
 | :--- | :--- |
-| `format`、`version` | `"sydrix-ane-products"`、`3`；其他版本不读，引擎只用 GPU，要重新校准 |
+| `format`、`version` | `"sydrix-ane-products"`、`4`；引擎也读 `3`（没有 `groups`），其他版本不读，只用 GPU，要重新校准 |
 | `framework` | 与目录名一致，否则忽略整个目录 |
 | `alone_ms` | `[[tokens, ms], …]`，`tokens` 递增：纯 GPU 在上下文开头一次前向的实测时间。两点之间按直线取值，两端之外按最近两点的直线延长 |
 | `context_ms` | 纯 GPU：前面每有 1000 个 token，每 1000 个新 token 多花的时间。只有注意力随上文变长，它全在 GPU 上 |
@@ -139,8 +139,10 @@ summary: "prefill 时交给 ANE 的三类子图（QKV 投影、稠密 FFN 的一
 
 | `kind` | 其他字段 | 输入 | 输出 |
 | :--- | :--- | :--- | :--- |
-| `product` | `rows`、`cols` | `x` f16 [cols, tokens]，`w` int8 [rows, cols]，`w_scale` f16 [rows, 1] | `y` f16 [rows, tokens] |
+| `product` | `rows`、`cols`、`groups`（可省略，默认 1） | `x` f16 [cols, tokens]，`w` int8 [rows, cols]，`w_scale` f16 [rows, 1] | `y` f16 [rows, tokens] |
 | `experts` | `experts`、`hidden`、`inter`、`calls`（每块每层调用几次，每次是另外的专家）、`shrink`（输出除以它） | `x` f16 [experts, hidden, tokens]，`gate_up` int8 [experts, 2·inter, hidden]，`down` int8 [experts, hidden, inter]，以及各自的 `_scale` | `y` f16 [experts, hidden, tokens] |
+
+`groups`：一张 ANE 张量最多 16384 个通道，行数更多的矩阵（Qwen3.5 的 `ffn.gate_up` 18432 行、Nemotron 的 `attn.proj` 17504 行）切成 `groups` 块，每块 `ceil(rows / groups)` 行，相叠放在 `w`、`w_scale`、`y` 里（`[groups, 块行数, …]`）；`x` 是 `[groups, cols, tokens]`，每块各有一份。引擎按原来的办法找图（`rows`、`cols` 等于乘积的 `n`、`k`），解包时矩阵的第 `r` 行写到第 `r` 个通道，所以块只是同一块内存的分法；`rows` 不是 `groups` 的倍数时最后一块补的行永远是 0，结果不读。`cols` 超过 16384 的矩阵不做图。
 
 数值约定：`w ≈ 输入 / 256 × scale`。图内必须先把每个 token 除以它的最大绝对值，最后乘回来，否则 ANE 会静默算错（ADR-015 ②）。
 

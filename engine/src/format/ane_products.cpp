@@ -44,7 +44,11 @@ bool read_graph(const json& j, AneProduct& g) {
   }
   if (kind == "product") {
     g.kind = AneProduct::Kind::kProduct;
-    return read_size(j, "rows", g.rows) && read_size(j, "cols", g.cols);
+    if (!read_size(j, "rows", g.rows) || !read_size(j, "cols", g.cols)) {
+      return false;
+    }
+    // Every block needs a row at least.
+    return !j.contains("groups") || (read_size(j, "groups", g.groups) && g.groups <= g.rows);
   }
   g.kind = AneProduct::Kind::kExperts;
   return kind == "experts" && read_size(j, "experts", g.experts) &&
@@ -119,7 +123,8 @@ Result<AneProducts> read_ane_products(const std::filesystem::path& path) {
   std::string format;
   uint32_t version = 0;
   if (!j.is_object() || !read_string(j, "format", format) || format != "sydrix-ane-products" ||
-      !read_size(j, "version", version) || version != kAneProductsVersion) {
+      !read_size(j, "version", version) || version < kOldestAneProductsVersion ||
+      version > kAneProductsVersion) {
     return Status(Code::kFormat, path.string() +
                                      ": not a manifest of Neural Engine products, version " +
                                      std::to_string(kAneProductsVersion) +
