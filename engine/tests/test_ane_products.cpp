@@ -20,6 +20,7 @@
 #include "core/clock.hpp"
 #include "core/trace.hpp"
 #include "format/ane_products.hpp"
+#include "format/weight_ref.hpp"
 #include "runtime/ane_products.hpp"
 #include "runtime/memory_estimate.hpp"
 #include "runtime/model_source.hpp"
@@ -970,4 +971,41 @@ TEST_CASE("ane products: the estimate equals what the graphs and the session hol
                              usage.of(MemCategory::kActivations) +
                              usage.of(MemCategory::kNeuralEngine));
   }
+}
+
+TEST_CASE("ane products: the rows of a matrix of two parts, cut through their boundary") {
+  using sydrix::format::MatrixRef;
+  constexpr uint32_t kCols = 64;
+  constexpr uint32_t kFirst = 40;  // rows of the first part; the second has 60
+  MatrixRef m;
+  m.parts.push_back({.w = {.offset = 0, .bytes = 1, .dtype = SdxDtype::kQ8_0, .present = true},
+                     .row0 = 0, .rows = kFirst});
+  m.parts.push_back({.w = {.offset = 1000, .bytes = 1, .dtype = SdxDtype::kF16, .present = true},
+                     .row0 = kFirst, .rows = 60});
+  const auto cut = [&](uint32_t first, uint32_t rows) {
+    MatrixRef out;
+    sydrix::format::append_rows(m, kCols, first, rows, first, out);
+    return out;
+  };
+  // The graph's rows, then the GPU's: together every row once, as rows of the stored tensors.
+  const MatrixRef head = cut(0, 50);
+  const MatrixRef rest = cut(50, 50);
+  REQUIRE(head.parts.size() == 2);
+  REQUIRE(rest.parts.size() == 1);
+  CHECK(head.parts[0].row0 == 0 && head.parts[0].rows == kFirst);
+  CHECK(head.parts[0].first_row == 0 && head.parts[0].stored_rows == kFirst);
+  CHECK(head.parts[1].row0 == kFirst && head.parts[1].rows == 10);
+  CHECK(head.parts[1].first_row == 0 && head.parts[1].stored_rows == 60);
+  CHECK(rest.parts[0].w.offset == 1000);
+  CHECK(rest.parts[0].row0 == 50 && rest.parts[0].rows == 50);
+  CHECK(rest.parts[0].first_row == 10 && rest.parts[0].stored_rows == 60);
+  CHECK(rest.parts[0].stored_cols == kCols);
+  // At the boundary itself, and in the first part only.
+  const MatrixRef boundary = cut(kFirst, 60);
+  REQUIRE(boundary.parts.size() == 1);
+  CHECK(boundary.parts[0].first_row == 0 && boundary.parts[0].row0 == kFirst);
+  const MatrixRef inside = cut(8, 16);
+  REQUIRE(inside.parts.size() == 1);
+  CHECK(inside.parts[0].row0 == 8 && inside.parts[0].first_row == 8 &&
+        inside.parts[0].stored_rows == kFirst);
 }
