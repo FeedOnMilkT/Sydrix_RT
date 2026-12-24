@@ -63,7 +63,7 @@ summary: "写入 .sdx 头部 arch 字段的规范化模型结构描述 v1：字�
 | mixer | `gqa` | **定稿** | P1 Qwen3 | `n_heads`、`n_kv_heads`、`head_dim`、`qk_norm`（bool，每个 head 上做 RMSNorm）、`bias`（bool，QKV 是否带偏置，默认 `false`）、`output_gate`（bool，默认 `false`，P7 Qwen3.5 起：注意力的结果先逐元素乘 `sigmoid(g)` 再过 `attn.o`，`g` 与 q、k、v 同一次投影得到，宽 `n_heads·head_dim`） |
 | mixer | `swa` | 登记 | P5 Mellum | `gqa` 的全部参数 + `window`（int > 0）：位置 `t` 只看 `(t − window, t]`，即连同自己共 `window` 个位置。引擎据此只保留最近一段 KV（[ADR-016](../kb/decisions/adr-016-memory-for-both-units.md)） |
 | mixer | `mamba2` | 登记 | P7 Nemotron | 选择性状态空间模型，见 §4.6：`n_heads`、`head_dim`、`d_state`、`n_groups`、`conv_kernel`（int ≥ 2）、`conv_bias`（bool，默认 `false`）。没有位置编码；循环状态 fp32 |
-| mixer | `gated_delta_net` | 登记 | P7 Qwen3.5 | 线性注意力（门控 delta 规则），与 `kda` 同族，见 §4.5：`n_heads`、`n_qk_heads`、`head_dim`、`conv_kernel`（int ≥ 2）。没有位置编码；循环状态 fp32 |
+| mixer | `gated_delta_net` | 登记 | P7 Qwen3.5 | 线性注意力（门控 delta 规则），与 `kda` 同族，见 §4.5：`n_heads`、`n_qk_heads`、`qk_layout`（字符串，默认 `"tiled"`，目前只有这一个值，见下；别的值引擎拒绝加载）、`head_dim`、`conv_kernel`（int ≥ 2）。没有位置编码；循环状态 fp32 |
 | mixer | `kda` | 登记 | P6 Ling | 线性注意力（门控 delta 规则），见 §4.2：`n_heads`、`head_dim`、`conv_kernel`（int ≥ 2）、`decay_floor`（float < 0）。没有位置编码；循环状态 fp32 |
 | mixer | `gated_mla` | 登记 | P6 Ling | 逐头门控的多头潜在注意力，见 §4.3：`n_heads`、`q_rank`、`kv_rank`、`nope_dim`、`v_dim`；旋转部分的宽度是 `rope.rotary_dim` |
 | ffn | `dense_swiglu` | **定稿** | P1 | `intermediate`；计算 `down(silu(gate(x)) * up(x))` |
@@ -143,6 +143,8 @@ out     = attn.o · ( rmsnorm(o; o_norm) * silu(z) )
 `causal_conv` 同 §4.2。与 `kda` 的差别只有三处：遗忘是每个头一个数而不是每个键维一个；查询和键的头可以少于值的头；输出门是 `silu(z)`。
 
 **头的次序**：Hugging Face 把共用一个键头的几个值头排在一起（值头 `h` 用键头 `h / (H/Q)`），llama.cpp 转换时已改成上面的 `h mod Q`。`v`、`z`、`b`、`a`、`conv` 的 v 部分、`decay_*` 和 `attn.o` 的列都按这个次序。
+
+`qk_layout` 写明这个次序：`"tiled"` 就是上面的 `h mod Q`。引擎只实现了它。检查点若用别的次序（例如 Hugging Face 的分组次序），转换器必须重排，使它成为 `"tiled"`；不重排又不写别的值，结果会悄悄出错，所以以后有第三种次序时要加一个值和一个核，而不是靠约定。转换器总是写这个参数；缺省等于 `"tiled"` 只是为了已有的 `.sdx` 文件。
 
 ### 4.6 `mamba2`
 

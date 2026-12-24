@@ -86,6 +86,7 @@ json tiny_arch(const TinyConfig& c) {
       mixer = {{"kind", kind},
                {"n_heads", c.n_heads},
                {"n_qk_heads", c.n_heads / 2},
+               {"qk_layout", "tiled"},
                {"head_dim", kTinyDeltaHeadDim},
                {"conv_kernel", kTinyTaps}};
     } else if (kind == "mamba2") {

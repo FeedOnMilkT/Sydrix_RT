@@ -204,7 +204,8 @@ fn qwen35_converts_bit_exactly() -> TestResult {
     let layers = &m.header["arch"]["layers"];
     assert_eq!(
         layers[0]["mixer"],
-        json!({"kind": "gated_delta_net", "n_heads": 4, "n_qk_heads": 2, "head_dim": 128,
+        json!({"kind": "gated_delta_net", "n_heads": 4, "n_qk_heads": 2, "qk_layout": "tiled",
+               "head_dim": 128,
                "conv_kernel": 4})
     );
     assert_eq!(

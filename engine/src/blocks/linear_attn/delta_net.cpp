@@ -25,6 +25,16 @@ Result<DeltaNetParams> parse_delta_net(const core::SubBlockDesc& mixer) {
     if (!read_u32(j, "n_qk_heads", p.n_qk_heads) || p.n_heads % p.n_qk_heads != 0) {
       return bad("n_qk_heads must be a divisor of n_heads");
     }
+    // Which q/k head a value head reads (arch-descriptor.md 4.5); k_delta_net.metal has one.
+    const auto order = j.find("qk_layout");
+    if (order != j.end() && !order->is_string()) {
+      return bad("qk_layout must be a string");
+    }
+    if (order != j.end() && order->get<std::string>() != "tiled") {
+      return unsupported("qk_layout \"" + order->get<std::string>() +
+                         "\": only \"tiled\" is implemented (value head h reads q/k head " +
+                         "h mod n_qk_heads)");
+    }
   } else {
     p.n_qk_heads = p.n_heads;
     const auto floor = j.find("decay_floor");

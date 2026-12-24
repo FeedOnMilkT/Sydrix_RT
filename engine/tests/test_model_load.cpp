@@ -182,6 +182,27 @@ TEST_CASE("plan: kinds, parameters and tensors are validated at load") {
   CHECK(plan_code(arch, extra, "plan_extra.sdx") == Code::kOk);  // warning only
 }
 
+TEST_CASE("plan: a gated delta net says how its q/k heads map to value heads") {
+  TinyConfig c;
+  c.mixers = {"gated_delta_net"};
+  const auto arch = sydrix::test::tiny_arch(c);
+  const auto tensors = sydrix::test::tiny_tensors(c);
+  CHECK(arch["layers"]["pattern"][0]["mixer"]["qk_layout"] == "tiled");
+  CHECK(plan_code(arch, tensors, "delta_layout.sdx") == Code::kOk);
+
+  auto old = arch;  // a file from before the parameter: what the kernel does
+  old["layers"]["pattern"][0]["mixer"].erase("qk_layout");
+  CHECK(plan_code(old, tensors, "delta_layout_old.sdx") == Code::kOk);
+
+  auto grouped = arch;  // a layout that no kernel implements is not guessed at
+  grouped["layers"]["pattern"][0]["mixer"]["qk_layout"] = "grouped";
+  CHECK(plan_code(grouped, tensors, "delta_layout_grouped.sdx") == Code::kUnsupported);
+
+  auto number = arch;
+  number["layers"]["pattern"][0]["mixer"]["qk_layout"] = 1;
+  CHECK(plan_code(number, tensors, "delta_layout_number.sdx") == Code::kFormat);
+}
+
 TEST_CASE("plan: matrices stored as row parts (arch-descriptor.md §5)") {
   TinyConfig c;
   c.v_dtype = sydrix::format::SdxDtype::kF16;  // q8_0 Q+K rows, f16 V rows: attn.qkv.part0 / .part1

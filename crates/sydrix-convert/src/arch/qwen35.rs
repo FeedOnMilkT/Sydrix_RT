@@ -150,7 +150,7 @@ pub fn plan(config: &Value) -> Result<ArchPlan, ArchError> {
                 t.layer(i, "attn.o", &[h, v], &["ssm_out.weight"]);
                 json!({
                     "kind": "gated_delta_net", "n_heads": v_heads, "n_qk_heads": qk_heads,
-                    "head_dim": d, "conv_kernel": c.linear_conv_kernel_dim,
+                    "qk_layout": "tiled", "head_dim": d, "conv_kernel": c.linear_conv_kernel_dim,
                 })
             }
             other => return unsupported(format!("layer type '{other}'")),
