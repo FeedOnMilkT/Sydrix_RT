@@ -53,6 +53,8 @@ struct TinyConfig {
   // but the kind of rope. "gated_delta_net" has half as many query and key heads, "mamba2" half as
   // many groups.
   std::vector<std::string> mixers = {"gqa"};
+  // The head dim of "mamba2" layers; 0: kTinyMambaHeadDim.
+  uint32_t mamba_head_dim = 0;
   // What each layer has, repeated as needed: "both", "mixer" or "ffn". A layer without one has
   // neither its Block, its norm nor its tensors; "ffn" layers leave the key out, the others null.
   std::vector<std::string> layer_parts = {"both"};

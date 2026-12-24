@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/sdx_shared.h"
 #include "core/arch_descriptor.hpp"
 #include "core/xxh64.hpp"
 #include "format/mapped_file.hpp"
@@ -217,6 +218,56 @@ TEST_CASE("plan: the norm of the output of a recurrent mixer has an offset of it
     arch["layers"]["pattern"][0]["mixer"]["o_norm_offset"] = "1";
     CHECK(plan_code(arch, tensors, (file + "_text.sdx").c_str()) == Code::kFormat);
   }
+}
+
+TEST_CASE("plan: the head of a Mamba-2 layer is no wider than its kernel has threads for") {
+  const auto code = [](uint32_t head_dim, const char* file) {
+    TinyConfig c;
+    c.mixers = {"mamba2"};
+    c.mamba_head_dim = head_dim;
+    return plan_code(sydrix::test::tiny_arch(c), sydrix::test::tiny_tensors(c), file);
+  };
+  CHECK(code(SDX_MAMBA_RECUR_DIMS, "mamba_head_least.sdx") == Code::kOk);
+  CHECK(code(SDX_MAMBA_MAX_HEAD_DIM, "mamba_head_widest.sdx") == Code::kOk);
+  // Whole simdgroups of the recurrence, but one more of k_mamba2_step than its pipeline may have.
+  CHECK(code(SDX_MAMBA_MAX_HEAD_DIM + SDX_MAMBA_RECUR_DIMS, "mamba_head_wide.sdx") ==
+        Code::kUnsupported);
+  CHECK(code(2 * SDX_MAMBA_MAX_HEAD_DIM, "mamba_head_double.sdx") == Code::kUnsupported);
+  // Not a multiple of what a simdgroup of the recurrence takes.
+  CHECK(code(SDX_MAMBA_RECUR_DIMS + 1, "mamba_head_odd.sdx") == Code::kUnsupported);
+}
+
+TEST_CASE("capi: the widest Mamba-2 head that is accepted also loads") {
+  // Loading asks the pipelines for the threads of the widest head (kernels.cpp), so this is where a
+  // limit of the GPU shows: a wider head than the parse accepts is refused, not dispatched.
+  sdx_runtime* rt = make_runtime();
+  REQUIRE(rt != nullptr);
+  const auto load = [&](uint32_t head_dim, const char* file, sdx_model** model) {
+    TinyConfig c;
+    c.mixers = {"mamba2"};
+    c.mamba_head_dim = head_dim;
+    const auto path = sydrix::test::write_tiny_model(c, file);
+    return sdx_model_load(rt, path.c_str(), nullptr, model);
+  };
+  sdx_model* model = nullptr;
+  // What every machine without the metallib refuses, whatever the head.
+  const auto usual = load(0, "load_mamba_usual.sdx", &model);
+  if (usual == SDX_ERR_UNSUPPORTED) {
+    sdx_runtime_destroy(rt);
+    SKIP("metallib not built");
+  }
+  CHECK(usual == SDX_OK);
+  sdx_model_destroy(model);
+
+  model = nullptr;
+  CHECK(load(SDX_MAMBA_MAX_HEAD_DIM, "load_mamba_widest.sdx", &model) == SDX_OK);
+  sdx_model_destroy(model);
+
+  model = nullptr;
+  CHECK(load(SDX_MAMBA_MAX_HEAD_DIM + SDX_MAMBA_RECUR_DIMS, "load_mamba_wide.sdx", &model) ==
+        SDX_ERR_UNSUPPORTED);
+  CHECK(model == nullptr);
+  sdx_runtime_destroy(rt);
 }
 
 TEST_CASE("plan: a parameter that no block knows is refused, not ignored") {

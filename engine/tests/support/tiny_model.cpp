@@ -41,6 +41,10 @@ void drop_missing_parts(const TinyConfig& c, std::vector<TinyTensor>& tensors) {
   });
 }
 
+uint32_t mamba_head_dim(const TinyConfig& c) {
+  return c.mamba_head_dim != 0 ? c.mamba_head_dim : kTinyMambaHeadDim;
+}
+
 }  // namespace
 
 json tiny_arch(const TinyConfig& c) {
@@ -92,7 +96,7 @@ json tiny_arch(const TinyConfig& c) {
     } else if (kind == "mamba2") {
       mixer = {{"kind", kind},
                {"n_heads", c.n_heads},
-               {"head_dim", kTinyMambaHeadDim},
+               {"head_dim", mamba_head_dim(c)},
                {"d_state", kTinyMambaState},
                {"n_groups", c.n_heads / 2},
                {"conv_kernel", kTinyTaps},
@@ -194,7 +198,7 @@ std::vector<TinyTensor> tiny_tensors(const TinyConfig& c) {
         add(p + "attn.o_norm", {kTinyDeltaHeadDim}, 0.8F, 1.2F);
         add(p + "attn.o", {H, width}, -0.15F, 0.15F);
       } else if (kind == "mamba2") {
-        const uint64_t width = n * kTinyMambaHeadDim;
+        const uint64_t width = n * mamba_head_dim(c);
         const uint64_t channels = width + n * kTinyMambaState;  // B and C of n / 2 groups
         add(p + "attn.proj", {width + channels + n, H}, -0.25F, 0.25F);
         add(p + "attn.conv", {channels, kTinyTaps}, -0.6F, 0.8F, format::SdxDtype::kF32);
