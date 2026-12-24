@@ -20,8 +20,10 @@
 #include "core/clock.hpp"
 #include "core/trace.hpp"
 #include "format/ane_products.hpp"
+#include "format/sdx_file.hpp"
 #include "format/weight_ref.hpp"
 #include "runtime/ane_products.hpp"
+#include "runtime/execution_plan.hpp"
 #include "runtime/memory_estimate.hpp"
 #include "runtime/model_source.hpp"
 #include "support/compare.hpp"
@@ -1008,4 +1010,53 @@ TEST_CASE("ane products: the rows of a matrix of two parts, cut through their bo
   REQUIRE(inside.parts.size() == 1);
   CHECK(inside.parts[0].row0 == 8 && inside.parts[0].first_row == 8 &&
         inside.parts[0].stored_rows == kFirst);
+}
+
+TEST_CASE("ane products: the estimate loads a graph again unless it is the same part of a matrix") {
+  const TinyConfig c = mixture(SdxDtype::kQ8_0, SdxDtype::kQ8_0);
+  const auto path = sydrix::test::write_tiny_model(c, "products_covers.sdx");
+  const auto header = sydrix::format::read_sdx_header(path);
+  REQUIRE(header.is_ok());
+  const auto plan = sydrix::runtime::build_execution_plan(header.value());
+  REQUIRE(plan.is_ok());
+  const auto manifest_path = sydrix::test::test_tmp_dir() / "products_covers.json";
+  // What the estimate says of sets of the same chunk size, whose first graph is `first` (the
+  // second one is the same everywhere).
+  const auto bytes = [&](const std::vector<json>& firsts) -> uint64_t {
+    std::vector<json> sets;
+    for (const json& first : firsts) {
+      json set = product_set(c, kTokens, kTokens, kMinTokens, 0);
+      set["graphs"][0] = first;
+      sets.push_back(std::move(set));
+    }
+    json m = manifest(sets);
+    m["version"] = 5;
+    std::ofstream(manifest_path) << m.dump();
+    const auto read = sydrix::format::read_ane_products(manifest_path);
+    CHECK(read.is_ok());
+    if (!read.is_ok()) {
+      return 0;
+    }
+    return sydrix::runtime::AneProducts::bytes_of({nullptr, {}, read.value()}, plan.value());
+  };
+  const json whole = product_set(c, kTokens, kTokens, kMinTokens, 0)["graphs"][0];
+  const auto graph = [&](const char* file, uint32_t rows, uint32_t of) {
+    json g = whole;
+    g["file"] = file;
+    g["rows"] = rows;
+    g["of"] = of;
+    return g;
+  };
+  const uint32_t rows = whole["rows"].get<uint32_t>();
+  const uint64_t first = bytes({whole});
+  // The same graph in another set of the same chunk size is loaded once.
+  CHECK(bytes({whole, whole}) == first);
+  // Rows of the same file that are those of another matrix are a graph of their own, with weights
+  // of their own, as rows of another file are; the same rows of the same matrix lend theirs.
+  const uint64_t same_file = bytes({whole, graph("qkv64", rows, rows + 16)}) - first;
+  const uint64_t other_file = bytes({whole, graph("other", rows, rows + 16)}) - first;
+  const uint64_t same_rows = bytes({whole, graph("other", rows, rows)}) - first;
+  CHECK(same_file > 0);
+  CHECK(same_file == other_file);
+  CHECK(same_rows < other_file);
 }
