@@ -243,3 +243,27 @@ fn what_differs_after_the_round_trip() -> TestResult {
     }
     Ok(())
 }
+
+/// The arguments of a call without its `</arg_value>` reach the client as the model wrote them, and
+/// the client sends them back with every later request.
+#[test]
+fn a_conversation_goes_on_after_a_badly_written_call() -> TestResult {
+    let Some(model) = load()? else {
+        return Ok(());
+    };
+    let messages = json_to_value(
+        r#"[{"role": "user", "content": "Read a.txt"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "1", "type": "function",
+              "function": {"name": "read", "arguments": "<arg_key>path</arg_key>\n<arg_value>a.txt"}}]},
+            {"role": "tool", "tool_call_id": "1", "content": "Error: the arguments are not valid JSON"}]"#,
+    )?;
+    let options = RenderOptions {
+        add_generation_prompt: true,
+        ..RenderOptions::default()
+    };
+    let (text, _) = model.prompt_tokens(&messages, &options)?;
+    assert!(text.contains("<tool_call>read"), "{text}");
+    assert!(text.contains("<arg_value>a.txt"), "{text}");
+    assert!(text.contains("the arguments are not valid JSON"), "{text}");
+    Ok(())
+}

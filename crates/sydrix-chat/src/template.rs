@@ -6,6 +6,7 @@
 //! escaping. minijinja's pycompat callback covers the methods; `tojson` is reimplemented here so
 //! tool schemas render byte-identically (key order is kept: minijinja `preserve_order`).
 
+use std::cell::Cell;
 use std::path::Path;
 
 use minijinja::value::{Kwargs, ValueKind};
@@ -115,7 +116,19 @@ impl ChatTemplate {
     }
 
     /// `messages`: the OpenAI-style message list (see [`json_to_value`]).
+    ///
+    /// The arguments of a call that a model wrote badly are text, not an object. Some templates
+    /// take that and some fail, which would end the conversation for good, since every later
+    /// request holds the same call. For those the text becomes the one argument of the call.
     pub fn render(&self, messages: &Value, options: &RenderOptions) -> Result<String> {
+        self.render_as_is(messages, options)
+            .or_else(|e| match object_arguments(messages) {
+                Some(messages) => self.render_as_is(&messages, options),
+                None => Err(e),
+            })
+    }
+
+    fn render_as_is(&self, messages: &Value, options: &RenderOptions) -> Result<String> {
         let template = self
             .env
             .get_template(NAME)
@@ -134,6 +147,52 @@ impl ChatTemplate {
             .render(context! { ..extra, ..base })
             .map_err(|e| ChatError::Template(format!("{e:#}")))
     }
+}
+
+/// `messages` with an object for the arguments of every tool call, or `None` if nothing changes.
+fn object_arguments(messages: &Value) -> Option<Value> {
+    let changed = Cell::new(false);
+    let object = |arguments: &Value| match arguments.as_str() {
+        None => arguments.clone(),
+        Some(text) => {
+            changed.set(true);
+            let named = (!text.trim().is_empty()).then(|| ("arguments", arguments.clone()));
+            Value::from_pairs(named)
+        }
+    };
+    let call = |call: &Value| {
+        let call = with_item(call, "function", |f| with_item(f, "arguments", object));
+        with_item(&call, "arguments", object)
+    };
+    let out: Vec<Value> = (messages.try_iter().ok()?)
+        .map(|message| {
+            with_item(&message, "tool_calls", |calls| match calls.try_iter() {
+                Ok(calls) => calls.map(|c| call(&c)).collect(),
+                Err(_) => calls.clone(),
+            })
+        })
+        .collect();
+    changed.get().then(|| Value::from(out))
+}
+
+/// A map with `change` applied to the item `key`; anything without such an item stays as it is.
+fn with_item(map: &Value, key: &str, change: impl Fn(&Value) -> Value) -> Value {
+    let keys = match map.kind() {
+        ValueKind::Map => map.try_iter().ok(),
+        _ => None,
+    };
+    let Some(keys) = keys else {
+        return map.clone();
+    };
+    Value::from_pairs(keys.map(|k| {
+        let item = map.get_item(&k).unwrap_or_default();
+        let item = if k.as_str() == Some(key) {
+            change(&item)
+        } else {
+            item
+        };
+        (k, item)
+    }))
 }
 
 /// Converts JSON to a template value keeping object key order (`serde_json::Value` sorts keys;
@@ -323,6 +382,30 @@ mod tests {
         assert_eq!(python_float(1e-7), "1e-07");
         assert_eq!(python_float(1.5e20), "1.5e+20");
         assert_eq!(python_float(123.25), "123.25");
+        Ok(())
+    }
+
+    #[test]
+    fn a_badly_written_call_does_not_end_the_conversation() -> Result<()> {
+        let render = |source: &str, messages: &str| {
+            ChatTemplate::new(source.into(), String::new(), String::new())?
+                .render(&json_to_value(messages)?, &RenderOptions::default())
+        };
+        let each = "{% for m in messages %}{% for c in m.tool_calls %}";
+        let end = "{{ c.id }};{% endfor %}{% endfor %}";
+        let picky = format!(
+            "{each}{{% for k, v in c.function.arguments.items() %}}{{{{ k }}}}={{{{ v }}}},{{% endfor %}}{end}"
+        );
+        let easy = format!("{each}{{{{ c.function.arguments }}}},{end}");
+        let messages = r#"[{"role":"user","content":"x"},{"role":"assistant","tool_calls":[
+            {"id":1,"function":{"name":"f","arguments":"<arg_key>a"}},
+            {"id":2,"function":{"name":"f","arguments":{"b":2}}},
+            {"id":3,"function":{"name":"f","arguments":""}}]}]"#;
+        assert_eq!(render(&picky, messages)?, "arguments=<arg_key>a,1;b=2,2;3;");
+        assert_eq!(render(&easy, messages)?, "<arg_key>a,1;{'b': 2},2;,3;");
+        // What is wrong with the template itself is still said.
+        assert!(render("{{ raise_exception('no') }}", messages).is_err());
+        assert!(render("{{ raise_exception('no') }}", "[]").is_err());
         Ok(())
     }
 
