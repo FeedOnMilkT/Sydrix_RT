@@ -165,8 +165,12 @@ void Model::load_offload() {
                                      std::max(0.0, reclaimed_by_ - core::monotonic_seconds()));
   };
   if (products_found_) {
+    const size_t sets = products_found_->manifest.sets.size();
     const uint64_t all = AneProducts::bytes_of(*products_found_);
     if (const auto part = products(); part != nullptr) {
+      if (part->sets() == sets) {
+        return;
+      }
       // Some sets are loaded already; it takes room for all of them to start over.
       const uint64_t more = all - std::min(all, part->bytes());
       if (runtime_.memory().admission_view(more).available < more) {
@@ -187,16 +191,12 @@ void Model::load_offload() {
       }
       return;
     }
-    const size_t sets = products_found_->manifest.sets.size();
     const bool complete = products.value()->sets() == sets;
     log::info("the Neural Engine takes matrix products of prefill (" +
               products_found_->manifest.framework + ", graphs for " +
               std::to_string(products.value()->sets()) + " chunk sizes, " +
               resource::format_bytes(products.value()->bytes()) +
               (complete ? ")" : "; no memory for all " + std::to_string(sets) + ")"));
-    if (complete) {
-      products_found_.reset();
-    }
     {
       std::lock_guard lock(offload_mutex_);
       products_ = std::move(products.value());
@@ -240,6 +240,18 @@ void Model::load_offload() {
     split_.reset();
   }
   runtime_.coordinator().update_usage(runtime_.memory().usage().total, 0);
+}
+
+void Model::yield_offload() {
+  if (products() == nullptr) {
+    drop_offload("its memory is needed for the context");
+    return;
+  }
+  std::shared_ptr<AneProducts> products;  // freed outside the lock, or by the pass that uses it
+  {
+    std::lock_guard lock(offload_mutex_);
+    products = std::move(products_);
+  }
 }
 
 void Model::drop_offload(std::string_view reason) {

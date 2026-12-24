@@ -7,7 +7,8 @@ this Mac (ADR-014, ADR-015).
   2. Every candidate is timed on the prompts it is for, in turn with the GPU alone.
   3. pass_plan.py picks the sets of graphs with which the prompts of the evaluation's conversations
      (tools/eval/scenarios.json) take the least time within the memory.
-  4. What waking the Neural Engine up costs, and the memory that the system locks, are measured.
+  4. What waking the Neural Engine up costs, what a longer context adds, and the memory that the
+     system locks, are measured.
   5. The verdict: whole conversations, prefill and decode, with the graphs and by the GPU alone in
      turn. Only what makes them faster is installed; no figure above decides that.
 
@@ -60,6 +61,8 @@ ROUNDS = 3
 WORTH = 0.004
 NOISE = 0.01  # of a time; a smaller gain is none
 CONVERSATION_ROUNDS = 2
+DEEP = 4096  # tokens before the passes that show what a longer context adds
+FIRST = 8  # tokens of a context that the GPU computes alone, as every later one attends to them
 # Until it is measured: what the system locks for a graph besides its surfaces.
 GRAPH_BYTES = 20 * 2**20
 JUDGED = 3  # texts
@@ -117,30 +120,35 @@ def surfaces_of(g: Json) -> tuple[int, int]:
     return weights, 2 * surface(n, hidden, t, 2)
 
 
-def manifest(sets: Sequence[Json], alone: dict[int, float], wake_ms: float, about: Json) -> Json:
+def manifest(sets: Sequence[Json], alone: dict[int, float], context_ms: float, wake_ms: float,
+             about: Json) -> Json:  # fmt: skip
     return {
         "format": "sydrix-ane-products",
-        "version": 2,
+        "version": 3,
         "framework": "coreml",
         "about": about,
         "alone_ms": [[n, round(ms, 3)] for n, ms in sorted(alone.items())],
+        "context_ms": round(context_ms, 3),
         "wake_ms": round(wake_ms, 3),
+        "exact_first_tokens": FIRST,
         "sets": list(sets),
     }
 
 
-def set_entry(v: Variant, ms: dict[int, float], graphs: list[Json]) -> Json:
+def set_entry(s: Timed, graphs: list[Json]) -> Json:
+    v = s.variant
     return {
         "tokens": v.tokens,
         "experts_head": v.head,
-        "pass_ms": [[n, round(t, 3)] for n, t in sorted(ms.items())],
+        "pass_ms": [[n, round(t, 3)] for n, t in sorted(s.ms.items())],
+        "context_ms": round(s.context_ms, 3),
         "graphs": graphs,
     }
 
 
-def always(v: Variant) -> dict[int, float]:
+def always(v: Variant) -> Timed:
     """Made up times with which the engine shares every pass that the set can take."""
-    return {1: 0.001, 2 * v.tokens: 0.002}
+    return Timed(v, {1: 0.001, 2 * v.tokens: 0.002})
 
 
 def prompts_of(scenarios: Json) -> list[int]:
@@ -158,6 +166,19 @@ def merged_alone(runs: Iterable[dict[int, dict]]) -> dict[int, float]:
         for n, t in run.items():
             found.setdefault(n, []).extend(t["all_s"])
     return {n: 1e3 * statistics.median(s) for n, s in sorted(found.items())}
+
+
+def slope(rounds: Sequence[list[Json]]) -> float:
+    """What a pass takes on top, in ms per 1000 tokens of its own and 1000 before them, from turns
+    of one length: the first of them at the start of a context, the others deep in it."""
+    found = []
+    for start, *deep in rounds:
+        found += [
+            1e9 * (t["prefill_s"] - start["prefill_s"])
+            / (t["prompt"] * (t["context"] - start["context"]))
+            for t in deep
+        ]  # fmt: skip
+    return max(0.0, statistics.median(found))
 
 
 def wall_s(turns: Sequence[Json], key: str = "wall_s") -> float:
@@ -228,7 +249,8 @@ class Calibration:
         return total + 2 * sum(weights.values())
 
     def artifact(self, name: str, sets: Sequence[Timed] | Sequence[Variant],
-                 alone: dict[int, float] | None = None, wake_ms: float = 0.0) -> Path:  # fmt: skip
+                 alone: dict[int, float] | None = None, context_ms: float = 0.0,
+                 wake_ms: float = 0.0) -> Path:  # fmt: skip
         """A calibration directory with these sets; without `alone` they take every pass."""
         folder = self.scratch / name
         target = folder / "ane" / self.sdx_path.stem / "coreml-8bit"
@@ -236,15 +258,15 @@ class Calibration:
         target.mkdir(parents=True)
         entries = []
         for s in sets:
-            v, ms = (s.variant, s.ms) if isinstance(s, Timed) else (s, always(s))
-            graphs = graphs_of(v, self.shapes, self.graph_bytes)
+            timed = s if isinstance(s, Timed) else always(s)
+            graphs = graphs_of(timed.variant, self.shapes, self.graph_bytes)
             for g in graphs:
                 self.build(g)
                 link = target / g["file"]
                 if not link.exists():
                     link.symlink_to(self.graphs / g["file"])
-            entries.append(set_entry(v, ms, graphs))
-        doc = manifest(entries, alone or {1: 1e4, 2: 2e4}, wake_ms, self.about())
+            entries.append(set_entry(timed, graphs))
+        doc = manifest(entries, alone or {1: 1e4, 2: 2e4}, context_ms, wake_ms, self.about())
         (target / "products.json").write_text(json.dumps(doc, indent=1))
         return folder
 
@@ -344,6 +366,26 @@ class Calibration:
                  f"{slower[0]:.0f}: waking up takes {ms:.0f} ms")  # fmt: skip
         return ms
 
+    def deepen(self, chosen: list[Timed], longest: int) -> tuple[float, list[Timed]]:
+        """What a longer context adds to the passes of the GPU alone and of every set. `longest`:
+        tokens that there is memory for."""
+        n = 2 * max(s.variant.tokens for s in chosen)
+        depth = min(DEEP, longest - 2 * n - 2 * FIRST)
+        if depth < 2 * n:
+            self.say("no memory to see what a longer context adds")
+            return 0.0, chosen
+        path = self.scratch / "deep.json"
+        turns = [[FIRST, 2], [n, 2], [depth - n, 2], [n, 2], [n, 2]]
+        path.write_text(json.dumps({"scenarios": {"deep": {"turns": turns}}}))
+        root = self.artifact("deep", [s.variant for s in chosen])
+        sets = [[], *([i] for i in range(len(chosen)))]
+        found = self.engine.conversations(path, root, sets, CONVERSATION_ROUNDS)["deep"]
+        alone, *each = [slope([[r[1], *r[3:]] for r in rounds]) for rounds in found]
+        self.record["context_ms"] = {"alone": alone, "sets": each}
+        self.say(f"behind 1000 tokens, 1000 take {alone:.0f} ms longer on the GPU alone, shared "
+                 + ", ".join(f"{ms:.0f}" for ms in each))  # fmt: skip
+        return alone, [replace(s, context_ms=ms) for s, ms in zip(chosen, each, strict=True)]
+
     def check(self, chosen: list[Timed]) -> None:
         """That every set computes what the GPU does, and takes the memory that was planned for."""
         variants = [s.variant for s in chosen]
@@ -376,17 +418,15 @@ class Calibration:
                 del fit[name]
         raise NoMemory("no memory for any conversation")
 
-    def judge(self, scenarios: Json, root: Path, chosen: list[Timed],
-              alone: dict[int, float]) -> Json:  # fmt: skip
+    def judge(self, scenarios: Json, root: Path, plans: Plans) -> Json:
         path = self.scratch / "scenarios.json"
         path.write_text(json.dumps(scenarios))
-        both = [[], list(range(len(chosen)))]
+        both = [[], list(range(len(plans.sets)))]
         rounds = self.engine.conversations(path, root, both, CONVERSATION_ROUNDS)
         found = verdict(rounds)
-        plans = Plans(alone, chosen)
         for name, c in found["conversations"].items():
             wall, prefill = c["wall_s"], c["prefill_s"]
-            planned = sum(plans.ms(t["prompt"]) for t in rounds[name][1][0]) / 1e3
+            planned = sum(plans.ms(t["prompt"], t["context"]) for t in rounds[name][1][0]) / 1e3
             c["planned_prefill_s"] = planned
             self.say(f"{name}: the whole conversation {wall['alone']:.2f} -> {wall['shared']:.2f} s"
                      f" ({wall['shared'] / wall['alone'] - 1:+.1%}), prefill {prefill['alone']:.2f}"
@@ -416,12 +456,14 @@ def calibrate(sdx_path: Path, calib_dir: Path, memory: int | None, sizes: Sequen
             alone, _ = run.timed()
             run.record["alone_ms"] = alone
             run.record["chosen"] = [{"variant": asdict(s.variant), "ms": s.ms} for s in chosen]
+            longest = max(map(context_of, scenarios["scenarios"].values()))
             if chosen:
                 fits = run.lock(chosen, memory)
                 wake_ms = run.wake(chosen)
+                context_ms, chosen = run.deepen(chosen, longest)
                 run.check(chosen)
-                root = run.artifact("whole", chosen, alone, wake_ms)
-                found = run.judge(scenarios, root, chosen, alone)
+                root = run.artifact("whole", chosen, alone, context_ms, wake_ms)
+                found = run.judge(scenarios, root, Plans(alone, chosen, context_ms))
                 run.record["verdict"] = found
         except NoMemory as e:
             sys.exit(f"{e}: close other programs, then calibrate again")

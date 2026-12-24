@@ -61,6 +61,7 @@ std::unique_ptr<runtime::Session> make_session(runtime::Model& model, uint32_t m
   o.max_context = max_context;
   o.max_chunk = max_chunk;
   o.max_logit_rows = max_logit_rows;
+  o.exact_first_tokens = 0;  // what a test shares with the Neural Engine is all of its tokens
   auto s = runtime::Session::create(model, o);
   if (!s.is_ok()) {
     std::fprintf(stderr, "  session: %s\n", s.status().message().c_str());

@@ -1,5 +1,6 @@
 import itertools
 import unittest
+from dataclasses import replace
 
 from pass_plan import Plans, Timed, Variant, around, at, choose, paired
 
@@ -42,6 +43,15 @@ class Planned(unittest.TestCase):
                             spent += at(sets[-1].ms, last) - at(sets[-1].ms, passes[-1])
                             best = min(best, spent)
             self.assertAlmostEqual(plans.ms(n), best, msg=str(n))
+
+    def test_a_longer_context_costs_the_later_passes_more(self):
+        deep = [replace(s, context_ms=100.0) for s in SETS]
+        plans = Plans(ALONE, deep, context_ms=40.0)
+        self.assertAlmostEqual(plans.ms(250), 200.0)  # shared
+        self.assertAlmostEqual(plans.ms(250, 9000), at(ALONE, 250) + 90.0)  # alone
+        both = 2 * (330 + 0.4 * 1024) + 100e-6 * 1024 * (3000 + 4024)
+        self.assertAlmostEqual(plans.ms(2048, 3000), both)
+        self.assertEqual(plans.ms(2048, 3000), plans.ms(2048, 3000))
 
     def test_without_sets_the_gpu_does_it_all(self):
         self.assertEqual(Plans(ALONE, []).ms(700), at(ALONE, 700))

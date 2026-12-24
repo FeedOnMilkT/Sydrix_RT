@@ -7,6 +7,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <type_traits>
 #include <vector>
@@ -30,6 +31,12 @@ struct SessionOptions {
   uint32_t max_chunk = 0;       // tokens per prefill chunk, 0 = what suits the model (internal)
   uint32_t max_logit_rows = 1;  // >1 only for teacher-forced evaluation (internal)
   uint32_t rewind = StatePool::kRewind;  // see StatePool::Shape (internal)
+  // The Neural Engine's small errors never touch so many first tokens of a context. All later ones
+  // attend to them more than to any others, and the prefix cache hands them on to every other
+  // conversation, which begin alike: with a chat template's first 3 tokens from a shared pass,
+  // Mellum answered later questions wrong that it knows on the GPU alone. Unset: as many as the
+  // model's calibration says (internal).
+  std::optional<uint32_t> exact_first_tokens;
 
   // The StatePool these options ask for, before it is fitted to memory.
   [[nodiscard]] StatePool::Shape pool_shape(const ExecutionPlan& plan) const {
@@ -161,7 +168,8 @@ class Session {
   void set_pipeline_trace(core::Trace* trace) { pipeline_trace_ = trace; }
 
  private:
-  Session(Model& model, std::unique_ptr<StatePool> pool, const StatePool::Shape& shape);
+  Session(Model& model, std::unique_ptr<StatePool> pool, const StatePool::Shape& shape,
+          const SessionOptions& options);
 
   // Calls fn(array) for every array of the state, in export order.
   struct StateArray {
@@ -224,6 +232,7 @@ class Session {
   sampling::Sampler sampler_;
   std::vector<int32_t> history_;  // capacity max_ctx_, reserved up front
   uint32_t max_ctx_ = 0;
+  const std::optional<uint32_t> exact_first_tokens_;
   size_t written_ = 0;     // one past the last position that a pass or an import wrote
   size_t whole_from_ = 0;  // windowed state before it was not whole when it was imported
   GpuPacer pacer_;

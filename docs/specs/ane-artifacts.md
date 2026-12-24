@@ -114,10 +114,12 @@ summary: "prefill 时交给 ANE 的三类子图（QKV 投影、稠密 FFN 的一
 
 | 字段 | 含义 |
 | :--- | :--- |
-| `format`、`version` | `"sydrix-ane-products"`、`2`；其他版本不读，引擎只用 GPU，要重新校准 |
+| `format`、`version` | `"sydrix-ane-products"`、`3`；其他版本不读，引擎只用 GPU，要重新校准 |
 | `framework` | 与目录名一致，否则忽略整个目录 |
-| `alone_ms` | `[[tokens, ms], …]`，`tokens` 递增：纯 GPU 一次前向的实测时间。两点之间按直线取值，两端之外按最近两点的直线延长 |
+| `alone_ms` | `[[tokens, ms], …]`，`tokens` 递增：纯 GPU 在上下文开头一次前向的实测时间。两点之间按直线取值，两端之外按最近两点的直线延长 |
+| `context_ms` | 纯 GPU：前面每有 1000 个 token，每 1000 个新 token 多花的时间。只有注意力随上文变长，它全在 GPU 上 |
 | `wake_ms` | ANE 空闲超过 10 s 后，第一次使用比平时多花的时间 |
+| `exact_first_tokens` | 上下文开头只用 GPU 算的 token 数：之后所有 token 都会看它们，前缀缓存还会把它们交给别的对话（[ADR-017 ②](../kb/decisions/adr-017-less-waiting.md)） |
 | `sets[]` | 按 `tokens` 不减；块大小相同、交出的工作不同的集合可以并存 |
 | `about` | 可省略，引擎不读。校准时的 `model`、`chip`、`macos`、`engine`（commit）、`created`，以及 `prefill_s`：验收时每段对话的 prefill 秒数，评测用它判断校准是否过期（[ADR-013 ⑨](../kb/decisions/adr-013-evaluation-v2.md)） |
 
@@ -127,10 +129,11 @@ summary: "prefill 时交给 ANE 的三类子图（QKV 投影、稠密 FFN 的一
 | :--- | :--- |
 | `tokens` | 块的上限；一次前向是两块，最多 2 × `tokens` 个 token |
 | `experts_head` | 0–8，单位是八分之一：GPU 先算完专家第一个乘积的这么多，再去算另一块 |
-| `pass_ms` | `[[tokens, ms], …]`，`tokens` 递增且不超过 2 × 块的上限：用这个集合时一次前向的实测时间。比第一项更短的前向不用它 |
+| `pass_ms` | `[[tokens, ms], …]`，`tokens` 递增且不超过 2 × 块的上限：用这个集合时在上下文开头一次前向的实测时间。比第一项更短的前向不用它 |
+| `context_ms` | 同顶层的 `context_ms`，用这个集合时 |
 | `graphs[]` | 这一档的图。整块乘积的列数不得小于 `tokens`。不同集合可以列出同一个文件，引擎只加载一次 |
 
-引擎用这些时间把一个提示词分成几次前向，每次选一个集合或只用 GPU，使总时间最短。内存装不下所有集合时，从最大的开始去掉，并在日志里写明。
+引擎用这些时间把一个提示词分成几次前向，每次选一个集合或只用 GPU，使总时间最短；一次前向的时间 = 表中的时间 + `context_ms` × 新 token 数 × 前面的 token 数 / 10⁶。内存装不下所有集合时，在装得下的组合里取计划时间最短的一组，并在日志里写明。
 
 `graphs[]` 共有的字段：`kind`、`tokens`（列数）、`file`（目录内的文件名，不含 `/`）、`bytes`（可省略：引擎自己的缓冲之外，图锁住的内存，实测）。
 

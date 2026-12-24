@@ -86,6 +86,10 @@ bool read_set(const json& j, AneProductSet& s) {
       s.times.back().tokens > 2 * s.tokens) {
     return false;
   }
+  const auto context = j.find("context_ms");
+  if (context == j.end() || !read_time(*context, s.context_ms)) {
+    return false;
+  }
   const auto head = j.find("experts_head");
   if (head == j.end() || !head->is_number_unsigned() || head->get<uint64_t>() > 8) {
     return false;
@@ -124,11 +128,16 @@ Result<AneProducts> read_ane_products(const std::filesystem::path& path) {
   AneProducts m;
   const auto sets = j.find("sets");
   const auto wake = j.find("wake_ms");
+  const auto context = j.find("context_ms");
+  const auto first = j.find("exact_first_tokens");
   if (!read_string(j, "framework", m.framework) || !read_times(j, "alone_ms", m.alone) ||
-      wake == j.end() || !read_time(*wake, m.wake_ms) || sets == j.end() || !sets->is_array() ||
+      wake == j.end() || !read_time(*wake, m.wake_ms) || context == j.end() ||
+      !read_time(*context, m.context_ms) || first == j.end() || !first->is_number_unsigned() ||
+      first->get<uint64_t>() > (1U << 20) || sets == j.end() || !sets->is_array() ||
       sets->empty()) {
     return Status(Code::kFormat, path.string() + ": missing or invalid field");
   }
+  m.exact_first_tokens = first->get<uint32_t>();
   for (const auto& entry : *sets) {
     const uint32_t smaller = m.sets.empty() ? 0 : m.sets.back().tokens;
     if (!read_set(entry, m.sets.emplace_back()) || m.sets.back().tokens < smaller) {

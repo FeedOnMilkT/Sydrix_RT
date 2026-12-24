@@ -1,5 +1,6 @@
 // How a prefill is split into passes, from measured times (ADR-014 ⑧): plain arithmetic, no GPU.
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <map>
@@ -70,11 +71,11 @@ double least(const AneProducts& m, uint32_t remaining, bool asleep,
 
 TEST_CASE("pass planner: short prompts stay on the GPU, longer ones get the graphs that fit") {
   const PassPlanner p(measured());
-  CHECK(!p.next(60, false).set);
-  CHECK(p.next(60, false).tokens == 60);
-  CHECK(p.next(250, false).set == 0U);
-  CHECK(p.next(500, false).set == 1U);
-  const auto full = p.next(1024, false);
+  CHECK(!p.next(60, 0, false).set);
+  CHECK(p.next(60, 0, false).tokens == 60);
+  CHECK(p.next(250, 0, false).set == 0U);
+  CHECK(p.next(500, 0, false).set == 1U);
+  const auto full = p.next(1024, 0, false);
   CHECK(full.set == 2U);
   CHECK(full.tokens == 1024);
 }
@@ -87,7 +88,7 @@ TEST_CASE("pass planner: the plan is within 1% of the best of all plans") {
     double worst = 1.0;
     for (uint32_t n = 1; n <= 3000; n += 7) {
       for (const bool asleep : {false, true}) {
-        worst = std::max(worst, p.milliseconds(n, asleep) / least(m, n, asleep, known));
+        worst = std::max(worst, p.milliseconds(n, 0, asleep) / least(m, n, asleep, known));
       }
     }
     std::fprintf(stderr, "  waking up takes %.0f ms: at most %.4f times the best\n", wake, worst);
@@ -98,9 +99,9 @@ TEST_CASE("pass planner: the plan is within 1% of the best of all plans") {
 TEST_CASE(
     "pass planner: a sleeping Neural Engine is only woken up for prompts that make up for it") {
   const PassPlanner p(measured(120.0));  // 250 tokens: 310 ms alone, 200 + 120 ms shared
-  CHECK(p.next(250, false).set.has_value());
-  CHECK(!p.next(250, true).set);
-  CHECK(p.next(1024, true).set.has_value());
+  CHECK(p.next(250, 0, false).set.has_value());
+  CHECK(!p.next(250, 0, true).set);
+  CHECK(p.next(1024, 0, true).set.has_value());
 }
 
 TEST_CASE("pass planner: whatever the measurements, every token is computed once") {
@@ -117,14 +118,30 @@ TEST_CASE("pass planner: whatever the measurements, every token is computed once
     for (const size_t n : {1U, 63U, 64U, 65U, 1187U, 9000U}) {
       size_t left = n;
       while (left != 0) {
-        const auto pass = p.next(left, false);
+        const auto pass = p.next(left, 0, false);
         REQUIRE(pass.tokens != 0 && pass.tokens <= left);
         CHECK(pass.set.has_value() || pass.tokens == left);
         left -= pass.tokens;
       }
     }
   }
-  CHECK(!PassPlanner(slow).next(5000, false).set);
+  CHECK(!PassPlanner(slow).next(5000, 0, false).set);
+}
+
+TEST_CASE("pass planner: what a longer context costs counts") {
+  AneProducts m = measured();  // 250 tokens: 310 ms alone, 200 ms shared
+  m.context_ms = 40.0;
+  for (auto& s : m.sets) {
+    s.context_ms = 100.0;
+  }
+  const PassPlanner p(m);
+  CHECK(p.next(250, 0, false).set.has_value());
+  CHECK(p.next(250, 6000, false).set.has_value());   // 370 and 350 ms
+  CHECK(!p.next(250, 9000, false).set.has_value());  // 400 and 425 ms
+  CHECK(std::abs(p.milliseconds(250, 9000, false) - 400.0) < 1e-6);
+  // The later passes of a plan have the earlier ones before them.
+  const double shared = 2 * (330.0 + 0.4 * 1024) + 100e-6 * 1024 * (3000 + 4024);
+  CHECK(std::abs(p.milliseconds(2048, 3000, false) - shared) < 1e-6);
 }
 
 TEST_CASE("pass planner: tools can leave sets out") {
@@ -132,9 +149,9 @@ TEST_CASE("pass planner: tools can leave sets out") {
   const uint32_t first[] = {0};
   p.share_only(first);
   for (const size_t n : {1000U, 9000U}) {
-    CHECK(p.next(n, false).set == 0U);
-    CHECK(p.next(n, false).tokens == 256);
+    CHECK(p.next(n, 0, false).set == 0U);
+    CHECK(p.next(n, 0, false).tokens == 256);
   }
   p.share_only({});
-  CHECK(!p.next(9000, false).set);
+  CHECK(!p.next(9000, 0, false).set);
 }

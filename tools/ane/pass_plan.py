@@ -29,7 +29,9 @@ class Variant:
 @dataclass(frozen=True)
 class Timed:
     variant: Variant
-    ms: Curve = field(hash=False)
+    ms: Curve = field(hash=False)  # at the start of a context
+    # What a pass takes on top per 1000 tokens of its own and 1000 before them.
+    context_ms: float = 0.0
 
 
 def at(curve: Curve, tokens: int) -> float:
@@ -48,30 +50,40 @@ def paired(alone_s: Sequence[float], shared_s: Sequence[float]) -> float:
     return statistics.median(s / a for a, s in zip(alone_s, shared_s, strict=True))
 
 
+def behind(context_ms: float, tokens: int, context: int) -> float:
+    return context_ms * tokens * context * 1e-6
+
+
 class Plans:
     """The least time of a prefill with these sets."""
 
-    def __init__(self, alone: Curve, sets: Iterable[Timed]) -> None:
-        self.alone, self.sets = alone, tuple(sets)
+    def __init__(self, alone: Curve, sets: Iterable[Timed], context_ms: float = 0.0) -> None:
+        self.alone, self.sets, self.context_ms = alone, tuple(sets), context_ms
         self.known: dict[int, float] = {0: 0.0}
+        self.grows = context_ms != 0 or any(s.context_ms != 0 for s in self.sets)
 
     @cached_property
-    def reach(self) -> list[tuple[int, int, Curve]]:
-        return [(min(s.ms), max(s.ms), s.ms) for s in self.sets]
+    def reach(self) -> list[tuple[int, int, Timed]]:
+        return [(min(s.ms), max(s.ms), s) for s in self.sets]
 
-    def ms(self, tokens: int) -> float:
-        # From the shortest rest on, not recursively: prompts can be long.
+    def ms(self, tokens: int, context: int = 0) -> float:
+        """Of `tokens` behind `context` others."""
+        # From the shortest rest on, not recursively: prompts can be long. If the context counts,
+        # what a rest takes depends on where it lies.
+        known = {0: 0.0} if self.grows else self.known
+        end = context + tokens
         for n in range(tokens % STEP or STEP, tokens + 1, STEP):
-            if n not in self.known:
-                self.known[n] = min([at(self.alone, n), *self._shared(n)])
-        return self.known[tokens]
+            if n not in known:
+                alone = at(self.alone, n) + behind(self.context_ms, n, end - n)
+                known[n] = min([alone, *self._shared(n, end - n, known)])
+        return known[tokens]
 
-    def _shared(self, n: int) -> Iterable[float]:
-        for least, most, curve in self.reach:
+    def _shared(self, n: int, context: int, known: dict[int, float]) -> Iterable[float]:
+        for least, most, s in self.reach:
             if least <= n <= most:
-                yield at(curve, n)
-            for pass_tokens in range(-(-least // STEP) * STEP, min(most, n - 1) + 1, STEP):
-                yield at(curve, pass_tokens) + self.known[n - pass_tokens]
+                yield at(s.ms, n) + behind(s.context_ms, n, context)
+            for tokens in range(-(-least // STEP) * STEP, min(most, n - 1) + 1, STEP):
+                yield at(s.ms, tokens) + behind(s.context_ms, tokens, context) + known[n - tokens]
 
 
 def around(prompts: Iterable[int]) -> list[int]:

@@ -76,6 +76,7 @@ class Artifact(unittest.TestCase):
         for g in found["graphs"]:
             self.assertTrue((folder / g["file"]).is_dir())
         self.assertEqual({g["kind"] for g in found["graphs"]}, {"product", "experts"})
+        self.assertEqual((doc["version"], doc["context_ms"], found["context_ms"]), (3, 0.0, 0.0))
 
 
 class Verdict(unittest.TestCase):
@@ -86,6 +87,14 @@ class Verdict(unittest.TestCase):
         self.assertTrue(found["faster"])
         self.assertAlmostEqual(found["saved"], 1 - (9.05 + 5.05) / (10.1 + 5))
         self.assertAlmostEqual(found["conversations"]["agent"]["prefill_s"]["alone"], 5.05)
+
+    def test_what_a_longer_context_adds(self):
+        def turn(context: int, prefill_s: float) -> dict:
+            return {"prompt": 1000, "context": context, "prefill_s": prefill_s}
+
+        rounds = [[turn(10, 1.0), turn(4010, 1.2), turn(5010, 1.25)]] * 2
+        self.assertAlmostEqual(c.slope(rounds), 50.0)
+        self.assertEqual(c.slope([[turn(10, 1.0), turn(4010, 0.9)]]), 0.0)
 
     def test_none_may_get_slower_and_noise_is_no_gain(self):
         slower_chat = {"agent": [[turns(10)], [turns(8)]], "chat": [[turns(5)], [turns(5.2)]]}

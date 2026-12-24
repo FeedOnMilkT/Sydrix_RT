@@ -27,10 +27,10 @@ Result<std::unique_ptr<Session>> Session::create(Model& model, const SessionOpti
   rt.make_room(StatePool::essential_bytes(plan, wanted, options.allow_clamp_context));
   uint64_t available = ledger.available();
   auto sized = StatePool::size(plan, wanted, options.allow_clamp_context, available);
-  // The Neural Engine's weight copy never costs a session the context it asked for.
+  // The Neural Engine's share never costs a session the context it asked for.
   if (sized.is_ok() && sized.value().fit_context < std::max(1U, options.max_context) &&
       (model.offload() != nullptr || model.products() != nullptr)) {
-    model.drop_offload("its memory is needed for the context");
+    model.yield_offload();
     available = ledger.available();
     sized = StatePool::size(plan, wanted, options.allow_clamp_context, available);
   }
@@ -73,18 +73,20 @@ Result<std::unique_ptr<Session>> Session::create(Model& model, const SessionOpti
   if (!pool.is_ok()) {
     return pool.status();
   }
-  std::unique_ptr<Session> s(new Session(model, std::move(pool.value()), shape));
+  std::unique_ptr<Session> s(new Session(model, std::move(pool.value()), shape, options));
   model.attach_session();
   rt.coordinator().update_usage(ledger.usage().total, 0);
   model.load_offload();
   return s;
 }
 
-Session::Session(Model& model, std::unique_ptr<StatePool> pool, const StatePool::Shape& shape)
+Session::Session(Model& model, std::unique_ptr<StatePool> pool, const StatePool::Shape& shape,
+                 const SessionOptions& options)
     : model_(model),
       pool_(std::move(pool)),
       sampler_(model.plan().arch.vocab_size),
       max_ctx_(shape.max_ctx),
+      exact_first_tokens_(options.exact_first_tokens),
       pacer_(static_cast<uint32_t>(model.plan().layers.size()), shape.max_rows) {
   history_.reserve(max_ctx_);
 }
@@ -137,7 +139,8 @@ Session::Step Session::product_pass(size_t remaining) const {
             .products = std::move(products),
             .product_set = set};
   }
-  const PassPlanner::Pass pass = products->next_pass(remaining, core::monotonic_seconds());
+  const PassPlanner::Pass pass =
+      products->next_pass(remaining, history_.size(), core::monotonic_seconds());
   if (!pass.set || products->chunk_rows(*pass.set, pass.tokens) > rows) {
     return {};
   }
@@ -288,12 +291,19 @@ Status Session::wait_out_pressure() {
 }
 
 Session::Step Session::next_pass(size_t remaining) const {
-  if (Step shared = product_pass(remaining); shared.products != nullptr) {
-    return shared;
-  }
-  auto offload = sharing(remaining);
-  if (offload == nullptr) {
+  Step shared = product_pass(remaining);
+  auto offload = shared.products == nullptr ? sharing(remaining) : nullptr;
+  if (shared.products == nullptr && offload == nullptr) {
     return {.tokens = std::min<size_t>(pacer_.prefill_chunk(), remaining)};
+  }
+  constexpr uint32_t kExactFirstTokens = 8;  // with graphs whose manifest does not say it
+  const size_t exact = exact_first_tokens_.value_or(
+      shared.products != nullptr ? shared.products->exact_first_tokens() : kExactFirstTokens);
+  if (history_.size() < exact && tap_ == nullptr) {
+    return {.tokens = std::min(exact - history_.size(), remaining)};
+  }
+  if (shared.products != nullptr) {
+    return shared;
   }
   // Chunks as the Neural Engine is best at, side by side so that it does not wait for the GPU.
   const size_t chunks = tap_ != nullptr ? 1 : kPassChunks;

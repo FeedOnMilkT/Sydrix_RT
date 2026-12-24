@@ -32,9 +32,9 @@ double interpolate(std::span<const PassTime> t, size_t tokens) {
 }  // namespace
 
 PassPlanner::PassPlanner(const format::AneProducts& measured)
-    : alone_(measured.alone), wake_ms_(measured.wake_ms) {
+    : alone_{measured.alone, measured.context_ms}, wake_ms_(measured.wake_ms) {
   for (const auto& s : measured.sets) {
-    sets_.push_back({s.times.back().tokens, s.times});
+    sets_.push_back({s.times.back().tokens, {s.times, s.context_ms}});
   }
 }
 
@@ -44,22 +44,26 @@ void PassPlanner::share_only(std::span<const uint32_t> sets) {
   }
 }
 
-double PassPlanner::alone(size_t tokens) const { return interpolate(alone_, tokens); }
+double PassPlanner::Times::of(size_t tokens, size_t context) const {
+  return interpolate(at_start, tokens) +
+         context_ms * 1e-6 * static_cast<double>(tokens) * static_cast<double>(context);
+}
 
-PassPlanner::Plan PassPlanner::best(size_t remaining, bool asleep, uint32_t passes) const {
-  Plan found{alone(remaining), {static_cast<uint32_t>(remaining), std::nullopt}};
+PassPlanner::Plan PassPlanner::best(size_t remaining, size_t context, bool asleep,
+                                    uint32_t passes) const {
+  Plan found{alone_.of(remaining, context), {static_cast<uint32_t>(remaining), std::nullopt}};
   if (passes == 0) {
     return found;
   }
   for (uint32_t i = 0; i < sets_.size(); ++i) {
     const Set& s = sets_[i];
     const auto consider = [&](size_t tokens) {
-      if (!s.allowed || tokens < s.times.front().tokens || tokens > s.most) {
+      if (!s.allowed || tokens < s.times.at_start.front().tokens || tokens > s.most) {
         return;
       }
-      double ms = interpolate(s.times, tokens) + (asleep ? wake_ms_ : 0.0);
+      double ms = s.times.of(tokens, context) + (asleep ? wake_ms_ : 0.0);
       if (ms < found.ms && tokens < remaining) {
-        ms += best(remaining - tokens, false, passes - 1).ms;
+        ms += best(remaining - tokens, context + tokens, false, passes - 1).ms;
       }
       if (ms < found.ms) {
         found = {ms, {static_cast<uint32_t>(tokens), i}};
@@ -75,13 +79,13 @@ PassPlanner::Plan PassPlanner::best(size_t remaining, bool asleep, uint32_t pass
   return found;
 }
 
-PassPlanner::Pass PassPlanner::next(size_t remaining, bool asleep) const {
+PassPlanner::Pass PassPlanner::next(size_t remaining, size_t context, bool asleep) const {
   size_t most = 0;
   std::optional<uint32_t> steady;  // the set with the least time per token at its longest pass
   double least = 0.0;
   for (uint32_t i = 0; i < sets_.size(); ++i) {
     const Set& s = sets_[i];
-    const double each = s.times.back().ms / s.most;
+    const double each = s.times.of(s.most, context) / s.most;
     if (s.allowed && (!steady || each < least)) {
       steady = i;
       least = each;
@@ -89,22 +93,23 @@ PassPlanner::Pass PassPlanner::next(size_t remaining, bool asleep) const {
     most = std::max<size_t>(most, s.allowed ? s.most : 0);
   }
   if (steady && remaining > kDepth * most &&
-      sets_[*steady].times.back().ms < alone(sets_[*steady].most)) {
+      least * sets_[*steady].most < alone_.of(sets_[*steady].most, context)) {
     return {sets_[*steady].most, steady};
   }
-  return best(remaining, asleep, kDepth).first;
+  return best(remaining, context, asleep, kDepth).first;
 }
 
-double PassPlanner::milliseconds(size_t remaining, bool asleep) const {
+double PassPlanner::milliseconds(size_t remaining, size_t context, bool asleep) const {
   double ms = 0.0;
   while (remaining != 0) {
-    const Pass p = next(remaining, asleep);
+    const Pass p = next(remaining, context, asleep);
     if (!p.set) {
-      return ms + alone(remaining);
+      return ms + alone_.of(remaining, context);
     }
-    ms += interpolate(sets_[*p.set].times, p.tokens) + (asleep ? wake_ms_ : 0.0);
+    ms += sets_[*p.set].times.of(p.tokens, context) + (asleep ? wake_ms_ : 0.0);
     asleep = false;
     remaining -= p.tokens;
+    context += p.tokens;
   }
   return ms;
 }

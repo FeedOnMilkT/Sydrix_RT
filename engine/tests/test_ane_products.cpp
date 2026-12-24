@@ -227,16 +227,21 @@ json product_set(const TinyConfig& c, uint32_t tokens, uint32_t graph_tokens, ui
   }
   return {{"tokens", tokens},
           {"pass_ms", {{min_tokens, 1.0 + tokens / 128.0}, {2 * tokens, 1.0 + tokens / 128.0}}},
+          {"context_ms", 0.0},
           {"experts_head", 6},
           {"graphs", graphs}};
 }
 
+constexpr uint32_t kExact = 6;  // first tokens of a context for the GPU alone
+
 json manifest(json sets) {
   return {{"format", "sydrix-ane-products"},
-          {"version", 2},
+          {"version", 3},
           {"framework", "fake"},
           {"alone_ms", {{10, 100.0}, {1000, 10000.0}}},
+          {"context_ms", 0.0},
           {"wake_ms", 500.0},
+          {"exact_first_tokens", kExact},
           {"sets", std::move(sets)}};
 }
 
@@ -368,11 +373,11 @@ TEST_CASE("ane products: a pass takes the smallest graphs that hold its chunks")
   REQUIRE(products != nullptr);
   const double now = sydrix::core::monotonic_seconds();
   CHECK(products->tokens() == 128);
-  CHECK(!products->next_pass(15, now).set);
-  CHECK(products->next_pass(16, now).set == 0U);
-  CHECK(products->next_pass(256, now).set == 2U);
-  CHECK(!products->next_pass(40, now + 60.0).set);  // asleep by then
-  CHECK(products->next_pass(60, now + 60.0).set == 0U);
+  CHECK(!products->next_pass(15, 0, now).set);
+  CHECK(products->next_pass(16, 0, now).set == 0U);
+  CHECK(products->next_pass(256, 0, now).set == 2U);
+  CHECK(!products->next_pass(40, 0, now + 60.0).set);  // asleep by then
+  CHECK(products->next_pass(60, 0, now + 60.0).set == 0U);
   const auto tokens = token_seq(256, c.vocab, 5);
   // Calls of whole products and of experts per graph size: 4 layers, 2 chunks, 2 products each.
   for (const auto& [n, graph, calls] : {std::tuple{48U, 64U, 1}, std::tuple{128U, 64U, 2},
@@ -492,6 +497,83 @@ TEST_CASE("ane products: they may take the headroom down to its minimum") {
   }
 }
 
+TEST_CASE("ane products: the first tokens of a context are the GPU's own") {
+  const TinyConfig c = mixture(SdxDtype::kQ8_0, SdxDtype::kQ8_0);
+  auto fx = load_pair(c, "products_first", manifest({product_set(c, kTokens, kTokens, 1, 2)}));
+  if (!fx) {
+    SKIP("GPU runtime / metallib / Neural Engine unavailable");
+  }
+  const sydrix::runtime::SessionOptions options{.max_context = 512, .max_chunk = 512};
+  const size_t exact = kExact;
+  const auto run = [&](sydrix::runtime::Model& model, std::initializer_list<size_t> ends) {
+    auto s = sydrix::runtime::Session::create(model, options);
+    CHECK(s.is_ok());
+    if (!s.is_ok()) {
+      return std::vector<float>{};
+    }
+    const auto tokens = token_seq(*(ends.end() - 1), c.vocab, 5);
+    size_t from = 0;
+    for (const size_t end : ends) {
+      CHECK(s.value()->prefill(std::span(tokens).subspan(from, end - from)).is_ok());
+      from = end;
+    }
+    const auto l = s.value()->pending_logits();
+    return std::vector<float>(l.begin(), l.end());
+  };
+  g_runs = 0;
+  CHECK(run(*fx->shared, {exact}) == run(*fx->plain, {exact}));
+  CHECK(run(*fx->shared, {3, exact}) == run(*fx->plain, {3, exact}));
+  CHECK(g_runs == 0);
+  // The rest is shared, whether it comes in the same call or not.
+  const auto want = run(*fx->shared, {exact, 2 * kTokens});
+  CHECK(g_runs > 0);
+  CHECK(run(*fx->shared, {2 * kTokens}) == want);
+  CHECK(run(*fx->shared, {5, 2 * kTokens}) == run(*fx->shared, {5, exact, 2 * kTokens}));
+}
+
+TEST_CASE("ane products: a session's state goes first, then the fastest graphs that still fit") {
+  using sydrix::resource::MemCategory;
+  constexpr uint64_t kMiB = 1ULL << 20;
+  TinyConfig c = mixture(SdxDtype::kQ8_0, SdxDtype::kQ8_0);
+  c.context_length = 1U << 16;
+  json small = product_set(c, 64, 64, 16, 2);
+  json large = product_set(c, 128, 128, 16, 2);  // twice the tokens in less than twice the time
+  small["graphs"][0]["bytes"] = 100 * kMiB;
+  large["graphs"][0]["bytes"] = 100 * kMiB;
+  auto fx = load_pair(c, "products_choice", manifest({small, large}));
+  if (!fx) {
+    SKIP("GPU runtime / metallib / Neural Engine unavailable");
+  }
+  auto& ledger = fx->runtime->memory();
+  REQUIRE(fx->shared->products() != nullptr);
+  CHECK(fx->shared->products()->sets() == 2);
+  const uint64_t both = ledger.usage().of(MemCategory::kNeuralEngine);
+  CHECK(both >= 200 * kMiB);
+  ledger.set_budget(ledger.usage().total + 40 * kMiB);  // enough for a small session
+
+  // This context fits only without the graphs; it leaves room for one of the two sets.
+  const auto wanted = static_cast<uint32_t>((ledger.available() + 40 * kMiB) /
+                                            fx->shared->plan().state_bytes_per_position);
+  REQUIRE(wanted < c.context_length);
+  {
+    const auto session = make_session(*fx->shared, wanted);
+    REQUIRE(session != nullptr);
+    CHECK(session->max_context() == wanted);
+    const auto products = fx->shared->products();
+    REQUIRE(products != nullptr);
+    CHECK(products->sets() == 1);
+    CHECK(products->tokens() == 128);
+    g_runs = 0;
+    CHECK(session->prefill(token_seq(256, c.vocab, 5)).is_ok());
+    CHECK(g_runs > 0);
+  }
+  // With the room back, all of them.
+  CHECK(make_session(*fx->shared, 512) != nullptr);
+  REQUIRE(fx->shared->products() != nullptr);
+  CHECK(fx->shared->products()->sets() == 2);
+  CHECK(ledger.usage().of(MemCategory::kNeuralEngine) == both);
+}
+
 TEST_CASE("ane products: products.json is checked") {
   const TinyConfig c = mixture(SdxDtype::kQ8_0, SdxDtype::kQ8_0);
   const auto path = sydrix::test::test_tmp_dir() / "products_check.json";
@@ -504,11 +586,16 @@ TEST_CASE("ane products: products.json is checked") {
     return sydrix::format::read_ane_products(path).is_ok();
   };
   CHECK(reads(nullptr, nullptr));
-  CHECK(!reads("/version", 1));
+  CHECK(!reads("/version", 2));
   CHECK(!reads("/alone_ms", json::array()));
   CHECK(!reads("/alone_ms/1/0", 10));  // not increasing
   CHECK(!reads("/alone_ms/1/1", -1.0));
   CHECK(!reads("/wake_ms", "long"));
+  CHECK(!reads("/context_ms", nullptr));
+  CHECK(reads("/exact_first_tokens", 0));
+  CHECK(!reads("/exact_first_tokens", nullptr));
+  CHECK(!reads("/exact_first_tokens", -1));
+  CHECK(!reads("/sets/0/context_ms", -1.0));
   CHECK(!reads("/sets/0/pass_ms/1/0", 65));  // more than two chunks
   CHECK(!reads("/sets/0/pass_ms/0", 3));
   CHECK(!reads("/sets/0/experts_head", 9));

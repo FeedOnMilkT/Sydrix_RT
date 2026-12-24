@@ -9,7 +9,7 @@
 
 namespace sydrix::format {
 
-inline constexpr uint32_t kAneProductsVersion = 2;
+inline constexpr uint32_t kAneProductsVersion = 3;
 
 // A Neural Engine graph without weights (ADR-015).
 struct AneProduct {
@@ -25,7 +25,9 @@ struct AneProduct {
   std::string file;    // compiled, relative to the manifest
 };
 
-// How long a pass over so many tokens takes, as the calibration has measured it.
+// How long a pass over so many tokens takes at the start of a context, as the calibration has
+// measured it. Behind other tokens it takes `context_ms` longer per 1000 of its own and 1000 of
+// those: only the attention grows, and the GPU has all of that.
 struct PassTime {
   uint32_t tokens = 0;
   double ms = 0.0;
@@ -39,6 +41,7 @@ struct AneProductSet {
   // chunk.
   uint32_t experts_head = 0;
   std::vector<PassTime> times;  // by increasing tokens; it is not used for shorter passes
+  double context_ms = 0.0;
   std::vector<AneProduct> graphs;
 };
 
@@ -47,7 +50,9 @@ struct AneProductSet {
 struct AneProducts {
   std::string framework;
   std::vector<PassTime> alone;      // the GPU without them, by increasing tokens
+  double context_ms = 0.0;          // of the GPU without them
   double wake_ms = 0.0;             // on top for the first pass after the Neural Engine fell asleep
+  uint32_t exact_first_tokens = 0;  // of a context, which the GPU computes alone
   std::vector<AneProductSet> sets;  // by tokens
 };
 

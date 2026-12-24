@@ -1,5 +1,6 @@
 #include "runtime/ane_products.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <string>
@@ -100,6 +101,40 @@ std::vector<AneProduct> loading_order(const format::AneProducts& m) {
   return all;
 }
 
+// Every choice of some of the sets, those first with which prompts of all lengths take the least
+// part of the GPU's own time by the calibration. There is a handful of sets.
+std::vector<std::vector<uint32_t>> best_choices(const format::AneProducts& m) {
+  constexpr size_t kPrompts[] = {256, 512, 1024, 2048, 4096};
+  struct Choice {
+    std::vector<uint32_t> sets;
+    double time = 0.0;
+  };
+  PassPlanner planner(m);
+  const auto plan = [&](std::span<const uint32_t> sets, size_t prompt) {
+    planner.share_only(sets);
+    return planner.milliseconds(prompt, /*context=*/0, /*asleep=*/false);
+  };
+  std::vector<Choice> choices;
+  for (uint32_t bits = 1; bits + 1 < 1U << m.sets.size(); ++bits) {
+    Choice& c = choices.emplace_back();
+    for (uint32_t i = 0; i < m.sets.size(); ++i) {
+      if ((bits >> i & 1U) != 0) {
+        c.sets.push_back(i);
+      }
+    }
+    for (const size_t prompt : kPrompts) {
+      c.time += plan(c.sets, prompt) / plan({}, prompt);
+    }
+  }
+  std::ranges::stable_sort(choices, {}, &Choice::time);
+  std::vector<std::vector<uint32_t>> sets;
+  sets.reserve(choices.size());
+  for (Choice& c : choices) {
+    sets.push_back(std::move(c.sets));
+  }
+  return sets;
+}
+
 bool quantized(const format::WeightRef& w) { return format::planes_of(w.dtype).count != 0; }
 
 }  // namespace
@@ -145,11 +180,17 @@ Result<std::unique_ptr<AneProducts>> AneProducts::create(backends::metal::MetalD
   constexpr const char* kWhat = "the Neural Engine's surfaces";
   auto reserved = ledger.reserve(resource::MemCategory::kNeuralEngine, bytes_of(artifact), kWhat);
   ProductsArtifact fits = artifact;
-  while (reserved.status().code() == Code::kOutOfMemory && fits.manifest.sets.size() > 1) {
-    fits.manifest.sets.pop_back();
-    auto fewer = ledger.reserve(resource::MemCategory::kNeuralEngine, bytes_of(fits), kWhat);
-    if (fewer.is_ok()) {
-      reserved = std::move(fewer);
+  if (reserved.status().code() == Code::kOutOfMemory) {
+    for (const auto& sets : best_choices(artifact.manifest)) {
+      fits.manifest.sets.clear();
+      for (const uint32_t i : sets) {
+        fits.manifest.sets.push_back(artifact.manifest.sets[i]);
+      }
+      auto fewer = ledger.reserve(resource::MemCategory::kNeuralEngine, bytes_of(fits), kWhat);
+      if (fewer.is_ok()) {
+        reserved = std::move(fewer);
+        break;
+      }
     }
   }
   if (!reserved.is_ok()) {

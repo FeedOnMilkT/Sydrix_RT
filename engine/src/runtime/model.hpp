@@ -62,7 +62,7 @@ class Model {
 
   // The Neural Engine's share of prefill; null while the model runs on the GPU alone. It is an
   // extra that takes only memory nobody else asked for: loaded once a session has its state,
-  // dropped when it fails or its memory is needed elsewhere, and then never brought back.
+  // dropped when it fails or its memory is needed elsewhere, and then not brought back.
   [[nodiscard]] std::shared_ptr<AneOffload> offload() const {
     std::lock_guard lock(offload_mutex_);
     return offload_;
@@ -77,6 +77,9 @@ class Model {
   // those that did not.
   void load_offload();
   void drop_offload(std::string_view reason);
+  // Gives the memory back for a session's state. The next load_offload() takes what that has left,
+  // but not for graphs that hold a copy of weights: those are dropped.
+  void yield_offload();
 
   // Sessions register themselves so destroying a model under a live session can be reported.
   void attach_session() { ++live_sessions_; }
@@ -100,7 +103,7 @@ class Model {
   // When the system has taken back the memory of the GPU slot's previous holder, at the latest.
   double reclaimed_by_ = 0.0;
   std::shared_ptr<AneOffload> offload_;
-  std::optional<ProductsArtifact> products_found_;  // until they are loaded
+  std::optional<ProductsArtifact> products_found_;  // until they are dropped
   std::shared_ptr<AneProducts> products_;
   int live_sessions_ = 0;
 };

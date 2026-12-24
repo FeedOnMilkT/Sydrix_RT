@@ -43,14 +43,16 @@ std::optional<ProductsArtifact> find_products(const std::filesystem::path& root,
 // gets is decided by the GPU for every chunk.
 class AneProducts {
  public:
-  // With as many of the sets of graphs as there is memory for, the ones for smaller chunks first: a
-  // long prompt can also go through in several passes. kOutOfMemory if there is none for any.
+  // With all sets of graphs, or those that there is memory for with which prefill takes the least
+  // time by the calibration. kOutOfMemory if there is none for any.
   static Result<std::unique_ptr<AneProducts>> create(backends::metal::MetalDevice& gpu,
                                                      resource::MemoryLedger& ledger,
                                                      const ProductsArtifact& artifact);
   // What all sets take.
   static uint64_t bytes_of(const ProductsArtifact& artifact);
 
+  // Of a context, which are not for the Neural Engine.
+  [[nodiscard]] uint32_t exact_first_tokens() const { return exact_first_tokens_; }
   // The most tokens of a chunk.
   [[nodiscard]] uint32_t tokens() const { return sets_.back().tokens; }
   [[nodiscard]] uint32_t tokens(uint32_t set) const { return sets_[set].tokens; }
@@ -60,10 +62,10 @@ class AneProducts {
     constexpr uint32_t kHalf = PassPlanner::kStep / kLanes;
     return std::min(tokens(set), (rows + PassPlanner::kStep - 1) / PassPlanner::kStep * kHalf);
   }
-  // The fastest first pass when `remaining` tokens are left at the time `now`
-  // (core::monotonic_seconds).
-  [[nodiscard]] PassPlanner::Pass next_pass(size_t remaining, double now) const {
-    return planner_.next(remaining, now - last_used_ > kAsleepAfterSeconds);
+  // The fastest first pass when `remaining` tokens are left behind `context` others at the time
+  // `now` (core::monotonic_seconds).
+  [[nodiscard]] PassPlanner::Pass next_pass(size_t remaining, size_t context, double now) const {
+    return planner_.next(remaining, context, now - last_used_ > kAsleepAfterSeconds);
   }
   // From now on plans only with these sets, by index; none = the GPU alone. For tools.
   void share_only(std::span<const uint32_t> sets) { planner_.share_only(sets); }
@@ -149,7 +151,8 @@ class AneProducts {
     const SdxMoeTile* picked = nullptr;  // kExperts: how many tokens each of them has; for a trace
   };
 
-  explicit AneProducts(const format::AneProducts& manifest) : planner_(manifest) {}
+  explicit AneProducts(const format::AneProducts& manifest)
+      : exact_first_tokens_(manifest.exact_first_tokens), planner_(manifest) {}
   Status load(backends::metal::MetalDevice& gpu, const ProductsArtifact& artifact);
   [[nodiscard]] static uint64_t used_flops(const Call& call);
   Status run_call(const Call& call, core::Trace* trace);
@@ -158,6 +161,7 @@ class AneProducts {
   // The system lets the Neural Engine sleep 10 s after its last work (macOS 27.3.1, measured).
   static constexpr double kAsleepAfterSeconds = 9.0;
 
+  const uint32_t exact_first_tokens_;
   resource::Reservation reservation_;  // released after the graphs
   std::vector<Graph> graphs_;          // of all sets
   std::vector<Set> sets_;              // by tokens
