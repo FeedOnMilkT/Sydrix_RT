@@ -1,24 +1,18 @@
 // Accuracy against HF fp32 golden dumps: per-layer cosine >= 0.999 and top-1 agreement >= 99%,
-// for every conversion below (tests/golden/<golden id>.toml). The references are the HF model
-// running the GGUF's dequantized weights (ADR-002 Q7; only quantized models are a target,
-// ADR-004):
-//   qwen3-0.6b  q8_0    official Qwen/Qwen3-0.6B-GGUF Q8_0
-//   qwen3-0.6b  q4_k_m  unsloth/Qwen3-0.6B-GGUF Q4_K_M (Q4_K + Q6_K, QKV row parts)
-//   mellum2.1-12b-4l  q4_k_m  JetBrains Mellum2.1 Q4_K_M cut to 4 layers (ADR-003 tier 3: MoE,
-//                     3 sliding-window layers + 1 YaRN full-attention layer); the cut model
-//                     writes nonsense, so it has per-layer prefill and one teacher-forced text
-//                     longer than the window, no greedy decoding and no Neural Engine split
-//   ling-3.0-tiny-4l  q4_k_m  inclusionAI Ling-3.0-tiny Q4_K_M cut likewise (3 layers of Kimi
-//                     delta attention + 1 of gated latent attention), with a longer prefill for
-//                     its recurrent state
-//   qwen3.5-4b-4l     q4_k_m  unsloth's Qwen3.5-4B Q4_K_M cut likewise (3 gated delta nets + 1
-//                     attention with an output gate)
-//   nemotron-3-nano-4b-14l  q4_k_m  NVIDIA's Nemotron-3-Nano-4B Q4_K_M cut likewise (one sub-block
-//                     per layer: 7 of Mamba-2, 6 FFNs, 1 of attention)
-// Other Qwen3 sizes / quant files only get the smoke test (ADR-003): they run the same code.
-// Prefill shared with the Neural Engine is checked for every Qwen3 size, against the GPU alone
-// (ADR-010). Each variant is skipped when its .sdx ($SYDRIX_HOME/models/<model>/<file>, or the
-// golden directory for a cut model) or its .scratch/golden/<id>/ dumps are absent.
+// for every conversion that has a tests/golden/<golden id>.toml (qwen3-cases.toml, which the
+// Qwen3 ones share, is no model). The references are the HF model running the GGUF's dequantized
+// weights (ADR-002 Q7; only quantized models are a target, ADR-004).
+//
+// A model is added with its .toml alone: this file takes the rest from what `scripts/dev golden`
+// wrote into .scratch/golden/<id>/meta.json (the cases and their kinds, the length of the text of
+// teacher forcing, whether the model is cut) and from the id, which ends in the quant:
+//   <model>-<label>  ->  $SYDRIX_HOME/models/<model>/<label>.sdx
+// A model cut for ADR-003 tier 3 (`gguf.layers` in the manifest) has its .sdx in the golden
+// directory instead (`sydrix convert --layers N --out`). A cut model writes nonsense, so it has
+// the per-layer prefills and one teacher-forced text, no greedy decoding and no Neural Engine
+// split. Those two are for the others only; the split is checked against the GPU alone (ADR-010).
+// A model without a reference shows up as one skipped case that names the command that makes it;
+// a case of one without its .sdx is skipped, too.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -29,6 +23,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <nlohmann/json.hpp>
 #include <optional>
 #include <span>
 #include <string>
@@ -61,25 +56,19 @@ constexpr double kRouteTie = 1e-4;         // of scores in 0 ... 1
 constexpr double kCloseTokensMin = 0.99;   // with the Neural Engine: tokens at kLayerCosineMin
 
 struct Variant {
-  const char* model;      // $SYDRIX_HOME/models/<model>/
-  const char* label;      // quant; also the .sdx file name stem
-  const char* golden_id;  // .scratch/golden/<id>/
-  // Teacher-forced text; 1024 tokens for Qwen3, the cut Mellum one has to exceed its window.
-  const char* tf_case = "tf-devplan";
-  // A model cut for ADR-003 tier 3: its .sdx is in the golden directory (`sydrix convert
-  // --layers N --out`), not in the library, and nonsense output rules out decoding and ANE cases.
+  std::string model;      // $SYDRIX_HOME/models/<model>/
+  std::string label;      // quant; also the .sdx file name stem
+  std::string golden_id;  // tests/golden/<id>.toml, .scratch/golden/<id>/
+  // The first teacher-forced text, and its length when the manifest says it.
+  std::string tf_case = "tf-devplan";
+  std::string tf_tokens;
+  // A model cut for ADR-003 tier 3: its .sdx is in the golden directory, not in the library, and
+  // nonsense output rules out decoding and ANE cases.
   bool cut = false;
-  const char* long_prefill = nullptr;  // one more prefill case
+  std::vector<std::string> prefills;  // the cases of kind "prefill", in the order of the file
+  bool has_reference = false;
 };
-constexpr Variant kVariants[] = {
-    {"qwen3-0.6b", "q8_0", "qwen3-0.6b-q8_0"},
-    {"qwen3-0.6b", "q4_k_m", "qwen3-0.6b-q4_k_m"},  // keep one variant per line
-    {"mellum2.1-12b-4l", "q4_k_m", "mellum2.1-12b-4l-q4_k_m", "tf-long", true},
-    {"ling-3.0-tiny-4l", "q4_k_m", "ling-3.0-tiny-4l-q4_k_m", "tf-long", true, "prefill-long"},
-    {"qwen3.5-4b-4l", "q4_k_m", "qwen3.5-4b-4l-q4_k_m", "tf-long", true, "prefill-long"},
-    {"nemotron-3-nano-4b-14l", "q4_k_m", "nemotron-3-nano-4b-14l-q4_k_m", "tf-long", true,
-     "prefill-long"},
-};
+
 // The texts the split is judged on, taken together: one text of 1024 tokens passes or fails by a
 // token or two.
 constexpr const char* kSplitTexts[] = {"tf-devplan", "tf-en",      "tf-zh",
@@ -89,18 +78,64 @@ fs::path golden_dir(const Variant& v) {
   return fs::path(SYDRIX_REPO_DIR) / ".scratch" / "golden" / v.golden_id;
 }
 
+// What tests/golden/*.toml and the manifests that `scripts/dev golden` wrote say. A reference is
+// the manifest and the dumps: without it the model is only known by its id.
+std::vector<Variant> discover() {
+  std::vector<std::string> ids;
+  for (const auto& entry : fs::directory_iterator(fs::path(SYDRIX_REPO_DIR) / "tests" / "golden")) {
+    const std::string stem = entry.path().stem().string();
+    if (entry.path().extension() == ".toml" && !stem.ends_with("-cases")) {
+      ids.push_back(stem);
+    }
+  }
+  std::ranges::sort(ids);
+  std::vector<Variant> found;
+  for (const std::string& id : ids) {
+    const auto dash = id.rfind('-');
+    Variant v;
+    v.model = id.substr(0, dash);
+    v.label = id.substr(dash + 1);
+    v.golden_id = id;
+    std::ifstream in(golden_dir(v) / "meta.json");
+    const auto meta = nlohmann::ordered_json::parse(in, nullptr, /*allow_exceptions=*/false);
+    if (!meta.is_object()) {
+      found.push_back(std::move(v));
+      continue;
+    }
+    v.has_reference = true;
+    v.cut = meta.value("gguf", nlohmann::ordered_json::object()).contains("layers");
+    bool first_tf = true;
+    const auto cases = meta.value("cases", nlohmann::ordered_json::object());
+    for (const auto& [name, info] : cases.items()) {
+      const std::string kind = info.value("kind", "");
+      if (kind == "prefill") {
+        v.prefills.push_back(name);
+      } else if (kind == "teacher_forced" && first_tf) {
+        first_tf = false;
+        v.tf_case = name;
+        v.tf_tokens = info.contains("n_tokens") ? std::to_string(info["n_tokens"].get<int>()) : "";
+      }
+    }
+    if (v.tf_tokens.empty()) {  // a manifest from before it had the lengths
+      v.tf_tokens = v.cut ? "1400" : "1024";
+    }
+    found.push_back(std::move(v));
+  }
+  return found;
+}
+
 fs::path model_path(const Variant& v) {
   if (v.cut) {
-    return golden_dir(v) / (std::string(v.label) + ".sdx");
+    return golden_dir(v) / (v.label + ".sdx");
   }
   const char* home = std::getenv("SYDRIX_HOME");
   const fs::path base =
       home != nullptr ? fs::path(home) : fs::path(std::getenv("HOME")) / ".sydrix";
-  return base / "models" / v.model / (std::string(v.label) + ".sdx");
+  return base / "models" / v.model / (v.label + ".sdx");
 }
 
 // "qwen3-0.6b q8_0", for log lines.
-std::string tag(const Variant& v) { return std::string(v.model) + " " + v.label; }
+std::string tag(const Variant& v) { return v.model + " " + v.label; }
 
 struct Shared {
   std::unique_ptr<Runtime> runtime;
@@ -161,9 +196,9 @@ Shared* shared(const Variant* v) {
     SKIP_ASSET("model file or golden dumps not present for variant"); \
   }
 
-void check_prefill_case(const Variant& v, const char* name) {
+void check_prefill_case(const Variant& v, const std::string& name) {
   SHARED_OR_SKIP(fx, v);
-  const auto npz = Npz::open(golden_dir(v) / (std::string(name) + ".npz"));
+  const auto npz = Npz::open(golden_dir(v) / (name + ".npz"));
   REQUIRE(npz.has_value());
   const auto tokens = npz->at("tokens").i32();
   const auto H = fx->model->plan().arch.hidden;
@@ -260,8 +295,8 @@ void check_prefill_case(const Variant& v, const char* name) {
   std::fprintf(stderr,
                "  [%s %s] %zu tokens: worst layer cosine %.6f (%s), logits cosine %.6f, top-1 "
                "%zu/%zu\n",
-               tag(v).c_str(), name, tokens.size(), worst, worst_name.c_str(), logit_cos, agree,
-               tokens.size());
+               tag(v).c_str(), name.c_str(), tokens.size(), worst, worst_name.c_str(), logit_cos,
+               agree, tokens.size());
   size_t expected_taps = 2;  // the embeddings and the final norm
   for (const auto& layer : fx->model->plan().layers) {
     expected_taps += 1 + (layer.mixer != nullptr ? 1 : 0) + (layer.ffn != nullptr ? 1 : 0);
@@ -297,7 +332,7 @@ void check_oracle(const Variant& v) {
 
 void check_teacher_forced(const Variant& v) {
   SHARED_OR_SKIP(fx, v);
-  const auto npz = Npz::open(golden_dir(v) / (std::string(v.tf_case) + ".npz"));
+  const auto npz = Npz::open(golden_dir(v) / (v.tf_case + ".npz"));
   REQUIRE(npz.has_value());
   const auto tokens = npz->at("tokens").i32();
   const auto want = npz->at("argmax").i32();
@@ -346,7 +381,8 @@ void check_teacher_forced(const Variant& v) {
            }).is_ok());
     const double rate = static_cast<double>(agree) / static_cast<double>(tokens.size());
     std::fprintf(stderr, "  [%s] %s by %u tokens: top-1 %zu/%zu = %.4f, max |lse diff| %.4f\n",
-                 tag(v).c_str(), v.tf_case, rows_per_pass, agree, tokens.size(), rate, max_lse);
+                 tag(v).c_str(), v.tf_case.c_str(), rows_per_pass, agree, tokens.size(), rate,
+                 max_lse);
     CHECK(rate >= kTop1Min);
   }
 }
@@ -556,7 +592,8 @@ void check_split(const Variant& v, uint32_t weight_bits) {
 
 // TEST_CASE names functions by __LINE__, so the per-variant cases are registered here.
 const bool kRegistered = [] {
-  static std::deque<std::string> names;  // registry() keeps const char*
+  static const std::vector<Variant> variants = discover();  // the cases keep references into it
+  static std::deque<std::string> names;                    // registry() keeps const char*
   const auto add = [](const Variant& v, const std::string& what, std::function<void()> fn) {
     names.push_back("golden " + tag(v) + ": " + what);
     sydrix::test::registry().push_back({names.back().c_str(), std::move(fn)});
@@ -565,15 +602,20 @@ const bool kRegistered = [] {
     add(v, "int" + std::to_string(bits) + " split with the Neural Engine",
         [&v, bits] { check_split(v, bits); });
   };
-  for (const Variant& v : kVariants) {
-    add(v, "CPU reference reproduces the HF dump (oracle check)", [&v] { check_oracle(v); });
-    for (const char* c : {"prefill-en", "prefill-zh", "prefill-code", v.long_prefill}) {
-      if (c != nullptr) {
-        add(v, std::string(c) + " per-layer", [&v, c] { check_prefill_case(v, c); });
-      }
+  for (const Variant& v : variants) {
+    if (!v.has_reference) {
+      add(v, "reference dumps", [&v] {
+        const std::string how =
+            "no reference: scripts/dev golden tests/golden/" + v.golden_id + ".toml";
+        SKIP_ASSET(how.c_str());
+      });
+      continue;
     }
-    add(v, std::string(v.tf_case) + " top-1 over " + (v.cut ? "1400" : "1024") + " tokens",
-        [&v] { check_teacher_forced(v); });
+    add(v, "CPU reference reproduces the HF dump (oracle check)", [&v] { check_oracle(v); });
+    for (const std::string& c : v.prefills) {
+      add(v, c + " per-layer", [&v, c] { check_prefill_case(v, c); });
+    }
+    add(v, v.tf_case + " top-1 over " + v.tf_tokens + " tokens", [&v] { check_teacher_forced(v); });
     if (v.cut) {
       continue;
     }
