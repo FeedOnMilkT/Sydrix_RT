@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <nlohmann/json.hpp>
@@ -612,6 +613,52 @@ TEST_CASE("ane products: products.json is checked") {
   CHECK(!reads("/sets/0/graphs/2/shrink", 0));
   CHECK(!reads("/sets/0/graphs/0/file", "../x"));  // nothing outside the directory
   CHECK(!reads("/sets/0/graphs/0/file", ".."));
+}
+
+TEST_CASE("ane products: a product is cut into groups of rows, as far as it has rows") {
+  const TinyConfig c = mixture(SdxDtype::kQ8_0, SdxDtype::kQ8_0);
+  const auto path = sydrix::test::test_tmp_dir() / "products_groups.json";
+  const uint32_t qkv_rows = (c.n_heads + 2 * c.n_kv_heads) * c.head_dim;
+  // The first graph of the first set is a product of qkv_rows rows; `edit` changes the manifest.
+  const auto read = [&](uint32_t version, const std::function<void(json&)>& edit) {
+    json m = manifest({product_set(c, 32, 64, 16, 1), product_set(c, 64, 64, 65, 2)});
+    m["version"] = version;
+    edit(m);
+    std::ofstream(path) << m.dump();
+    return sydrix::format::read_ane_products(path);
+  };
+  const auto groups = [&](const json& value) {
+    return [value](json& m) { m["sets"][0]["graphs"][0]["groups"] = value; };
+  };
+  const auto none = [](json&) {};
+
+  // Version 4 keeps what it says, and a graph that says nothing is one block.
+  auto r = read(4, groups(3));
+  REQUIRE(r.is_ok());
+  CHECK(r.value().sets[0].graphs[0].groups == 3);
+  CHECK(r.value().sets[0].graphs[1].groups == 1);
+  CHECK(r.value().sets[1].graphs[0].groups == 1);
+  r = read(4, groups(qkv_rows));  // a row each is as far as it goes
+  REQUIRE(r.is_ok());
+  CHECK(r.value().sets[0].graphs[0].groups == qkv_rows);
+
+  // Version 3 has no groups: its products are one block.
+  r = read(3, none);
+  REQUIRE(r.is_ok());
+  CHECK(r.value().sets[0].graphs[0].groups == 1);
+  r = read(4, none);
+  REQUIRE(r.is_ok());
+  CHECK(r.value().sets[0].graphs[0].groups == 1);
+
+  // No block without a row, and no zero or other number of them that is not one.
+  CHECK(!read(4, groups(qkv_rows + 1)).is_ok());
+  CHECK(!read(4, groups(0)).is_ok());
+  CHECK(!read(4, groups(-1)).is_ok());
+  CHECK(!read(4, groups(2.5)).is_ok());
+  CHECK(!read(4, groups("2")).is_ok());
+  CHECK(!read(4, groups(nullptr)).is_ok());
+  CHECK(!read(5, none).is_ok());  // newer than the reader
+  CHECK(!read(2, none).is_ok());  // older than it reads
 }
 
 TEST_CASE("command stream: two streams take turns on one queue") {
