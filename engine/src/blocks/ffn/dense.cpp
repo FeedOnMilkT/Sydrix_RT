@@ -53,9 +53,7 @@ DenseBlock::Layout DenseBlock::layout(uint32_t rows, Regions& scratch) const {
 uint64_t DenseBlock::scratch_bytes(uint32_t rows) const {
   uint64_t most = 0;
   for (const uint32_t r : {rows, std::min(rows, backends::metal::MetalOps::kHalfInputRows)}) {
-    Regions counted;
-    static_cast<void>(layout(r, counted));
-    most = std::max(most, counted.bytes());
+    most = std::max(most, counted_bytes([&](Regions& regions) { return layout(r, regions); }));
   }
   return most;
 }

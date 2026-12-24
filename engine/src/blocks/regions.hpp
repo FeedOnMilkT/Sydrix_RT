@@ -35,4 +35,13 @@ class Regions {
   uint64_t taken_ = 0;
 };
 
+// The bytes that `layout`, a function of a Regions, takes: Block::scratch_bytes() from the function
+// that encode() cuts its views with.
+template <typename Layout>
+[[nodiscard]] uint64_t counted_bytes(const Layout& layout) {
+  Regions counted;
+  static_cast<void>(layout(counted));
+  return counted.bytes();
+}
+
 }  // namespace sydrix::blocks

@@ -164,9 +164,7 @@ MoeBlock::Layout MoeBlock::layout(uint32_t rows, Regions& scratch) const {
 }
 
 uint64_t MoeBlock::scratch_bytes(uint32_t rows) const {
-  Regions counted;
-  static_cast<void>(layout(rows, counted));
-  return counted.bytes();
+  return counted_bytes([&](Regions& regions) { return layout(rows, regions); });
 }
 
 backends::metal::MoeSpec MoeBlock::spec() const {

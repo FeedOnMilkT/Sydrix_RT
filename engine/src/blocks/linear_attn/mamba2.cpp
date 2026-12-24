@@ -89,6 +89,7 @@ struct Mamba2Block::Layout {
 Mamba2Block::Layout Mamba2Block::layout(uint32_t rows, Regions& scratch) const {
   const uint64_t blocks = (uint64_t{rows} + SDX_MAMBA_BLOCK - 1) / SDX_MAMBA_BLOCK;
   Layout l;
+  // Whole blocks: the convolution zero-fills the rows of x, B and C up to the block's end.
   l.proj = scratch.take_f32(blocks * SDX_MAMBA_BLOCK * p_.proj_width());
   l.y = scratch.take_f32(blocks * SDX_MAMBA_BLOCK * p_.width());
   l.blocks = scratch.take(std::max(blocks * spec_.block_bytes(),
@@ -97,9 +98,7 @@ Mamba2Block::Layout Mamba2Block::layout(uint32_t rows, Regions& scratch) const {
 }
 
 uint64_t Mamba2Block::scratch_bytes(uint32_t rows) const {
-  Regions counted;
-  static_cast<void>(layout(rows, counted));
-  return counted.bytes();
+  return counted_bytes([&](Regions& regions) { return layout(rows, regions); });
 }
 
 Status Mamba2Block::bind(WeightBinder& binder, const std::string& layer) {

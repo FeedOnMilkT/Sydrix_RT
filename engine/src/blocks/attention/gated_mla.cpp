@@ -120,13 +120,13 @@ uint64_t GatedMlaBlock::scratch_bytes(uint32_t rows) const {
   // A chunk of more than `few` tokens goes the unfolded way at any position, so the folded layout
   // is needed for `few` tokens at most. The unfolded one is the only one that grows with `rows`.
   const uint32_t few = spec_.max_folded_rows();
-  Regions folded;
-  static_cast<void>(layout(std::min(rows, few), /*unfolded=*/false, folded));
-  uint64_t most = folded.bytes();
+  uint64_t most = counted_bytes([&](Regions& regions) {
+    return layout(std::min(rows, few), /*unfolded=*/false, regions);
+  });
   if (few != std::numeric_limits<uint32_t>::max()) {
-    Regions unfolded;
-    static_cast<void>(layout(rows, /*unfolded=*/true, unfolded));
-    most = std::max(most, unfolded.bytes());
+    most = std::max(most, counted_bytes([&](Regions& regions) {
+                      return layout(rows, /*unfolded=*/true, regions);
+                    }));
   }
   return most;
 }

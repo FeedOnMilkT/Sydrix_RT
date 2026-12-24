@@ -51,9 +51,7 @@ DenseSwigluBlock::Layout DenseSwigluBlock::layout(uint32_t rows, Regions& scratc
 }
 
 uint64_t DenseSwigluBlock::scratch_bytes(uint32_t rows) const {
-  Regions counted;
-  static_cast<void>(layout(rows, counted));
-  return counted.bytes();
+  return counted_bytes([&](Regions& regions) { return layout(rows, regions); });
 }
 
 Status DenseSwigluBlock::bind(WeightBinder& binder, const std::string& layer) {

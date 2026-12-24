@@ -106,6 +106,7 @@ struct DeltaNetBlock::Layout {
 DeltaNetBlock::Layout DeltaNetBlock::layout(uint32_t rows, Regions& scratch) const {
   const uint64_t blocks = (uint64_t{rows} + SDX_DELTA_BLOCK - 1) / SDX_DELTA_BLOCK;
   Layout l;
+  // No more than the rows: nothing of the kernels reads or writes past the last token.
   l.proj = scratch.take_f32(uint64_t{rows} * p_.proj_width());
   l.y = scratch.take_f32(blocks * SDX_DELTA_BLOCK * p_.width());
   const uint64_t grouped = std::min<uint64_t>(blocks, spec_.blocks_per_group());
@@ -114,9 +115,7 @@ DeltaNetBlock::Layout DeltaNetBlock::layout(uint32_t rows, Regions& scratch) con
 }
 
 uint64_t DeltaNetBlock::scratch_bytes(uint32_t rows) const {
-  Regions counted;
-  static_cast<void>(layout(rows, counted));
-  return counted.bytes();
+  return counted_bytes([&](Regions& regions) { return layout(rows, regions); });
 }
 
 Status DeltaNetBlock::bind(WeightBinder& binder, const std::string& layer) {
