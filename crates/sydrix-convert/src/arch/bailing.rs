@@ -10,6 +10,7 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::gguf_plan::Hyperparameters;
 use super::{ArchError, ArchPlan, OutTensor, activation_dtype, f32_decimal, hf_name_with};
 use crate::gguf::{GgufFile, GgufValue};
 
@@ -460,23 +461,7 @@ pub fn plan(config: &Value) -> Result<ArchPlan, ArchError> {
 /// `conversion/bailingmoe3.py`, `src/models/bailingmoe3.cpp`). What GGUF expresses through
 /// tensors (tied output, biases, the shape of the attention gate) is read from the tensor table.
 pub fn config_from_gguf(file: &GgufFile) -> Result<Value, ArchError> {
-    let key = |k: &str| format!("bailingmoe3.{k}");
-    let get = |k: &str| file.get(&key(k));
-    let int = |k: &str| {
-        get(k)
-            .and_then(GgufValue::as_u64)
-            .ok_or_else(|| ArchError::Config(format!("GGUF missing integer {}", key(k))))
-    };
-    let float = |k: &str| {
-        get(k)
-            .and_then(GgufValue::as_f64)
-            .ok_or_else(|| ArchError::Config(format!("GGUF missing float {}", key(k))))
-    };
-    let flag = |k: &str| match get(k) {
-        Some(&GgufValue::Bool(b)) => Ok(b),
-        _ => Err(ArchError::Config(format!("GGUF missing flag {}", key(k)))),
-    };
-    let global = |name: &str| file.tensors.iter().find(|t| t.name == name);
+    let p = Hyperparameters::new(file)?;
     // A per-layer tensor, by its name without the `blk.N` prefix.
     let layer_tensor = |part: &str| {
         let suffix = format!(".{part}");
@@ -486,32 +471,21 @@ pub fn config_from_gguf(file: &GgufFile) -> Result<Value, ArchError> {
     if file.kv.keys().any(|k| k.contains("swiglu_clamp")) {
         return unsupported("SwiGLU clamps");
     }
-    if get("rope.scaling.type")
-        .and_then(GgufValue::as_str)
-        .is_some_and(|t| t != "none")
-    {
+    if p.text("rope.scaling.type").is_some_and(|t| t != "none") {
         return unsupported("rope scaling");
     }
-    let score_function = match int("expert_gating_func")? {
+    let score_function = match p.int("expert_gating_func")? {
         1 => "softmax",
         2 => "sigmoid",
         other => return unsupported(format!("expert_gating_func {other}")),
     };
-    let vocab_size = *global("token_embd.weight")
-        .and_then(|t| t.dims.get(1))
-        .ok_or_else(|| ArchError::Config("GGUF has no 2-D token_embd.weight".into()))?;
-    let heads = int("attention.head_count")?;
+    let vocab_size = p.vocab_size()?;
+    let heads = p.int("attention.head_count")?;
 
-    // `block_count` counts MTP blocks after the trunk.
-    let n_next = get("nextn_predict_layers")
-        .and_then(GgufValue::as_u64)
-        .unwrap_or(0);
-    let n_main = int("block_count")?
-        .checked_sub(n_next)
-        .filter(|&n| n > 0)
-        .ok_or_else(|| ArchError::Config("block_count is not above nextn_predict_layers".into()))?;
+    let (n_main, n_next) = p.trunk_layers()?;
     // One head count per block: nonzero = MLA layer.
-    let kv_heads = get("attention.head_count_kv")
+    let kv_heads = p
+        .get("attention.head_count_kv")
         .and_then(GgufValue::as_ints)
         .filter(|k| k.len() as u64 >= n_main)
         .ok_or_else(|| ArchError::Config("GGUF has no per-layer head_count_kv".into()))?;
@@ -520,12 +494,13 @@ pub fn config_from_gguf(file: &GgufFile) -> Result<Value, ArchError> {
         .map(|&k| if k != 0 { MLA } else { KDA })
         .collect();
 
-    let rope_dim = int("rope.dimension_count")?;
-    let nope = int("attention.key_length_mla")?
+    let rope_dim = p.int("rope.dimension_count")?;
+    let nope = p
+        .int("attention.key_length_mla")?
         .checked_sub(rope_dim)
         .ok_or_else(|| ArchError::Config("key_length_mla is below the rope dimension".into()))?;
-    let kv_rank = int("attention.kv_lora_rank")?;
-    if int("attention.key_length")? != kv_rank + rope_dim {
+    let kv_rank = p.int("attention.kv_lora_rank")?;
+    if p.int("attention.key_length")? != kv_rank + rope_dim {
         return config_err("attention.key_length is not kv_lora_rank + rope dimension");
     }
     let granularity = match layer_tensor("attn_gate.weight").and_then(|t| t.dims.get(1)) {
@@ -536,28 +511,28 @@ pub fn config_from_gguf(file: &GgufFile) -> Result<Value, ArchError> {
         t.name.ends_with(".bias")
             && !(t.name.ends_with(".exp_probs_b.bias") || t.name.ends_with(".ssm_dt.bias"))
     });
-    let scale = float("expert_weights_scale").unwrap_or(1.0);
+    let scale = p.float("expert_weights_scale").unwrap_or(1.0);
 
     let mut config = json!({
         "model_type": "bailing_hybrid",
         "vocab_size": vocab_size,
-        "hidden_size": int("embedding_length")?,
+        "hidden_size": p.int("embedding_length")?,
         "num_hidden_layers": n_main,
         "num_attention_heads": heads,
-        "head_dim": int("kda.head_dim")?,
-        "intermediate_size": int("feed_forward_length")?,
-        "max_position_embeddings": int("context_length")?,
-        "rms_norm_eps": float("attention.layer_norm_rms_epsilon")?,
-        "rope_theta": float("rope.freq_base")?,
+        "head_dim": p.int("kda.head_dim")?,
+        "intermediate_size": p.int("feed_forward_length")?,
+        "max_position_embeddings": p.int("context_length")?,
+        "rms_norm_eps": p.float("attention.layer_norm_rms_epsilon")?,
+        "rope_theta": p.float("rope.freq_base")?,
         "rope_interleave": true,
         "rope_scaling": null,
-        "tie_word_embeddings": global("output.weight").is_none(),
+        "tie_word_embeddings": !p.has_tensor("output.weight"),
         "hidden_act": "silu",
         "use_qkv_bias": biased,
         "layer_types": layer_types,
-        "short_conv_kernel_size": int("ssm.conv_kernel")?,
-        "kda_lower_bound": float("kda.gate_lower_bound")?,
-        "kda_safe_gate": flag("kda.safe_gate")?,
+        "short_conv_kernel_size": p.int("ssm.conv_kernel")?,
+        "kda_lower_bound": p.float("kda.gate_lower_bound")?,
+        "kda_safe_gate": p.flag("kda.safe_gate")?,
         // The GGUF has full f and g projections; llama.cpp refuses the LoRA form.
         "no_kda_lora": true,
         "use_kda_lora": false,
@@ -565,29 +540,27 @@ pub fn config_from_gguf(file: &GgufFile) -> Result<Value, ArchError> {
         "kv_lora_rank": kv_rank,
         "qk_nope_head_dim": nope,
         "qk_rope_head_dim": rope_dim,
-        "v_head_dim": int("attention.value_length_mla")?,
+        "v_head_dim": p.int("attention.value_length_mla")?,
         "gated_attention_proj_granularity_type": granularity,
-        "first_k_dense_replace": get("leading_dense_block_count")
-            .and_then(GgufValue::as_u64)
+        "first_k_dense_replace": p.opt_int("leading_dense_block_count")
             .unwrap_or(0),
-        "moe_intermediate_size": int("expert_feed_forward_length")?,
-        "num_shared_experts": get("expert_shared_count")
-            .and_then(GgufValue::as_u64)
+        "moe_intermediate_size": p.int("expert_feed_forward_length")?,
+        "num_shared_experts": p.opt_int("expert_shared_count")
             .unwrap_or(0),
-        "num_experts": int("expert_count")?,
-        "num_experts_per_tok": int("expert_used_count")?,
-        "n_group": get("expert_group_count").and_then(GgufValue::as_u64).unwrap_or(1),
-        "topk_group": get("expert_group_used_count").and_then(GgufValue::as_u64).unwrap_or(1),
+        "num_experts": p.int("expert_count")?,
+        "num_experts_per_tok": p.int("expert_used_count")?,
+        "n_group": p.opt_int("expert_group_count").unwrap_or(1),
+        "topk_group": p.opt_int("expert_group_used_count").unwrap_or(1),
         "routed_scaling_factor": if scale == 0.0 { 1.0 } else { scale },
-        "norm_topk_prob": flag("expert_weights_norm").unwrap_or(false),
+        "norm_topk_prob": p.flag("expert_weights_norm").unwrap_or(false),
         "score_function": score_function,
         "moe_router_enable_expert_bias": layer_tensor("exp_probs_b.bias").is_some(),
         "num_nextn_predict_layers": n_next,
     });
-    if let Some(q) = get("attention.q_lora_rank").and_then(GgufValue::as_u64) {
+    if let Some(q) = p.opt_int("attention.q_lora_rank") {
         config["q_lora_rank"] = json!(q);
     }
-    if let Some(w) = get("expert_shared_feed_forward_length").and_then(GgufValue::as_u64) {
+    if let Some(w) = p.opt_int("expert_shared_feed_forward_length") {
         config["moe_shared_expert_intermediate_size"] = json!(w);
     }
     Ok(config)

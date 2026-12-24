@@ -53,6 +53,55 @@ impl<'a> Hyperparameters<'a> {
             .ok_or_else(|| self.missing("integers, one per layer,", key))
     }
 
+    /// A key that may be absent; present but not an integer counts as absent too.
+    pub fn opt_int(&self, key: &str) -> Option<u64> {
+        self.get(key).and_then(GgufValue::as_u64)
+    }
+
+    pub fn flag(&self, key: &str) -> Result<bool, ArchError> {
+        match self.get(key) {
+            Some(&GgufValue::Bool(b)) => Ok(b),
+            _ => Err(self.missing("flag", key)),
+        }
+    }
+
+    pub fn text(&self, key: &str) -> Option<&'a str> {
+        self.get(key).and_then(GgufValue::as_str)
+    }
+
+    /// The width of an attention head: `attention.key_length`, else the hidden size over the
+    /// heads. Values as wide as keys only.
+    pub fn head_dim(&self, hidden: u64, heads: u64) -> Result<u64, ArchError> {
+        let head_dim = match self.get("attention.key_length") {
+            Some(v) => v.as_u64().ok_or_else(|| {
+                ArchError::Config("attention.key_length is not an integer".into())
+            })?,
+            None => hidden / heads.max(1),
+        };
+        if self
+            .opt_int("attention.value_length")
+            .is_some_and(|v| v != head_dim)
+        {
+            return Err(ArchError::Unsupported(
+                "attention.value_length differs from key_length".into(),
+            ));
+        }
+        Ok(head_dim)
+    }
+
+    /// `(layers of the trunk, MTP blocks after them)`: `block_count` counts both.
+    pub fn trunk_layers(&self) -> Result<(u64, u64), ArchError> {
+        let n_next = self.opt_int("nextn_predict_layers").unwrap_or(0);
+        let n_main = self
+            .int("block_count")?
+            .checked_sub(n_next)
+            .filter(|&n| n > 0)
+            .ok_or_else(|| {
+                ArchError::Config("block_count is not above nextn_predict_layers".into())
+            })?;
+        Ok((n_main, n_next))
+    }
+
     pub fn has_tensor(&self, name: &str) -> bool {
         self.file.tensors.iter().any(|t| t.name == name)
     }

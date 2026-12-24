@@ -9,6 +9,7 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::gguf_plan::Hyperparameters;
 use super::{
     ArchError, ArchPlan, AttnDims, OutTensor, activation_dtype, attention_tensors, f32_decimal,
     hf_name_with,
@@ -353,103 +354,61 @@ pub fn plan(config: &Value) -> Result<ArchPlan, ArchError> {
 /// `conversion/mellum.py`, `src/models/mellum.cpp`). What GGUF expresses through tensors (tied
 /// output, the MTP block) is read from the tensor table.
 pub fn config_from_gguf(file: &GgufFile) -> Result<Value, ArchError> {
-    let key = |k: &str| format!("mellum.{k}");
-    let get = |k: &str| file.get(&key(k));
-    let int = |k: &str| {
-        get(k)
-            .and_then(GgufValue::as_u64)
-            .ok_or_else(|| ArchError::Config(format!("GGUF missing integer {}", key(k))))
-    };
-    let float = |k: &str| {
-        get(k)
-            .and_then(GgufValue::as_f64)
-            .ok_or_else(|| ArchError::Config(format!("GGUF missing float {}", key(k))))
-    };
-    let has = |name: &str| file.tensors.iter().any(|t| t.name == name);
-
-    if get("expert_gating_func")
-        .and_then(GgufValue::as_u64)
-        .is_some_and(|f| f != 1)
-    {
+    let p = Hyperparameters::new(file)?;
+    if p.opt_int("expert_gating_func").is_some_and(|f| f != 1) {
         return unsupported("expert_gating_func is not softmax");
     }
-    let embd = file
-        .tensors
-        .iter()
-        .find(|t| t.name == "token_embd.weight")
-        .ok_or_else(|| ArchError::Config("GGUF has no token_embd.weight".into()))?;
-    let vocab_size = *embd
-        .dims
-        .get(1)
-        .ok_or_else(|| ArchError::Config("token_embd.weight is not 2-D".into()))?;
-    let n_heads = int("attention.head_count")?;
-    let hidden = int("embedding_length")?;
-    let head_dim = match get("attention.key_length") {
-        Some(v) => v
-            .as_u64()
-            .ok_or_else(|| ArchError::Config("attention.key_length is not an integer".into()))?,
-        None => hidden / n_heads.max(1),
-    };
-    if get("attention.value_length")
-        .and_then(GgufValue::as_u64)
-        .is_some_and(|v| v != head_dim)
-    {
-        return unsupported("attention.value_length differs from key_length");
-    }
+    let n_heads = p.int("attention.head_count")?;
+    let hidden = p.int("embedding_length")?;
+    let head_dim = p.head_dim(hidden, n_heads)?;
 
-    // `block_count` counts the MTP blocks after the trunk.
-    let n_next = get("nextn_predict_layers")
-        .and_then(GgufValue::as_u64)
-        .unwrap_or(0);
-    let n_main = int("block_count")?
-        .checked_sub(n_next)
-        .filter(|&n| n > 0)
-        .ok_or_else(|| ArchError::Config("block_count is not above nextn_predict_layers".into()))?;
-    let with_mtp = n_next > 0 && has(&format!("blk.{n_main}.nextn.eh_proj.weight"));
+    let (n_main, n_next) = p.trunk_layers()?;
+    let with_mtp = n_next > 0 && p.has_tensor(&format!("blk.{n_main}.nextn.eh_proj.weight"));
     let n_mtp = if with_mtp { n_next } else { 0 };
 
-    let freq_base = float("rope.freq_base")?;
-    let full_rope = match get("rope.scaling.type").and_then(GgufValue::as_str) {
+    let freq_base = p.float("rope.freq_base")?;
+    let full_rope = match p.text("rope.scaling.type") {
         None | Some("none") => json!({"rope_type": "default", "rope_theta": freq_base}),
         Some("yarn") => {
-            let mut p = json!({
+            let mut y = json!({
                 "rope_type": "yarn",
                 "rope_theta": freq_base,
-                "factor": float("rope.scaling.factor")?,
-                "original_max_position_embeddings": int("rope.scaling.original_context_length")?,
+                "factor": p.float("rope.scaling.factor")?,
+                "original_max_position_embeddings": p.int("rope.scaling.original_context_length")?,
             });
             for (hf, gguf) in [
                 ("beta_fast", "rope.scaling.yarn_beta_fast"),
                 ("beta_slow", "rope.scaling.yarn_beta_slow"),
                 ("attention_factor", "rope.scaling.yarn_attn_factor"),
             ] {
-                if get(gguf).is_some() {
-                    p[hf] = json!(float(gguf)?);
+                if p.get(gguf).is_some() {
+                    y[hf] = json!(p.float(gguf)?);
                 }
             }
-            p
+            y
         }
         Some(kind) => json!({"rope_type": kind, "rope_theta": freq_base}),
     };
-    let swa_base = get("rope.freq_base_swa")
+    let swa_base = p
+        .get("rope.freq_base_swa")
         .and_then(GgufValue::as_f64)
         .unwrap_or(freq_base);
 
     let mut config = json!({
         "model_type": "mellum",
-        "vocab_size": vocab_size,
+        "vocab_size": p.vocab_size()?,
         "hidden_size": hidden,
         "num_hidden_layers": n_main,
         "num_attention_heads": n_heads,
-        "num_key_value_heads": int("attention.head_count_kv")?,
+        "num_key_value_heads": p.int("attention.head_count_kv")?,
         "head_dim": head_dim,
-        "moe_intermediate_size": int("expert_feed_forward_length")?,
-        "num_experts": int("expert_count")?,
-        "num_experts_per_tok": int("expert_used_count")?,
-        "rms_norm_eps": float("attention.layer_norm_rms_epsilon")?,
-        "max_position_embeddings": int("context_length")?,
-        "tie_word_embeddings": !has("output.weight"),
-        "attention_bias": has("blk.0.attn_q.bias"),
+        "moe_intermediate_size": p.int("expert_feed_forward_length")?,
+        "num_experts": p.int("expert_count")?,
+        "num_experts_per_tok": p.int("expert_used_count")?,
+        "rms_norm_eps": p.float("attention.layer_norm_rms_epsilon")?,
+        "max_position_embeddings": p.int("context_length")?,
+        "tie_word_embeddings": !p.has_tensor("output.weight"),
+        "attention_bias": p.has_tensor("blk.0.attn_q.bias"),
         "hidden_act": "silu",
         "num_nextn_predict_layers": n_mtp,
         "rope_parameters": {
@@ -457,15 +416,16 @@ pub fn config_from_gguf(file: &GgufFile) -> Result<Value, ArchError> {
             "sliding_attention": {"rope_type": "default", "rope_theta": swa_base},
         },
     });
-    if let Some(&GgufValue::Bool(norm)) = get("expert_weights_norm") {
+    if let Ok(norm) = p.flag("expert_weights_norm") {
         config["norm_topk_prob"] = json!(norm);
     }
-    if let Some(window) = get("attention.sliding_window") {
+    if let Some(window) = p.get("attention.sliding_window") {
         let window = window.as_u64().ok_or_else(|| {
             ArchError::Config("attention.sliding_window is not an integer".into())
         })?;
         // One flag per block, the MTP block's last.
-        let pattern = get("attention.sliding_window_pattern")
+        let pattern = p
+            .get("attention.sliding_window_pattern")
             .and_then(GgufValue::as_bools)
             .filter(|p| p.len() as u64 >= n_main + n_mtp)
             .ok_or_else(|| {

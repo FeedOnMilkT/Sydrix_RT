@@ -4,11 +4,11 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::gguf_plan::Hyperparameters;
 use super::{
-    ArchError, ArchPlan, AttnDims, OutTensor, activation_dtype, attention_tensors, f32_decimal,
-    hf_name_with,
+    ArchError, ArchPlan, AttnDims, OutTensor, activation_dtype, attention_tensors, hf_name_with,
 };
-use crate::gguf::{GgufFile, GgufValue};
+use crate::gguf::GgufFile;
 
 #[derive(Debug, Deserialize)]
 struct Config {
@@ -164,64 +164,29 @@ pub fn plan(config: &Value) -> Result<ArchPlan, ArchError> {
 /// `convert_hf_to_gguf.py`, Qwen3Model). Structure that GGUF expresses through tensors (tied
 /// output, attention bias) is read from the tensor table.
 pub fn config_from_gguf(file: &GgufFile) -> Result<Value, ArchError> {
-    let key = |k: &str| format!("qwen3.{k}");
-    let get = |k: &str| file.get(&key(k));
-    let int = |k: &str| {
-        get(k)
-            .and_then(GgufValue::as_u64)
-            .ok_or_else(|| ArchError::Config(format!("GGUF missing integer {}", key(k))))
-    };
-    let float = |k: &str| {
-        get(k)
-            .and_then(GgufValue::as_f64)
-            .map(f32_decimal)
-            .ok_or_else(|| ArchError::Config(format!("GGUF missing float {}", key(k))))
-    };
-    let has = |name: &str| file.tensors.iter().any(|t| t.name == name);
-    let embd = file
-        .tensors
-        .iter()
-        .find(|t| t.name == "token_embd.weight")
-        .ok_or_else(|| ArchError::Config("GGUF has no token_embd.weight".into()))?;
-    let vocab_size = *embd
-        .dims
-        .get(1)
-        .ok_or_else(|| ArchError::Config("token_embd.weight is not 2-D".into()))?;
-    let n_heads = int("attention.head_count")?;
-    let hidden = int("embedding_length")?;
-    let head_dim = match get("attention.key_length") {
-        Some(v) => v
-            .as_u64()
-            .ok_or_else(|| ArchError::Config("attention.key_length is not an integer".into()))?,
-        None => hidden / n_heads.max(1),
-    };
-    if get("attention.value_length")
-        .and_then(GgufValue::as_u64)
-        .is_some_and(|v| v != head_dim)
-    {
-        return Err(ArchError::Unsupported(
-            "attention.value_length differs from key_length".into(),
-        ));
-    }
+    let p = Hyperparameters::new(file)?;
+    let n_heads = p.int("attention.head_count")?;
+    let hidden = p.int("embedding_length")?;
+    let head_dim = p.head_dim(hidden, n_heads)?;
     // Any RoPE scaling makes the plan reject the model (same as a config.json with it set).
-    let rope_scaling = match get("rope.scaling.type").and_then(GgufValue::as_str) {
+    let rope_scaling = match p.text("rope.scaling.type") {
         None | Some("none") => Value::Null,
         Some(kind) => json!({"rope_type": kind}),
     };
     Ok(json!({
         "model_type": "qwen3",
-        "vocab_size": vocab_size,
+        "vocab_size": p.vocab_size()?,
         "hidden_size": hidden,
-        "num_hidden_layers": int("block_count")?,
+        "num_hidden_layers": p.int("block_count")?,
         "num_attention_heads": n_heads,
-        "num_key_value_heads": int("attention.head_count_kv")?,
+        "num_key_value_heads": p.int("attention.head_count_kv")?,
         "head_dim": head_dim,
-        "intermediate_size": int("feed_forward_length")?,
-        "rms_norm_eps": float("attention.layer_norm_rms_epsilon")?,
-        "rope_theta": float("rope.freq_base")?,
-        "max_position_embeddings": int("context_length")?,
-        "tie_word_embeddings": !has("output.weight"),
-        "attention_bias": has("blk.0.attn_q.bias"),
+        "intermediate_size": p.int("feed_forward_length")?,
+        "rms_norm_eps": p.float("attention.layer_norm_rms_epsilon")?,
+        "rope_theta": p.float("rope.freq_base")?,
+        "max_position_embeddings": p.int("context_length")?,
+        "tie_word_embeddings": !p.has_tensor("output.weight"),
+        "attention_bias": p.has_tensor("blk.0.attn_q.bias"),
         "rope_scaling": rope_scaling,
         "use_sliding_window": false,
         "hidden_act": "silu",
