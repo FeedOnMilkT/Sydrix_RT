@@ -59,6 +59,7 @@ HEAD = 6  # eighths
 ROWS_TILE = 64  # of a matrix: what the two units get of one is a multiple of this
 OTHER_HEADS = (4, 8)
 EIGHTHS = 6  # of the matrices' rows, while it is found out how many matrices are best
+LEAST = 4  # eighths that are tried in any case
 EXPERTS = 4  # in one call
 ROWS_STEP = 64  # of the tokens that each of them gets
 SHARES = (1.0, 1.5, 2.0)  # of a chunk: the passes that a set is timed on
@@ -423,8 +424,13 @@ class Calibration:
         one, two = best(1), best(2)
         if one is None or two is None:
             return []
-        self.time([replace(one, eighths=n) for n in range(4, EIGHTHS)]
+        self.time([replace(one, eighths=n) for n in range(LEAST, EIGHTHS)]
                   + [replace(two, eighths=n) for n in range(EIGHTHS + 1, 9)])  # fmt: skip
+        # A GPU that is much faster than the Neural Engine is better off with even more.
+        for n in range(LEAST - 1, 0, -1):
+            if best(1) != replace(one, eighths=n + 1):
+                break
+            self.time([replace(one, eighths=n)])
         return list(dict.fromkeys(v for v in (best(1), best(2)) if v is not None))
 
     def measure(self, sizes: Sequence[int], prompts: list[int], memory: int) -> list[Timed]:

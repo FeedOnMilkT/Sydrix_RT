@@ -203,10 +203,11 @@ class Dense(unittest.TestCase):
         self.assertEqual({g["kind"] for g in found["graphs"]}, {"product"})
         self.assertEqual((found["experts_head"], doc["version"]), (0, 5))
 
-    def measured(self, two_matrices: float, most_tokens: int = 1024) -> list[Variant]:
+    def measured(self, two_matrices: float, most_tokens: int = 1024,
+                 for_one: int = 5) -> list[Variant]:  # fmt: skip
         """What is timed when one matrix takes a pass of two chunks 0.9 of the time of the GPU
-        alone, two take `two_matrices`, 7/8 of the rows are best for it, but 5/8 for one chunk, and
-        there is memory for chunks of `most_tokens`."""
+        alone, two take `two_matrices`, 7/8 of the rows are best for it, but `for_one` eighths for
+        one chunk, and there is memory for chunks of `most_tokens`."""
         run, timed = calibration(), []
         run.shapes = DENSE
         run.alone_runs, run.engine, run.ratios = [], SimpleNamespace(seconds=lambda *_: [{}]), {}
@@ -216,7 +217,7 @@ class Dense(unittest.TestCase):
             for v in variants:
                 pair = 0.9 if v.products == 1 else two_matrices
                 if v.tokens <= most_tokens:
-                    run.ratios[v] = {v.tokens: 0.8 + 0.1 * abs(v.eighths - 5),
+                    run.ratios[v] = {v.tokens: 0.8 + 0.1 * abs(v.eighths - for_one),
                                      2 * v.tokens: pair + 0.1 * abs(v.eighths - 7)}  # fmt: skip
 
         run.time, run.choose = time, lambda *_: []
@@ -232,6 +233,11 @@ class Dense(unittest.TestCase):
             self.assertEqual(found, [(1, 6), (2, 6), (1, 4), (1, 5), (best, 7), (best, 8)])
             others = [(v.tokens, v.products, v.eighths) for v in timed if v.tokens != 512]
             self.assertEqual(others, [(256, 1, 5), (256, best, 7), (1024, 1, 5), (1024, best, 7)])
+
+    def test_a_fast_gpu_keeps_most_of_a_matrix(self):
+        timed = self.measured(0.6, for_one=2)
+        self.assertEqual([v.eighths for v in timed if v.tokens == 512], [6, 6, 4, 5, 7, 8, 3, 2, 1])
+        self.assertIn(Variant(1024, 0, 0, 1, 2), timed)
 
     def test_without_memory_for_a_size_another_one_tells(self):
         timed = self.measured(0.6, most_tokens=256)
