@@ -324,8 +324,9 @@ mod tests {
     fn a_template_and_parser_that_agree_round_trip() -> anyhow::Result<()> {
         let t = template(CHATML)?;
         assert!(shows_tools(&t));
+        // Formats that end a turn with the same token are all candidates.
         let names: Vec<&str> = formats_of(&t).iter().map(|f| f.name).collect();
-        assert_eq!(names, ["qwen3"]);
+        assert_eq!(names, ["qwen3", "function_xml"]);
         let outcome = round_trip(&t, format("qwen3")?);
         assert!(matches!(outcome, Outcome::Same(_)), "{outcome:?}");
         Ok(())
