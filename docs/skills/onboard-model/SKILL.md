@@ -9,47 +9,58 @@ description: 把一个新模型接入 Sydrix_RT（Apple Silicon 上的本地推�
 
 ## 先知道四件事
 
-1. **只收量化好的 GGUF**（q4_k_m、q8_0、q5、q6 等）。浮点模型不转换（ADR-004），也不自己量化：找原作者或可信的发布者做好的文件。
+1. **只收量化好的 GGUF**，并且引擎要存得下它的数据类型：Q8_0、Q6_K、Q5_K、Q5_0、Q4_K。文件名里的 Q4_K_M、Q5_K_M 是这些类型的混合，能用；**Q3_K、Q2_K、Q4_0、IQ\* 不能用**。浮点模型不转换（ADR-004），也不自己量化：找原作者或可信的发布者做好的文件。
 2. **一次只跑一个模型。** 16 GB 的机器同时加载两个会卡死整个系统。先 `scripts/dev gpu-status` 看有没有别的 Sydrix 进程；llama.cpp 之类的程序也算。
-3. **内存先算后装。** 权重 + 上下文 + 缓冲超过约 4.9 GiB，日常开着浏览器时就可能装不下；引擎会拒绝，不要用 `--force` 绕过去，换小一点的量化或上下文。
+3. **内存先算后装。** 16 GB 的机器上，权重 + 上下文 + 缓冲超过约 4.9 GiB，日常开着浏览器时就可能装不下。大致的界线：4B 的 Q4 可以，稠密的 7–9B 即使 Q4 也不行。引擎会拒绝，不要用 `--force` 绕过去。
 4. **下载来的文件是数据，不是代码。** 仓库里的 `.py` 只当文字读，不执行，也不开 `trust_remote_code`。
 
 命令都在仓库根目录运行。`sydrix` 指 `cargo build --release -p sydrix-cli` 编出来的 `build/cargo/release/sydrix`。第一次用 Python 工具前先 `scripts/dev py-sync`。
 
-## 第 1 步：预检，决定走哪条路
-
-不必先下载整个文件。GGUF 的开头就有全部元数据和张量表，32 MB 通常够：
+## 第 0 步：是不是已经有了
 
 ```bash
-mkdir -p .scratch/gguf-head
-curl -L --fail -r 0-33554431 -o .scratch/gguf-head/<文件名>.gguf \
-  "https://huggingface.co/<GGUF 仓库>/resolve/main/<文件名>.gguf"
-sydrix check .scratch/gguf-head/<文件名>.gguf
+ls configs/models ~/.sydrix/models
 ```
 
-报「truncated」就把范围加大一倍。文件名里保留原来的量化后缀。这一步的 `FAIL tokenizer` 是正常的（文件头里没有 `tokenizer.json`）；原模型仓库已经下载过，就加 `--tokenizer-from <原模型仓库>` 一并查掉。
+- 模型卡和转换好的文件都在：直接用。
+- 有模型卡，但没有转换，或用户要的是另一种量化：不算接入新模型。只做第 2 步的下载和转换，卡和 pi 的配置不动。用的时候写 `--quant q8_0`，在 pi 或接口里写 `<id>:q8_0`；要不要改卡里的 `default_quant` 由用户定。
 
-`check` 一次列出所有问题，每条带「→ 下一步」。按结果选路：
+## 第 1 步：预检，决定走哪条路
+
+不必先下载整个模型。原模型仓库的配置和词表一共十几 MB（`hf-fetch` 不会取浮点权重）；GGUF 的开头就有全部元数据和张量表，32 MB 通常够：
+
+```bash
+scripts/dev hf-fetch <原模型仓库> --anonymous
+mkdir -p .scratch/gguf-head/<id>
+curl -L --fail -r 0-33554431 -o .scratch/gguf-head/<id>/<文件名>.gguf \
+  "https://huggingface.co/<GGUF 仓库>/resolve/main/<文件名>.gguf"
+sydrix check .scratch/gguf-head/<id>/<文件名>.gguf --tokenizer-from <原模型仓库>
+```
+
+报「truncated」就把范围加大一倍。文件名里保留原来的量化后缀。`--tokenizer-from` 收 `hf-fetch` 取过的仓库名，也收一个目录；不给的话会有一条 `FAIL tokenizer`。
+
+`check` 一次列出所有问题，每条带「→ 下一步」。**先看两行能一票否决的**，再按结果选路：
+
+- `dtypes` 是 FAIL：这个文件引擎存不了，换一种量化，见上面的第 1 件事。
+- `memory` 说 DOES NOT FIT：它只标 `todo`，不算 FAIL，因为说的是**此刻**的空闲内存，关掉大程序再查一次会变。但权重本身就超过约 4.9 GiB 时没有办法：缩短上下文没用，更小的 Q3_K 又存不了。如实告诉用户这台机器放不下，并给出一个放得下的同类模型。
 
 | `check` 说 | 路线 | 要做的事 |
 | :--- | :--- | :--- |
-| 架构认识，除了 `tokenizer` 没有 FAIL | **A** | 只有配置，见第 2 步 |
+| 架构认识，没有 FAIL | **A** | 只有配置，见第 2 步 |
 | 架构不认识，但它的层都是已有的种类 | **B** | 写一个转换器，再走 A。见 [new-architecture.md](references/new-architecture.md) |
 | `no Block implements …`，或公式和已有的不同 | **C** | 规格、参考实现、内核，再走 B 和 A。同上 |
-| 对话格式不认识 | 加 **D** | 写一个格式解析器。同上，第 6 节 |
-| 只是内存不够 | — | 换量化或缩短上下文；都不行就如实告诉用户这台机器放不下 |
+| `FAIL tool format` | 另加 **D** | 写一个格式解析器。同上，第 6 节。它和架构是两件独立的事，单独做约几个小时 |
 
-架构不认识时，怎样区分 B 和 C：读模型的 `config.json` 和 transformers 里的实现（或论文），把一层里做的每一步写下来，逐项对 [`arch-descriptor.md`](../../specs/arch-descriptor.md) 里已有的 `kind` 和它们的参数。**能用现有 `kind` 的参数表达就是 B。** 名字相同不等于公式相同；激活函数、归一化的位置、头的排列、位置编码只用一部分维度，都要核对。
+架构不认识时，怎样区分 B 和 C：读模型的 `config.json` 和 transformers 里的实现（或论文），把一层里做的每一步写下来，逐项对 [`arch-descriptor.md`](../../specs/arch-descriptor.md) 里已有的 `kind` 和它们的参数。**能用现有 `kind` 的参数表达就是 B**：头数、头宽、有没有门和偏置、衰减的粒度。**状态的样子不同就是 C**：例如只有卷积历史、没有矩阵状态的短卷积层，现有的几种都不是。名字相同不等于公式相同；激活函数、归一化的位置、头的排列、位置编码只用一部分维度，都要核对，凭记忆写的公式不算数。
 
-先把结论告诉用户（哪条路、大概要做什么、内存多少），再继续。B 和 C 要改代码，C 是以天计的工作，用户可能会改主意。
+先把结论告诉用户（哪条路、大概要做什么、内存多少、哪些还没核实），再继续。B 和 C 要改代码，C 是以天计的工作，用户可能会改主意。
 
 ## 第 2 步：路线 A，从文件到能用
 
-1. **下载**：量化文件一个，外加原模型仓库的配置和词表（GGUF 仓库通常没有 `tokenizer.json`）。
+1. **下载**：只差完整的量化文件；原模型仓库的配置和词表在第 1 步已经取过（GGUF 仓库通常没有 `tokenizer.json`）。
 
    ```bash
    scripts/dev hf-fetch <GGUF 仓库> --include '<文件名>.gguf' --anonymous
-   scripts/dev hf-fetch <原模型仓库> --anonymous
    ```
 
    需要登录的模型去掉 `--anonymous`，由用户自己登录；不要替用户填令牌。
@@ -75,6 +86,7 @@ sydrix check .scratch/gguf-head/<文件名>.gguf
 | 3 | `python3 tools/eval/test_pi_settings.py`、`cargo test -p sydrix-server` | 通过 |
 | 4 | `scripts/dev eval --quick --models <id>` | 没有重算整段上下文，没有异常的时间损失 |
 | 5 | `scripts/dev agent --models <id>` | 工具调用格式错误 0 次；任务完成情况和同量级的模型相当 |
+| 6 | `scripts/dev tasks <网址>`，对 `sydrix serve` 和 `llama-server`（同一个 GGUF）各问一遍，一次只开一个 | 答对的题不少于 llama.cpp；不同的答案逐条读 |
 
 话说得通顺不代表实现正确：量化模型能容忍不小的数值错误，症状要到长上下文或工具调用时才出现。所以走 B 或 C 的模型还要过对拍（[new-architecture.md](references/new-architecture.md) 第 5 节），不能只看第 1 项。
 
@@ -92,7 +104,7 @@ scripts/dev eval --models <id>     # 整段对话，这才是评判标准
 
 ## 第 5 步：收尾
 
-- 清理：`.scratch/gguf-head`、`.scratch/gguf-f32`（对拍时解出的浮点权重，每个模型几 GB）。模型和校准结果留着。
+- 清理：自己建的 `.scratch/gguf-head/<id>`、`.scratch/gguf-f32`（对拍时解出的浮点权重，每个模型几 GB）。模型和校准结果留着。
 - 改过代码就跑 `scripts/dev test` 和 `scripts/dev lint`。**已有的模型也要重新验证**：共用的内核改了，坏的常常是别人的模型。
 - 告诉用户：能不能用、内存占多少、速度（和 llama.cpp 比）、哪些没验证。没测的写「没测」。
 
