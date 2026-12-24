@@ -58,13 +58,14 @@ summary: "C++ 引擎与 Rust 前端之间唯一的跨语言边界：设计规则
 结构体布局（Rust 侧有 `size_of` 断言守护）：
 
 ```c
-typedef struct sdx_runtime_config {      /* 32 bytes */
+typedef struct sdx_runtime_config {      /* 40 bytes */
   uint32_t struct_size;
   sdx_profile profile;
   uint32_t allowed_units;       /* SDX_UNIT_* mask; units not present on the machine are ignored */
   const char* metallib_path;    /* NULL = built-in default path */
   uint32_t memory_wait_seconds; /* 0 = use $SYDRIX_MEMORY_WAIT or fail immediately (ADR-007 ⑥) */
   uint32_t min_headroom_mib;    /* 模型需要时最少给系统留多少；0 = 按档位。只能调低（ADR-007 ②） */
+  uint32_t squeeze_mib;         /* 内存不够时，加载模型前最多从闲置程序挤出多少；0 = 不挤（ADR-007 ②） */
 } sdx_runtime_config;
 
 typedef struct sdx_device_info {         /* 104 bytes */

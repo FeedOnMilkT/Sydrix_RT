@@ -70,6 +70,7 @@ add_library(sydrix STATIC
   src/resource/coordinator.cpp
   src/resource/memory.cpp
   src/resource/resource_policy.cpp
+  src/resource/squeeze.cpp
   src/resource/watchdog.cpp
   src/runtime/execution_plan.cpp
   src/runtime/ane_offload.cpp
@@ -129,6 +130,7 @@ if(SYDRIX_BUILD_TESTS)
     tests/test_sampler_gpu.cpp
     tests/test_sdx_file.cpp
     tests/test_session_state.cpp
+    tests/test_squeeze.cpp
     tests/test_watchdog.cpp
     tests/reference/dtype_codec.cpp
     tests/reference/ref_forward.cpp

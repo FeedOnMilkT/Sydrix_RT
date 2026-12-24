@@ -25,9 +25,13 @@ min_p = 0.0
 # min_headroom_mib: this model takes nearly all of a 16 GB machine and runs with nothing else next
 # to it, so it may leave less to the system than the profile's 1 GiB (ADR-007 ②). When memory runs
 # out all the same, the watchdog still stops growth, throttles and releases.
+# squeeze_mib: when memory is short, `serve` and `run` first have the system compress up to this much
+# of what idle programs hold (ADR-007 ②). No program is ended, it stops as soon as the system
+# reports pressure or swaps, and the check of the memory afterwards is as strict as before.
 [profiles.dedicated]
 max_context = 16384
 min_headroom_mib = 256
+squeeze_mib = 3584
 
 [profiles.companion]
 max_context = 8192

@@ -47,6 +47,10 @@ pub struct CardProfile {
     /// `RuntimeOptions::min_headroom_mib`, for a model that needs nearly the whole machine.
     #[serde(default)]
     pub min_headroom_mib: u32,
+    /// `RuntimeOptions::squeeze_mib`, for `serve` and `run`. Benchmarks do not use it: they should
+    /// find the machine as it is.
+    #[serde(default)]
+    pub squeeze_mib: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -204,6 +208,8 @@ mod tests {
         let own = ModelCard::of(id, &dir)?;
         assert_eq!(own.profiles.dedicated.min_headroom_mib, 512);
         assert_eq!(own.profiles.companion.min_headroom_mib, 0);
+        assert!(own.profiles.dedicated.squeeze_mib > 0);
+        assert_eq!(own.profiles.companion.squeeze_mib, 0); // it is there to leave room
         // A misspelt setting is an error, and so is the card of another model.
         write(&built_in.replace("min_headroom_mib = 256", "min_headrom_mib = 512"))?;
         assert!(ModelCard::of(id, &dir).is_err());

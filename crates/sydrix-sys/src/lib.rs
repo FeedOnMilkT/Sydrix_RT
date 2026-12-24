@@ -43,6 +43,7 @@ pub struct sdx_runtime_config {
     pub metallib_path: *const c_char,
     pub memory_wait_seconds: u32,
     pub min_headroom_mib: u32,
+    pub squeeze_mib: u32,
 }
 
 #[repr(C)]
@@ -412,7 +413,7 @@ mod tests {
 
     #[test]
     fn struct_layouts_match_c() {
-        assert_eq!(std::mem::size_of::<sdx_runtime_config>(), 32);
+        assert_eq!(std::mem::size_of::<sdx_runtime_config>(), 40);
         assert_eq!(std::mem::size_of::<sdx_device_info>(), 104);
         assert_eq!(std::mem::size_of::<sdx_host_policy>(), 12);
         assert_eq!(std::mem::size_of::<sdx_file_info>(), 32);

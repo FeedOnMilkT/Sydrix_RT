@@ -208,6 +208,7 @@ impl Worker {
                 profile: options.profile,
                 memory_wait_seconds: options.memory_wait_seconds,
                 min_headroom_mib: model.card.profiles.get(options.profile).min_headroom_mib,
+                squeeze_mib: model.card.profiles.get(options.profile).squeeze_mib,
                 ..RuntimeOptions::default()
             },
             load: LoadOptions {

@@ -3,6 +3,7 @@
 #include "backends/metal/chip_id.hpp"
 #include "core/clock.hpp"
 #include "core/log.hpp"
+#include "resource/squeeze.hpp"
 
 namespace sydrix::runtime {
 
@@ -55,6 +56,7 @@ Result<std::unique_ptr<Runtime>> Runtime::create(const RuntimeConfig& config) {
   rt->info_.available_units = present & config.allowed_units;
   rt->policy_ = resource::resource_policy(config.profile, rt->info_.unified_memory_bytes,
                                           rt->info_.gpu_recommended_working_set_bytes);
+  rt->usual_min_headroom_ = rt->policy_.min_headroom_bytes;
   resource::lower_min_headroom(rt->policy_, config.min_headroom_mib);
   rt->reset_stats();
   rt->ledger_.set_budget(rt->memory_budget_bytes());
@@ -84,6 +86,34 @@ void Runtime::make_room(uint64_t essential_bytes) {
     log::warn("memory is tight: the model leaves " + resource::format_bytes(headroom) +
               " to other programs instead of " + resource::format_bytes(before));
   }
+}
+
+bool Runtime::squeeze_for(uint64_t essential_bytes, uint64_t more_bytes) {
+  // More than where the stress tests saw much swapping begin (ADR-007 ②).
+  constexpr uint64_t kMargin = 512ULL << 20;
+  const auto view = ledger_.admission_view();
+  // Aims for the usual headroom even if the model may be admitted with less: other programs keep
+  // running next to it. Beyond the budget no free memory helps.
+  const uint64_t most = uint64_t{config_.squeeze_mib} << 20;
+  const uint64_t needed = essential_bytes + view.peer_uncommitted + view.self_uncommitted;
+  const uint64_t wanted = needed + more_bytes + usual_min_headroom_ + resource::kSqueezeStep;
+  if (most == 0 || !view.system_checked || view.held_total != 0 ||
+      essential_bytes > view.profile_remaining || view.system_reclaimable >= wanted ||
+      view.system_reclaimable + most < needed + policy_.min_headroom_bytes) {
+    return false;
+  }
+  log::warn("memory is short by " + resource::format_bytes(wanted - view.system_reclaimable) +
+            ": having the system compress what idle programs hold, which takes some seconds");
+  // It would take the pressure made here for a danger. squeeze() has its own reasons to stop.
+  watchdog_->stop();
+  const auto result = resource::squeeze(
+      {.wanted_bytes = wanted, .most_bytes = most, .keep_bytes = usual_min_headroom_ + kMargin},
+      resource::SqueezeHost::system());
+  watchdog_->start();
+  log::warn("reclaimable memory went from " + resource::format_bytes(result.before_bytes) + " to " +
+            resource::format_bytes(result.after_bytes) + " (" +
+            std::string(resource::squeeze_end_name(result.end)) + ")");
+  return true;
 }
 
 Status Runtime::selftest() {

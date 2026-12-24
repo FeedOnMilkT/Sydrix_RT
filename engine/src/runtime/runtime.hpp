@@ -29,6 +29,9 @@ struct RuntimeConfig {
   // Lowers the profile's ResourcePolicy::min_headroom_bytes for a model that needs nearly the whole
   // machine (0 = the profile's).
   uint32_t min_headroom_mib = 0;
+  // The most that loading a model may squeeze out of idle programs when the system has too little
+  // left (resource/squeeze.hpp); 0 = nothing.
+  uint32_t squeeze_mib = 0;
   // Kernel launch parameters; unset = the tuned values for this chip (find_chip_profile). Set by
   // the kernel benchmark and by tests.
   std::optional<backends::metal::ChipProfile> chip;
@@ -117,6 +120,12 @@ class Runtime {
   // it any more.
   void make_room(uint64_t essential_bytes);
 
+  // Before loading a model that cannot run without `essential_bytes` and can use `more_bytes`: if
+  // the system cannot give both and keep the profile's least headroom, has it compress what idle
+  // programs hold, up to RuntimeConfig::squeeze_mib. Leaves them alone if the model would not fit
+  // even so. Takes seconds. Returns whether it did anything.
+  bool squeeze_for(uint64_t essential_bytes, uint64_t more_bytes);
+
   void set_pacing(const Pacing& pacing) {
     pacing_ = pacing;
     ledger_.set_budget(memory_budget_bytes());
@@ -137,6 +146,7 @@ class Runtime {
 
   RuntimeConfig config_;
   resource::ResourcePolicy policy_;
+  uint64_t usual_min_headroom_ = 0;  // the profile's, before a model lowers it
   backends::metal::ChipProfile chip_;
   uint32_t memory_wait_seconds_ = 0;
   DeviceInfo info_;

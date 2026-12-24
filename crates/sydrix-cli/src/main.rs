@@ -367,11 +367,26 @@ fn main() -> anyhow::Result<()> {
                     "max fitting ctx    {} / {} tokens",
                     plan.fit_context, plan.model_context_length
                 );
+                // `serve` and `run` may have the system compress idle programs first.
+                let most = u64::from(resolved.card.profiles.get(profile).squeeze_mib) << 20;
+                let short = plan.total_bytes.saturating_sub(plan.available_bytes);
+                let after_squeeze =
+                    !plan.fits && short <= most && plan.total_bytes <= plan.profile_budget_bytes;
                 println!(
                     "verdict            {}",
-                    if plan.fits { "FITS" } else { "DOES NOT FIT" }
+                    if plan.fits {
+                        "FITS".to_string()
+                    } else if after_squeeze {
+                        format!(
+                            "SHORT BY {:.2} GiB; serve and run first try to squeeze that out of idle programs (at most {:.2} GiB)",
+                            gib(short),
+                            gib(most)
+                        )
+                    } else {
+                        format!("DOES NOT FIT, short by {:.2} GiB", gib(short))
+                    }
                 );
-                if !plan.fits {
+                if !plan.fits && !after_squeeze {
                     anyhow::bail!(
                         "model {} at ctx {} does not fit (needs {:.2} GiB, available {:.2} GiB, at most {} tokens fit)",
                         resolved.name,

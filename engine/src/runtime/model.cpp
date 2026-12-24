@@ -37,6 +37,8 @@ Status verify_checksums(const format::SdxHeader& header, const format::MappedFil
 constexpr double kReclaimSettleSeconds = 8.0;
 static_assert(kReclaimSettleSeconds > resource::WatchdogConfig{}.hysteresis_seconds + 1.0);
 
+constexpr double kPressureSettleSeconds = 3.0;
+
 // Where the Neural Engine graphs that `options` asks for would be; empty: nowhere.
 std::filesystem::path ane_dir(const Runtime& runtime, const std::filesystem::path& path,
                               const format::SdxHeader& header, const LoadOptions& options) {
@@ -115,7 +117,14 @@ Result<std::unique_ptr<Model>> Model::load(Runtime& runtime, const std::filesyst
   const uint64_t essential =
       model->weight_bytes_ + StatePool::essential_bytes(model->plan_, StatePool::Shape{}, true);
   runtime.memory().wait_available(essential, settle);
+  // With room for the Neural Engine graphs too: they come later, when it is too late to squeeze.
+  const bool squeezed = runtime.squeeze_for(
+      essential, model->products_found_ ? AneProducts::bytes_of(*model->products_found_) : 0);
   runtime.make_room(essential);
+  if (squeezed) {
+    // Pressure that the squeezing caused is over in a moment.
+    runtime.memory().wait_available(model->weight_bytes_, kPressureSettleSeconds);
+  }
   auto reserved = runtime.memory().reserve(resource::MemCategory::kWeights, model->weight_bytes_,
                                            "weights of " + model->model_id_);
   if (!reserved.is_ok()) {

@@ -68,6 +68,9 @@ pub struct RuntimeOptions {
     /// Least memory (MiB) left to the system when a model needs the rest; 0 = the profile's, which
     /// this can only lower.
     pub min_headroom_mib: u32,
+    /// Most memory (MiB) that loading a model may squeeze out of idle programs when the system has
+    /// too little left; 0 = nothing.
+    pub squeeze_mib: u32,
 }
 
 impl Default for RuntimeOptions {
@@ -78,6 +81,7 @@ impl Default for RuntimeOptions {
             metallib: None,
             memory_wait_seconds: 0,
             min_headroom_mib: 0,
+            squeeze_mib: 0,
         }
     }
 }
@@ -206,6 +210,7 @@ impl Runtime {
         }
         config.memory_wait_seconds = options.memory_wait_seconds;
         config.min_headroom_mib = options.min_headroom_mib;
+        config.squeeze_mib = options.squeeze_mib;
         let mut raw = std::ptr::null_mut();
         // SAFETY: config and metallib outlive the call; raw is a valid out-pointer.
         check(unsafe { sys::sdx_runtime_create(&config, &mut raw) })?;
