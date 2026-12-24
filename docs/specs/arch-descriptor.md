@@ -54,18 +54,20 @@ summary: "写入 .sdx 头部 arch 字段的规范化模型结构描述 v1：字�
 {"mixer": {"kind": "<mixer-kind>", ...参数}, "ffn": {"kind": "<ffn-kind>", ...参数}}
 ```
 
-每层固定结构为 pre-norm 残差：`x = x + mixer(attn_norm(x))`，`x = x + ffn(ffn_norm(x))`。需要额外 norm 的结构（Gemma 的 post-norm、sandwich norm）用层级字段 `"post_mixer_norm": true` / `"post_ffn_norm": true` 表达，默认 `false`。
+每层固定结构为 pre-norm 残差：`x = x + mixer(attn_norm(x))`，`x = x + ffn(ffn_norm(x))`。两个子块可以缺一个（写成 `null` 或不写），但不能都缺：Nemotron-H 的每一层只有一个 mixer 或只有一个 ffn，缺的那一半连同它的 norm 都不存在（P7 起）。需要额外 norm 的结构（Gemma 的 post-norm、sandwich norm）用层级字段 `"post_mixer_norm": true` / `"post_ffn_norm": true` 表达，默认 `false`。
 
 ## 4. kind 登记表
 
 | 位置 | kind | 状态 | 首次需要 | 参数 |
 | :--- | :--- | :--- | :--- | :--- |
-| mixer | `gqa` | **定稿** | P1 Qwen3 | `n_heads`、`n_kv_heads`、`head_dim`、`qk_norm`（bool，每个 head 上做 RMSNorm）、`bias`（bool，QKV 是否带偏置，默认 `false`） |
+| mixer | `gqa` | **定稿** | P1 Qwen3 | `n_heads`、`n_kv_heads`、`head_dim`、`qk_norm`（bool，每个 head 上做 RMSNorm）、`bias`（bool，QKV 是否带偏置，默认 `false`）、`output_gate`（bool，默认 `false`，P7 Qwen3.5 起：注意力的结果先逐元素乘 `sigmoid(g)` 再过 `attn.o`，`g` 与 q、k、v 同一次投影得到，宽 `n_heads·head_dim`） |
 | mixer | `swa` | 登记 | P5 Mellum | `gqa` 的全部参数 + `window`（int > 0）：位置 `t` 只看 `(t − window, t]`，即连同自己共 `window` 个位置。引擎据此只保留最近一段 KV（[ADR-016](../kb/decisions/adr-016-memory-for-both-units.md)） |
-| mixer | `mamba2` | 登记 | P7 Nemotron | `d_state`、`d_conv`、`n_groups`、`expand`、`head_dim`；循环状态 fp32 |
+| mixer | `mamba2` | 登记 | P7 Nemotron | 选择性状态空间模型，见 §4.6：`n_heads`、`head_dim`、`d_state`、`n_groups`、`conv_kernel`（int ≥ 2）、`conv_bias`（bool，默认 `false`）。没有位置编码；循环状态 fp32 |
+| mixer | `gated_delta_net` | 登记 | P7 Qwen3.5 | 线性注意力（门控 delta 规则），与 `kda` 同族，见 §4.5：`n_heads`、`n_qk_heads`、`head_dim`、`conv_kernel`（int ≥ 2）。没有位置编码；循环状态 fp32 |
 | mixer | `kda` | 登记 | P6 Ling | 线性注意力（门控 delta 规则），见 §4.2：`n_heads`、`head_dim`、`conv_kernel`（int ≥ 2）、`decay_floor`（float < 0）。没有位置编码；循环状态 fp32 |
 | mixer | `gated_mla` | 登记 | P6 Ling | 逐头门控的多头潜在注意力，见 §4.3：`n_heads`、`q_rank`、`kv_rank`、`nope_dim`、`v_dim`；旋转部分的宽度是 `rope.rotary_dim` |
 | ffn | `dense_swiglu` | **定稿** | P1 | `intermediate`；计算 `down(silu(gate(x)) * up(x))` |
+| ffn | `dense` | 登记 | P7 Nemotron | 没有门的两层 FFN：`down(act(up(x)))`。`intermediate`、`activation`（目前只有 `"relu2"`，即 `max(x, 0)²`） |
 | ffn | `moe` | 登记 | P5 | `n_experts`、`top_k`、`n_shared`（默认 `0`）、`expert_intermediate`、`router`（见 §4.4）。输出 `Σ p_e · down_e(silu(gate_e(x)) * up_e(x))`，对选中的 `top_k` 个专家求和，再加上 `n_shared` 个共享专家：它们对每个 token 都参与，`p = 1` |
 | head | `mtp` | 登记 | P5 Mellum | 多 token 预测头，见 §4.1 |
 
@@ -123,6 +125,40 @@ out     = attn.o · concat_h( sigmoid(g[h]) · Σ_t softmax(score)[t] · v[t] )
 4. 在留下的专家里取 `r` 最大的 `top_k` 个。
 5. `p_e = scale · s_e`，`norm_topk` 时先除以选中的 `s_e` 之和。偏置只影响挑选，不进入 `p`。
 
+### 4.5 `gated_delta_net`
+
+记 `H = n_heads`（值的头数），`Q = n_qk_heads`（查询和键的头数，整除 `H`），`D = head_dim`。值的第 `h` 个头用第 `h mod Q` 个查询头和键头。`S` 与 §4.2 相同，是每个值头一个 `[D, D]` 矩阵：
+
+```
+q, k, v, z, b, a = split( proj · x )               # Q·D, Q·D, H·D, H·D, H, H
+q, k, v = silu( causal_conv(q) ), silu( causal_conv(k) ), silu( causal_conv(v) )
+q, k    = q / sqrt(Σq² + 1e-6), k / sqrt(Σk² + 1e-6)              # 每个头各自归一
+f       = exp( decay_scale[h] · softplus(a[h] + decay_bias[h]) )  # 每个值头一个数，decay_scale < 0
+S       = f · S                                                   # 先衰减
+S       = S + sigmoid(b[h]) · k ⊗ (v − kᵀS)                       # 再写入：误差的 delta 规则
+o       = D^-0.5 · qᵀS
+out     = attn.o · ( rmsnorm(o; o_norm) * silu(z) )
+```
+
+`causal_conv` 同 §4.2。与 `kda` 的差别只有三处：遗忘是每个头一个数而不是每个键维一个；查询和键的头可以少于值的头；输出门是 `silu(z)`。
+
+**头的次序**：Hugging Face 把共用一个键头的几个值头排在一起（值头 `h` 用键头 `h / (H/Q)`），llama.cpp 转换时已改成上面的 `h mod Q`。`v`、`z`、`b`、`a`、`conv` 的 v 部分、`decay_*` 和 `attn.o` 的列都按这个次序。
+
+### 4.6 `mamba2`
+
+记 `H = n_heads`，`D = head_dim`，`W = H·D`，`N = d_state`，`G = n_groups`（整除 `H`）。第 `h` 个头属于第 `g = h / (H/G)` 组，同组的头共用 `B`、`C`。`S` 是每个头的状态 `[D, N]`，从 0 开始：
+
+```
+z, x, B, C, dt = split( proj · u )                 # W, W, G·N, G·N, H
+x, B, C = silu( causal_conv(x) + conv_bias ), …    # 三者一起卷积，逐通道
+dt      = softplus( dt + dt_bias )                 # 每个头一个数
+S       = exp( dt · decay_scale[h] ) · S + dt · x ⊗ B[g]          # decay_scale < 0
+y       = S · C[g] + skip[h] · x
+out     = attn.o · rmsnorm( y * silu(z); o_norm )  # 每组 W/G 个元素各自归一
+```
+
+`causal_conv` 同 §4.2。状态是全部 `S` 加上 `x, B, C` 最近 `conv_kernel − 1` 个位置的卷积输入。
+
 ## 5. 规范张量名（P1 定稿部分）
 
 张量的逻辑形状一律写成 `[out, in]`（行主序意义下），物理布局由 `.sdx` 张量条目的 `layout` 字段说明。`{i}` 是层号，从 0 开始。
@@ -130,13 +166,14 @@ out     = attn.o · concat_h( sigmoid(g[h]) · Σ_t softmax(score)[t] · v[t] )
 | 张量 | 形状 | 说明 |
 | :--- | :--- | :--- |
 | `tok_embd` | `[vocab_size, hidden]` | |
-| `layers.{i}.attn_norm` | `[hidden]` | |
-| `layers.{i}.attn.qkv` | `[(n_heads + 2·n_kv_heads)·head_dim, hidden]` | 转换期融合，顺序 Q、K、V |
+| `layers.{i}.attn_norm` | `[hidden]` | 有 mixer 的层 |
+| `layers.{i}.attn.qkv` | `[(n_heads + 2·n_kv_heads)·head_dim, hidden]` | 转换期融合，顺序 Q、K、V；`output_gate: true` 时前面再加门的 `n_heads·head_dim` 行，顺序 G、Q、K、V |
 | `layers.{i}.attn.qkv_bias` | `[(n_heads + 2·n_kv_heads)·head_dim]` | 仅 `bias: true` |
 | `layers.{i}.attn.q_norm` / `k_norm` | `[head_dim]` | 仅 `qk_norm: true` |
 | `layers.{i}.attn.o` | `[hidden, n_heads·head_dim]` | |
-| `layers.{i}.ffn_norm` | `[hidden]` | |
-| `layers.{i}.ffn.gate_up` | `[2·intermediate, hidden]` | 转换期融合，前半 gate、后半 up |
+| `layers.{i}.ffn_norm` | `[hidden]` | 有 ffn 的层 |
+| `layers.{i}.ffn.gate_up` | `[2·intermediate, hidden]` | 仅 `dense_swiglu`；转换期融合，前半 gate、后半 up |
+| `layers.{i}.ffn.up` | `[intermediate, hidden]` | 仅 `dense` |
 | `layers.{i}.ffn.down` | `[hidden, intermediate]` | |
 | `output_norm` | `[hidden]` | 仅 `final_norm: true` |
 | `lm_head` | `[vocab_size, hidden]` | 仅 `tie_embeddings: false` |
@@ -155,18 +192,27 @@ out     = attn.o · concat_h( sigmoid(g[h]) · Σ_t softmax(score)[t] · v[t] )
 | `layers.{i}.attn.q_up` | `[H·(nope_dim + R), q_rank]` | 仅 `gated_mla`；每个头先 nope 部分，再旋转部分 |
 | `layers.{i}.attn.k_up_t` | `[H·kv_rank, nope_dim]` | 仅 `gated_mla`；头 `h` 的 `k_upᵀ` 占行 `[h·kv_rank, (h+1)·kv_rank)` |
 | `layers.{i}.attn.v_up` | `[H·v_dim, kv_rank]` | 仅 `gated_mla`；头 `h` 占行 `[h·v_dim, (h+1)·v_dim)` |
+| `layers.{i}.attn.proj` | `[2·Q·D + 2·H·D + 2·H, hidden]` | `gated_delta_net`；转换期融合，顺序 q、k、v、z、b、a |
+| `layers.{i}.attn.conv` | `[(2·Q + H)·D, conv_kernel]` | `gated_delta_net`；q、k、v 各通道的卷积权重，必须是 `f32` |
+| `layers.{i}.attn.decay_bias` / `decay_scale` | `[H]` | `gated_delta_net`；`decay_scale` 直接就是 `−exp(A_log)` |
+| `layers.{i}.attn.o_norm` / `attn.o` | `[D]` / `[hidden, H·D]` | `gated_delta_net` |
+| `layers.{i}.attn.proj` | `[2·W + 2·G·N + H, hidden]` | `mamba2`；顺序 z、x、B、C、dt |
+| `layers.{i}.attn.conv` | `[W + 2·G·N, conv_kernel]` | `mamba2`；x、B、C 各通道的卷积权重，必须是 `f32` |
+| `layers.{i}.attn.conv_bias` | `[W + 2·G·N]` | `mamba2`，仅 `conv_bias: true` |
+| `layers.{i}.attn.decay_scale` / `dt_bias` / `skip` | `[H]` | `mamba2`；`decay_scale` 直接就是 `−exp(A_log)`，`skip` 即 Mamba 的 `D` |
+| `layers.{i}.attn.o_norm` / `attn.o` | `[W]` / `[hidden, W]` | `mamba2` |
 | `mtp.{j}.enorm` / `hnorm` / `norm` | `[hidden]` | 仅 `heads.mtp`；`norm` 即 §4.1 的 `mtp_norm` |
 | `mtp.{j}.eh_proj` | `[hidden, 2·hidden]` | 仅 `heads.mtp` |
 | `mtp.{j}.<层内张量>` | 同 `layers.{i}.<层内张量>` | MTP 块自己的层，如 `mtp.0.attn.qkv`、`mtp.0.ffn.router` |
 
 其他 kind 的张量名在 §4 定稿时补进本表。
 
-**行分段**：参与矩阵乘的 2 维张量（`attn.qkv`、`attn.proj`、`attn.down`、`attn.q_up`、`attn.o`、`ffn.gate_up`、`ffn.down`、`lm_head`）可以不存成一个张量，而按行顺序切成分段 `<名字>.part0`、`<名字>.part1`…：每段形状 `[r_k, in]`，各段 `in` 相同，`Σ r_k` 等于上表的行数，每段有自己的 dtype。转换器只在融合的各来源量化类型不同、拼不成一个张量时这样存（如 GGUF Q4_K_M：Q、K 为 `q4_k`，V 为 `q6_k`，则 `attn.qkv.part0` 为 Q+K 行、`attn.qkv.part1` 为 V 行）。引擎对每段各做一次矩阵乘，写到输出的对应列。同一个名字不能既有整张量又有分段；`tok_embd`、`ffn.experts.*`、`attn.k_up_t`、`attn.v_up` 不分段（专家内 gate 与 up、普通专家与共享专家的来源类型不同时，转换器报错）。
+**行分段**：参与矩阵乘的 2 维张量（`attn.qkv`、`attn.proj`、`attn.down`、`attn.q_up`、`attn.o`、`ffn.gate_up`、`ffn.up`、`ffn.down`、`lm_head`）可以不存成一个张量，而按行顺序切成分段 `<名字>.part0`、`<名字>.part1`…：每段形状 `[r_k, in]`，各段 `in` 相同，`Σ r_k` 等于上表的行数，每段有自己的 dtype。转换器只在融合的各来源量化类型不同、拼不成一个张量时这样存（如 GGUF Q4_K_M：Q、K 为 `q4_k`，V 为 `q6_k`，则 `attn.qkv.part0` 为 Q+K 行、`attn.qkv.part1` 为 V 行）。引擎对每段各做一次矩阵乘，写到输出的对应列。同一个名字不能既有整张量又有分段；`tok_embd`、`ffn.experts.*`、`attn.k_up_t`、`attn.v_up` 不分段（专家内 gate 与 up、普通专家与共享专家的来源类型不同时，转换器报错）。
 
 ## 6. 校验规则（引擎加载期）
 
 1. `arch_version == 1`；所有必填字段存在且类型正确。
-2. `layers` 展开后长度等于 `n_layers`；每层的 `mixer.kind`、`ffn.kind` 在 BlockRegistry 里有实现，且该 Block 的 `validate()` 通过（如 `gqa` 要求 `n_heads % n_kv_heads == 0`）。
+2. `layers` 展开后长度等于 `n_layers`；每层至少有 `mixer`、`ffn` 之一，写了的 `kind` 在 BlockRegistry 里有实现，且该 Block 的 `validate()` 通过（如 `gqa` 要求 `n_heads % n_kv_heads == 0`）。
 3. §5 中该结构需要的每个张量都存在，形状与参数推出的形状一致；多出来的张量报 `WARN` 但不失败。
 4. `rope.rotary_dim`（含各层的覆盖项）为偶数，且在按头旋转整个 Q、K 的 mixer（`gqa`、`swa`）里 ≤ `head_dim`。
 
