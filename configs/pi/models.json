@@ -37,6 +37,20 @@
           "reasoning": true
         },
         {
+          "id": "qwen3.5-4b",
+          "name": "Qwen3.5 4B (Sydrix)",
+          "contextWindow": 32768,
+          "maxTokens": 8192,
+          "reasoning": true
+        },
+        {
+          "id": "nemotron-3-nano-4b",
+          "name": "Nemotron 3 Nano 4B (Sydrix)",
+          "contextWindow": 65536,
+          "maxTokens": 8192,
+          "reasoning": true
+        },
+        {
           "id": "qwen3-0.6b",
           "name": "Qwen3 0.6B (Sydrix)",
           "contextWindow": 16384,

@@ -13,6 +13,14 @@
         "reserveTokens": 8704,
         "keepRecentTokens": 8000
       },
+      "sydrix/qwen3.5-4b": {
+        "reserveTokens": 8704,
+        "keepRecentTokens": 8000
+      },
+      "sydrix/nemotron-3-nano-4b": {
+        "reserveTokens": 8704,
+        "keepRecentTokens": 8000
+      },
       "sydrix/qwen3-0.6b": {
         "reserveTokens": 8704,
         "keepRecentTokens": 3000
