@@ -160,7 +160,9 @@ def graphs_info(chip: str, model: str, quant: str, framework: str, bits: int) ->
             "version": doc["version"],
             "sets": [
                 {"tokens": s["tokens"], "experts_head": s.get("experts_head"),
-                 "calls": max((g.get("calls", 1) for g in s["graphs"]), default=1)}
+                 "calls": max((g.get("calls", 1) for g in s["graphs"]), default=1),
+                 "part": min((g["rows"] / g.get("of", g["rows"]) for g in s["graphs"]
+                              if g["kind"] == "product"), default=1.0)}
                 for s in doc["sets"]
             ],
             "shares_from": shares_from(doc),
@@ -197,9 +199,13 @@ def describe_graphs(g: Json | None, ane: Json) -> str:
     if ane["route"] == "none" or g is None:
         return "GPU alone"
     if g["route"] == "products":
-        chunks = ", ".join(str(s["tokens"]) for s in g["sets"])
+        # Sets for chunks of one size differ in how much of the matrices they take.
+        chunks = ", ".join(
+            f"{s['tokens']}" + (f" ({p:.0%} of the rows)" if (p := s.get("part", 1.0)) < 1 else "")
+            for s in g["sets"]
+        )
         room = "" if ane["sets"] == len(g["sets"]) else (
-            f"; **memory for the first {ane['sets']} of {len(g['sets'])} sizes only**")  # fmt: skip
+            f"; **memory for the first {ane['sets']} of {len(g['sets'])} sets only**")  # fmt: skip
         return (f"{g['framework']} on the ANE: matrix products of chunks of {chunks} tokens "
                 f"({ane['bytes'] / 2**20:.0f} MiB){room}")  # fmt: skip
     names = {"qkv": "QKV projections", "ffn": "FFN shares", "experts": "groups of experts"}
