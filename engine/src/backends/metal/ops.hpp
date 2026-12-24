@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <span>
@@ -68,8 +69,19 @@ struct DeltaNetSpec {
   uint32_t taps = 0;         // of the convolutions
   float decay_floor = 0.0F;  // "kda" only
   NormSpec norm;             // of the output
+  uint32_t proj_width = 0;   // values of a projected row
 
+  // delta_net() works through the blocks of tokens in groups of at most this many bytes of them:
+  // the matrices of a block are 17 KB per head, 2 KB per token and head, so 4096 tokens of a model
+  // with 32 heads would take 275 MB. 16 MB is 30 blocks (240 tokens) of such a model: enough
+  // threadgroups for the blocks kernel (32 x 30), the recurrence has a fixed number of them, and
+  // each group costs it one read and write of S (4 MB, a quarter of what it reads of blocks).
+  // Not measured; the number only has to be far from both ends.
+  static constexpr uint64_t kGroupBytes = 16ULL << 20;
   [[nodiscard]] uint64_t block_bytes() const { return n_heads * sizeof(SdxDeltaBlock); }
+  [[nodiscard]] uint32_t blocks_per_group() const {
+    return static_cast<uint32_t>(std::max<uint64_t>(1, kGroupBytes / block_bytes()));
+  }
 };
 struct DeltaNetWeightRefs {
   format::WeightRef conv;         // [(2 qk_heads + heads) * dim, taps]

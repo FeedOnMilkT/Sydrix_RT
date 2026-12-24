@@ -62,10 +62,12 @@ std::vector<double> closest_choices(const sydrix::runtime::ExecutionPlan& plan,
   return closest;
 }
 
-// Taps (single chunk) and all-row logits (several chunks) against the CPU reference.
+// Taps (single chunk) and all-row logits (several chunks) against the CPU reference; `chunks` are
+// the sizes of the chunks of the second part, at most 512.
 void check_against_reference(const TinyConfig& c, const std::string& name,
                              const sydrix::backends::metal::ChipProfile& chip = {},
-                             size_t n_tokens = 37) {
+                             size_t n_tokens = 37,
+                             const std::vector<uint32_t>& chunks = {8U, 2U, 1U}) {
   auto fx = load_tiny(c, name, chip);
   if (!fx) {
     SKIP("GPU runtime / metallib unavailable");
@@ -111,7 +113,7 @@ void check_against_reference(const TinyConfig& c, const std::string& name,
   // 2. Teacher-forced logits in chunks of 8, and of 2 and 1 tokens as in decode (half inputs), up
   // to a token that got other experts because of a tie: the later ones read what it left behind.
   const auto closest = closest_choices(plan, fx->file, ref, tokens.size());
-  for (const uint32_t rows_per_chunk : {8U, 2U, 1U}) {
+  for (const uint32_t rows_per_chunk : chunks) {
     auto tf = make_session(*fx->model, max_context, 512, rows_per_chunk);
     REQUIRE(tf != nullptr);
     double worst_logits = 1.0;
@@ -315,6 +317,21 @@ TEST_CASE("forward: gated delta nets and Mamba-2 vs CPU reference") {
     k.context_length = 512;
     k.seed = seed++;
     check_against_reference(k, std::string("fwd_") + mixer + "_q5k.sdx", {}, 300);
+  }
+}
+
+TEST_CASE("forward: a delta net over more blocks of tokens than one group holds") {
+  // 32 heads: DeltaNetSpec::blocks_per_group() is 30, 240 tokens, so that chunks of 250 and 500
+  // are 240 and 10, and 240, 240 and 20: the state, the convolutions' inputs and the blocks'
+  // scratch go from one group to the next.
+  uint32_t seed = 100;
+  for (const char* mixer : {"kda", "gated_delta_net"}) {
+    TinyConfig c;
+    c.mixers = {mixer};
+    c.n_heads = 32;
+    c.context_length = 1024;
+    c.seed = seed++;
+    check_against_reference(c, std::string("fwd_groups_") + mixer + ".sdx", {}, 500, {500, 250});
   }
 }
 

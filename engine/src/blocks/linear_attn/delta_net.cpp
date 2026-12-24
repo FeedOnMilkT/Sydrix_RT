@@ -1,5 +1,6 @@
 #include "blocks/linear_attn/delta_net.hpp"
 
+#include <algorithm>
 #include <string>
 #include <tuple>
 
@@ -83,7 +84,8 @@ DeltaNetBlock::DeltaNetBlock(const DeltaNetParams& p, const core::ArchDescriptor
             .n_qk_heads = p.n_qk_heads,
             .taps = p.conv_kernel,
             .decay_floor = p.decay_floor,
-            .norm = {arch.norm.eps, p.o_norm_offset}} {}
+            .norm = {arch.norm.eps, p.o_norm_offset},
+            .proj_width = p.proj_width()} {}
 
 BlockFootprint DeltaNetBlock::footprint() const {
   const uint64_t width = p_.width();
@@ -97,7 +99,8 @@ BlockFootprint DeltaNetBlock::footprint() const {
 struct DeltaNetBlock::Layout {
   backends::metal::BufView proj;    // [rows, proj_width]
   backends::metal::BufView y;       // [whole blocks of tokens, width]
-  backends::metal::BufView blocks;  // per block of tokens and head, a DeltaNetSpec::block_bytes()
+  // per block of tokens and head, a DeltaNetSpec::block_bytes(), for a group of blocks at most
+  backends::metal::BufView blocks;
 };
 
 DeltaNetBlock::Layout DeltaNetBlock::layout(uint32_t rows, Regions& scratch) const {
@@ -105,7 +108,8 @@ DeltaNetBlock::Layout DeltaNetBlock::layout(uint32_t rows, Regions& scratch) con
   Layout l;
   l.proj = scratch.take_f32(uint64_t{rows} * p_.proj_width());
   l.y = scratch.take_f32(blocks * SDX_DELTA_BLOCK * p_.width());
-  l.blocks = scratch.take(blocks * spec_.block_bytes());
+  const uint64_t grouped = std::min<uint64_t>(blocks, spec_.blocks_per_group());
+  l.blocks = scratch.take(grouped * spec_.block_bytes());
   return l;
 }
 

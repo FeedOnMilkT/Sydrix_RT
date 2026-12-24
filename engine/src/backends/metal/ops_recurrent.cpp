@@ -8,17 +8,18 @@ namespace sydrix::backends::metal {
 void MetalOps::delta_net(BufView proj, const DeltaNetWeightRefs& w, BufView carry_in,
                          BufView carry_out, BufView scratch, BufView y, const DeltaNetSpec& spec,
                          uint32_t rows, bool fresh) {
-  const SdxDeltaParams params{rows,          spec.n_heads,    spec.n_qk_heads,
-                              spec.taps,     fresh ? 1U : 0U, spec.decay_floor,
-                              spec.norm.eps, spec.norm.offset};
   const auto& kernels = k_.delta_net[spec.gated ? 1 : 0];
   constexpr uint32_t kColumnGroups = SDX_DELTA_HEAD_DIM / SDX_DELTA_COLUMNS;
   // The state goes through memory once each way; per token S is scaled, read, corrected and read.
   const uint64_t cells = uint64_t{spec.n_heads} * SDX_DELTA_HEAD_DIM * SDX_DELTA_HEAD_DIM;
   const uint64_t state_bytes = 2 * cells * sizeof(float);
-  const uint64_t flops = 7 * cells * rows;
+  const auto params = [&](uint32_t n, bool first) {
+    return SdxDeltaParams{n,           spec.n_heads,   spec.n_qk_heads,
+                          spec.taps,   first && fresh, spec.decay_floor,
+                          spec.norm.eps, spec.norm.offset};
+  };
   if (rows < SDX_DELTA_BLOCK) {
-    auto* e = stream_.begin("delta_net", state_bytes, flops);
+    auto* e = stream_.begin("delta_net", state_bytes, 7 * cells * rows);
     set(e, proj, 0);
     e->setBuffer(weights_, w.conv.offset, 1);
     e->setBuffer(weights_, w.decay_bias.offset, 2);
@@ -27,42 +28,56 @@ void MetalOps::delta_net(BufView proj, const DeltaNetWeightRefs& w, BufView carr
     set(e, carry_in, 5);
     set(e, carry_out, 6);
     set(e, y, 7);
-    set_params(e, params, 8);
+    set_params(e, params(rows, true), 8);
     e->setComputePipelineState(kernels.few.get(half_inputs_));
     e->dispatchThreadgroups(MTL::Size(spec.n_heads, 1, 1),
                             MTL::Size(kColumnGroups * kSimdWidth, 1, 1));
     return;
   }
-  auto* e = stream_.begin("delta_net_blocks");
-  set(e, proj, 0);
-  e->setBuffer(weights_, w.conv.offset, 1);
-  e->setBuffer(weights_, w.decay_bias.offset, 2);
-  e->setBuffer(weights_, w.decay_scale.offset, 3);
-  set(e, carry_in, 4);
-  set(e, scratch, 5);
-  set_params(e, params, 6);
-  e->setComputePipelineState(kernels.blocks);
-  e->dispatchThreadgroups(MTL::Size(spec.n_heads, ceil_div(rows, SDX_DELTA_BLOCK), 1),
-                          MTL::Size(SDX_DELTA_BLOCK * kSimdWidth, 1, 1));
+  // Groups of blocks, so that `scratch` holds only so many (DeltaNetSpec::kGroupBytes). A group
+  // goes on from the state that the one before it left in `carry_out`, as the chunks of a context
+  // do; each of its three ops waits for the one before it (begin()), which the next group's first
+  // one needs for `scratch`, too.
+  const uint32_t group_rows = spec.blocks_per_group() * SDX_DELTA_BLOCK;
+  const uint32_t width = spec.n_heads * SDX_DELTA_HEAD_DIM;
+  for (uint32_t first = 0; first < rows; first += group_rows) {
+    const uint32_t n = std::min(group_rows, rows - first);
+    const SdxDeltaParams group = params(n, first == 0);
+    const BufView in = first == 0 ? carry_in : carry_out;
+    const BufView group_proj = proj.f32_at(uint64_t{first} * spec.proj_width);
+    const BufView group_y = y.f32_at(uint64_t{first} * width);
 
-  e = stream_.begin("delta_net_recur", state_bytes, flops);
-  set(e, scratch, 0);
-  set(e, proj, 1);
-  set(e, carry_in, 2);
-  set(e, carry_out, 3);
-  set(e, y, 4);
-  set_params(e, params, 5);
-  e->setComputePipelineState(kernels.recur);
-  e->dispatchThreadgroups(MTL::Size(SDX_DELTA_HEAD_DIM / (8 * SDX_DELTA_WIDE), spec.n_heads, 1),
-                          MTL::Size(kSimdWidth, 1, 1));
+    auto* e = stream_.begin("delta_net_blocks");
+    set(e, group_proj, 0);
+    e->setBuffer(weights_, w.conv.offset, 1);
+    e->setBuffer(weights_, w.decay_bias.offset, 2);
+    e->setBuffer(weights_, w.decay_scale.offset, 3);
+    set(e, in, 4);
+    set(e, scratch, 5);
+    set_params(e, group, 6);
+    e->setComputePipelineState(kernels.blocks);
+    e->dispatchThreadgroups(MTL::Size(spec.n_heads, ceil_div(n, SDX_DELTA_BLOCK), 1),
+                            MTL::Size(SDX_DELTA_BLOCK * kSimdWidth, 1, 1));
 
-  e = stream_.begin("delta_net_out");
-  set(e, y, 0);
-  set(e, proj, 1);
-  e->setBuffer(weights_, w.o_norm.offset, 2);
-  set_params(e, params, 3);
-  e->setComputePipelineState(kernels.out);
-  e->dispatchThreadgroups(MTL::Size(spec.n_heads, rows, 1), MTL::Size(kSimdWidth, 1, 1));
+    e = stream_.begin("delta_net_recur", state_bytes, 7 * cells * n);
+    set(e, scratch, 0);
+    set(e, group_proj, 1);
+    set(e, in, 2);
+    set(e, carry_out, 3);
+    set(e, group_y, 4);
+    set_params(e, group, 5);
+    e->setComputePipelineState(kernels.recur);
+    e->dispatchThreadgroups(MTL::Size(SDX_DELTA_HEAD_DIM / (8 * SDX_DELTA_WIDE), spec.n_heads, 1),
+                            MTL::Size(kSimdWidth, 1, 1));
+
+    e = stream_.begin("delta_net_out");
+    set(e, group_y, 0);
+    set(e, group_proj, 1);
+    e->setBuffer(weights_, w.o_norm.offset, 2);
+    set_params(e, group, 3);
+    e->setComputePipelineState(kernels.out);
+    e->dispatchThreadgroups(MTL::Size(spec.n_heads, n, 1), MTL::Size(kSimdWidth, 1, 1));
+  }
 }
 
 void MetalOps::mamba2(BufView proj, const Mamba2WeightRefs& w, BufView carry_in, BufView carry_out,
