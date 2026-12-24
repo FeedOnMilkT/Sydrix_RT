@@ -73,7 +73,7 @@ struct DeltaNet {
   size_t heads = 0, qk_heads = 0, dim = 0, taps = 0;
   double decay_floor = 0.0;  // "kda" only
   std::span<const float> conv, decay_bias, decay_scale, o_norm;
-  float eps = 0.0F, offset = 0.0F;
+  float eps = 0.0F, offset = 0.0F;  // of the norm of the output
 };
 std::vector<float> delta_net(std::span<const float> proj, size_t T, const DeltaNet& p);
 
@@ -84,7 +84,7 @@ struct Mamba2 {
   size_t heads = 0, dim = 0, state = 0, groups = 0, taps = 0;
   std::span<const float> conv, conv_bias, decay_scale, dt_bias, skip,
       o_norm;  // conv_bias: or empty
-  float eps = 0.0F, offset = 0.0F;
+  float eps = 0.0F, offset = 0.0F;  // of the norm of the output
 };
 std::vector<float> mamba2(std::span<const float> proj, size_t T, const Mamba2& p);
 

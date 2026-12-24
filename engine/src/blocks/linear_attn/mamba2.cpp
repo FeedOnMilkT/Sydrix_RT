@@ -27,6 +27,9 @@ Result<Mamba2Params> parse_mamba2(const core::SubBlockDesc& mixer) {
   if (!read_bool(j, "conv_bias", false, p.conv_bias)) {
     return bad("conv_bias must be a boolean");
   }
+  if (!read_float(j, "o_norm_offset", 0.0F, p.o_norm_offset)) {
+    return bad("o_norm_offset must be a number");
+  }
   if (p.n_heads % p.n_groups != 0) {
     return bad("n_heads is not a multiple of n_groups");
   }
@@ -59,7 +62,7 @@ Mamba2Block::Mamba2Block(const Mamba2Params& p, const core::ArchDescriptor& arch
             .head_dim = p.head_dim,
             .n_groups = p.n_groups,
             .taps = p.conv_kernel,
-            .norm = {arch.norm.eps, arch.norm.offset}} {}
+            .norm = {arch.norm.eps, p.o_norm_offset}} {}
 
 BlockFootprint Mamba2Block::footprint() const {
   return {

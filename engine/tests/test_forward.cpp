@@ -291,7 +291,7 @@ TEST_CASE("forward: Kimi delta attention vs CPU reference") {
   TinyConfig k = k_quant_config();
   k.matrix_dtype = SdxDtype::kQ4K;
   k.mixers = {"kda"};
-  k.norm_offset = 1.0F;
+  k.norm_offset = 1.0F;  // the norm of the output stays plain: it has an offset of its own
   k.n_heads = 8;
   k.context_length = 512;
   k.seed = 42;
@@ -309,7 +309,8 @@ TEST_CASE("forward: gated delta nets and Mamba-2 vs CPU reference") {
     k.matrix_dtype = SdxDtype::kQ5K;
     k.mixers = {mixer};
     k.bias = !c.bias;  // of the convolutions of Mamba-2
-    k.norm_offset = 1.0F;
+    k.norm_offset = 1.0F;  // of the norms of the layers, not of the one of the output (plain) ...
+    k.o_norm_offset = std::string(mixer) == "mamba2" ? 0.5F : 0.0F;  // ... or with its own
     k.n_heads = 8;
     k.context_length = 512;
     k.seed = seed++;

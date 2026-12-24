@@ -203,6 +203,21 @@ TEST_CASE("plan: a gated delta net says how its q/k heads map to value heads") {
   CHECK(plan_code(number, tensors, "delta_layout_number.sdx") == Code::kFormat);
 }
 
+TEST_CASE("plan: the norm of the output of a recurrent mixer has an offset of its own") {
+  for (const char* kind : {"kda", "gated_delta_net", "mamba2"}) {
+    TinyConfig c;
+    c.mixers = {kind};
+    const auto tensors = sydrix::test::tiny_tensors(c);
+    auto arch = sydrix::test::tiny_arch(c);
+    const std::string file = std::string("o_norm_offset_") + kind;
+    CHECK(plan_code(arch, tensors, (file + "_none.sdx").c_str()) == Code::kOk);
+    arch["layers"]["pattern"][0]["mixer"]["o_norm_offset"] = 1.0;
+    CHECK(plan_code(arch, tensors, (file + "_ok.sdx").c_str()) == Code::kOk);
+    arch["layers"]["pattern"][0]["mixer"]["o_norm_offset"] = "1";
+    CHECK(plan_code(arch, tensors, (file + "_text.sdx").c_str()) == Code::kFormat);
+  }
+}
+
 TEST_CASE("plan: matrices stored as row parts (arch-descriptor.md §5)") {
   TinyConfig c;
   c.v_dtype = sydrix::format::SdxDtype::kF16;  // q8_0 Q+K rows, f16 V rows: attn.qkv.part0 / .part1

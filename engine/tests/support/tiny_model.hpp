@@ -28,6 +28,8 @@ struct TinyConfig {
   std::string rope = "gptj";  // "neox" | "gptj" | "none"
   uint32_t rotary_dim = 16;
   float norm_offset = 0.0F;
+  // Of the norm of the output of "kda", "gated_delta_net" and "mamba2", whatever norm_offset is.
+  float o_norm_offset = 0.0F;
   // Quantized by default, like every real model (ADR-004); kF16 stays a supported stored dtype
   // for the occasional F16 matrix inside a quantized GGUF.
   format::SdxDtype matrix_dtype = format::SdxDtype::kQ8_0;

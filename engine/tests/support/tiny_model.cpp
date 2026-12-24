@@ -120,6 +120,10 @@ json tiny_arch(const TinyConfig& c) {
                                   {"beta_fast", 32.0},
                                   {"beta_slow", 1.0}};
     }
+    const bool has_o_norm = kind == "kda" || kind == "gated_delta_net" || kind == "mamba2";
+    if (has_o_norm && c.o_norm_offset != 0.0F) {
+      mixer["o_norm_offset"] = c.o_norm_offset;
+    }
     json layer = {{"mixer", mixer}, {"ffn", ffn}};
     if (const auto& parts = layer_parts_of(c, i); parts == "ffn") {
       layer.erase("mixer");

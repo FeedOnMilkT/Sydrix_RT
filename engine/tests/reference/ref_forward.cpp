@@ -111,7 +111,7 @@ std::vector<float> delta_net_forward(const blocks::DeltaNetBlock& net, const std
                                  .decay_scale = decay_scale,
                                  .o_norm = o_norm,
                                  .eps = a.norm.eps,
-                                 .offset = a.norm.offset});
+                                 .offset = p.o_norm_offset});
   return matmul(y, T, p.width(), base, w.o, a.hidden);
 }
 
@@ -138,7 +138,7 @@ std::vector<float> mamba2_forward(const blocks::Mamba2Block& mamba, const std::v
                               .skip = skip,
                               .o_norm = o_norm,
                               .eps = a.norm.eps,
-                              .offset = a.norm.offset});
+                              .offset = p.o_norm_offset});
   return matmul(y, T, p.width(), base, w.o, a.hidden);
 }
 

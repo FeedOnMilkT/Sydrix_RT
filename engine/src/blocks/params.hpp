@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <nlohmann/json.hpp>
@@ -33,6 +34,20 @@ inline bool read_bool(const nlohmann::json& obj, const char* key, bool fallback,
   }
   out = it->get<bool>();
   return true;
+}
+
+// `fallback` without `key`; false if it is there but no finite number.
+inline bool read_float(const nlohmann::json& obj, const char* key, float fallback, float& out) {
+  const auto it = obj.find(key);
+  if (it == obj.end()) {
+    out = fallback;
+    return true;
+  }
+  if (!it->is_number()) {
+    return false;
+  }
+  out = it->get<float>();
+  return std::isfinite(out);
 }
 
 }  // namespace sydrix::blocks

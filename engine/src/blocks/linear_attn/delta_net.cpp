@@ -43,6 +43,9 @@ Result<DeltaNetParams> parse_delta_net(const core::SubBlockDesc& mixer) {
     }
     p.decay_floor = floor->get<float>();
   }
+  if (!read_float(j, "o_norm_offset", 0.0F, p.o_norm_offset)) {
+    return bad("o_norm_offset must be a number");
+  }
   // Limits of k_delta_net.metal.
   if (p.head_dim != SDX_DELTA_HEAD_DIM || p.n_heads % 4 != 0) {
     return unsupported("the kernels need a head_dim of " + std::to_string(SDX_DELTA_HEAD_DIM) +
@@ -71,7 +74,7 @@ DeltaNetBlock::DeltaNetBlock(const DeltaNetParams& p, const core::ArchDescriptor
             .n_qk_heads = p.n_qk_heads,
             .taps = p.conv_kernel,
             .decay_floor = p.decay_floor,
-            .norm = {arch.norm.eps, arch.norm.offset}} {}
+            .norm = {arch.norm.eps, p.o_norm_offset}} {}
 
 BlockFootprint DeltaNetBlock::footprint() const {
   const uint64_t width = p_.width();

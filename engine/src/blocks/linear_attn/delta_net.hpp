@@ -20,6 +20,9 @@ struct DeltaNetParams {
   uint32_t head_dim = 0;
   uint32_t conv_kernel = 0;
   float decay_floor = 0.0F;  // "kda" only
+  // Of the norm of the output, which has plain weights in the models that have one: no relation
+  // to the offset of the norms of the model.
+  float o_norm_offset = 0.0F;
 
   [[nodiscard]] uint32_t width() const { return n_heads * head_dim; }
   // "kda": q, k, f, g, b, v; "gated_delta_net": q, k, v, z, b, a

@@ -20,6 +20,9 @@ struct Mamba2Params {
   uint32_t n_groups = 0;
   uint32_t conv_kernel = 0;
   bool conv_bias = false;
+  // Of the norm of the output, which has plain weights in the models that have one: no relation
+  // to the offset of the norms of the model.
+  float o_norm_offset = 0.0F;
 
   [[nodiscard]] uint32_t width() const { return n_heads * head_dim; }
   [[nodiscard]] uint32_t channels() const { return width() + 2 * n_groups * d_state; }
