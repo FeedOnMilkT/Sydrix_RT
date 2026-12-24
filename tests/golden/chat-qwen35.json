@@ -1,5 +1,7 @@
 {
  "_comment": "Chat template / tokenizer parity cases for the function_xml chat_format with Qwen3.5-4B's template. Expected text and token ids come from transformers' apply_chat_template + encode (scripts/dev chat-golden tests/golden/chat-qwen35.json --model-dir <hf snapshot of Qwen/Qwen3.5-4B>); checked by crates/sydrix-chat/tests/template_parity.rs. Tool-call arguments are objects: the template calls |items on them.",
+ "chat_format": "function_xml",
+ "stop_token": 248046,
  "cases": [
   {
    "name": "user-only",

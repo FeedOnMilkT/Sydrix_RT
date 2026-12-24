@@ -1,5 +1,7 @@
 {
  "_comment": "Chat template / tokenizer parity cases for the ling chat_format (Ling-3.0-tiny). Expected text and token ids come from transformers' apply_chat_template + encode (scripts/dev chat-golden tests/golden/chat-ling.json --model-dir <hf snapshot of inclusionAI/Ling-3.0-tiny>); checked by crates/sydrix-chat/tests/template_parity.rs. Tool-call arguments are objects: the template calls .items() on them.",
+ "chat_format": "ling",
+ "stop_token": 156895,
  "cases": [
   {
    "name": "user-only",

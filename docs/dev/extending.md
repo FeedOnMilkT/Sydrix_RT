@@ -52,7 +52,7 @@ P6 接 Ling-3.0-tiny 时走的顺序。引擎里不出现模型名；每一步�
 
    大矩阵一律经 `product()` 交出去：ANE 能不能分担由它决定，Block 不用管。
 5. **黄金数据**：`scripts/dev golden` 对切片模型导出每层输出，写进 `tests/golden/`。
-6. **对话格式**：`formats/<family>.rs`。解析器从 `ReplyContext` 得到请求里的工具定义，因此能按参数的类型还原文本里的值。工具调用写在标签里的格式（Ling、`function_xml`）共用 `formats/calls.rs`（思考块、不完整的调用、写坏的调用）：新格式只实现 `CallBody`（一个 `<tool_call>` 里面怎么读）和 `Layout`（模板在块之间写什么空白）。模板和格式要一起测：`tests/golden/chat-<名字>.json` 对拍 transformers 的文本和 token（用例可以用 `kwargs` 设任意模板变量；`scripts/dev chat-golden`），`crates/sydrix-chat/tests/*_template.rs` 查「解析 → 放回助手消息 → 渲染」是否得到生成的原文——引擎只复用到下一轮提示与已生成文本第一个不同的 token，循环状态又不能便宜地回退。模板自己做不到的（历史里的思考被丢掉、空白被改写）写在测试里。
+6. **对话格式**：`formats/<family>.rs`。解析器从 `ReplyContext` 得到请求里的工具定义，因此能按参数的类型还原文本里的值。工具调用写在标签里的格式（Ling、`function_xml`）共用 `formats/calls.rs`（思考块、不完整的调用、写坏的调用）：新格式只实现 `CallBody`（一个 `<tool_call>` 里面怎么读）和 `Layout`（模板在块之间写什么空白）。模板和格式要一起测：`tests/golden/chat-<名字>.json` 对拍 transformers 的文本和 token（文件里写 `chat_format` 和一个必须能停住回复的 `stop_token`，用例可以用 `kwargs` 设任意模板变量；`scripts/dev chat-golden`；`template_parity.rs` 自己找出所有这样的文件，新模型只加文件，没有用例的格式或没有格式的文件都会让测试失败），`crates/sydrix-chat/tests/*_template.rs` 查「解析 → 放回助手消息 → 渲染」是否得到生成的原文——引擎只复用到下一轮提示与已生成文本第一个不同的 token，循环状态又不能便宜地回退。模板自己做不到的（历史里的思考被丢掉、空白被改写）写在测试里。
 7. **评测与校准**：`scripts/dev eval --quick --models <id>/<quant>`，然后 `scripts/dev ane-calibrate <id>`。校准自己从权重表里找值得分担的矩阵。
 8. **接入 pi**：在 `configs/pi/models.json` 加窗口和回复上限，在 `configs/pi/settings.json` 加压缩阈值（[规则](development-plan.md)，3.3 节）。漏了任何一个，`tools/eval/test_pi_settings.py` 会失败。
 
