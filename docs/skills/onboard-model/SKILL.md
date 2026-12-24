@@ -89,7 +89,8 @@ sydrix check .scratch/gguf-head/<id>/<文件名>.gguf --tokenizer-from <原模�
 | 3 | `python3 tools/eval/test_pi_settings.py`、`cargo test -p sydrix-server` | 通过 |
 | 4 | `scripts/dev eval --quick --models <id>` | 没有重算整段上下文，没有异常的时间损失 |
 | 5 | `scripts/dev agent --models <id>` | 工具调用格式错误 0 次；任务完成情况和同量级的模型相当 |
-| 6 | `scripts/dev tasks <网址>`，对 `sydrix serve` 和 `llama-server`（同一个 GGUF）各问一遍，一次只开一个 | 答对的题不少于 llama.cpp；不同的答案逐条读 |
+| 6 | `scripts/dev pi --models <id> --runs 3` | 真的 pi，用仓库里的配置：格式错误 0 次，长对话压缩之后还答得对 |
+| 7 | `scripts/dev tasks <网址>`，对 `sydrix serve` 和 `llama-server`（同一个 GGUF）各问一遍，一次只开一个 | 答对的题不少于 llama.cpp；不同的答案逐条读 |
 
 话说得通顺不代表实现正确：量化模型能容忍不小的数值错误，症状要到长上下文或工具调用时才出现。所以走 B 或 C 的模型还要过对拍（[new-architecture.md](references/new-architecture.md) 第 5 节），不能只看第 1 项。
 

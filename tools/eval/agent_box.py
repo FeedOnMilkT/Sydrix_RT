@@ -15,6 +15,7 @@ import shutil
 import signal
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -112,6 +113,22 @@ def digests(root: Path) -> dict[str, str]:
 ENV = _toolchain()
 
 
+@dataclass(frozen=True)
+class Door:
+    """What a program in the box may reach outside: to read these folders, one port of this Mac."""
+
+    reads: tuple[Path, ...]
+    port: int
+
+    def rules(self) -> str:
+        folders = " ".join(f'(subpath "{p}")' for p in self.reads)
+        above = " ".join(sorted({f'(literal "{a}")' for p in self.reads for a in p.parents}))
+        return (
+            f"(allow file-read* {folders})(allow file-read-metadata {above})"
+            f'(allow network-outbound (remote ip "localhost:{self.port}"))'
+        )
+
+
 class Box:
     """The folder of one attempt: `work` is the project that the model works on."""
 
@@ -144,22 +161,28 @@ class Box:
             '(allow file-write* (literal "/dev/null") (literal "/dev/tty") (subpath "/dev/fd"))'
         )
 
-    def _start(self, argv: list[str], cwd: Path, extra: Json, out: Any, stdin: Any) -> Any:
+    def _start(self, argv: list[str], cwd: Path, extra: Json, out: Any, stdin: Any,
+               door: Door | None = None) -> Any:  # fmt: skip
         env = {**ENV, "HOME": str(self.root / "home"), "TMPDIR": str(self.root / "tmp"),
                "LANG": "en_US.UTF-8", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_PAGER": "cat",
                "PAGER": "cat", "PYTHONDONTWRITEBYTECODE": "1", **extra}  # fmt: skip
         return subprocess.Popen(
-            ["/usr/bin/sandbox-exec", "-p", self._profile(), *argv], cwd=cwd, env=env,
+            ["/usr/bin/sandbox-exec", "-p", self._profile() + (door.rules() if door else ""),
+             *argv], cwd=cwd, env=env,
             stdin=stdin, stdout=out, stderr=subprocess.STDOUT, start_new_session=True,
         )  # fmt: skip
 
     def shell(self, command: str, timeout: float, extra: Json | None = None,
               cwd: Path | None = None) -> tuple[int, str]:  # fmt: skip
         """The exit code and everything the command printed. Nothing it started stays alive."""
+        return self.run(["/bin/bash", "-c", command], timeout, extra, cwd)
+
+    def run(self, argv: list[str], timeout: float, extra: Json | None = None,
+            cwd: Path | None = None, door: Door | None = None) -> tuple[int, str]:  # fmt: skip
+        """shell() for a program; -1 instead of its exit code if the time ran out."""
         log = self.root / "tmp" / ".output"
         with log.open("wb") as out:
-            proc = self._start(["/bin/bash", "-c", command], cwd or self.work, extra or {}, out,
-                               subprocess.DEVNULL)  # fmt: skip
+            proc = self._start(argv, cwd or self.work, extra or {}, out, subprocess.DEVNULL, door)
             try:
                 code = proc.wait(timeout)
             except subprocess.TimeoutExpired:

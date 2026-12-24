@@ -27,6 +27,16 @@ scripts/dev profile-ops ~/.sydrix/models/<id>/<quant>.sdx --prefill 512 --tokens
 | 归一化、门这类小算子合计超过一成 | 派发次数太多 | 融合到相邻的算子里 |
 | 各项之和明显小于每步的时间 | 时间在派发之外：同步、采样、等待 | `scripts/dev eval` 的损失排序 |
 
+### GPU 和 ANE 谁在等谁
+
+`ane-calibrate` 会自己试出交出几个矩阵、每个矩阵交出多少行（GPU 同时算其余的行，ADR-015 ⑧），不用手工设。想知道还剩多少空间，看 `scripts/dev eval` 报告里「预填充」的利用率，或者把 `.scratch/eval/<时间>-<名字>/` 里的 Perfetto 文件拖进 <https://ui.perfetto.dev>：
+
+| 看到 | 说明 |
+| :--- | :--- |
+| GPU 有两成以上的时间在等 ANE（`wait_ane`） | 交出去的太多，或者图是旧的：重新校准 |
+| GPU 几乎一直忙，ANE 空着 | 已经到头。再快要靠 GPU 的内核 |
+| 两边都有空隙 | 交接次数太多，或者有一段既不是矩阵也不能重叠的活，找出是哪个内核 |
+
 ## 3. 改一处，量一处
 
 - 每次只改一个因素。先记下基线，前后交替着测（`scripts/dev eval --ab <git-ref>`），热状态会让先后测的结果差几个百分点。

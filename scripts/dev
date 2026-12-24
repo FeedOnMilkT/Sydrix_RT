@@ -37,6 +37,8 @@ usage: scripts/dev <command> [args]
                  --models a,b   --runs 3   --tasks fix,do-csv   --thinking on|off   --greedy
   tasks ..     the task questions of eval, put to any OpenAI-compatible server: ours or llama.cpp's
                with the same file (tools/eval/tasks.py)   URL --out F.json --against G.json
+  pi ..        the installed pi against `sydrix serve`: tasks and a conversation that is compacted;
+               counts tool calls that pi cannot read (tools/eval/pi_eval.py)   --models a,b --runs 3
   hw-check     do the hardware counters count right on this Mac? (known loads, no root)
   profile-ops ..  GPU time and bandwidth per kernel of one .sdx (tools/bench/kernels)
   tune-gpu ..  measure the ChipProfile row of this Mac's GPU (tools/bench/kernels/tune_gpu.py)
@@ -115,6 +117,9 @@ case "$cmd" in
     ;;
   tasks)
     uv run --project tools python tools/eval/tasks.py "$@"
+    ;;
+  pi)
+    uv run --project tools python tools/eval/pi_eval.py "$@"
     ;;
   hw-check)
     cmake --preset release >/dev/null

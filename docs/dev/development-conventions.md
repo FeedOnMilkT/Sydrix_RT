@@ -68,7 +68,7 @@ Sydrix_RT/
 ├── tools/                      # 离线工具（不参与运行期），一个 uv 项目：pyproject.toml + uv.lock
 │   ├── golden/                 #   HF transformers 参考输出导出
 │   ├── ane/                    #   ANE 子图（graphs、build_graphs）、切分模型（split_model）、选图（plan）与校准（calibrate）、ANE 探针
-│   ├── eval/                   #   评测框架（ADR-011、013）：对话场景、硬件计数器、按秒排序的损失、质量、历史与 A/B，`scripts/dev eval`；`hw_check` 用已知负载检查计数器；`agent_*` 是代理任务，`scripts/dev agent`，上下文快满时按 pi 的规则和 `configs/pi/` 的阈值压缩
+│   ├── eval/                   #   评测框架（ADR-011、013）：对话场景、硬件计数器、按秒排序的损失、质量、历史与 A/B，`scripts/dev eval`；`hw_check` 用已知负载检查计数器；`agent_*` 是代理任务，`scripts/dev agent`，上下文快满时按 pi 的规则和 `configs/pi/` 的阈值压缩；`pi_eval` 在同一个沙盒里跑真的 pi，`scripts/dev pi`
 │   └── bench/                  #   基准脚本；roofline/ 微基准；kernels/ 逐核计时与 tune_gpu；stress/ 防卡死压测；profiles/ 前台负载与档位；baselines/ 小型回归基线 JSON（持久）
 │
 ├── tests/                      # 跨语言集成 / 端到端测试
@@ -242,6 +242,7 @@ core ← resource, sampling ←────────────────�
 | 端到端 | 服务端 + pi 风格多轮请求回放（含工具调用、流式、前缀复用） | `crates/*/tests/`（如 `crates/sydrix/tests/engine_e2e.rs`） | 改前端或 C ABI 时，以及阶段验收时 |
 | 推理效率 | 校准后的引擎跑整段真实对话（`scenarios.json`），看总时间、损失排序和回答内容 | `tools/eval/`，`scripts/dev eval` | 性能相关改动、阶段验收时 |
 | 模型能力 | 22 道代理任务：写代码、修 bug、加功能、查问题、动手执行、按说明书做；隐藏检查只看留下的文件 | `tools/eval/agent_tasks/`，`scripts/dev agent` | 选模型、改聊天格式或工具调用之后 |
+| 真的 pi | 装好的 pi 用 `configs/pi/` 的配置接一个按需加载的服务：其中 14 道代理任务，加一段放不进上下文、必须压缩的长对话；数 pi 读不懂的调用和漏进回答的标记 | `tools/eval/pi_eval.py`，`scripts/dev pi` | 接入模型、改聊天格式或 `configs/pi/`、升级 pi 之后 |
 | 性能回归 | tg128 / pp512 与 `tools/bench/baselines/` 比较，退化 > 5% 报警；只用来发现退化 | `tools/bench/` | 性能相关改动、阶段验收时 |
 
 - **推理效率只看校准后的真实推理结果**：除了算子的基础单元测试，框架快不快一律由校准后的引擎跑完整段对话来判断。单个 kernel、单个提示词长度或 tok/s 只用来解释原因，不作结论。评测摘要写着「These times do not stand for the calibrated framework」时，这次的时间不能引用（[ADR-013 ⑨](../kb/decisions/adr-013-evaluation-v2.md)）。

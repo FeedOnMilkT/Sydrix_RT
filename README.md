@@ -24,6 +24,8 @@ scripts/dev lint       # clippy、ruff、引擎模块分层检查
 scripts/dev bench ..   # 与 llama.cpp 对照；--check 查回归
 scripts/dev eval ..    # 整段对话的速度，以及时间花在了哪里
 scripts/dev tasks ..   # 同一组任务题问任何 OpenAI 兼容服务，可与 llama.cpp 对照
+scripts/dev agent ..   # 22 道代理任务：模型能力
+scripts/dev pi ..      # 用真的 pi 跑任务和一段会触发压缩的长对话，查工具调用的格式
 scripts/dev ane-calibrate <模型>  # 找出最快的 GPU / ANE 分工
 scripts/dev tune-gpu ..  # 实测本机 GPU 的内核参数
 scripts/dev py-sync    # 用 uv 建立 tools/.venv（torch、transformers、coremltools）
