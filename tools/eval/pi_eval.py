@@ -28,7 +28,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from agent_box import ENV, TASKS, Box, Door, load_task, load_tasks
-from run_eval import REPO_ROOT, SYDRIX_BIN, server
+from run_eval import REPO_ROOT, SYDRIX_BIN, build_sydrix, server
 
 Json = dict[str, Any]
 
@@ -207,6 +207,7 @@ def main() -> int:
     now = dt.datetime.now().astimezone()
     out = OUT_DIR / now.strftime("%Y%m%d-%H%M%S")
     out.mkdir(parents=True)
+    build_sydrix()  # else the format parsers of the last build would be tested
     doc: Json = {"schema": "sydrix.pi/1", "created": now.isoformat(timespec="seconds"),
                  "thinking": args.thinking, "runs": []}  # fmt: skip
     boxes = Path(tempfile.mkdtemp(prefix="pi", dir="/private/tmp"))

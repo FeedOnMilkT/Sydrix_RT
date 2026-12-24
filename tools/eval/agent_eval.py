@@ -31,7 +31,7 @@ from typing import Any
 
 from agent_box import TASKS, TOOLS, Box, ToolError, load_task, load_tasks
 from agent_context import Context, limits
-from run_eval import REPO_ROOT, SYDRIX_BIN, resolve, server
+from run_eval import REPO_ROOT, SYDRIX_BIN, build_sydrix, resolve, server
 from tasks import ask
 
 Json = dict[str, Any]
@@ -256,6 +256,7 @@ def main() -> int:
                 for m, q, _ in (resolve(name) for name in args.models.split(","))
             ],
         }
+    build_sydrix()  # else the format parsers of the last build would be tested
     boxes = Path(tempfile.mkdtemp(prefix="box", dir="/private/tmp"))
     try:
         # Every model once, then again: there is something to compare early on.
