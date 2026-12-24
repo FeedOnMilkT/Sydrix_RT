@@ -3,12 +3,15 @@
 mod bench;
 mod cache;
 mod chat;
+mod check;
+mod memory;
 
 use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand, ValueEnum};
+use memory::gib;
 use sydrix_server::worker::WorkerOptions;
 
 #[derive(Parser)]
@@ -151,6 +154,9 @@ enum Command {
     Bench(bench::BenchArgs),
     /// Validate the preamble of a .sdx file.
     Inspect { path: PathBuf },
+    /// Find out what a model still needs: a converted one (id or .sdx), or a GGUF file before
+    /// it is downloaded in full or converted.
+    Check(check::CheckArgs),
     /// Convert a quantized GGUF file from a Hugging Face repo to .sdx, keeping its quantization
     /// bit-exact (default output: $SYDRIX_HOME/models/<model-id>/<quant>.sdx, tokenizer files
     /// alongside; <quant> is the GGUF quant label in lowercase, e.g. q4_k_m). Float models are
@@ -179,6 +185,12 @@ struct ConvertArgs {
     /// Output path instead of the default.
     #[arg(long)]
     out: Option<PathBuf>,
+    /// Write nothing: say what the conversion would do and what it would stop on (architecture,
+    /// dtypes, tensors that have no place in the plan, the tokenizer). The GGUF file may be only
+    /// the beginning of a download. `sydrix check` also asks the engine and looks at the chat
+    /// template.
+    #[arg(long)]
+    dry_run: bool,
     /// Keep only the first N layers and drop the MTP head (ADR-003 golden tests on models that
     /// do not fit in memory). Test files only: the default output path is not used, give --out.
     #[arg(long, requires = "out")]
@@ -199,6 +211,7 @@ fn convert(args: ConvertArgs) -> anyhow::Result<()> {
         tokenizer_from,
         revision,
         out,
+        dry_run,
         layers,
     } = args;
     let home = sydrix_format::store::sydrix_home()?;
@@ -213,6 +226,19 @@ fn convert(args: ConvertArgs) -> anyhow::Result<()> {
                 .with_context(|| format!("resolving {t}"))
         })
         .transpose()?;
+    if dry_run {
+        let opts = sydrix_convert::ConvertOptions {
+            gguf_file: gguf,
+            tokenizer_from,
+            snapshot,
+            model_id,
+            out_path: out.unwrap_or_default(),
+            max_layers: layers,
+        };
+        println!("source   {}", opts.snapshot.dir.display());
+        let run = sydrix_convert::dry_run(&opts).with_context(|| format!("reading {model}"))?;
+        return check::dry_run_report(&run, &opts);
+    }
     let out_name = gguf_quant_label(&snapshot.dir.join(&gguf))?.to_lowercase();
     let out_path = out.unwrap_or_else(|| {
         sydrix_format::store::ModelStore::at(home.join("models")).sdx_path(&model_id, &out_name)
@@ -238,10 +264,6 @@ fn convert(args: ConvertArgs) -> anyhow::Result<()> {
     println!("quant    {}", report.quant);
     println!("tokenizer {}", report.tokenizer_files.join(", "));
     Ok(())
-}
-
-fn gib(bytes: u64) -> f64 {
-    bytes as f64 / (1u64 << 30) as f64
 }
 
 fn main() -> anyhow::Result<()> {
@@ -414,33 +436,15 @@ fn main() -> anyhow::Result<()> {
                     plan.fit_context, plan.model_context_length
                 );
                 // `serve` and `run` may have the system compress idle programs first.
-                let most = u64::from(resolved.card.profiles.get(profile).squeeze_mib) << 20;
-                // The Neural Engine's graphs are optional: they take what is left, and the verdict is
-                // about what the model cannot run without.
-                let essential = plan.total_bytes.saturating_sub(plan.neural_engine_bytes);
-                let short = essential.saturating_sub(plan.available_bytes);
-                let after_squeeze =
-                    !plan.fits && short <= most && essential <= plan.profile_budget_bytes;
-                println!(
-                    "verdict            {}",
-                    if plan.fits {
-                        "FITS".to_string()
-                    } else if after_squeeze {
-                        format!(
-                            "SHORT BY {:.2} GiB; serve and run first try to squeeze that out of idle programs (at most {:.2} GiB)",
-                            gib(short),
-                            gib(most)
-                        )
-                    } else {
-                        format!("DOES NOT FIT, short by {:.2} GiB", gib(short))
-                    }
-                );
-                if !plan.fits && !after_squeeze {
+                let verdict =
+                    memory::verdict(&plan, resolved.card.profiles.get(profile).squeeze_mib);
+                println!("verdict            {}", verdict.describe());
+                if let memory::Verdict::Short { .. } = verdict {
                     anyhow::bail!(
                         "model {} at ctx {} does not fit (needs {:.2} GiB, available {:.2} GiB, at most {} tokens fit)",
                         resolved.name,
                         req_ctx,
-                        gib(essential),
+                        gib(memory::essential_bytes(&plan)),
                         gib(plan.available_bytes),
                         plan.fit_context
                     );
@@ -458,6 +462,7 @@ fn main() -> anyhow::Result<()> {
             println!("{info:#?}");
         }
         Command::Convert(args) => convert(args)?,
+        Command::Check(args) => check::run(args, profile, &options)?,
         Command::Bench(args) => {
             let mut bench_opts = options;
             bench_opts.memory_wait_seconds = 600;

@@ -186,6 +186,7 @@ fn an_unknown_architecture_still_shows_the_dtypes() -> TestResult {
     let why = run.plan_error.as_deref().ok_or("no plan error")?;
     assert!(why.contains("wibble") && why.contains("supported"), "{why}");
     assert_eq!(run.gguf_arch.as_deref(), Some("wibble"));
+    assert!(run.tokenizer_missing, "the repo has no tokenizer.json");
     assert_eq!(run.types.len(), 1);
     assert_eq!(run.types[0].name, "Q4_K");
     Ok(())

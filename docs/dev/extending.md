@@ -3,7 +3,7 @@ title: "扩展与移植指南：换一台 Mac、加内核、加模型时改哪�
 slug: "extending"
 source: "local"
 status: "accepted"
-updated: "2026-12-24"
+updated: "2026-12-25"
 tags: [portability, chip-profile, registry, block, dtype, development]
 summary: "每种扩展只改一处表 + 一份实现；接一个新架构模型的步骤；换 Apple Silicon Mac 的步骤（跑测试 → tune-gpu → 加一行芯片参数）；哪些是所有芯片共用的契约、哪些可调；目前不支持什么。"
 ---
@@ -32,6 +32,8 @@ summary: "每种扩展只改一处表 + 一份实现；接一个新架构模型�
 ### 2.1 接一个新架构的模型
 
 P6 接 Ling-3.0-tiny 时走的顺序。引擎里不出现模型名；每一步都能单独验证。
+
+**动手前先问一遍。** `sydrix check <repo> --gguf <文件>` 读 GGUF 的元数据和张量表（文件只下了开头也行），一次列出：架构是否认识、没有位置的张量、缺的 dtype、引擎缺的 Block、对话模板和工具格式认不认得、大约要多少内存。`sydrix convert --dry-run` 是其中不碰引擎的那一半。每一项都带“下一步做什么”，对应下面的步骤。转换完之后，`sydrix check <id>` 再查一遍卡、对话格式、停止符、上下文上限、pi 条目、黄金数据和校准，哪一步还没做会标 `todo`。
 
 1. **先写规格**：在 [arch-descriptor](../specs/arch-descriptor.md) 登记新的 `kind`、它的公式和规范张量名。
 2. **转换器**：`arch/<family>.rs` 把 config 变成描述符，把张量名对应过来。能融合的矩阵在这里融合（`with_tail` 让量化类型不同的部分放在最后），按头交错存放的用 `interleaved`。config 里写了每层类型的模型还要给 `pin_layers`，这样 `--layers N` 切出来的小模型才合法。

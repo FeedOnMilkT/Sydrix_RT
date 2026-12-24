@@ -1,0 +1,237 @@
+//! What a model needs outside its own files: the entries for pi, a golden case, and the
+//! calibration of the Neural Engine's graphs. The first two live in a source checkout of this
+//! project; without one they cannot be looked at and are said to be unknown.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+use super::Item;
+
+/// The root of the source checkout that the command runs in or from, if any.
+pub fn checkout() -> Option<PathBuf> {
+    let starts = [
+        std::env::current_dir().ok(),
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf)),
+    ];
+    starts
+        .into_iter()
+        .flatten()
+        .flat_map(|start| start.ancestors().map(Path::to_path_buf).collect::<Vec<_>>())
+        .find(|dir| dir.join("configs/pi/models.json").is_file())
+}
+
+fn not_in_a_checkout(name: &'static str) -> Item {
+    Item::todo(
+        name,
+        "not known: this is not run inside a source checkout of Sydrix_RT",
+        &["run `sydrix check` from the checkout to see this"],
+    )
+}
+
+fn read_json(path: &Path) -> Result<Value, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The entries of `configs/pi` for model `id`, whose card gives it a context of `window` tokens
+/// (`tools/eval/test_pi_settings.py` holds the same rules, for every model at once).
+pub fn pi_item(root: Option<&Path>, id: &str, window: u32) -> Item {
+    let Some(root) = root else {
+        return not_in_a_checkout("pi entries");
+    };
+    let models = read_json(&root.join("configs/pi/models.json"));
+    let settings = read_json(&root.join("configs/pi/settings.json"));
+    let (models, settings) = match (models, settings) {
+        (Ok(m), Ok(s)) => (m, s),
+        (Err(e), _) | (_, Err(e)) => return Item::fail("pi entries", e, &[]),
+    };
+    let entry = models["providers"]["sydrix"]["models"]
+        .as_array()
+        .and_then(|all| all.iter().find(|m| m["id"] == id));
+    let compaction = &settings["compaction"]["modelOverrides"][format!("sydrix/{id}")];
+    let add = [
+        "add the model to configs/pi/models.json: id, name, contextWindow (the card's \
+         max_context), maxTokens, reasoning",
+        "add compaction.modelOverrides[\"sydrix/<id>\"] to configs/pi/settings.json (reserveTokens \
+         above maxTokens, development-plan.md 3.3)",
+    ];
+    match entry {
+        None => Item::todo(
+            "pi entries",
+            format!("no entry for {id} in configs/pi/models.json"),
+            &add,
+        ),
+        Some(entry) if entry["contextWindow"] != window => Item::fail(
+            "pi entries",
+            format!(
+                "pi's contextWindow for {id} is {}, the card gives {window}: pi would compact at \
+                 the wrong point",
+                entry["contextWindow"]
+            ),
+            &["make configs/pi/models.json and the card's [profiles.dedicated] max_context agree"],
+        ),
+        Some(_) if compaction.is_null() => Item::todo(
+            "pi entries",
+            format!("configs/pi/models.json has {id}, configs/pi/settings.json has no compaction"),
+            &add[1..],
+        ),
+        Some(_) => Item::ok(
+            "pi entries",
+            format!("models.json and settings.json have {id} (window {window})"),
+        ),
+    }
+}
+
+/// The golden cases of a model: a file in `tests/golden` made from the same GGUF repo, and the
+/// template parity cases of its chat format.
+pub fn golden_item(
+    root: Option<&Path>,
+    gguf_repo: Option<&str>,
+    chat_format: Option<&str>,
+) -> Item {
+    let Some(root) = root else {
+        return not_in_a_checkout("golden case");
+    };
+    let dir = root.join("tests/golden");
+    let model_cases: Vec<String> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().is_some_and(|x| x == "toml"))
+        .filter(|e| {
+            std::fs::read_to_string(e.path())
+                .ok()
+                .and_then(|t| t.parse::<toml::Table>().ok())
+                .and_then(|t| {
+                    t.get("model")?
+                        .get("gguf")?
+                        .get("hf")?
+                        .as_str()
+                        .map(str::to_string)
+                })
+                .zip(gguf_repo)
+                .is_some_and(|(hf, repo)| hf == repo)
+        })
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    let chat = chat_format.filter(|f| dir.join(format!("chat-{f}.json")).is_file());
+    match (model_cases.is_empty(), chat) {
+        (false, Some(f)) => Item::ok(
+            "golden case",
+            format!(
+                "{} and chat-{f}.json in tests/golden",
+                model_cases.join(", ")
+            ),
+        ),
+        (false, None) => Item::todo(
+            "golden case",
+            format!(
+                "{} in tests/golden, but no template parity cases for the chat format",
+                { model_cases.join(", ") }
+            ),
+            &["scripts/dev chat-golden tests/golden/chat-<format>.json (extending.md 2.1, step 6)"],
+        ),
+        (true, _) => Item::todo(
+            "golden case",
+            match gguf_repo {
+                Some(repo) => format!("no file in tests/golden is made from {repo}"),
+                None => "the model does not say which repo it comes from".to_string(),
+            },
+            &[
+                "scripts/dev golden tests/golden/<model>.toml (extending.md 2.1, step 5)",
+            ],
+        ),
+    }
+}
+
+/// Where the Neural Engine's calibration of a model is.
+pub fn calibration_dir(home: &Path, chip: &str, model_id: &str, stem: &str) -> PathBuf {
+    home.join("calib")
+        .join(chip)
+        .join(model_id)
+        .join("ane")
+        .join(stem)
+}
+
+/// Whether the model has graphs for the Neural Engine on this machine.
+pub fn calibration_item(dir: &Path, model_id: &str) -> Item {
+    if ["products.json", "manifest.json"]
+        .iter()
+        .any(|f| dir.join(f).is_file())
+    {
+        return Item::ok("calibration", format!("graphs in {}", dir.display()));
+    }
+    Item::todo(
+        "calibration",
+        "no graphs for the Neural Engine: the GPU does all the work",
+        &[&format!(
+            "scripts/dev ane-calibrate {model_id}  (works for any model)"
+        )],
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::check::Level;
+
+    fn checkout_with(name: &str, models: &str, settings: &str) -> anyhow::Result<PathBuf> {
+        let root = std::env::temp_dir().join(format!("sydrix-repo-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("configs/pi"))?;
+        std::fs::create_dir_all(root.join("tests/golden"))?;
+        std::fs::write(root.join("configs/pi/models.json"), models)?;
+        std::fs::write(root.join("configs/pi/settings.json"), settings)?;
+        Ok(root)
+    }
+
+    const MODELS: &str = r#"{"providers":{"sydrix":{"models":[
+        {"id":"a","contextWindow":16384},{"id":"b","contextWindow":8192}]}}}"#;
+    const SETTINGS: &str = r#"{"compaction":{"modelOverrides":{"sydrix/a":{"reserveTokens":1}}}}"#;
+
+    #[test]
+    fn pi_entries_must_exist_and_agree_with_the_card() -> anyhow::Result<()> {
+        let root = checkout_with("pi", MODELS, SETTINGS)?;
+        let level = |id, window| pi_item(Some(&root), id, window).level;
+        assert_eq!(level("a", 16384), Level::Ok);
+        assert_eq!(level("a", 32768), Level::Fail);
+        assert_eq!(level("b", 8192), Level::Todo); // no compaction entry
+        assert_eq!(level("c", 8192), Level::Todo); // no entry at all
+        assert_eq!(pi_item(None, "a", 1).level, Level::Todo);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_golden_case_is_found_by_the_repo_it_was_made_from() -> anyhow::Result<()> {
+        let root = checkout_with("golden", MODELS, SETTINGS)?;
+        let golden = root.join("tests/golden");
+        std::fs::write(
+            golden.join("a-q8_0.toml"),
+            "[model]\nid = \"a-q8_0\"\n[model.gguf]\nhf = \"Org/A-GGUF\"\n",
+        )?;
+        let item = |repo, format| golden_item(Some(&root), repo, format);
+        assert_eq!(item(Some("Org/A-GGUF"), Some("qwen3")).level, Level::Todo);
+        std::fs::write(golden.join("chat-qwen3.json"), "{}")?;
+        assert_eq!(item(Some("Org/A-GGUF"), Some("qwen3")).level, Level::Ok);
+        assert_eq!(item(Some("Org/B-GGUF"), Some("qwen3")).level, Level::Todo);
+        assert_eq!(item(None, None).level, Level::Todo);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn calibration_is_there_when_a_manifest_is() -> anyhow::Result<()> {
+        let home = std::env::temp_dir().join(format!("sydrix-calib-{}", std::process::id()));
+        let dir = calibration_dir(&home, "chip", "m", "q4_k_m");
+        assert_eq!(calibration_item(&dir, "m").level, Level::Todo);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("products.json"), "{}")?;
+        assert_eq!(calibration_item(&dir, "m").level, Level::Ok);
+        std::fs::remove_dir_all(home)?;
+        Ok(())
+    }
+}

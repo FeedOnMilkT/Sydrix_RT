@@ -47,6 +47,8 @@ pub struct DryRun {
     /// Why no plan could be made: the architecture is not known, or a hyperparameter the family
     /// module needs is not in the file.
     pub plan_error: Option<String>,
+    /// `tokenizer.chat_template` of the GGUF file, for a repo that has no tokenizer_config.json.
+    pub chat_template: Option<String>,
     /// The ArchDescriptor that the weights describe.
     pub arch: Option<Value>,
     /// Faults, unmapped tensors and the like (see [`PlanFindings`]).
@@ -155,6 +157,10 @@ pub fn dry_run(opts: &ConvertOptions) -> Result<DryRun, ConvertError> {
         bytes_whole: gguf.data_end(),
         types,
         plan_error: None,
+        chat_template: gguf
+            .get("tokenizer.chat_template")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
         arch: None,
         findings: PlanFindings::default(),
         unsupported: Vec::new(),
@@ -164,6 +170,9 @@ pub fn dry_run(opts: &ConvertOptions) -> Result<DryRun, ConvertError> {
         tokenizer_missing: false,
         plan: None,
     };
+
+    let tokenizer_files = tokenizer_files(tokenizer_dir(opts));
+    run.tokenizer_missing = !tokenizer_files.iter().any(|f| f == "tokenizer.json");
 
     let planned = (|| -> Result<ArchPlan, ConvertError> {
         let mapping = arch::gguf_mapping(&gguf)?;
@@ -191,9 +200,6 @@ pub fn dry_run(opts: &ConvertOptions) -> Result<DryRun, ConvertError> {
     {
         run.base_mismatch = Some(e.to_string());
     }
-    let tok_dir = tokenizer_dir(opts);
-    let tokenizer_files = tokenizer_files(tok_dir);
-    run.tokenizer_missing = !tokenizer_files.iter().any(|f| f == "tokenizer.json");
     run.arch = Some(plan.arch.clone());
 
     if run.findings.faults.is_empty() && run.unsupported.is_empty() {

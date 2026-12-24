@@ -1128,6 +1128,7 @@ dependencies = [
  "sydrix-server",
  "sydrix-session-store",
  "tokio",
+ "toml",
 ]
 
 [[package]]
