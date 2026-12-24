@@ -27,7 +27,7 @@ summary: "以 BaseRT 为蓝本、面向 CPU+GPU+ANE 极致异构计算的 C++20 
 - 单机、单用户、以单会话为主的推理（pi agent 场景）。
 - 文本生成全链路：Prefill、Decode、采样、工具调用、结构化输出约束。
 - **三个计算单元的一等支持**：GPU（Metal）、ANE（Core ML）、CPU（Accelerate/NEON/AMX），以及基于 roofline 和离线 profiling 的算子放置。
-- 模型：Qwen3 小模型系列、Mellum2.1-12B-A2.5B、Ling-3.0-tiny、Qwen3.5-4B、Nemotron-3-Nano-4B，逐步接入。Qwen3 从 P5 起只留作正确性的回归测试（用户 2026-12-23 决定）；性能工作先针对 Mellum 和备选的 MoE，Qwen3.5、Nemotron 排在 Ling 之后（用户 2026-12-24 决定）。
+- 模型：Qwen3 小模型系列、Mellum2.1-12B-A2.5B、Ling-3.0-tiny、Qwen3.5-4B、Nemotron-3-Nano-4B，逐步接入。Qwen3 从 P5 起只留作正确性的回归测试（用户 2026-12-23 决定）；性能工作先针对 Mellum 和备选的 MoE，Qwen3.5、Nemotron 排在 Ling 之后（用户 2026-12-24 决定）。选模型看总参数：日常状态下权重、KV 和缓冲合计不宜超过约 4.9 GiB（推算，见[交接](handoffs/2026-12-24-p5-merged-mellum-needs-idle-machine.md)）。
 - 自有权重格式 `.sdx`、Rust 转换工具；ANE 子图由离线 Python 工具编译。
 - 资源档位与资源调控器。
 
