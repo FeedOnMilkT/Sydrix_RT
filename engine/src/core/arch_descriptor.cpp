@@ -3,6 +3,7 @@
 #include <cmath>
 #include <limits>
 #include <optional>
+#include <tuple>
 
 namespace sydrix::core {
 
@@ -63,9 +64,13 @@ Status required_bool(const json& obj, const char* key, bool& out) {
   return Status::ok();
 }
 
+// A missing key and null both leave `out` empty: the layer has no such sub-block.
 Status parse_sub_block(const json* v, const char* where, SubBlockDesc& out) {
-  if (v == nullptr || !v->is_object()) {
-    return bad(std::string("layer \"") + where + "\" must be an object");
+  if (v == nullptr || v->is_null()) {
+    return Status::ok();
+  }
+  if (!v->is_object()) {
+    return bad(std::string("layer \"") + where + "\" must be an object or null");
   }
   const json* kind = find(*v, "kind");
   if (kind == nullptr || !kind->is_string() || kind->get_ref<const std::string&>().empty()) {
@@ -86,12 +91,18 @@ Status parse_layer(const json& v, LayerDesc& out) {
   if (auto st = parse_sub_block(find(v, "ffn"), "ffn", out.ffn); !st.is_ok()) {
     return st;
   }
-  for (auto [key, dst] : {std::pair{"post_mixer_norm", &out.post_mixer_norm},
-                          std::pair{"post_ffn_norm", &out.post_ffn_norm}}) {
+  if (!out.mixer.present() && !out.ffn.present()) {
+    return bad("a layer needs a \"mixer\", an \"ffn\" or both");
+  }
+  for (auto [key, dst, sub] : {std::tuple{"post_mixer_norm", &out.post_mixer_norm, &out.mixer},
+                               std::tuple{"post_ffn_norm", &out.post_ffn_norm, &out.ffn}}) {
     if (const json* f = find(v, key); f != nullptr) {
       const auto b = as_bool(f);
       if (!b) {
         return bad(std::string("\"") + key + "\" must be a boolean");
+      }
+      if (*b && !sub->present()) {
+        return bad(std::string("\"") + key + "\" needs the sub-block it follows");
       }
       *dst = *b;
     }

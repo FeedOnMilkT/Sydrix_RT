@@ -9,6 +9,7 @@
 #include <fstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "core/arch_descriptor.hpp"
@@ -102,6 +103,54 @@ TEST_CASE("arch: descriptor schema errors") {
   CHECK(d.is_ok() && d.value().layers.size() == 2);
 }
 
+TEST_CASE("arch: a layer may lack its mixer or its FFN, but not both") {
+  const auto good = sydrix::test::tiny_arch(TinyConfig{});
+  const json mixer = good["layers"]["pattern"][0]["mixer"];
+  const json ffn = good["layers"]["pattern"][0]["ffn"];
+  const auto parse = [&](const std::vector<json>& layers) {
+    auto arch = good;
+    arch["n_layers"] = layers.size();
+    arch["layers"] = json(layers);
+    return sydrix::core::parse_arch_descriptor(arch);
+  };
+  // A layer with the keys that are given; json() is null.
+  const auto layer = [](const std::vector<std::pair<std::string, json>>& keys) {
+    auto l = json::object();
+    for (const auto& [key, value] : keys) {
+      l[key] = value;
+    }
+    return l;
+  };
+
+  // A missing key and null mean the same.
+  const auto d = parse({layer({{"mixer", mixer}}), layer({{"ffn", ffn}}),
+                        layer({{"mixer", mixer}, {"ffn", json()}}),
+                        layer({{"mixer", json()}, {"ffn", ffn}}),
+                        layer({{"mixer", mixer}, {"ffn", ffn}})});
+  REQUIRE(d.is_ok());
+  const auto& layers = d.value().layers;
+  CHECK(layers[0].mixer.present() && !layers[0].ffn.present());
+  CHECK(!layers[1].mixer.present() && layers[1].ffn.present());
+  CHECK(layers[2].mixer.present() && !layers[2].ffn.present());
+  CHECK(!layers[3].mixer.present() && layers[3].ffn.present());
+  CHECK(layers[4].mixer.present() && layers[4].ffn.present());
+  CHECK(layers[0].mixer.kind == "gqa");
+
+  CHECK(parse({layer({})}).status().code() == Code::kFormat);
+  CHECK(parse({layer({{"mixer", json()}, {"ffn", json()}})}).status().code() == Code::kFormat);
+  CHECK(parse({layer({{"mixer", mixer}, {"ffn", 3}})}).status().code() == Code::kFormat);
+  CHECK(parse({layer({{"mixer", mixer}, {"ffn", json::object()}})}).status().code() ==
+        Code::kFormat);
+  // A norm after a sub-block that is not there.
+  CHECK(parse({layer({{"mixer", mixer}, {"post_ffn_norm", true}})}).status().code() ==
+        Code::kFormat);
+  CHECK(parse({layer({{"mixer", mixer}, {"post_mixer_norm", true}})}).is_ok());
+  // The MTP head's layers follow the same rule.
+  auto mtp = good;
+  mtp["heads"]["mtp"] = {{"layers", json::array({json::object()})}};
+  CHECK(sydrix::core::parse_arch_descriptor(mtp).status().code() == Code::kFormat);
+}
+
 TEST_CASE("plan: kinds, parameters and tensors are validated at load") {
   const TinyConfig c;
   const auto arch = sydrix::test::tiny_arch(c);
@@ -109,7 +158,7 @@ TEST_CASE("plan: kinds, parameters and tensors are validated at load") {
   CHECK(plan_code(arch, tensors, "plan_ok.sdx") == Code::kOk);
 
   auto unknown = arch;
-  unknown["layers"]["pattern"][0]["mixer"]["kind"] = "mamba2";
+  unknown["layers"]["pattern"][0]["mixer"]["kind"] = "nonesuch";
   CHECK(plan_code(unknown, tensors, "plan_kind.sdx") == Code::kUnsupported);
 
   auto heads = arch;

@@ -44,10 +44,13 @@ struct RopeDesc {
 };
 
 struct SubBlockDesc {
-  std::string kind;
+  std::string kind;       // empty = the layer has no such sub-block
   nlohmann::json params;  // the whole object, including "kind"
+
+  [[nodiscard]] bool present() const { return !kind.empty(); }
 };
 
+// A layer has a mixer, an FFN or both, never neither; what is missing has no norm and no tensors.
 struct LayerDesc {
   SubBlockDesc mixer;
   SubBlockDesc ffn;
