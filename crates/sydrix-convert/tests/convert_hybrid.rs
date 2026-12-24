@@ -422,6 +422,20 @@ fn nemotron_h_converts_bit_exactly() -> TestResult {
     Ok(())
 }
 
+/// llama.cpp may write the head count per layer, as it does the key-value heads.
+#[test]
+fn nemotron_h_heads_may_be_given_per_layer() -> TestResult {
+    let mut m = nemotron();
+    for (key, value) in &mut m.metadata {
+        if *key == "nemotron_h.attention.head_count" {
+            *value = Value::U32Array(vec![0, 0, 4, 0, 0, 0]);
+        }
+    }
+    let arch = run(&m, None)?.header["arch"].clone();
+    assert_eq!(arch["layers"][2]["mixer"]["n_heads"], 4);
+    Ok(())
+}
+
 #[test]
 fn truncation_keeps_the_kinds() -> TestResult {
     for (m, n) in [(qwen35(), 3), (nemotron(), 3)] {

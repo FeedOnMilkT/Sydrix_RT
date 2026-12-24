@@ -176,7 +176,7 @@ pub fn plan(config: &Value) -> Result<ArchPlan, ArchError> {
         "norm": {"kind": "rmsnorm", "eps": c.rms_norm_eps, "offset": 0.0},
         "rope": {
             "kind": "neox", "theta": c.rope_parameters.rope_theta,
-            "rotary_dim": (c.head_dim as f64 * c.rope_parameters.partial_rotary_factor) as u64,
+            "rotary_dim": (c.head_dim as f64 * c.rope_parameters.partial_rotary_factor).round() as u64,
             "scaling": null,
         },
         "layers": layers,
@@ -194,7 +194,7 @@ pub fn plan(config: &Value) -> Result<ArchPlan, ArchError> {
 /// The config.json fields that [`plan`] reads (llama.cpp `conversion/qwen.py`, Qwen3_5TextModel).
 pub fn config_from_gguf(file: &GgufFile) -> Result<Value, ArchError> {
     let p = Hyperparameters::new(file)?;
-    if p.get("nextn_predict_layers").is_some() {
+    if p.opt_int("nextn_predict_layers").is_some_and(|n| n > 0) {
         return unsupported("MTP layers");
     }
     let n = p.int("block_count")?;

@@ -165,10 +165,14 @@ pub fn plan(config: &Value) -> Result<ArchPlan, ArchError> {
     })
 }
 
+fn widest(v: &[u64]) -> u64 {
+    v.iter().copied().max().unwrap_or(0)
+}
+
 /// The config.json fields that [`plan`] reads (llama.cpp `conversion/nemotron.py`, NemotronHModel).
 pub fn config_from_gguf(file: &GgufFile) -> Result<Value, ArchError> {
     let p = Hyperparameters::new(file)?;
-    if p.get("expert_count").is_some() {
+    if p.opt_int("expert_count").is_some_and(|n| n > 0) {
         return unsupported("a mixture of experts");
     }
     let n = p.int("block_count")?;
@@ -184,7 +188,8 @@ pub fn config_from_gguf(file: &GgufFile) -> Result<Value, ArchError> {
             _ => '-',
         })
         .collect();
-    let widest = |v: &[u64]| v.iter().copied().max().unwrap_or(0);
+    // One value for the layers with attention, or one per layer (0 elsewhere).
+    let heads = widest(&p.per_layer("attention.head_count", n)?);
     let uniform = |v: &[u64]| v.iter().all(|&x| x == 0 || x == widest(v));
     if !uniform(&ff) || !uniform(&kv_heads) {
         return unsupported("layers of one kind that differ in size");
@@ -206,7 +211,7 @@ pub fn config_from_gguf(file: &GgufFile) -> Result<Value, ArchError> {
         "intermediate_size": widest(&ff),
         "mlp_hidden_act": "relu2",
         "mlp_bias": has('-', "ffn_up.bias"),
-        "num_attention_heads": p.int("attention.head_count")?,
+        "num_attention_heads": heads,
         "num_key_value_heads": widest(&kv_heads),
         "head_dim": p.int("attention.key_length")?,
         "attention_bias": has('*', "attn_q.bias"),
