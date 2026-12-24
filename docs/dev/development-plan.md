@@ -136,6 +136,7 @@ const char* sdx_last_error(void);
 - 启动服务：`sydrix serve <model>`（默认 `127.0.0.1:8765`，如 `sydrix serve qwen3-4b`）。
 - 把 `configs/pi/models.json` 复制为 `~/.pi/agent/models.json`（已有文件时合并 `providers.sydrix`），把 `configs/pi/settings.json` 合并进 `~/.pi/agent/settings.json`，然后 `pi --model sydrix/qwen3-4b`。后者按模型设压缩阈值：pi 默认在剩余不到 16384 token 时压缩历史，窗口本来就只有 16K 的模型会每一轮都压缩。
 - Mellum：`sydrix serve mellum2.1-12b-instruct --ctx 16384`，然后 `pi --model sydrix/mellum2.1-12b-instruct`。要写明 `--ctx`：不写时，内存紧就自动缩短，会比 pi 以为的短。
+- **Mellum 要一台基本空闲的 16 GB 机器**：系统至少要能腾出 8.14 GiB（16K 上下文、纯 GPU）。开着浏览器等应用时实测只有 5.9–6.4 GiB，启动会被拒绝。先用 `sydrix mem <model> --ctx <n>` 查看，见[交接](handoffs/2026-12-24-p5-merged-mellum-needs-idle-machine.md)。
 - Mellum Thinking：`sydrix serve mellum2.1-12b-thinking --ctx 32768`，然后 `pi --model sydrix/mellum2.1-12b-thinking`。思考内容占上下文，所以窗口给到 32K。同一时间只能开一个 Mellum。
 - 模板里的 `compat` 是实测确定的：`thinkingFormat: "qwen-chat-template"`（思考开关走 `chat_template_kwargs.enable_thinking`）、不用 `developer` 角色、`max_tokens` 字段。
 - 服务端已实现（`crates/sydrix-server/src/api.rs`）：SSE 流式输出、`tools` / `tool_calls`、`finish_reason`、`stream_options.include_usage`（`prompt_tokens_details.cached_tokens` = 前缀复用的 token 数）、思考内容放在 `reasoning_content`。

@@ -72,6 +72,7 @@ summary: "硬目标：引擎在任何档位下都不能把整机拖到卡死。�
     - 因此最紧的加载正好停在换页的边缘，前台应用再增长就靠看门狗。上下文不需要很长时，不要把它设满。
   - **单个模型可以调低最低线（用户 2026-12-24 决定）。** 模型卡片的 `[profiles.dedicated] min_headroom_mib` 经 `sdx_runtime_config.min_headroom_mib` 传给引擎，只能调低，不能调高；引擎不知道是哪个模型。目前只有 Mellum 用它：256 MiB。它几乎占满 16 GB，用户运行它时不会同时跑别的模型。
     - 代价：准入不再保证停在换页边缘之内。上一条的实测仍然成立，别的程序此时再要内存，系统就可能换页、界面变卡。
+    - 调到 256 MiB 也不够日常使用：2026-12-24 用户开着浏览器等应用时，系统只能腾出 5.9–6.4 GiB，而 Mellum 连最低线要 8.14 GiB，每次都被拒绝。它只能在基本空闲的机器上跑。
     - 没有放开的：系统压力为 warn 时拒绝增长，持续换页时节流，压力为 critical 或 swap 增长超过 1 GB 时释放；档位上限；companion 档位。
 - **档位上限：** dedicated 取 `recommendedMaxWorkingSetSize` 的 90%；companion 取 7 GiB；`sdx_pacing.memory_budget_bytes` 可以覆盖。
 - **压力级别否决增长：** 级别为 warn 或 critical 时，一切会让占用增长的请求直接拒绝。
