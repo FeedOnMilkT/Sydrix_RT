@@ -1,9 +1,17 @@
 """The task set of the evaluation (ADR-011 ④, ADR-013): asks a running `sydrix serve`, judges by
 rules, and keeps every answer for reading. What the answers say is what decides whether a way to
-compute the model is accurate enough."""
+compute the model is accurate enough.
+
+`scripts/dev eval` asks an installed model. For another server, say llama.cpp's with the same GGUF
+file, start it (one model at a time) and ask it by hand; --against shows where the two differ:
+
+  scripts/dev tasks http://127.0.0.1:8080 --out .scratch/tasks/llama.json
+  scripts/dev tasks http://127.0.0.1:8000 --out .scratch/tasks/ours.json \\
+                    --against .scratch/tasks/llama.json"""
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import subprocess
@@ -28,6 +36,7 @@ AGENT_STEPS = 5
 FILE_LINES = 200  # that read_file returns at most
 # Text that compresses this well repeats itself; real answers stay above 0.3.
 LOOP_RATIO = 0.2
+NAMES = ("shared", "the GPU alone")  # whose answers `scripts/dev eval` compares
 # Code written by the model runs without network and without write access, for a few seconds.
 SANDBOX = "(version 1)(allow default)(deny network*)(deny file-write*)"
 CODE_TIMEOUT_S = 5
@@ -214,15 +223,16 @@ def lost_and_won(before: Json, now: Json) -> tuple[list[str], list[str], int]:
     )
 
 
-def side_by_side(shared: Json, alone: Json | None) -> str:
-    """The answers for reading, in Markdown: those that differ first, equal ones once."""
+def side_by_side(shared: Json, alone: Json | None, names: tuple[str, str] = NAMES) -> str:
+    """The answers for reading, in Markdown: those that differ first, equal ones once. `names`: who
+    gave `shared` and `alone`."""
     tasks = {t["id"]: t for t in json.loads(TASKS.read_text())["tasks"]}
     other = {r["id"]: r for r in alone["results"]} if alone else {}
     differs = [r for r in shared["results"] if r["id"] in other
                and r["answers"] != other[r["id"]]["answers"]]  # fmt: skip
     same = [r for r in shared["results"] if r not in differs]
     lines = [f"# Answers ({len(differs)} of {len(shared['results'])} worded differently than by "
-             "the GPU alone)" if alone else "# Answers"]  # fmt: skip
+             f"{names[1]})" if alone else "# Answers"]  # fmt: skip
 
     def show(who: str, r: Json) -> list[str]:
         head = f"**{who}** ({'ok' if r['ok'] else 'FAILED'}, {r['prompt_tokens']} prompt tokens)"
@@ -235,7 +245,37 @@ def side_by_side(shared: Json, alone: Json | None) -> str:
         for turn in t.get("turns", [t]):
             about = f" [{turn['file']}]" if "file" in turn else ""
             lines.append(f"- {turn['prompt']}{about}")
-        lines += show("shared" if alone else "answer", r)
+        lines += show(names[0] if alone else "answer", r)
         if r in differs:
-            lines += show("GPU alone", other[r["id"]])
+            lines += show(names[1], other[r["id"]])
     return "\n".join(lines) + "\n"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    ap.add_argument("url", help="of an OpenAI-compatible server, without /v1")
+    ap.add_argument("--quick", action="store_true", help="only some of them")
+    ap.add_argument("--out", type=Path, help="keep the answers here (.json, and .md for reading)")
+    ap.add_argument("--against", type=Path, help="answers that --out kept before")
+    args = ap.parse_args()
+    found = run_tasks(args.url.rstrip("/"), args.quick)
+    before = json.loads(args.against.read_text()) if args.against else None
+    failed = [r["id"] for r in found["results"] if not r["ok"]]
+    print(f"{found['passed']}/{found['total']} in {found['seconds']:.0f} s"
+          + (f"; failed: {', '.join(failed)}" if failed else ""))  # fmt: skip
+    if before:
+        lost, won, reworded = lost_and_won(before, found)
+        print(f"against {args.against}: {before['passed']}/{before['total']}; lost {lost or '-'}, "
+              f"won {won or '-'}, {reworded} answers worded differently")  # fmt: skip
+    if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(found, ensure_ascii=False, indent=1))
+        names = (args.out.stem, args.against.stem if args.against else "")
+        args.out.with_suffix(".md").write_text(side_by_side(found, before, names))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
