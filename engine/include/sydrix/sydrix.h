@@ -15,7 +15,7 @@
 extern "C" {
 #endif
 
-#define SDX_ABI_VERSION 4u
+#define SDX_ABI_VERSION 5u
 
 typedef enum sdx_status {
   SDX_OK = 0,
@@ -268,6 +268,13 @@ sdx_status sdx_session_state_export(const sdx_session* session, size_t first, si
 sdx_status sdx_session_state_import(sdx_session* session, const int32_t* tokens, size_t n,
                                     const void* src, size_t src_bytes, int32_t whole);
 
+/* Gives back the memory of the session's state and of the Neural Engine's graphs at once, and
+ * keeps the model loaded: what the engine does by itself when memory runs out during
+ * sdx_session_generate (SDX_FINISH_MEMORY_PRESSURE). The history is cleared. Afterwards every
+ * call that needs the state returns SDX_ERR_MEMORY_PRESSURE; destroy the session and create
+ * another to go on, which takes the graphs up again if there is room. Calling it again is fine. */
+sdx_status sdx_session_release(sdx_session* session);
+
 /* ---- Resource control, memory awareness and statistics (c-abi.md §4.5, ADR-007) ---------- */
 
 typedef enum sdx_memory_pressure {
@@ -292,19 +299,26 @@ typedef struct sdx_memory_plan {
   uint64_t state_bytes; /* KV/state for max_context */
   uint64_t state_bytes_per_token;
   uint64_t activations_bytes; /* fixed activations, scratch, logits, RoPE table */
-  uint64_t total_bytes;       /* weights + state + activations */
+  uint64_t total_bytes;       /* weights + state + activations + neural_engine */
   uint64_t available_bytes;   /* min(profile remaining, system reclaimable - peers - headroom) */
   uint64_t profile_budget_bytes;
   uint64_t system_reclaimable_bytes; /* free + file cache + purgeable */
   uint64_t headroom_bytes; /* left to the rest of the system; less next to a large model */
-  uint32_t fits;           /* 1 if it fits right now, 0 otherwise */
+  uint32_t fits;           /* 1 if what the model cannot run without fits right now, else 0 */
   uint32_t pressure_level; /* sdx_memory_pressure */
+  /* Added in ABI v5: */
+  uint64_t neural_engine_bytes; /* what the Neural Engine's graphs would hold once the model and
+                                   a session are there; 0 for none. Optional: `fits` ignores it */
 } sdx_memory_plan;
 
 void sdx_memory_plan_init(sdx_memory_plan* plan);
-/* Reads only the .sdx header (no mmap, no GPU allocation) and checks against the runtime's
- * current profile budget and live system memory (ADR-007 ③). */
+/* Reads only the .sdx header and the calibration data (no mmap, no GPU allocation) and checks
+ * against the runtime's current profile budget and live system memory (ADR-007 ③). Pass the
+ * options that sdx_model_load will get: they decide which graphs of the Neural Engine count, and
+ * with NULL the estimate is for the defaults of sdx_load_options_init. The estimate of each part
+ * is what the ledger holds of it after sdx_model_load and sdx_session_create. */
 sdx_status sdx_memory_estimate(const sdx_runtime* runtime, const char* sdx_path,
+                               const sdx_load_options* load_options /* NULL = defaults */,
                                const sdx_session_options* options /* NULL ok */,
                                sdx_memory_plan* out_plan);
 
@@ -319,13 +333,13 @@ typedef struct sdx_stats {
   uint32_t struct_size;
   uint64_t prefill_tokens, decode_tokens;
   double prefill_seconds, decode_seconds;
-  uint64_t resident_bytes;      /* weights + KV/state + scratch currently resident */
+  uint64_t resident_bytes;      /* weights + state + activations + neural engine, as held now */
   double unit_busy_fraction[3]; /* [cpu, gpu, ane], since the last stats reset */
   /* Added in ABI v2 (ADR-007 M2/M3): */
   uint64_t weights_bytes;
   uint64_t state_bytes;
   uint64_t activations_bytes;
-  uint64_t staging_bytes;
+  uint64_t neural_engine_bytes; /* the Neural Engine's graphs; wired by the system, not by us */
   uint64_t peak_resident_bytes;
   uint64_t memory_budget_bytes;
   uint64_t available_bytes;

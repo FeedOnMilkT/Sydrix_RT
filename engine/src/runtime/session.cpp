@@ -23,60 +23,77 @@ Result<std::unique_ptr<Session>> Session::create(Model& model, const SessionOpti
   }
 
   const StatePool::Shape wanted = options.pool_shape(plan);
+  const bool clamp = options.allow_clamp_context;
   auto& ledger = rt.memory();
-  rt.make_room(StatePool::essential_bytes(plan, wanted, options.allow_clamp_context));
-  uint64_t available = ledger.available();
-  auto sized = StatePool::size(plan, wanted, options.allow_clamp_context, available);
+  const resource::MemoryLedger::Room room{.bytes = StatePool::essential_bytes(plan, wanted, clamp),
+                                          .need = resource::Need::kEssential};
+
+  // What the size function found out. It runs under the ledger's lock, so it must not ask the
+  // ledger anything: the texts of the errors are made once the grant has returned.
+  struct Found {
+    StatePool::Sizing sized;
+    uint64_t available = 0;
+    bool no_fit = false;  // not even the context that is the least to ask for fits
+    bool yield = false;   // it would, without what the Neural Engine holds
+  } found;
   // The Neural Engine's share never costs a session the context it asked for.
-  if (sized.is_ok() && sized.value().fit_context < std::max(1U, options.max_context) &&
-      (model.offload() != nullptr || model.products() != nullptr)) {
-    model.yield_offload();
-    available = ledger.available();
-    sized = StatePool::size(plan, wanted, options.allow_clamp_context, available);
+  bool sharing = model.ane().loaded();
+  const auto attempt = [&] {
+    found = {};
+    return ledger.grant(
+        "a session", room,
+        [&](const resource::AdmissionView& v) -> Result<std::vector<resource::MemoryLedger::Part>> {
+          auto sized = StatePool::size(plan, wanted, clamp, v.available);
+          if (!sized.is_ok()) {
+            return sized.status();
+          }
+          found.sized = sized.value();
+          found.available = v.available;
+          found.yield = sharing && found.sized.fit_context < std::max(1U, options.max_context);
+          found.no_fit = !found.yield && !found.sized.fits;
+          if (found.yield || found.no_fit) {
+            return Status(Code::kOutOfMemory, "");
+          }
+          return StatePool::parts(plan, found.sized.shape);
+        });
+  };
+  auto granted = attempt();
+  if (!granted.is_ok() && found.yield) {
+    model.ane().yield();
+    sharing = false;
+    granted = attempt();
   }
-  if (!sized.is_ok()) {
-    return sized.status();
-  }
-  auto [shape, fit, fits] = sized.value();
-  if (!fits && options.max_context == 0) {
-    return Status(Code::kOutOfMemory, "no memory left for a session (" + ledger.describe() + ")");
-  }
-  if (!fits) {
+  if (!granted.is_ok()) {
+    if (!found.no_fit) {
+      return granted.status();
+    }
+    if (options.max_context == 0) {
+      return Status(Code::kOutOfMemory, "no memory left for a session (" + ledger.describe() + ")");
+    }
     return Status(Code::kOutOfMemory,
                   "max_context " + std::to_string(options.max_context) + " needs state " +
                       resource::format_bytes(StatePool::state_bytes(plan, wanted)) + " (up to " +
                       resource::format_bytes(plan.state_bytes_per_position) + " per position) + " +
                       resource::format_bytes(StatePool::fixed_bytes(plan, wanted)) +
-                      " activations, but only " + resource::format_bytes(available) +
-                      " is available (" + ledger.describe() + "); at most " + std::to_string(fit) +
-                      " positions fit");
+                      " activations, but only " + resource::format_bytes(found.available) +
+                      " is available (" + ledger.describe() + "); at most " +
+                      std::to_string(found.sized.fit_context) + " positions fit");
   }
+  const StatePool::Shape shape = found.sized.shape;
   if (options.max_context > shape.max_ctx) {
     log::warn("clamping max_context from " + std::to_string(options.max_context) + " to " +
-              std::to_string(fit) + " to fit memory (" + ledger.describe() + ")");
+              std::to_string(found.sized.fit_context) + " to fit memory (" + ledger.describe() +
+              ")");
   }
 
-  const auto inv_freq = rope_inv_freq(plan);
-  auto pool = StatePool::create(*rt.gpu(), ledger, plan, shape, inv_freq);
-  // The system's free memory moves between sizing and reserving, and a context as long as fits
-  // leaves no slack for that.
-  const bool flexible = options.allow_clamp_context || options.max_context == 0;
-  for (int retry = 0; retry < 3 && flexible && pool.status().code() == Code::kOutOfMemory;
-       ++retry) {
-    sized = StatePool::size(plan, wanted, options.allow_clamp_context, ledger.available());
-    if (!sized.is_ok() || !sized.value().fits) {
-      break;
-    }
-    shape = sized.value().shape;
-    pool = StatePool::create(*rt.gpu(), ledger, plan, shape, inv_freq);
-  }
+  auto pool = StatePool::create(*rt.gpu(), plan, shape, rope_inv_freq(plan),
+                                std::move(granted.value()[0]), std::move(granted.value()[1]));
   if (!pool.is_ok()) {
     return pool.status();
   }
   std::unique_ptr<Session> s(new Session(model, std::move(pool.value()), shape, options));
   model.attach_session();
-  rt.coordinator().update_usage(ledger.usage().total, 0);
-  model.load_offload();
+  model.ane().load();
   return s;
 }
 
@@ -95,8 +112,6 @@ Session::Session(Model& model, std::unique_ptr<StatePool> pool, const StatePool:
 Session::~Session() {
   pool_.reset();
   model_.detach_session();
-  auto& rt = model_.runtime();
-  rt.coordinator().update_usage(rt.memory().usage().total, 0);
 }
 
 Status Session::check_tokens(std::span<const int32_t> tokens) const {
@@ -238,7 +253,7 @@ Status Session::forward(std::span<const int32_t> tokens, Logits logits, const St
                      (options.products != nullptr && products->failed()))) {
     // Nothing of the failed pass is kept: the same tokens overwrite the same positions, and what
     // they started from is still in its slot.
-    model_.drop_offload(s.message());
+    model_.ane().retire(s.message());
     pass = alone;
     options.offload = nullptr;
     options.products = nullptr;
@@ -258,7 +273,7 @@ Status Session::forward(std::span<const int32_t> tokens, Logits logits, const St
     carry_.drop_after(pos0);
     return s;
   }
-  model_.note_weights_used();
+  model_.weights().used();
   history_.insert(history_.end(), tokens.begin(), tokens.end());
   logits_valid_ = logits != Logits::kNone;
   logits_in_alt_ = false;
@@ -513,9 +528,7 @@ void Session::release_state() {
   whole_from_ = 0;
   logits_valid_ = false;
   logits_in_alt_ = false;
-  model_.drop_offload("memory pressure");
-  auto& rt = model_.runtime();
-  rt.coordinator().update_usage(rt.memory().usage().total, 0);
+  model_.ane().yield();
 }
 
 }  // namespace sydrix::runtime

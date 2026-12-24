@@ -167,6 +167,7 @@ Status Session::generate_pipelined(const GenerateOptions& options, const TokenCa
       if (!error.is_ok()) {
         break;
       }
+      model_.weights().used();  // the step is on its way to the GPU, which reads all the weights
     }
     if (release || !error.is_ok() || retired == submitted) {
       break;

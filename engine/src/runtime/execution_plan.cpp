@@ -400,8 +400,7 @@ uint64_t ExecutionPlan::scratch_bytes(uint32_t rows) const {
   uint64_t most = 0;
   for (const auto& layer : layers) {
     for (const auto* block : {layer.mixer.get(), layer.ffn.get()}) {
-      const auto fp = block->footprint();
-      most = std::max(most, rows * fp.scratch_bytes_per_row + fp.scratch_bytes_fixed);
+      most = std::max(most, block->scratch_bytes(rows));
     }
   }
   return most;

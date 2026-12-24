@@ -3,15 +3,15 @@ title: "Sydrix C ABI"
 slug: "c-abi"
 source: "local"
 status: "accepted"
-updated: "2026-12-22"
+updated: "2026-12-24"
 tags: [spec, c-abi, ffi]
-summary: "C++ 引擎与 Rust 前端之间唯一的跨语言边界：设计规则、版本规则、P0 已实现函数与 P1 签名（模型加载、会话、prefill/decode、采样、调控、统计，P1.3–1.5 已实现）、v3 的多 token sdx_session_generate（GPU 采样、两级流水线）及当前实现限制。"
+summary: "C++ 引擎与 Rust 前端之间唯一的跨语言边界：设计规则、版本规则、P0 已实现函数与 P1 签名（模型加载、会话、prefill/decode、采样、调控、统计，P1.3–1.5 已实现）、v3 的多 token sdx_session_generate（GPU 采样、两级流水线）、v5 的内存改动（估算带加载选项、统计分项含 Neural Engine、sdx_session_release）及当前实现限制。"
 ---
 
 # Sydrix C ABI
 
 > 头文件：`engine/include/sydrix/sydrix.h`（实现以头文件为准，本文件是它的设计说明）。Rust 侧：`crates/sydrix-sys`（原始声明）+ `crates/sydrix`（安全封装）。
-> 状态：**accepted**（P0 定稿）。§3 是 P0 实现的函数；§4 的签名已在 P1.3–1.5 全部实现（实现现状与限制见 §4.7）；§4.3.1 是 ABI v3 新增的 `sdx_session_generate`。P1 实现时如需改动，在同一次提交里先改本文件。
+> 状态：**accepted**（P0 定稿）。§3 是 P0 实现的函数；§4 的签名已在 P1.3–1.5 全部实现（实现现状与限制见 §4.7）；§4.3.1 是 ABI v3 新增的 `sdx_session_generate`；§4.3.2 和 §4.5 是 ABI v5 的内存改动。P1 实现时如需改动，在同一次提交里先改本文件。
 
 ## 1. 规则
 
@@ -33,6 +33,7 @@ summary: "C++ 引擎与 Rust 前端之间唯一的跨语言边界：设计规则
 - `SDX_ABI_VERSION` 是一个整数。**任何**不兼容改动（删函数、改签名、改已有字段的含义或位置、改枚举值）都要加 1。只追加字段或函数不加版本。
 - Rust 侧 `sydrix-sys` 在编译期常量里记录自己期望的版本，`Runtime::new` 启动时和 `sdx_abi_version()` 比较，不相等就拒绝运行。
 - P1 结束前接口视为不稳定，允许改动，但每次改动都要同步本文件并加版本号。
+- **v5（ADR-020）**：`sdx_memory_estimate` 多一个 `load_options` 参数（改了签名）；`sdx_stats` 里 `staging_bytes` 改为 `neural_engine_bytes`（改了字段含义）；`sdx_memory_plan` 末尾追加 `neural_engine_bytes`；追加函数 `sdx_session_release`。
 
 ## 2. 公共类型
 
@@ -229,6 +230,16 @@ sdx_status sdx_session_generate(sdx_session* session, const sdx_generate_options
 - **看门狗与统计**：每步之间按 `decode` 的规则查看门狗（L1 companion 让步、L2 降速、L3 释放并以 `MEMORY_PRESSURE` 返回），命令缓冲时长上限照常生效。`decode_tokens` 按被接受的 token 计，`decode_seconds` 是整个循环的墙钟时间（含回调），`gpu_seconds`、命令缓冲数与最大时长含被丢弃的那一步。
 - **内部**：每一步的结果是一个很小的 token 区间（现在恒为 1 个），回调按 token 逐个触发，为 P5 的投机解码（一步接受多个 token）预留；那时只改引擎内部，不改本接口。
 
+### 4.3.2 释放会话的状态（ABI v5，ADR-020 ⑦）
+
+```c
+sdx_status sdx_session_release(sdx_session* session);
+```
+
+- 一次放掉会话的状态（KV、激活、待用 logits）和 ANE 的图，模型仍然加载。这和生成途中到 L3 时引擎自己做的是同一件事：`sdx_session_generate` 以 `SDX_FINISH_MEMORY_PRESSURE` 返回之前，引擎已经调用过同一个内部入口。前端在**空闲**时遇到 L3（`sdx_set_memory_callback`），就在丢掉会话之前调用它，这样两条路径留下的是同一个状态。权重放不放仍由前端按档位（`sdx_host_policy`）决定。
+- 之后历史为空，`sdx_session_n_tokens` 返回 0；需要状态的调用（`prefill`、`decode`、`state_export`、`state_import`）返回 `SDX_ERR_MEMORY_PRESSURE`，`generate` 返回 `SDX_OK`、0 个 token、`SDX_FINISH_MEMORY_PRESSURE`。要继续就销毁这个会话再建一个新的；新会话建好后，ANE 的图在内存够时按原来的数量重新加载，**不重新加载模型**。图坏了（引擎已经弃用）则不会恢复，直到模型重新加载。
+- 调用两次没有问题，第二次什么也不做。`session` 为 `NULL` 返回 `SDX_ERR_INVALID_ARGUMENT`。和其他会话函数一样，只能在没有别的线程使用这个会话时调用，所以不能在 `generate` 的回调里调用；引擎自己的释放发生在引擎线程上，看门狗线程只发信号。
+
 ### 4.4 采样
 
 ```c
@@ -268,13 +279,18 @@ typedef struct sdx_memory_plan {
   uint64_t available_bytes, profile_budget_bytes, system_reclaimable_bytes, headroom_bytes;
   uint32_t fits;
   uint32_t pressure_level;
+  uint64_t neural_engine_bytes;   /* v5 */
 } sdx_memory_plan;
 
-/* system_reclaimable_bytes（这里和 sdx_stats 里相同）：空闲 + 文件缓存 + purgeable，见 ADR-007 ②。
+/* total_bytes = weights + state + activations + neural_engine，四项就是全部。
+   neural_engine_bytes：模型和会话都就位之后，ANE 的图会占多少，没有图或放不下为 0。它是可选的，
+   不影响 fits：fits 只回答模型不可缺的部分（权重和会话）放不放得下。
+   system_reclaimable_bytes（这里和 sdx_stats 里相同）：空闲 + 文件缓存 + purgeable，见 ADR-007 ②。
    headroom_bytes：留给系统的内存。sdx_memory_plan 里是加载这个模型时会留的量，模型大时会缩小
    （ADR-007 ②「保底线随模型缩小」）；sdx_stats 里是当前生效的量 */
 void sdx_memory_plan_init(sdx_memory_plan* plan);
 sdx_status sdx_memory_estimate(const sdx_runtime* runtime, const char* sdx_path,
+                               const sdx_load_options* load_options /* NULL = defaults */,
                                const sdx_session_options* options, sdx_memory_plan* out_plan);
 
 typedef struct sdx_pacing {
@@ -288,9 +304,9 @@ typedef struct sdx_stats {
   uint32_t struct_size;
   uint64_t prefill_tokens, decode_tokens;
   double prefill_seconds, decode_seconds;
-  uint64_t resident_bytes;         /* weights + KV/state + scratch currently resident */
+  uint64_t resident_bytes;         /* weights + state + activations + neural engine, as held now */
   double unit_busy_fraction[3];    /* [cpu, gpu, ane], since the last stats reset */
-  uint64_t weights_bytes, state_bytes, activations_bytes, staging_bytes, peak_resident_bytes;
+  uint64_t weights_bytes, state_bytes, activations_bytes, neural_engine_bytes, peak_resident_bytes;
   uint64_t memory_budget_bytes, available_bytes, system_reclaimable_bytes, headroom_bytes;
   uint64_t swap_used_bytes;
   uint32_t pressure_level;         /* sdx_memory_pressure */
@@ -317,19 +333,22 @@ typedef void (*sdx_memory_fn)(sdx_watchdog_level level, sdx_memory_pressure pres
 void sdx_set_memory_callback(sdx_runtime* runtime, sdx_memory_fn fn, void* user);
 ```
 
+- **估算和加载看同一份东西**（v5）：`sdx_memory_estimate` 和 `sdx_model_load` 都从文件头和校准目录建出同一份计划，所以传给估算的 `load_options` 必须是之后传给 `sdx_model_load` 的那份：`ane_weights` 和 `calib_dir` 决定哪些 ANE 的图算数。`load_options` 为 `NULL` 等于 `sdx_load_options_init` 的默认值（int8 的图），和 `sdx_model_load(…, NULL, …)` 一致；`struct_size` 过小或 `ane_weights` 未知返回 `SDX_ERR_INVALID_ARGUMENT`，和 `sdx_model_load` 同。
+- **分项对得上账**（v5）：估算的 `weight_bytes`、`state_bytes`、`activations_bytes`、`neural_engine_bytes` 等于之后加载模型并建出会话时账本里的对应项，差 0 字节；`sdx_stats` 里 `weights_bytes + state_bytes + activations_bytes + neural_engine_bytes == resident_bytes`。`neural_engine_bytes` 是系统为 ANE 的图锁定的内存，不出现在本进程的内存占用里，但账本照样记。`staging_bytes` 在 v5 之前恒为 0，从未使用，v5 里它的位置改作 `neural_engine_bytes`。
+
 ### 4.6 状态码补充
 
 | 码 | 何时返回 |
 | :--- | :--- |
 | `SDX_ERR_OUT_OF_MEMORY = 7` | 超出档位内存预算或系统内存不足 |
 | `SDX_ERR_CONTEXT_FULL = 8` | `prefill`/`decode` 会超过 session 的 `max_context`；session 不变 |
-| `SDX_ERR_MEMORY_PRESSURE = 9` | 内存压力看门狗触发 L2 暂停超时或 L3 主动中止并释放 StatePool（ADR-007 ④） |
+| `SDX_ERR_MEMORY_PRESSURE = 9` | 内存压力看门狗触发 L2 暂停超时或 L3 主动中止并释放 StatePool（ADR-007 ④）；会话的状态已被释放（引擎自己释放，或调用了 `sdx_session_release`）之后，需要状态的调用也返回它 |
 
 ### 4.7 P1 实现现状与限制
 
 | 项 | 现状 |
 | :--- | :--- |
-| 放置 | Decode 只用 GPU。`calib_dir` 里有所选位数的 ANE 图（[ane-artifacts.md](ane-artifacts.md)）时，第一个会话的状态分配完后，剩下的内存放得下几层就由 GPU + ANE 分担几层的 FFN（先舍弃靠前的层），`placed_units` 从那时起含 `SDX_UNIT_ANE`，`shared_layers` 是层数；之后创建会话时若内存够放全部层，会重新加载；没有图、图不匹配、ANE 出错、内存不够放下所要的上下文、或 L3 释放之后，都退回纯 GPU，`placed_units` 随之改变。用哪个框架驱动 ANE 不经过 ABI |
+| 放置 | Decode 只用 GPU。`calib_dir` 里有所选位数的 ANE 图（[ane-artifacts.md](ane-artifacts.md)）时，第一个会话的状态分配完后，剩下的内存放得下几层就由 GPU + ANE 分担几层的 FFN（先舍弃靠前的层），`placed_units` 从那时起含 `SDX_UNIT_ANE`，`shared_layers` 是层数；之后创建会话时若内存够放全部层，会重新加载；没有图、图不匹配、内存不够放下所要的上下文、或会话的状态被释放（L3，或 `sdx_session_release`）之后，都退回纯 GPU，`placed_units` 随之改变，下一个会话在内存够时把放掉的图原样加载回来，不重新加载模型；ANE 出错的图不再恢复，直到模型重新加载。用哪个框架驱动 ANE 不经过 ABI |
 | 权重 | 2-D 张量支持 `f16`、`q8_0`、`q4_k`、`q6_k`（后三种来自 GGUF，P1.6），其他 dtype 返回 `UNSUPPORTED`；同一模型里各张量可以不同，融合矩阵可以按行分段（[arch-descriptor.md](arch-descriptor.md) §5）；整个 `.sdx` 文件 mmap 后零拷贝包成一个 Metal buffer |
 | 激活 / KV | 激活 f32，只有一次前向一两个 token 时 matmul 的输入是 half（ADR-008 ②）；KV cache f16；`SDX_KV_Q8` 返回 `UNSUPPORTED`，`SDX_KV_DEFAULT` 在两个档位都是 f16 |
 | 内存预算 | dedicated 为 GPU 推荐工作集的 90%，companion 为物理内存的 7/16（16 GB 机器上是 7 GiB），`sdx_pacing.memory_budget_bytes` 可覆盖；模型或 KV 超预算返回 `OUT_OF_MEMORY` |
@@ -340,7 +359,7 @@ void sdx_set_memory_callback(sdx_runtime* runtime, sdx_memory_fn fn, void* user)
 | `sdx_stats` | `unit_busy_fraction`：GPU 为命令缓冲的 GPU 时间 / 墙钟时间，ANE 为图调用时间 / 墙钟时间；CPU 为 0 |
 | `generate` | 每步一个 GPU 采样前向，两步在飞；GPU 采样内核 `engine/shaders/sampling/k_sample.metal`；`logits` 为 `generate` 多留一份交替用的缓冲，另有 token 槽和候选暂存，都由 StatePool 分配并计入 `fixed_bytes()`；在 GPU 上采样但没有挂 tap / profiler 时不逐步同步 |
 | 零分配 | 解码路径（`decode`、`generate` 的两条路径）上引擎自身不做堆分配（测试按调用方镜像区分统计）；Metal 驱动内部每个命令缓冲仍有少量分配，不在我们控制内 |
-| 结构体布局 | `sydrix_capi.cpp` 的 `static_assert` 与 `crates/sydrix-sys` 的测试检查同一组大小 |
+| 结构体布局 | `sydrix_capi.cpp` 的 `static_assert` 与 `crates/sydrix-sys` 的测试检查同一组大小；v5 起 `sdx_memory_plan` 为 104 字节，`sdx_stats` 仍为 248 字节 |
 
 ## 5. 不在 ABI 里的东西
 

@@ -69,11 +69,16 @@ pub struct MemoryPlan {
     pub state_bytes: u64,
     pub state_bytes_per_token: u64,
     pub activations_bytes: u64,
+    /// Weights, state, activations and the Neural Engine's graphs.
     pub total_bytes: u64,
     pub available_bytes: u64,
     pub profile_budget_bytes: u64,
     pub system_reclaimable_bytes: u64,
     pub headroom_bytes: u64,
+    /// Whether what the model cannot run without fits; the Neural Engine's part is optional.
     pub fits: bool,
     pub pressure: MemoryPressure,
+    /// What the Neural Engine's graphs would hold once the model and a session are there; 0 for
+    /// none. Part of `total_bytes`, and never decides `fits`.
+    pub neural_engine_bytes: u64,
 }

@@ -4,6 +4,7 @@
 #include <memory>
 
 #include "blocks/block.hpp"
+#include "blocks/regions.hpp"
 #include "core/arch_descriptor.hpp"
 #include "core/status.hpp"
 
@@ -31,6 +32,7 @@ class DenseSwigluBlock final : public Block {
   [[nodiscard]] BlockFootprint footprint() const override;
   Status bind(WeightBinder& binder, const std::string& layer) override;
   void encode(backends::metal::MetalOps& ops, const BlockIo& io) const override;
+  [[nodiscard]] uint64_t scratch_bytes(uint32_t rows) const override;
   Result<std::unique_ptr<Block>> without_last_units(uint32_t units,
                                                     WeightBinder& binder) const override;
 
@@ -38,7 +40,10 @@ class DenseSwigluBlock final : public Block {
   [[nodiscard]] const DenseSwigluWeights& weights() const { return w_; }
 
  private:
+  struct Layout;  // the regions of the scratch
+
   DenseSwigluBlock(const DenseSwigluParams& p, uint32_t hidden) : p_(p), hidden_(hidden) {}
+  [[nodiscard]] Layout layout(uint32_t rows, Regions& scratch) const;
 
   DenseSwigluParams p_;
   DenseSwigluWeights w_;

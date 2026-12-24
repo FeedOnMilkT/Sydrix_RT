@@ -41,13 +41,15 @@ summary: "硬目标：引擎在任何档位下都不能把整机拖到卡死。�
 
 ### ① 统一记账：MemoryLedger + Reservation
 
-账本放在 `engine/src/runtime/memory.hpp`，由 Runtime 持有。分 4 个类别：weights、state（KV 等）、activations、staging。
+账本放在 `engine/src/resource/memory.hpp`，由 Runtime 持有。分 4 个类别：weights、state（KV 等）、activations、neural engine（ANE 的图和缓冲）。原来的 staging 从来没有用过，2026-12-24 去掉。
 
 - **先预留、后分配。** 任何 Metal buffer 分配前，先 `reserve(类别, 字节, 用途)` 拿到 Reservation。Reservation 只能移动，析构时把字节还给账本。Model 持有权重的 Reservation，StatePool 持有 state 和 activations 的。
 - **删除手写加减。** `add_resident` / `sub_resident` 去掉。
 - **自检对账。** debug 构建与测试里，把账本总额和实际分配对账：`MTLDevice.currentAllocatedSize` 加上映射的权重字节。
 
 ### ② 准入：保住系统的底线
+
+（后来的做法见 [ADR-020](adr-020-memory-structure.md) ③：准入由 `MemoryLedger::grant()` 一次完成。）
 
 能不能分配，看两个上限中较小的那个：
 
@@ -57,10 +59,10 @@ summary: "硬目标：引擎在任何档位下都不能把整机拖到卡死。�
 ```
 
 - **系统可回收余量（2026-12-22 修订）：** `host_statistics64(HOST_VM_INFO64)` 里的空闲 + 文件缓存（不论是否活跃）+ purgeable，也就是不压缩、不换页就能拿到的内存。只在 `resource::reclaimable_pages()` 定义一次，压测探针也用它。`os_proc_available_memory` 在 macOS 上不可用，所以不用它。
-- **未兑现的预留：** 已记账但系统还没交出的部分，准入时要再扣掉，防止同一块内存发两次。系统已交出的，要么出现在进程占用里，要么由持有者用 `Reservation::mark_taken()` 标记。后者用于 GPU 用过的权重和 ANE 的副本，它们从不出现在进程占用里。
+- **未兑现的预留：** 已记账但系统还没交出的部分，准入时要再扣掉，防止同一块内存发两次。系统已交出的，要么出现在进程占用里，要么由持有者用 `Reservation::mark_taken()` 标记。后者用于 GPU 用过的权重和 ANE 的副本，它们从不出现在进程占用里。权重的标记有期限：系统解除锁定后，它们回到文件缓存，重新算进可回收余量（[ADR-020](adr-020-memory-structure.md)）。
 - **保底线：** 留给系统和前台应用的余量。dedicated 默认 max(2 GiB, 12% RAM)，companion 默认 max(4 GiB, 25% RAM)。以后从 ChipProfile 读，可以覆盖。保底线是「不卡死」的第一道闸：只要准入守住它，前台应用增长时，先被挤压的是系统的页缓存，不是 swap。
 - **保底线随模型缩小（2026-12-23 修订）：** 固定的 2 GiB 会拒绝机器其实跑得动的大模型。Mellum 12B q4_k_m 的权重是 7.8 GiB，系统可回收 9.2 GiB，只差 0.6 GiB 就被拒。现在分两类：
-  - **必需的**（权重、临时缓冲、最短 4096 token 的上下文；或者调用方明确要求且不许截短的上下文）可以动用保底线。`Runtime::make_room()` 按这些字节数和当时的可回收内存算出能留多少，介于最低线和完整保底线之间。
+  - **必需的**（权重、临时缓冲、最短 4096 token 的上下文；或者调用方明确要求且不许截短的上下文）可以动用保底线。`MemoryLedger::make_room()` 按这些字节数和当时的可回收内存算出能留多少，介于最低线和完整保底线之间。
   - **可选的**（更长的上下文、ANE 的权重副本）只能用保底线之外的部分。内存紧时，上下文变短、ANE 副本不加载，模型照常运行。
   - **例外（2026-12-23）：** 不含权重的 ANE 图（[ADR-015](adr-015-run-time-weights.md)）也可以动用保底线，同样不低于最低线。它只有几百 MiB，不随模型变大；不放开的话，占满机器的模型永远用不上 ANE。理由和代价见 [ADR-016](adr-016-memory-for-both-units.md) ⑥。
   - **最低线**：dedicated 是完整保底线的一半，即看门狗 L2 原来的位置。companion 的最低线等于完整保底线，因为它的用途就是让出内存。
@@ -122,7 +124,7 @@ summary: "硬目标：引擎在任何档位下都不能把整机拖到卡死。�
 
 ### ③ 上下文长度由唯一函数求出
 
-`fit_context(plan, shape, 可用)` 放在 runtime 里，Session::create 和估算接口都调用它，按 ExecutionPlan 的 footprint 计算。
+`StatePool::fit_context(plan, shape, 可用)` 放在 runtime 里（`runtime/state_pool.hpp`），Session::create 和估算接口都调用它，按 ExecutionPlan 的 footprint 计算。
 
 - **没给上下文（卡片默认值）：** 取 min(卡片值, 能放下的值)，被截短时记 warning。
 - **显式给了但放不下：** 返回 `OUT_OF_MEMORY`，并给出分项明细和最多能开多长。
@@ -145,6 +147,8 @@ Runtime 里有一个 `MemoryWatchdog` 线程，每 250 ms 采样一次，同时�
 | L2 节流 | 余量低于保底线的一半；或 swapout 在增长（> 64 MB/s，持续 1 s） | 暂停新的 prefill 块，压力持续 2 s 才报错；decode 降速；server 对新请求返回 503，并带 `Retry-After` |
 | L3 释放 | 压力为 critical；或 swap 自本进程启动以来增长超过 1 GB | 停止当前生成（`finish_reason = "memory_pressure"`）；释放所有会话的 StatePool（KV）；companion 卸载权重。之后由前端决定是否重新加载 |
 
+（后来的做法见 [ADR-020](adr-020-memory-structure.md) ⑦：释放只有 `Session::release_state()` 一个入口。）
+
 - **换页速率按最近 1 秒平均（2026-12-22 修正）。** 原实现用相邻两次采样（约 250 ms）算速率，要求 1 秒内每次都超过 64 MB/s。macOS 是成批换出的，中间常有某个 250 ms 为 0，计时总被打断：气球压测实录的计数器回放，swap 4 秒涨 520 MB，旧规则一次都没触发，新规则约 1 秒后触发。
 - **余量低于保底线一半，实际上很难先到。** 同一次压测里，系统在余量还有约 1.4 GB 时就开始压缩和换出（余量里的 inactive 页有一部分是匿名页，要压缩或写盘才能腾出来）。L2 主要靠换页速率触发。
 - **主动释放是兜底。** 前两级只能阻止情况变坏，只有 L3 真正把内存还给系统。L3 不等 P4：P4 的 ResourceGovernor 要做的是更细的缩 KV、空闲释放和恢复。
@@ -158,7 +162,7 @@ Runtime 里有一个 `MemoryWatchdog` 线程，每 250 ms 采样一次，同时�
 - **所有档位都限时长。** 每个命令缓冲的预计时长不超过上限：dedicated 默认 50 ms，companion 4 ms（`sdx_pacing.max_command_buffer_us` 原本「P4 起生效」，提前到现在）。
 - **按层切分前向。** 一次前向在层边界切成多个命令缓冲，前一个 commit 后不等待，立刻编码下一个。GPU 在命令缓冲之间可以插入 WindowServer 的工作，而本进程只在需要读回结果时同步一次，所以吞吐损失很小。
 - **prefill 块大小自适应。** 根据每层实测耗时，让单个命令缓冲不超过上限；第一块保守取 64 个 token。之后按实测耗时直接放大到合适的大小；只有某个命令缓冲超时过，才改为每次最多翻倍（2026-12-24 修订）。块的上限由模型决定，见 [ADR-008](adr-008-p2-gpu-kernels.md)。
-- **和 P2.4 的关系。** P2.4 原计划「一次前向一个命令缓冲」，现在改为「一次前向一次同步、多个命令缓冲」。切分点由 MetalOps 统一管理（`MetalOps::split_point()`），Block 不需要知道。命令缓冲之间的间隙在 bench 里单独报告。
+- **和 P2.4 的关系。** P2.4 原计划「一次前向一个命令缓冲」，现在改为「一次前向一次同步、多个命令缓冲」。切分点由 `CommandStream` 统一管理（`CommandStream::split_point()`，`backends/metal/command_stream.hpp`），Block 不需要知道。命令缓冲之间的间隙在 bench 里单独报告。
 - **GPU 也需要看门狗。** 如果某个命令缓冲超过上限的 10 倍，或者系统报出 `kIOGPUCommandBufferCallbackErrorImpactingInteractivity`，下一个块的大小减半，并记录告警。
 
 ### ⑥ 全机协调：一个 GPU 重任务，大家排队
@@ -166,7 +170,7 @@ Runtime 里有一个 `MemoryWatchdog` 线程，每 250 ms 采样一次，同时�
 - **登记文件：** `$SYDRIX_HOME/run/memory.json`，读写时用 `flock` 加锁。每个持有 Runtime 的进程在其中登记一行 `{pid, 命令, 预留字节, 是否持有 GPU 重任务槽, 时间}`。读取时用 `kill(pid, 0)` 剔除已死进程的行；已退出但父进程还没回收的僵尸进程也算已死（`kill` 对它仍返回成功，2026-12-22 曾因此让排队的进程一直等到超时）。
 - **GPU 重任务槽：** 全机同时只发一个。加载模型和 prefill 前先拿槽；拿不到时，按等待策略排队或报错。
 - **等待模式：** 由 `SYDRIX_MEMORY_WAIT=<秒>` 或 `RuntimeOptions.memory_wait` 开启。引擎测试、`smoke`、`bench` 默认等待 600 秒；server 和交互式 `run` 默认不等待。
-- **拿到槽后等系统回收：** 前一个进程刚退出时，它的 wired 内存还没还给系统，紧接着的准入会误拒。等待模式下，如果只差系统余量（没有超出档位预算），最多重试 5 秒（`MemoryLedger::reserve_within`，2026-12-22 由 two-procs 场景发现）。ANE 图等到同一时刻为止（2026-12-23）：权重一等到够用就开始加载，图若不等，就只装得下几层，而且要到下一个会话才会重试。
+- **拿到槽后等系统回收：** 前一个进程刚退出时，它的 wired 内存还没还给系统，紧接着的准入会误拒。等待模式下，如果只差系统余量（没有超出档位预算），最多重试 5 秒（当时的函数是 `MemoryLedger::reserve_within`，2026-12-22 由 two-procs 场景发现；现在是 `MemoryLedger::wait_available`，加载权重时的等待上限是 `runtime/model.cpp` 里的 `kReclaimSettleSeconds`，即 8 秒）。ANE 图等到同一时刻为止（2026-12-23）：权重一等到够用就开始加载，图若不等，就只装得下几层，而且要到下一个会话才会重试。
 - **一键停止：** `scripts/dev gpu-stop` 读取登记文件，给登记的 Sydrix 进程发 SIGTERM。卡顿时，开发者和 agent 都用这一条命令止损。
 - **只是建议性的。** 非 Sydrix 进程（llama-bench、mlx）不登记，由 ② 的系统余量兜住。用它们做对照时，由 bench 脚本先拿槽，再启动它们。
 
@@ -177,7 +181,7 @@ wire 是按 buffer 发生的，所以 buffer 的切法决定了哪些内存会�
 - **MoE：** 专家各自是一个 buffer（mmap 子区间的 no-copy 包装，通过 `gpuAddress` 表寻址），一个命令缓冲只让当次用到的专家常驻，冷专家可以被换出。
 - **KV：** 分段分配，同样经 `gpuAddress` 块表寻址，于是 KV 随实际上下文增长，不必一开始就按 max_ctx 全部分配。
 
-两者都要先测：持续 decode 时，大部分专家是否几秒内就都被碰到一遍（如果是，切分收益有限）；buffer 级 wire 粒度如何（④ 的实验没测出来）。本 ADR 只把接口留好：记账按 Reservation 单元，MetalOps 绑定权重时经 `WeightRef`，不假设整份权重是一个 buffer。
+两者都要先测：持续 decode 时，大部分专家是否几秒内就都被碰到一遍（如果是，切分收益有限）；buffer 级 wire 粒度如何（④ 的实验没测出来）。本 ADR 只把接口留好：记账按 Reservation 单元，`Block::bind()` 绑定权重时经 `WeightRef`，不假设整份权重是一个 buffer。
 
 **实测（2026-12-24）：冷专家不放 SSD。** 用 `sydrix_eval_probe --routes` 统计 Mellum 的 1792 个专家（28 层 × 64），文本是真实的 pi 对话、C++ 代码、中文和英文文档，各 7K–8K token：
 

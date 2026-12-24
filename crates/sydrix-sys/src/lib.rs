@@ -6,7 +6,7 @@
 
 use std::os::raw::{c_char, c_int, c_void};
 
-pub const SDX_ABI_VERSION: u32 = 4;
+pub const SDX_ABI_VERSION: u32 = 5;
 
 pub type sdx_status = i32;
 pub const SDX_OK: sdx_status = 0;
@@ -181,6 +181,7 @@ pub struct sdx_memory_plan {
     pub headroom_bytes: u64,
     pub fits: u32,
     pub pressure_level: u32,
+    pub neural_engine_bytes: u64,
 }
 
 #[repr(C)]
@@ -239,7 +240,7 @@ pub struct sdx_stats {
     pub weights_bytes: u64,
     pub state_bytes: u64,
     pub activations_bytes: u64,
-    pub staging_bytes: u64,
+    pub neural_engine_bytes: u64,
     pub peak_resident_bytes: u64,
     pub memory_budget_bytes: u64,
     pub available_bytes: u64,
@@ -267,7 +268,7 @@ impl Default for sdx_stats {
             weights_bytes: 0,
             state_bytes: 0,
             activations_bytes: 0,
-            staging_bytes: 0,
+            neural_engine_bytes: 0,
             peak_resident_bytes: 0,
             memory_budget_bytes: 0,
             available_bytes: 0,
@@ -375,11 +376,13 @@ unsafe extern "C" {
         src_bytes: usize,
         whole: i32,
     ) -> sdx_status;
+    pub fn sdx_session_release(session: *mut sdx_session) -> sdx_status;
 
     pub fn sdx_memory_plan_init(plan: *mut sdx_memory_plan);
     pub fn sdx_memory_estimate(
         runtime: *const sdx_runtime,
         sdx_path: *const c_char,
+        load_options: *const sdx_load_options,
         options: *const sdx_session_options,
         out_plan: *mut sdx_memory_plan,
     ) -> sdx_status;
@@ -421,7 +424,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<sdx_model_info>(), 168);
         assert_eq!(std::mem::size_of::<sdx_session_options>(), 16);
         assert_eq!(std::mem::size_of::<sdx_sampling>(), 32);
-        assert_eq!(std::mem::size_of::<sdx_memory_plan>(), 96);
+        assert_eq!(std::mem::size_of::<sdx_memory_plan>(), 104);
         assert_eq!(std::mem::size_of::<sdx_pacing>(), 24);
         assert_eq!(std::mem::size_of::<sdx_stats>(), 248);
         assert_eq!(std::mem::size_of::<sdx_generate_options>(), 48);

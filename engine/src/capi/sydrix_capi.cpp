@@ -42,7 +42,7 @@ static_assert(sizeof(sdx_load_options) == 24);
 static_assert(sizeof(sdx_model_info) == 168);
 static_assert(sizeof(sdx_session_options) == 16);
 static_assert(sizeof(sdx_sampling) == 32);
-static_assert(sizeof(sdx_memory_plan) == 96);
+static_assert(sizeof(sdx_memory_plan) == 104);
 static_assert(sizeof(sdx_pacing) == 24);
 static_assert(sizeof(sdx_stats) == 248);
 static_assert(sizeof(sdx_generate_options) == 48);
@@ -107,6 +107,31 @@ sydrix::runtime::SessionOptions to_session_options(const sdx_session_options& o)
   so.kv_dtype = static_cast<sydrix::runtime::KvDtype>(o.kv_dtype);
   so.allow_clamp_context = (o.flags & SDX_SESSION_CLAMP_CONTEXT) != 0;
   return so;
+}
+
+// The options as read_struct left them: caller's values over the defaults. kInvalidArgument for
+// values the engine does not know.
+sydrix::Result<sydrix::runtime::LoadOptions> to_load_options(const sdx_load_options& o) {
+  sydrix::runtime::LoadOptions lo;
+  lo.verify_checksums = (o.flags & SDX_LOAD_VERIFY_CHECKSUMS) != 0;
+  if (o.calib_dir != nullptr) {
+    lo.calib_dir = o.calib_dir;
+  }
+  switch (o.ane_weights) {
+    case SDX_ANE_DEFAULT:
+    case SDX_ANE_INT8:
+      lo.ane_weight_bits = 8;
+      break;
+    case SDX_ANE_INT4:
+      lo.ane_weight_bits = 4;
+      break;
+    case SDX_ANE_OFF:
+      lo.ane_weight_bits = 0;
+      break;
+    default:
+      return sydrix::Status(sydrix::Code::kInvalidArgument, "unknown ane_weights");
+  }
+  return lo;
 }
 
 // Adapts the C callback to the engine's TokenCallback (true = go on).
@@ -270,26 +295,11 @@ sdx_status sdx_model_load(sdx_runtime* runtime, const char* sdx_path,
     if (options != nullptr && !read_struct(options, opts)) {
       return invalid("sdx_model_load: struct_size too small (call sdx_load_options_init)");
     }
-    sydrix::runtime::LoadOptions lo;
-    lo.verify_checksums = (opts.flags & SDX_LOAD_VERIFY_CHECKSUMS) != 0;
-    if (opts.calib_dir != nullptr) {
-      lo.calib_dir = opts.calib_dir;
+    auto lo = to_load_options(opts);
+    if (!lo.is_ok()) {
+      return invalid("sdx_model_load: unknown ane_weights");
     }
-    switch (opts.ane_weights) {
-      case SDX_ANE_DEFAULT:
-      case SDX_ANE_INT8:
-        lo.ane_weight_bits = 8;
-        break;
-      case SDX_ANE_INT4:
-        lo.ane_weight_bits = 4;
-        break;
-      case SDX_ANE_OFF:
-        lo.ane_weight_bits = 0;
-        break;
-      default:
-        return invalid("sdx_model_load: unknown ane_weights");
-    }
-    auto model = sydrix::runtime::Model::load(*runtime->impl, sdx_path, lo);
+    auto model = sydrix::runtime::Model::load(*runtime->impl, sdx_path, lo.value());
     if (!model.is_ok()) {
       return report(model.status());
     }
@@ -529,6 +539,16 @@ sdx_status sdx_session_state_import(sdx_session* session, const int32_t* tokens,
   });
 }
 
+sdx_status sdx_session_release(sdx_session* session) {
+  return guarded("sdx_session_release", [&]() -> sdx_status {
+    if (session == nullptr) {
+      return invalid("sdx_session_release: null argument");
+    }
+    session->impl->release_state();
+    return SDX_OK;
+  });
+}
+
 void sdx_memory_plan_init(sdx_memory_plan* plan) {
   if (plan == nullptr) {
     return;
@@ -538,18 +558,28 @@ void sdx_memory_plan_init(sdx_memory_plan* plan) {
 }
 
 sdx_status sdx_memory_estimate(const sdx_runtime* runtime, const char* sdx_path,
+                               const sdx_load_options* load_options,
                                const sdx_session_options* options, sdx_memory_plan* out_plan) {
   return guarded("sdx_memory_estimate", [&]() -> sdx_status {
     if (runtime == nullptr || sdx_path == nullptr || out_plan == nullptr) {
       return invalid("sdx_memory_estimate: null argument");
+    }
+    sdx_load_options load;
+    sdx_load_options_init(&load);
+    if (load_options != nullptr && !read_struct(load_options, load)) {
+      return invalid("sdx_memory_estimate: struct_size too small (call sdx_load_options_init)");
+    }
+    const auto lo = to_load_options(load);
+    if (!lo.is_ok()) {
+      return invalid("sdx_memory_estimate: unknown ane_weights");
     }
     sdx_session_options opts;
     sdx_session_options_init(&opts);
     if (options != nullptr && !read_struct(options, opts)) {
       return invalid("sdx_memory_estimate: struct_size too small (call sdx_session_options_init)");
     }
-    const auto est =
-        sydrix::runtime::estimate_memory(*runtime->impl, sdx_path, to_session_options(opts));
+    const auto est = sydrix::runtime::estimate_memory(*runtime->impl, sdx_path, lo.value(),
+                                                      to_session_options(opts));
     if (!est.is_ok()) {
       return report(est.status());
     }
@@ -570,6 +600,7 @@ sdx_status sdx_memory_estimate(const sdx_runtime* runtime, const char* sdx_path,
     out_plan->headroom_bytes = e.admission.headroom;
     out_plan->fits = e.fits ? 1U : 0U;
     out_plan->pressure_level = static_cast<uint32_t>(e.admission.pressure);
+    out_plan->neural_engine_bytes = e.neural_engine_bytes;
     return SDX_OK;
   });
 }
@@ -627,7 +658,7 @@ sdx_status sdx_runtime_stats(const sdx_runtime* runtime, sdx_stats* out_stats, i
     out_stats->weights_bytes = usage.of(sydrix::resource::MemCategory::kWeights);
     out_stats->state_bytes = usage.of(sydrix::resource::MemCategory::kState);
     out_stats->activations_bytes = usage.of(sydrix::resource::MemCategory::kActivations);
-    out_stats->staging_bytes = usage.of(sydrix::resource::MemCategory::kStaging);
+    out_stats->neural_engine_bytes = usage.of(sydrix::resource::MemCategory::kNeuralEngine);
     out_stats->peak_resident_bytes = usage.peak;
     out_stats->memory_budget_bytes = av.profile_budget;
     out_stats->available_bytes = av.available;

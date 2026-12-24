@@ -1,12 +1,13 @@
 //! A loaded model.
 
+use std::ffi::CString;
 use std::marker::PhantomData;
 use std::path::PathBuf;
 use std::ptr::NonNull;
 
 use sydrix_sys as sys;
 
-use crate::convert::owned_string;
+use crate::convert::{owned_string, path_to_cstring};
 use crate::error::{Result, check, internal};
 use crate::runtime::{Runtime, Units};
 use crate::session::{Session, SessionOptions};
@@ -19,6 +20,26 @@ pub struct LoadOptions {
     pub ane: AneWeights,
     /// Calibration of this model (default: `$SYDRIX_HOME/calib/<chip>/<model-id>`).
     pub calib_dir: Option<PathBuf>,
+}
+
+impl LoadOptions {
+    /// The raw options, and the string that `calib_dir` of them points to, which has to stay alive
+    /// as long as they are used.
+    pub(crate) fn to_raw(&self) -> Result<(sys::sdx_load_options, Option<CString>)> {
+        // SAFETY: zeroed is valid for this POD struct; init fills every field.
+        let mut opts: sys::sdx_load_options = unsafe { std::mem::zeroed() };
+        // SAFETY: opts is a valid, writable sdx_load_options.
+        unsafe { sys::sdx_load_options_init(&mut opts) };
+        if self.verify_checksums {
+            opts.flags |= sys::SDX_LOAD_VERIFY_CHECKSUMS;
+        }
+        opts.ane_weights = self.ane.to_sys();
+        let calib_dir = self.calib_dir.as_deref().map(path_to_cstring).transpose()?;
+        if let Some(dir) = &calib_dir {
+            opts.calib_dir = dir.as_ptr();
+        }
+        Ok((opts, calib_dir))
+    }
 }
 
 /// Weights of the Neural Engine's copy of FFN shares (ADR-010). Without graphs of that width for

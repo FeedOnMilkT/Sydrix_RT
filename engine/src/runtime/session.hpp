@@ -152,7 +152,8 @@ class Session {
   // more or be truncated.
   Status import_state(std::span<const int32_t> tokens, std::span<const std::byte> src,
                       bool whole = true);
-  // Immediately frees StatePool buffers back to Metal and MemoryLedger (ADR-007 ④ L3).
+  // Immediately frees StatePool buffers back to Metal and MemoryLedger (ADR-007 ④ L3), and has the
+  // Neural Engine give back what it holds: the next session takes it up again.
   void release_state();
   [[nodiscard]] bool state_released() const { return pool_ == nullptr; }
 

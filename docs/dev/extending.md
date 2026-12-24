@@ -42,7 +42,7 @@ P6 接 Ling-3.0-tiny 时走的顺序。引擎里不出现模型名；每一步�
    | :--- | :--- |
    | 每个位置一份的缓存 | `state_bytes_per_position`、`state_run_bytes`；只看最近几个位置的再加 `state_window` |
    | 大小固定的循环状态 | `carry_bytes`；从 `carry_in` 读、写到 `carry_out`，不原地改（[ADR-018](../kb/decisions/adr-018-recurrent-state.md)） |
-   | 临时空间 | `scratch_bytes_per_row`、`scratch_bytes_fixed`；各 Block 轮流用同一块，大小取要得最多的那一个 |
+   | 临时空间 | `scratch_bytes(rows)`；用一个布局函数和 `Regions` 切分，`encode()` 切真的缓冲、`scratch_bytes()` 只计数，所以不会有第二份公式；各 Block 轮流用同一块，大小取要得最多的那一个 |
    | 把 token 分给专家 | `routes()` 说明选择结果放在哪里，校准和评测由此知道哪些专家最忙 |
    | 更大的分块才能填满矩阵瓦片 | `full_speed_rows` |
    | 专用内核 | `bind()` 里调 `binder.uses(OpSet::…)`；没有 Block 用到的内核不编译 |

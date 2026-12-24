@@ -104,9 +104,13 @@ class MemoryWatchdog {
 
   void set_callback(CallbackFn cb);
   void set_probe(MemoryLedger::ProbeFn probe);
-  // Also starts over if this process has not held any memory yet: a level it kept from before is
-  // about programs that came earlier, and would refuse the model's sessions for seconds.
+  // Moves the line below which reclaimable memory raises a level.
   void set_headroom(uint64_t headroom_bytes);
+  // For when this process begins to hold memory after holding none: a level it kept from before is
+  // about programs that came earlier, or about what it did itself to make room (squeezing idle
+  // programs into swap), and would refuse the model's sessions for seconds. Drops the level,
+  // counts swap growth from the next sample on, and lifts the ledger's veto.
+  void start_over();
 
   // Lock-free hot-path read (zero allocations).
   [[nodiscard]] WatchdogLevel level() const { return level_.load(std::memory_order_acquire); }

@@ -489,7 +489,7 @@ void check_split(const Variant& v, uint32_t weight_bits) {
     text.split = run_prefill(*session, V, text.tokens, chunk);
     REQUIRE(model.offload() != nullptr);  // no graph failed on the way
   }
-  model.drop_offload("now the GPU alone");
+  model.ane().retire("now the GPU alone");
 
   size_t tokens = 0;
   size_t same_gpu = 0;

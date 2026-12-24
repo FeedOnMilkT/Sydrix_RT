@@ -191,7 +191,7 @@ class GpuForward::Lane {
       return st;
     }
     const auto& L = plan_.layers[li];
-    auto io = this->io(li);
+    auto io = this->io(li, s_.layer_state[li].layout.mixer);
     start_projection(li);  // unless the layer before has done it
     if (std::exchange(projecting_, false)) {
       if (auto st = helper_.split->end(stream_, ops_, io.scratch, c_.index, /*whole=*/true);
@@ -216,16 +216,11 @@ class GpuForward::Lane {
     if (skip == c_.rows) {
       return Status::ok();
     }
-    auto io = this->io(li);
+    auto io = this->io(li, s_.layer_state[li].layout.ffn);
     io.in = xn_;
     io.rows -= skip;
     io.pos0 += skip;
     io.out = row(ffn_out_, skip);
-    const LayerState& held = s_.layer_state[li];
-    io.state = io.state.bytes_at(held.ffn_offset);
-    io.state_capacity = held.ffn_capacity;
-    io.carry_in = io.carry_in.bytes_at(held.ffn_carry_offset);
-    io.carry_out = io.carry_out.bytes_at(held.ffn_carry_offset);
     ops_.add_rmsnorm(row(x_, skip), row(mix_out_, skip), xn_, L.ffn_norm, norm_, io.rows, H_);
     auto* const split = helper_.split;
     if (split != nullptr && L.ffn_shared && skip == 0 &&
@@ -304,23 +299,24 @@ class GpuForward::Lane {
     return tap_point(stream_, tap_, name, v, rows, H_);
   }
 
-  // Of the layer's mixer.
-  [[nodiscard]] blocks::BlockIo io(uint32_t li) const {
+  // Of one of the layer's Blocks, `block` being its place in the layer's state.
+  [[nodiscard]] blocks::BlockIo io(uint32_t li, const BlockState& block) const {
     const LayerState& held = s_.layer_state[li];
     // The first chunk leaves the recurrent state in the slot that the others go on with.
     const auto carry = [&](uint32_t slot) {
-      return BufView{held.buffer}.bytes_at(held.carry_offset + slot * held.carry_stride);
+      return BufView{held.buffer}.bytes_at(held.layout.carry_offset +
+                                           slot * held.layout.carry_stride + block.carry_offset);
     };
     return {.in = xn_,
             .out = mix_out_,
             .scratch = scratch_,
-            .state = BufView{held.buffer},
+            .state = BufView{held.buffer}.bytes_at(block.offset),
             .carry_in = carry(c_.index == 0 ? pass_.carry.in : pass_.carry.out),
             .carry_out = carry(pass_.carry.out),
             .rope_inv_freq = BufView{s_.rope_inv_freq}.f32_at(plan_.layers[li].rope_offset),
             .rows = c_.rows,
             .pos0 = pass_.pos0 + c_.first,
-            .state_capacity = held.mixer_capacity,
+            .state_capacity = block.capacity,
             .unit = helper_.unit};
   }
 

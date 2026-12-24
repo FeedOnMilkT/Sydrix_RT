@@ -45,13 +45,6 @@ uint64_t rope_table_bytes(const ExecutionPlan& plan) {
   return values * sizeof(float);
 }
 
-// Of the recurrent state of one layer in a slot.
-uint64_t carry_stride(const LayerPlan& layer) {
-  constexpr uint64_t kAlign = 256;
-  const uint64_t bytes = layer.mixer->footprint().carry_bytes + layer.ffn->footprint().carry_bytes;
-  return (bytes + kAlign - 1) / kAlign * kAlign;
-}
-
 }  // namespace
 
 uint64_t StatePool::fixed_bytes(const ExecutionPlan& plan, const Shape& shape) {
@@ -63,25 +56,10 @@ uint64_t StatePool::fixed_bytes(const ExecutionPlan& plan, const Shape& shape) {
   return total;
 }
 
-uint32_t StatePool::capacity(const blocks::BlockFootprint& block, const Shape& shape) {
-  const uint32_t all = capacity(shape.max_ctx);
-  if (block.state_window == 0) {
-    return all;
-  }
-  constexpr uint64_t kBlock = SDX_ATTN_MMA_KEY_BLOCK;
-  const uint64_t more = std::max(uint64_t{kPassChunks} * shape.max_rows, uint64_t{shape.rewind});
-  const uint64_t ring = (block.state_window + more + kBlock - 1) / kBlock * kBlock;
-  return static_cast<uint32_t>(std::min<uint64_t>(ring, all));
-}
-
 uint64_t StatePool::state_bytes(const ExecutionPlan& plan, const Shape& shape) {
   uint64_t total = 0;
   for (const auto& layer : plan.layers) {
-    for (const auto* block : {layer.mixer.get(), layer.ffn.get()}) {
-      const auto fp = block->footprint();
-      total += fp.state_bytes_per_position * capacity(fp, shape);
-    }
-    total += carry_stride(layer) * shape.carry_slots;
+    total += state_layout(layer, shape).bytes;
   }
   return total;
 }
@@ -152,32 +130,31 @@ Result<MTL::Buffer*> StatePool::add(backends::metal::MetalDevice& gpu, uint64_t 
   return buffers_.back().get();
 }
 
+std::vector<resource::MemoryLedger::Part> StatePool::parts(const ExecutionPlan& plan,
+                                                           const Shape& shape) {
+  return {{resource::MemCategory::kActivations, fixed_bytes(plan, shape)},
+          {resource::MemCategory::kState, state_bytes(plan, shape)}};
+}
+
 Result<std::unique_ptr<StatePool>> StatePool::create(backends::metal::MetalDevice& gpu,
-                                                     resource::MemoryLedger& ledger,
                                                      const ExecutionPlan& plan, const Shape& shape,
-                                                     std::span<const float> rope_inv_freq) {
+                                                     std::span<const float> rope_inv_freq,
+                                                     resource::Reservation activations,
+                                                     resource::Reservation state) {
   if (shape.max_ctx == 0 || shape.max_rows == 0 || shape.max_logit_rows == 0 ||
       shape.max_logit_rows > shape.max_rows || shape.carry_slots < CarryBook::kMinSlots) {
     return Status(Code::kInvalidArgument, "StatePool: invalid shape");
   }
+  if (activations.bytes() != fixed_bytes(plan, shape) ||
+      state.bytes() != state_bytes(plan, shape)) {
+    return Status(Code::kInvalidArgument, "StatePool: the reservations do not fit the shape");
+  }
   std::unique_ptr<StatePool> pool(new StatePool());
-  // Reserve everything first, so a pool that does not fit fails before any allocation.
-  auto fixed = ledger.reserve(resource::MemCategory::kActivations, fixed_bytes(plan, shape),
-                              "session activations");
-  if (!fixed.is_ok()) {
-    return fixed.status();
-  }
-  pool->fixed_ = std::move(fixed.value());
-  auto state = ledger.reserve(
-      resource::MemCategory::kState, state_bytes(plan, shape),
-      "session state (KV cache) for " + std::to_string(shape.max_ctx) + " positions");
-  if (!state.is_ok()) {
-    return state.status();
-  }
-  pool->state_reservation_ = std::move(state.value());
+  pool->activations_ = std::move(activations);
+  pool->state_reservation_ = std::move(state);
 
   auto& st = pool->state_;
-  st.max_ctx = capacity(shape.max_ctx);
+  st.max_ctx = position_capacity(shape.max_ctx);
   st.max_rows = shape.max_rows;
   st.max_logit_rows = shape.max_logit_rows;
 
@@ -197,24 +174,15 @@ Result<std::unique_ptr<StatePool>> StatePool::create(backends::metal::MetalDevic
   // One state buffer per layer whose Blocks keep state (the KV cache of an attention mixer).
   pool->layer_state_.reserve(plan.layers.size());
   for (const auto& layer : plan.layers) {
-    const auto mixer = layer.mixer->footprint();
-    const auto ffn = layer.ffn->footprint();
-    for (const auto& fp : {mixer, ffn}) {
-      const Window w{fp.state_window, capacity(fp, shape)};
+    LayerState held{.layout = state_layout(layer, shape)};
+    for (const BlockState& block : {held.layout.mixer, held.layout.ffn}) {
+      const Window w{block.window, block.capacity};
       if (w.window != 0 && std::ranges::find(pool->windows_, w) == pool->windows_.end()) {
         pool->windows_.push_back(w);
       }
     }
-    LayerState held{.mixer_capacity = capacity(mixer, shape), .ffn_capacity = capacity(ffn, shape)};
-    held.ffn_offset = mixer.state_bytes_per_position * held.mixer_capacity;
-    const uint64_t per_position =
-        held.ffn_offset + ffn.state_bytes_per_position * held.ffn_capacity;
-    held.carry_stride = carry_stride(layer);
-    held.carry_offset = per_position;
-    held.ffn_carry_offset = mixer.carry_bytes;
-    const uint64_t bytes = per_position + held.carry_stride * shape.carry_slots;
-    if (bytes != 0) {
-      auto added = pool->add(gpu, bytes);
+    if (held.layout.bytes != 0) {
+      auto added = pool->add(gpu, held.layout.bytes);
       if (!added.is_ok()) {
         return added.status();
       }

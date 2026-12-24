@@ -127,6 +127,14 @@ const GENERATE_MODEL: Variant = Variant {
     matrices: Matrices::All(GGML_Q8_0),
     dtypes: &[Dtype::Q8_0],
 };
+/// The same, for the release test.
+const RELEASE_MODEL: Variant = Variant {
+    name: "release",
+    cfg: TINY,
+    file_type: 7,
+    matrices: Matrices::All(GGML_Q8_0),
+    dtypes: &[Dtype::Q8_0],
+};
 const Q4_K_M_MODEL: Variant = Variant {
     name: "q4_k_m",
     cfg: WIDE,
@@ -482,5 +490,73 @@ fn generate_matches_decode_through_the_engine() -> TestResult {
 
     let stats = rt.stats(false)?;
     assert!(stats.decode_tokens >= 8 + 2 + 30);
+    Ok(())
+}
+
+/// `Session::release` and the memory numbers through the C ABI: the estimate is what the ledger
+/// holds, the parts of the stats add up, a release gives the state back and keeps the model, and a
+/// new session goes on.
+#[test]
+fn release_gives_the_state_back_and_the_estimate_is_what_is_held() -> TestResult {
+    let sdx = convert_variant(&RELEASE_MODEL)?;
+    let rt = Runtime::new(&RuntimeOptions::default())?;
+    let load = LoadOptions::default();
+    let options = SessionOptions {
+        max_context: 40,
+        ..SessionOptions::default()
+    };
+    let plan = rt.estimate_memory(&sdx, &load, &options)?;
+    assert_eq!(
+        plan.total_bytes,
+        plan.weight_bytes + plan.state_bytes + plan.activations_bytes + plan.neural_engine_bytes
+    );
+    let parts = |s: &sydrix::Stats| {
+        s.weights_bytes + s.state_bytes + s.activations_bytes + s.neural_engine_bytes
+    };
+
+    let model = rt.load_model(&sdx, &load)?;
+    let mut session = model.session(&options)?;
+    let prompt: Vec<i32> = (0..10).map(|i| (i * 13 + 5) % VOCAB as i32).collect();
+    session.prefill(&prompt)?;
+    let held = rt.stats(false)?;
+    assert_eq!(held.weights_bytes, plan.weight_bytes);
+    assert_eq!(held.state_bytes, plan.state_bytes);
+    assert_eq!(held.activations_bytes, plan.activations_bytes);
+    assert_eq!(held.neural_engine_bytes, plan.neural_engine_bytes);
+    assert_eq!(held.resident_bytes, plan.total_bytes);
+    assert_eq!(parts(&held), held.resident_bytes);
+
+    session.release()?;
+    let released = rt.stats(false)?;
+    assert_eq!(released.state_bytes, 0);
+    assert_eq!(released.activations_bytes, 0);
+    assert_eq!(released.neural_engine_bytes, 0);
+    assert_eq!(released.weights_bytes, held.weights_bytes);
+    assert_eq!(parts(&released), released.resident_bytes);
+    assert_eq!(session.n_tokens(), 0);
+    // A second call does nothing.
+    session.release()?;
+    assert_eq!(rt.stats(false)?.resident_bytes, released.resident_bytes);
+    // What needs the state says why it is gone.
+    let err = session
+        .prefill(&prompt)
+        .err()
+        .ok_or("expected MemoryPressure")?;
+    assert_eq!(err.kind, ErrorKind::MemoryPressure);
+    let err = session
+        .decode(&Sampling::default(), None)
+        .err()
+        .ok_or("expected MemoryPressure")?;
+    assert_eq!(err.kind, ErrorKind::MemoryPressure);
+
+    // The model stays loaded: a new session takes up the same memory and decodes.
+    drop(session);
+    let mut next = model.session(&options)?;
+    next.prefill(&prompt)?;
+    next.decode(&Sampling::default(), None)?;
+    let again = rt.stats(false)?;
+    assert_eq!(again.state_bytes, held.state_bytes);
+    assert_eq!(again.activations_bytes, held.activations_bytes);
+    assert_eq!(parts(&again), again.resident_bytes);
     Ok(())
 }

@@ -41,8 +41,18 @@ std::optional<OffloadArtifact> find_offload(const std::filesystem::path& root, u
 // load; nothing here decides anything per layer.
 class AneOffload {
  public:
-  // Reserves the memory, loads the graphs and runs each one once. Short of memory for all of them
-  // it takes the first ones of the manifest that fit; the GPU does the rest.
+  // Which graphs of `manifest` take `available` bytes: all of them, or the first ones that fit.
+  // The first graph is always in, so that a request that cannot be met names what it lacks: it
+  // is met when `bytes <= available`.
+  struct Choice {
+    uint32_t graphs = 0;
+    uint64_t bytes = 0;  // of the copy of weights, with the buffers that all of them share
+  };
+  static Choice choose(const format::AneManifest& manifest, uint64_t available);
+  // Has the ledger grant the memory of choose() for what is available then (no cut into the
+  // headroom, as a copy of weights is worth none), loads the graphs and runs each one once. Short
+  // of memory for all of them it takes the first ones of the manifest that fit; the GPU does the
+  // rest.
   static Result<std::unique_ptr<AneOffload>> create(backends::metal::MetalDevice& gpu,
                                                     resource::MemoryLedger& ledger,
                                                     const OffloadArtifact& artifact);

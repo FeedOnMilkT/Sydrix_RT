@@ -20,6 +20,8 @@
 #include "core/trace.hpp"
 #include "format/ane_products.hpp"
 #include "runtime/ane_products.hpp"
+#include "runtime/memory_estimate.hpp"
+#include "runtime/model_source.hpp"
 #include "support/compare.hpp"
 #include "support/engine_fixture.hpp"
 #include "test_harness.hpp"
@@ -700,5 +702,188 @@ TEST_CASE("command stream: ops that are kept apart outlast the room for their ti
       encoder->setLabel(name);
     }
     CHECK(stream.sync().is_ok());
+  }
+}
+
+TEST_CASE(
+    "ane products: giving back a session's state gives the graphs back, and the next one has "
+    "them") {
+  using sydrix::resource::MemCategory;
+  const TinyConfig c = mixture(SdxDtype::kQ8_0, SdxDtype::kQ8_0);
+  json small = product_set(c, 64, 64, 16, 2);
+  json large = product_set(c, 128, 128, 16, 2);
+  small["graphs"][0]["bytes"] = 100ULL << 20;
+  large["graphs"][0]["bytes"] = 100ULL << 20;
+  auto fx = load_pair(c, "products_return", manifest({small, large}));
+  if (!fx) {
+    SKIP("GPU runtime / metallib / Neural Engine unavailable");
+  }
+  auto& ledger = fx->runtime->memory();
+  const auto s = make_session(*fx->shared, 512);
+  REQUIRE(s != nullptr);
+  REQUIRE(fx->shared->products() != nullptr);
+  const uint32_t sets = fx->shared->products()->sets();
+  const uint64_t held = ledger.usage().of(MemCategory::kNeuralEngine);
+  CHECK(sets == 2);
+  CHECK(held > 0);
+
+  s->release_state();
+  CHECK(ledger.usage().of(MemCategory::kState) == 0);
+  CHECK(ledger.usage().of(MemCategory::kActivations) == 0);
+  CHECK(ledger.usage().of(MemCategory::kNeuralEngine) == 0);
+  CHECK(fx->shared->products() == nullptr);
+
+  const auto again = make_session(*fx->shared, 512);
+  REQUIRE(again != nullptr);
+  REQUIRE(fx->shared->products() != nullptr);
+  CHECK(fx->shared->products()->sets() == sets);
+  CHECK(ledger.usage().of(MemCategory::kNeuralEngine) == held);
+}
+
+TEST_CASE(
+    "ane products: memory pressure during a generation gives the graphs back like an idle "
+    "release, and the next session has them") {
+  using sydrix::resource::MemCategory;
+  using sydrix::resource::PressureLevel;
+  const TinyConfig c = mixture(SdxDtype::kQ8_0, SdxDtype::kQ8_0);
+  json small = product_set(c, 64, 64, 16, 2);
+  json large = product_set(c, 128, 128, 16, 2);
+  small["graphs"][0]["bytes"] = 100ULL << 20;
+  large["graphs"][0]["bytes"] = 100ULL << 20;
+  auto fx = load_pair(c, "products_pressure", manifest({small, large}));
+  if (!fx) {
+    SKIP("GPU runtime / metallib / Neural Engine unavailable");
+  }
+  auto& rt = *fx->runtime;
+  auto& ledger = rt.memory();
+  const auto s = make_session(*fx->shared, 512);
+  REQUIRE(s != nullptr);
+  REQUIRE(fx->shared->products() != nullptr);
+  const uint32_t sets = fx->shared->products()->sets();
+  const uint64_t held = ledger.usage().of(MemCategory::kNeuralEngine);
+  CHECK(sets == 2);
+  CHECK(held > 0);
+  CHECK(s->prefill(token_seq(8, c.vocab, 2)).is_ok());
+
+  // Critical pressure arrives while the second token is being accepted.
+  uint32_t seen = 0;
+  const auto on_token = [&](int32_t) {
+    if (++seen == 2) {
+      auto critical = sydrix::test::healthy_memory();
+      critical.pressure = PressureLevel::kCritical;
+      rt.watchdog().evaluate_now(critical, sydrix::core::monotonic_seconds() + 1.0);
+    }
+    return true;
+  };
+  sydrix::runtime::GenerateOptions options;
+  options.max_tokens = 50;
+  sydrix::runtime::GenerateResult result;
+  const double t0 = sydrix::core::monotonic_seconds();
+  CHECK(s->generate(options, on_token, result).is_ok());
+  CHECK(sydrix::core::monotonic_seconds() - t0 < 1.0);
+  CHECK(result.reason == sydrix::runtime::FinishReason::kMemoryPressure);
+  CHECK(result.n_tokens == 2);
+  CHECK(s->state_released());
+  const auto usage = ledger.usage();
+  CHECK(usage.of(MemCategory::kState) == 0);
+  CHECK(usage.of(MemCategory::kActivations) == 0);
+  CHECK(usage.of(MemCategory::kNeuralEngine) == 0);
+  CHECK(usage.total == usage.of(MemCategory::kWeights));
+  CHECK(fx->shared->products() == nullptr);
+
+  // The pressure is over: the model was not reloaded, and the next session has what was given back.
+  rt.watchdog().start_over();
+  const auto again = make_session(*fx->shared, 512);
+  REQUIRE(again != nullptr);
+  REQUIRE(fx->shared->products() != nullptr);
+  CHECK(fx->shared->products()->sets() == sets);
+  CHECK(ledger.usage().of(MemCategory::kNeuralEngine) == held);
+}
+
+TEST_CASE("ane products: after a call has failed, no session gets any until the model is loaded") {
+  using sydrix::resource::MemCategory;
+  const TinyConfig c = mixture(SdxDtype::kQ4K, SdxDtype::kQ8_0);
+  auto fx = load_pair(c, "products_failed_for_good",
+                      manifest({product_set(c, kTokens, kTokens, kMinTokens, 2)}));
+  if (!fx) {
+    SKIP("GPU runtime / metallib / Neural Engine unavailable");
+  }
+  const auto s = make_session(*fx->shared, 512);
+  REQUIRE(s != nullptr);
+  REQUIRE(fx->shared->products() != nullptr);
+  g_runs = 0;
+  g_fail_at = 1;
+  CHECK(s->prefill(token_seq(2 * kTokens, c.vocab, 9)).is_ok());  // on the GPU alone from then on
+  g_fail_at = -1;
+  CHECK(fx->shared->products() == nullptr);
+
+  s->release_state();
+  const auto again = make_session(*fx->shared, 512);
+  REQUIRE(again != nullptr);
+  CHECK(fx->shared->products() == nullptr);
+  CHECK(fx->runtime->memory().usage().of(MemCategory::kNeuralEngine) == 0);
+}
+
+TEST_CASE("ane products: the estimate equals what the graphs and the session hold, to the byte") {
+  using sydrix::resource::MemCategory;
+  constexpr uint64_t kMiB = 1ULL << 20;
+  const TinyConfig c = mixture(SdxDtype::kQ8_0, SdxDtype::kQ8_0);
+  json small = product_set(c, 64, 64, 16, 2);
+  json large = product_set(c, 128, 128, 16, 2);
+  small["graphs"][0]["bytes"] = 100 * kMiB;
+  large["graphs"][0]["bytes"] = 100 * kMiB;
+  auto fx = load_pair(c, "products_estimate", manifest({small, large}));
+  if (!fx) {
+    SKIP("GPU runtime / metallib / Neural Engine unavailable");
+  }
+  const auto path = sydrix::test::test_tmp_dir() / "products_estimate.sdx";
+  sydrix::runtime::LoadOptions with;
+  with.calib_dir = sydrix::test::test_tmp_dir() / "products_estimate_calib";
+  with.ane_weight_bits = 8;
+  with.ane_frameworks = kFake;
+  // What loading sees of the file, which is what the estimate starts from.
+  const auto source = sydrix::runtime::find_model(*fx->runtime, path, with);
+  REQUIRE(source.is_ok());
+  CHECK(source.value().products.has_value());
+  CHECK(!source.value().split.has_value());
+  CHECK(source.value().plan.prefill_rows == fx->shared->plan().prefill_rows);
+  CHECK(source.value().plan.scratch_bytes(source.value().plan.prefill_rows) ==
+        fx->shared->plan().scratch_bytes(fx->shared->plan().prefill_rows));
+  fx->shared.reset();
+  fx->plain.reset();
+
+  auto& ledger = fx->runtime->memory();
+  const sydrix::runtime::SessionOptions asked{.max_context = 512, .max_chunk = 512};
+  const auto alone = sydrix::runtime::estimate_memory(*fx->runtime, path, {}, asked);
+  REQUIRE(alone.is_ok());
+  CHECK(alone.value().neural_engine_bytes == 0);
+  const uint64_t held = alone.value().total_bytes;
+  const auto all = sydrix::runtime::estimate_memory(*fx->runtime, path, with, asked);
+  REQUIRE(all.is_ok());
+  const uint64_t both = all.value().neural_engine_bytes;
+  CHECK(both >= 200 * kMiB);
+
+  // Room for both sets of graphs, and then for one of them, but not for both.
+  for (const uint64_t budget : {uint64_t{8} << 30, held + both - kMiB}) {
+    ledger.set_budget(budget);
+    const auto est = sydrix::runtime::estimate_memory(*fx->runtime, path, with, asked);
+    REQUIRE(est.is_ok());
+    CHECK(est.value().fits);
+    CHECK((est.value().neural_engine_bytes == both) == (budget > held + both));
+    CHECK(est.value().neural_engine_bytes > 0);
+    auto model = sydrix::runtime::Model::load(*fx->runtime, path, with);
+    REQUIRE(model.is_ok());
+    auto session = sydrix::runtime::Session::create(*model.value(), asked);
+    REQUIRE(session.is_ok());
+    const auto usage = ledger.usage();
+    CHECK(usage.of(MemCategory::kWeights) == est.value().weight_bytes);
+    CHECK(usage.of(MemCategory::kActivations) == est.value().activations_bytes);
+    CHECK(usage.of(MemCategory::kState) == est.value().state_bytes);
+    CHECK(usage.of(MemCategory::kNeuralEngine) == est.value().neural_engine_bytes);
+    CHECK(usage.total == est.value().total_bytes);
+    // The four parts that sdx_stats reports are all there is.
+    CHECK(usage.total == usage.of(MemCategory::kWeights) + usage.of(MemCategory::kState) +
+                             usage.of(MemCategory::kActivations) +
+                             usage.of(MemCategory::kNeuralEngine));
   }
 }

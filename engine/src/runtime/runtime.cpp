@@ -72,20 +72,37 @@ Result<std::unique_ptr<Runtime>> Runtime::create(const RuntimeConfig& config) {
   rt->watchdog_ = std::make_unique<resource::MemoryWatchdog>(rt->ledger_,
                                                              resource::SystemMemory::probe, wd_cfg);
   rt->watchdog_->start();
+  rt->reported_headroom_ = rt->policy_.headroom_bytes;
+  rt->ledger_.set_on_change([self = rt.get()] { self->report_memory(); });
   return rt;
 }
 
-void Runtime::make_room(uint64_t bytes, resource::Need need) {
-  const uint64_t before = ledger_.headroom_bytes();
-  const uint64_t headroom = ledger_.make_room(bytes, need);
-  const bool tight = headroom < policy_.headroom_bytes;
-  // With exactly what the system can spare as its line, the watchdog would refuse all growth from
-  // the first page that anyone else takes.
-  watchdog_->set_headroom(tight ? policy_.min_headroom_bytes : headroom);
-  if (tight && before == policy_.headroom_bytes) {
-    log::warn("memory is tight: the model leaves " + resource::format_bytes(headroom) +
-              " to other programs instead of " + resource::format_bytes(before));
+void Runtime::report_memory() {
+  std::lock_guard lock(report_mu_);
+  // Read inside the lock: of two calls that race, the one that runs last sees the latest state.
+  const uint64_t headroom = ledger_.headroom_bytes();
+  const uint64_t total = ledger_.usage().total;
+  coordinator_->update_usage(total, ledger_.self_uncommitted());
+  if (headroom != reported_headroom_) {
+    const uint64_t before = reported_headroom_;
+    reported_headroom_ = headroom;
+    const bool tight = headroom < policy_.headroom_bytes;
+    // With exactly what the system can spare as its line, the watchdog would refuse all growth
+    // from the first page that anyone else takes.
+    watchdog_->set_headroom(tight ? policy_.min_headroom_bytes : headroom);
+    if (tight && before == policy_.headroom_bytes) {
+      log::warn("memory is tight: the model leaves " + resource::format_bytes(headroom) +
+                " to other programs instead of " + resource::format_bytes(before));
+    }
   }
+  // Every time from nothing, not only the first: the grant that made this process hold something
+  // has just seen the live state of the system, and a level from before is about others, or about
+  // the squeezing and the queue for the GPU that came first. Once something is held, a grant under
+  // a level or under pressure is refused, so no level that still stands is dropped here.
+  if (total != 0 && !holding_) {
+    watchdog_->start_over();
+  }
+  holding_ = total != 0;
 }
 
 bool Runtime::squeeze_for(uint64_t essential_bytes, uint64_t more_bytes) {

@@ -539,3 +539,36 @@ TEST_CASE("generate: small command buffer budget splits steps and still matches 
   check_same_state(*a, *b, greedy, 4, false);
   CHECK(fx->runtime->stats().command_buffer_count > 30 * 3);
 }
+
+TEST_CASE("generate: every step that the pipeline submits renews the hold on the weights") {
+  TinyConfig c;
+  auto fx = load_tiny(c, "gen_renew.sdx");
+  if (!fx) {
+    SKIP("GPU runtime / metallib unavailable");
+  }
+  auto s = make_session(*fx->model, 128);
+  REQUIRE(s != nullptr);
+  REQUIRE(s->prefill(token_seq(8, c.vocab, 3)).is_ok());
+  const double before = fx->model->weights().last_used();
+  CHECK(before > 0.0);
+
+  // Greedy sampling runs on the GPU, two steps in flight, with nothing but the pipeline to renew.
+  constexpr uint32_t kTokens = 12;
+  std::vector<double> seen;
+  GenerateOptions options;
+  options.max_tokens = kTokens;
+  GenerateResult result;
+  const auto on_token = [&](int32_t) {
+    seen.push_back(fx->model->weights().last_used());
+    return true;
+  };
+  CHECK(s->generate(options, on_token, result).is_ok());
+  CHECK(result.n_tokens == kTokens);
+  REQUIRE(seen.size() == kTokens);
+  // The callback of a token runs after the step behind it was submitted; only once the last step
+  // is out nothing is left to renew.
+  CHECK(seen[0] > before);
+  for (size_t i = 1; i + 1 < seen.size(); ++i) {
+    CHECK(seen[i] > seen[i - 1]);
+  }
+}

@@ -186,6 +186,15 @@ pub struct WorkerOptions {
     pub idle_release: Option<Duration>,
 }
 
+/// What `serve` and `run` load every model with, and what `sydrix mem` has to ask about to
+/// estimate the same load.
+pub fn load_options(ane: sydrix::AneWeights) -> LoadOptions {
+    LoadOptions {
+        ane,
+        ..LoadOptions::default()
+    }
+}
+
 impl Worker {
     /// Loads the model on a new thread; returns once it is ready (or failed).
     pub fn start(model: ResolvedModel, options: &WorkerOptions) -> anyhow::Result<Self> {
@@ -209,10 +218,7 @@ impl Worker {
                 squeeze_mib: model.card.profiles.get(options.profile).squeeze_mib,
                 ..RuntimeOptions::default()
             },
-            load: LoadOptions {
-                ane: options.ane,
-                ..LoadOptions::default()
-            },
+            load: load_options(options.ane),
             session: SessionOptions {
                 max_context: requested_context,
                 allow_clamp_context: allow_clamp,
@@ -436,6 +442,13 @@ impl EngineThread {
                         break false;
                     }
                 };
+                // The same state whether the engine ran out of memory during a reply or the pressure
+                // came while idle: the session's state and the Neural Engine's graphs go back at
+                // once, and the model stays unless the profile says otherwise. Does nothing for a
+                // session that the engine has already released.
+                if let Err(e) = state.session.release() {
+                    eprintln!("[engine] releasing the session: {e}");
+                }
                 drop(state);
                 if idle || policy.release_model_on_pressure {
                     break;
@@ -473,8 +486,9 @@ impl EngineThread {
         let idle = Instant::now();
         let mut saved = cache.is_none();
         loop {
-            // The memory goes back now, not at the next request.
-            if self.level() == WatchdogLevel::Release && !state.history.is_empty() {
+            // The memory goes back now, not at the next request: a fresh session holds as much of it
+            // as a used one.
+            if memory_due(self.level()) {
                 if let Some(cache) = cache.as_mut() {
                     cache.free_buffers();
                 }
@@ -515,6 +529,12 @@ impl EngineThread {
             }
         }
     }
+}
+
+/// Whether the memory of a session in the engine goes back now: at L3, whatever the session has
+/// done. The thread then waits for a request before it holds anything again, so this cannot repeat.
+fn memory_due(level: WatchdogLevel) -> bool {
+    level == WatchdogLevel::Release
 }
 
 /// How a wait with a session in memory ends.
@@ -780,5 +800,126 @@ mod tests {
         assert!(e.message.contains("no memory left"));
         let e = GenError::from_anyhow(&engine(sydrix::ErrorKind::Device));
         assert_eq!(e.kind, GenErrorKind::Internal);
+    }
+
+    #[test]
+    fn pressure_takes_the_memory_of_a_session_with_or_without_history() {
+        // The decision does not look at what the session did: a fresh session holds as much as a
+        // used one.
+        assert!(memory_due(WatchdogLevel::Release));
+        for level in [
+            WatchdogLevel::Normal,
+            WatchdogLevel::Tighten,
+            WatchdogLevel::Throttle,
+        ] {
+            assert!(!memory_due(level), "{level:?}");
+        }
+    }
+
+    #[test]
+    fn after_a_release_the_thread_waits_for_a_request() {
+        // What the engine thread does once the memory is back: it sleeps through any number of
+        // watchdog changes, so that a level that stays at L3 cannot make it release again and
+        // again.
+        let (tx, rx) = channel();
+        for _ in 0..1000 {
+            assert!(tx.send(Job::Watchdog).is_ok());
+        }
+        let (events, _kept) = tokio::sync::mpsc::unbounded_channel();
+        let raw = Job::Raw(RawRequest {
+            prompt: "hello".into(),
+            params: GenParams {
+                sampling: Sampling::default(),
+                max_tokens: None,
+                stop: Vec::new(),
+            },
+            events,
+        });
+        assert!(tx.send(raw).is_ok());
+        assert!(matches!(next_request(&rx), Some(Job::Raw(r)) if r.prompt == "hello"));
+        assert!(tx.send(Job::Watchdog).is_ok());
+        drop(tx);
+        assert!(next_request(&rx).is_none());
+    }
+
+    /// What this process holds, as the engine told the other processes; 0 when it holds nothing.
+    fn held_bytes() -> anyhow::Result<u64> {
+        let home = sydrix_format::store::sydrix_home()?;
+        let text = std::fs::read_to_string(home.join("run/memory.json"))?;
+        let doc: serde_json::Value = serde_json::from_str(&text)?;
+        let own = doc["processes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|p| p["pid"] == std::process::id());
+        Ok(own.and_then(|p| p["reserved_bytes"].as_u64()).unwrap_or(0))
+    }
+
+    #[test]
+    fn pressure_while_idle_leaves_only_the_weights_and_the_next_request_works() -> anyhow::Result<()>
+    {
+        let store = sydrix_format::store::ModelStore::open()?;
+        if !store.sdx_path("qwen3-0.6b", "q4_k_m").is_file() {
+            eprintln!("skip: qwen3-0.6b q4_k_m is not converted");
+            return Ok(());
+        }
+        let model = crate::card::resolve("qwen3-0.6b", Some("q4_k_m"))?;
+        let weights = Runtime::new(&RuntimeOptions::default())?
+            .estimate_memory(
+                &model.sdx,
+                &load_options(sydrix::AneWeights::default()),
+                &SessionOptions::default(),
+            )?
+            .weight_bytes;
+        let options = WorkerOptions {
+            max_context: 1024,
+            memory_wait_seconds: 600,
+            ..WorkerOptions::default()
+        };
+        let worker = Worker::start(model, &options)?;
+        // First a session that nobody has used, then one with a history.
+        for _ in 0..2 {
+            let before = held_bytes()?;
+            assert!(
+                before > weights,
+                "{before} with a session, {weights} weights"
+            );
+            // What the callback of the engine's watchdog does.
+            let level = &worker.watchdog_level;
+            level.store(WatchdogLevel::Release as u8, Ordering::Release);
+            worker.jobs.send(Job::Watchdog)?;
+            let asked = Instant::now();
+            while held_bytes()? != weights {
+                assert!(
+                    asked.elapsed() < Duration::from_secs(1),
+                    "{} held after a second, {weights} weights",
+                    held_bytes()?
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            level.store(WatchdogLevel::Normal as u8, Ordering::Release);
+
+            let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            worker.raw(RawRequest {
+                prompt: "One, two, three,".into(),
+                params: GenParams {
+                    sampling: Sampling::default(),
+                    max_tokens: Some(4),
+                    stop: Vec::new(),
+                },
+                events,
+            })?;
+            let usage = loop {
+                match rx.blocking_recv() {
+                    Some(GenEvent::Done { usage, .. }) => break usage,
+                    Some(GenEvent::Error(e)) => anyhow::bail!("after a release: {e}"),
+                    Some(GenEvent::Output(_)) => {}
+                    None => anyhow::bail!("the engine thread is gone"),
+                }
+            };
+            assert_eq!(usage.completion_tokens, 4);
+            assert_eq!(usage.cached_tokens, 0);
+        }
+        Ok(())
     }
 }

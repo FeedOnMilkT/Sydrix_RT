@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 
@@ -73,8 +74,9 @@ struct DeviceInfo {
   uint32_t available_units = 0;
 };
 
-// Top-level engine object. P0: owns the device probes; later also the StatePool, Planner and
-// ResourceGovernor (development-plan.md §3, §5, §6).
+// Top-level engine object: owns the device probes, the machine coordinator, the memory ledger and
+// the watchdog that guards it. The ledger tells the runtime when what it holds changes, and the
+// runtime alone keeps the coordinator and the watchdog informed.
 class Runtime {
  public:
   static Result<std::unique_ptr<Runtime>> create(const RuntimeConfig& config);
@@ -100,7 +102,9 @@ class Runtime {
   [[nodiscard]] const resource::MachineCoordinator& coordinator() const { return *coordinator_; }
   [[nodiscard]] uint32_t memory_wait_seconds() const { return memory_wait_seconds_; }
 
-  // Every byte held by models and sessions of this runtime is reserved here (ADR-007).
+  // Every byte held by models and sessions of this runtime is reserved here (ADR-007). Whoever
+  // reserves does not tell the coordinator or the watchdog: the runtime does, on the ledger's
+  // notice.
   [[nodiscard]] resource::MemoryLedger& memory() { return ledger_; }
   [[nodiscard]] const resource::MemoryLedger& memory() const { return ledger_; }
 
@@ -113,13 +117,6 @@ class Runtime {
 
   [[nodiscard]] Stats& stats() { return stats_; }
   void reset_stats();
-
-  // Before reserving memory that a model cannot run without, or (kUseful) the little that lets the
-  // Neural Engine share prefill without a copy of weights: gives up as much of the headroom as that
-  // takes (MemoryLedger::make_room), and moves the watchdog's lines along with it. Only for the
-  // former below the profile's own minimum, if RuntimeConfig::min_headroom_mib lowers it. 0 when
-  // nothing needs it any more.
-  void make_room(uint64_t bytes, resource::Need need = resource::Need::kEssential);
 
   // Before loading a model that cannot run without `essential_bytes` and can use `more_bytes`: if
   // the system cannot give both and keep the profile's least headroom, has it compress what idle
@@ -145,6 +142,11 @@ class Runtime {
  private:
   Runtime() = default;
 
+  // The ledger's listener: reports what it holds to the coordinator, moves the watchdog's line
+  // when the headroom has changed, and has the watchdog start over when the ledger goes from
+  // holding nothing to holding something.
+  void report_memory();
+
   RuntimeConfig config_;
   resource::ResourcePolicy policy_;
   uint64_t usual_min_headroom_ = 0;  // the profile's, before a model lowers it
@@ -153,6 +155,12 @@ class Runtime {
   DeviceInfo info_;
   std::unique_ptr<backends::metal::MetalDevice> gpu_;
   std::unique_ptr<resource::MachineCoordinator> coordinator_;
+  // Serializes report_memory(); the ledger calls it from any thread that changes it, and the
+  // last call has to leave the latest state. Never held by the ledger's callers, and the ledger
+  // is never called with it held except to read.
+  std::mutex report_mu_;
+  uint64_t reported_headroom_ = 0;  // the headroom that the watchdog's line follows
+  bool holding_ = false;            // the ledger held something at the last report
   resource::MemoryLedger ledger_{0};
   std::unique_ptr<resource::MemoryWatchdog> watchdog_;  // destroyed before ledger_
   Stats stats_;

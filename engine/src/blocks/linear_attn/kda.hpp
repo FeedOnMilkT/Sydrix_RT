@@ -4,6 +4,7 @@
 #include <memory>
 
 #include "blocks/block.hpp"
+#include "blocks/regions.hpp"
 #include "core/arch_descriptor.hpp"
 #include "core/status.hpp"
 
@@ -40,12 +41,16 @@ class KdaBlock final : public Block {
   [[nodiscard]] BlockFootprint footprint() const override;
   Status bind(WeightBinder& binder, const std::string& layer) override;
   void encode(backends::metal::MetalOps& ops, const BlockIo& io) const override;
+  [[nodiscard]] uint64_t scratch_bytes(uint32_t rows) const override;
 
   [[nodiscard]] const KdaParams& params() const { return p_; }
   [[nodiscard]] const KdaWeights& weights() const { return w_; }
 
  private:
+  struct Layout;  // the regions of the scratch
+
   KdaBlock(const KdaParams& p, const core::ArchDescriptor& arch);
+  [[nodiscard]] Layout layout(uint32_t rows, Regions& scratch) const;
 
   KdaParams p_;
   KdaWeights w_;

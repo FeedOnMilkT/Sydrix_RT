@@ -14,6 +14,11 @@ using sydrix::test::argmax;
 using sydrix::test::TinyConfig;
 using sydrix::test::token_seq;
 
+// The parts that sdx_stats names; they are all there is.
+uint64_t parts_of(const sdx_stats& st) {
+  return st.weights_bytes + st.state_bytes + st.activations_bytes + st.neural_engine_bytes;
+}
+
 }  // namespace
 
 TEST_CASE("capi: abi version and null-argument handling") {
@@ -167,7 +172,7 @@ int collect_token(int32_t token, void* user) {
 
 TEST_CASE("generate: C ABI sdx_session_generate") {
   size_t kept = 0;
-  CHECK(SDX_ABI_VERSION == 4);
+  CHECK(SDX_ABI_VERSION == 5);
   TinyConfig c;
   const auto path = sydrix::test::write_tiny_model(c, "gen_capi.sdx");
   sdx_runtime_config cfg;
@@ -297,4 +302,141 @@ TEST_CASE("capi: the chip id is stable and names a directory") {
   CHECK(!id.empty());
   CHECK(id.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") == std::string::npos);
   CHECK(sdx_chip_id() == id);
+}
+
+TEST_CASE("capi: the parts of the stats add up, and the estimate takes the load options") {
+  TinyConfig c;
+  const auto path = sydrix::test::write_tiny_model(c, "capi_parts.sdx");
+  sdx_runtime_config cfg;
+  sdx_runtime_config_init(&cfg);
+  sdx_runtime* rt = nullptr;
+  REQUIRE(sdx_runtime_create(&cfg, &rt) == SDX_OK);
+
+  sdx_load_options lo;
+  sdx_load_options_init(&lo);
+  sdx_session_options so;
+  sdx_session_options_init(&so);
+  so.max_context = 64;
+  sdx_memory_plan plan;
+  sdx_memory_plan_init(&plan);
+  CHECK(sdx_memory_estimate(rt, path.c_str(), &lo, &so, &plan) == SDX_OK);
+  CHECK(plan.neural_engine_bytes == 0);  // no graphs for this file
+  CHECK(plan.total_bytes ==
+        plan.weight_bytes + plan.state_bytes + plan.activations_bytes + plan.neural_engine_bytes);
+  // NULL means the defaults of sdx_load_options_init, whatever the options say elsewhere.
+  sdx_memory_plan same;
+  sdx_memory_plan_init(&same);
+  CHECK(sdx_memory_estimate(rt, path.c_str(), nullptr, &so, &same) == SDX_OK);
+  CHECK(same.total_bytes == plan.total_bytes && same.fits == plan.fits);
+  // The options are checked as sdx_model_load checks them.
+  lo.calib_dir = "/nonexistent/sydrix/calib";
+  lo.ane_weights = SDX_ANE_OFF;
+  CHECK(sdx_memory_estimate(rt, path.c_str(), &lo, &so, &same) == SDX_OK);
+  CHECK(same.total_bytes == plan.total_bytes);
+  lo.ane_weights = 99;
+  CHECK(sdx_memory_estimate(rt, path.c_str(), &lo, &so, &same) == SDX_ERR_INVALID_ARGUMENT);
+  lo.ane_weights = SDX_ANE_DEFAULT;
+  lo.struct_size = 4;
+  CHECK(sdx_memory_estimate(rt, path.c_str(), &lo, &so, &same) == SDX_ERR_INVALID_ARGUMENT);
+  CHECK(sdx_memory_estimate(nullptr, path.c_str(), nullptr, &so, &same) ==
+        SDX_ERR_INVALID_ARGUMENT);
+
+  sdx_model* model = nullptr;
+  const auto load_st = sdx_model_load(rt, path.c_str(), nullptr, &model);
+  if (load_st == SDX_ERR_UNSUPPORTED) {  // no metallib; any other error is a real failure
+    sdx_runtime_destroy(rt);
+    SKIP("metallib not built");
+  }
+  REQUIRE(load_st == SDX_OK);
+  sdx_session* s = nullptr;
+  REQUIRE(sdx_session_create(model, &so, &s) == SDX_OK);
+  sdx_stats st;
+  REQUIRE(sdx_runtime_stats(rt, &st, 0) == SDX_OK);
+  // What the estimate said is what the ledger holds, part by part.
+  CHECK(st.weights_bytes == plan.weight_bytes);
+  CHECK(st.state_bytes == plan.state_bytes);
+  CHECK(st.activations_bytes == plan.activations_bytes);
+  CHECK(st.neural_engine_bytes == plan.neural_engine_bytes);
+  CHECK(st.resident_bytes == plan.total_bytes);
+  CHECK(parts_of(st) == st.resident_bytes);
+  sdx_session_destroy(s);
+  sdx_model_destroy(model);
+  CHECK(sdx_runtime_stats(rt, &st, 0) == SDX_OK);
+  CHECK(parts_of(st) == 0 && st.resident_bytes == 0);
+  sdx_runtime_destroy(rt);
+}
+
+TEST_CASE("capi: sdx_session_release gives the state back and keeps the model") {
+  TinyConfig c;
+  const auto path = sydrix::test::write_tiny_model(c, "capi_release.sdx");
+  sdx_runtime_config cfg;
+  sdx_runtime_config_init(&cfg);
+  sdx_runtime* rt = nullptr;
+  REQUIRE(sdx_runtime_create(&cfg, &rt) == SDX_OK);
+  sdx_model* model = nullptr;
+  const auto load_st = sdx_model_load(rt, path.c_str(), nullptr, &model);
+  if (load_st == SDX_ERR_UNSUPPORTED) {  // no metallib; any other error is a real failure
+    sdx_runtime_destroy(rt);
+    SKIP("metallib not built");
+  }
+  REQUIRE(load_st == SDX_OK);
+  sdx_session_options so;
+  sdx_session_options_init(&so);
+  so.max_context = 64;
+  sdx_session* s = nullptr;
+  REQUIRE(sdx_session_create(model, &so, &s) == SDX_OK);
+  const auto tokens = token_seq(10, c.vocab, 4);
+  REQUIRE(sdx_session_prefill(s, tokens.data(), tokens.size()) == SDX_OK);
+
+  sdx_stats before;
+  REQUIRE(sdx_runtime_stats(rt, &before, 0) == SDX_OK);
+  CHECK(before.state_bytes > 0);
+  CHECK(before.activations_bytes > 0);
+  CHECK(parts_of(before) == before.resident_bytes);
+
+  CHECK(sdx_session_release(nullptr) == SDX_ERR_INVALID_ARGUMENT);
+  CHECK(sdx_session_release(s) == SDX_OK);
+  sdx_stats after;
+  REQUIRE(sdx_runtime_stats(rt, &after, 0) == SDX_OK);
+  CHECK(after.state_bytes == 0);
+  CHECK(after.activations_bytes == 0);
+  CHECK(after.neural_engine_bytes == 0);
+  CHECK(after.weights_bytes == before.weights_bytes);  // the model stays loaded
+  CHECK(after.resident_bytes == after.weights_bytes);
+  CHECK(parts_of(after) == after.resident_bytes);
+  CHECK(sdx_session_n_tokens(s) == 0);
+
+  // A second call is fine and changes nothing.
+  CHECK(sdx_session_release(s) == SDX_OK);
+  sdx_stats twice;
+  REQUIRE(sdx_runtime_stats(rt, &twice, 0) == SDX_OK);
+  CHECK(twice.resident_bytes == after.resident_bytes);
+
+  // What needs the state says why it is gone.
+  CHECK(sdx_session_prefill(s, tokens.data(), tokens.size()) == SDX_ERR_MEMORY_PRESSURE);
+  int32_t token = -1;
+  CHECK(sdx_session_decode(s, nullptr, nullptr, 0, &token) == SDX_ERR_MEMORY_PRESSURE);
+  sdx_generate_options go;
+  sdx_generate_options_init(&go);
+  go.max_tokens = 4;
+  uint32_t n = 99;
+  sdx_finish_reason reason = SDX_FINISH_MAX_TOKENS;
+  CHECK(sdx_session_generate(s, &go, &n, &reason) == SDX_OK);
+  CHECK(n == 0 && reason == SDX_FINISH_MEMORY_PRESSURE);
+
+  // The model works as before: a new session takes up the same memory and decodes.
+  sdx_session* next = nullptr;
+  REQUIRE(sdx_session_create(model, &so, &next) == SDX_OK);
+  CHECK(sdx_session_prefill(next, tokens.data(), tokens.size()) == SDX_OK);
+  CHECK(sdx_session_decode(next, nullptr, nullptr, 0, &token) == SDX_OK);
+  sdx_stats again;
+  REQUIRE(sdx_runtime_stats(rt, &again, 0) == SDX_OK);
+  CHECK(again.state_bytes == before.state_bytes);
+  CHECK(again.activations_bytes == before.activations_bytes);
+  CHECK(parts_of(again) == again.resident_bytes);
+
+  sdx_session_destroy(next);
+  sdx_session_destroy(s);
+  sdx_model_destroy(model);
+  sdx_runtime_destroy(rt);
 }

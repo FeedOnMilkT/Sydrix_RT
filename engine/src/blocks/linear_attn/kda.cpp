@@ -52,14 +52,31 @@ KdaBlock::KdaBlock(const KdaParams& p, const core::ArchDescriptor& arch)
 
 BlockFootprint KdaBlock::footprint() const {
   const uint64_t width = p_.width();
-  const uint64_t per_block = SDX_KDA_BLOCK * width * sizeof(float) + spec_.block_bytes();
   return {
       // A [head_dim, head_dim] matrix per head and the rows that the convolutions look back at.
       .carry_bytes = (width * p_.head_dim + (p_.conv_kernel - 1) * 3 * width) * sizeof(float),
-      // The regions of encode(); the last two are for whole blocks of tokens.
-      .scratch_bytes_per_row = p_.proj_width() * sizeof(float) + per_block / SDX_KDA_BLOCK,
-      .scratch_bytes_fixed = per_block,
   };
+}
+
+struct KdaBlock::Layout {
+  backends::metal::BufView proj;    // [rows, proj_width]
+  backends::metal::BufView y;       // [whole blocks of tokens, width]
+  backends::metal::BufView blocks;  // per block of tokens and head, a KdaSpec::block_bytes()
+};
+
+KdaBlock::Layout KdaBlock::layout(uint32_t rows, Regions& scratch) const {
+  const uint64_t blocks = (uint64_t{rows} + SDX_KDA_BLOCK - 1) / SDX_KDA_BLOCK;
+  Layout l;
+  l.proj = scratch.take_f32(uint64_t{rows} * p_.proj_width());
+  l.y = scratch.take_f32(blocks * SDX_KDA_BLOCK * p_.width());
+  l.blocks = scratch.take(blocks * spec_.block_bytes());
+  return l;
+}
+
+uint64_t KdaBlock::scratch_bytes(uint32_t rows) const {
+  Regions counted;
+  static_cast<void>(layout(rows, counted));
+  return counted.bytes();
 }
 
 Status KdaBlock::bind(WeightBinder& binder, const std::string& layer) {
@@ -88,10 +105,8 @@ Status KdaBlock::bind(WeightBinder& binder, const std::string& layer) {
 }
 
 void KdaBlock::encode(backends::metal::MetalOps& ops, const BlockIo& io) const {
-  const auto proj = io.scratch;
-  const uint64_t blocks = (uint64_t{io.rows} + SDX_KDA_BLOCK - 1) / SDX_KDA_BLOCK;
-  const auto y = proj.f32_at(uint64_t{io.rows} * p_.proj_width());
-  const auto scratch = y.f32_at(blocks * SDX_KDA_BLOCK * p_.width());
+  Regions regions(io.scratch);
+  const auto [proj, y, scratch] = layout(io.rows, regions);
 
   product(ops, io, io.in, w_.proj, proj, p_.proj_width(), hidden_);
   if (io.unit != nullptr) {

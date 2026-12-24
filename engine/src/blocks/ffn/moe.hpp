@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "blocks/block.hpp"
+#include "blocks/regions.hpp"
 #include "core/arch_descriptor.hpp"
 #include "core/status.hpp"
 
@@ -51,6 +52,7 @@ class MoeBlock final : public Block {
   [[nodiscard]] BlockFootprint footprint() const override;
   Status bind(WeightBinder& binder, const std::string& layer) override;
   void encode(backends::metal::MetalOps& ops, const BlockIo& io) const override;
+  [[nodiscard]] uint64_t scratch_bytes(uint32_t rows) const override;
   Result<std::unique_ptr<Block>> without_experts(std::span<const uint32_t> experts) const override;
   void route(backends::metal::MetalOps& ops, const BlockIo& io, backends::metal::BufView rows,
              uint32_t stride) const override;
@@ -60,10 +62,10 @@ class MoeBlock final : public Block {
   [[nodiscard]] const MoeWeights& weights() const { return w_; }
 
  private:
-  struct Regions;  // of the scratch
+  struct Layout;  // the regions of the scratch
 
   MoeBlock(const MoeParams& p, uint32_t hidden) : p_(p), hidden_(hidden) {}
-  [[nodiscard]] Regions regions(const BlockIo& io) const;
+  [[nodiscard]] Layout layout(uint32_t rows, Regions& scratch) const;
   [[nodiscard]] backends::metal::MoeSpec spec() const;
 
   MoeParams p_;

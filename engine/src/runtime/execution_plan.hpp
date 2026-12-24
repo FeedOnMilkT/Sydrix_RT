@@ -57,8 +57,9 @@ struct ExecutionPlan {
   // Most tokens of a chunk, unless a session asks for others. Blocks can raise it.
   uint32_t prefill_rows = kMinPrefillRows;
 
-  // Of a chunk of `rows` tokens: the Blocks run one after another in the same buffer, so it is as
-  // large as the neediest one asks for, which can be another one for few rows than for many.
+  // For any chunk of 1 ... `rows` tokens: the Blocks run one after another in the same buffer, so
+  // it is as large as the neediest one asks for (Block::scratch_bytes()), which can be another one
+  // for few rows than for many.
   [[nodiscard]] uint64_t scratch_bytes(uint32_t rows) const;
 };
 

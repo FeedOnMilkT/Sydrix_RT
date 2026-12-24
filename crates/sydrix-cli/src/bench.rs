@@ -425,9 +425,14 @@ pub fn run(mut args: BenchArgs, options: &sydrix::RuntimeOptions) -> anyhow::Res
         gpu_duty_cycle_pct: args.gpu_duty,
         ..Pacing::default()
     })?;
-    // Header-only: nothing is mapped or allocated.
+    let load = LoadOptions {
+        ane: args.ane.into(),
+        calib_dir: args.calib_dir.clone(),
+        ..LoadOptions::default()
+    };
+    // Header and calibration data only: nothing is mapped or allocated.
     let plan = rt
-        .estimate_memory(&sdx_path, &SessionOptions::default())
+        .estimate_memory(&sdx_path, &load, &SessionOptions::default())
         .with_context(|| format!("estimating memory for {}", sdx_path.display()))?;
     let bytes = DecodeBytes {
         weight_bytes: weights,
@@ -435,14 +440,7 @@ pub fn run(mut args: BenchArgs, options: &sydrix::RuntimeOptions) -> anyhow::Res
     };
     let device = rt.device_info()?;
     let model = rt
-        .load_model(
-            &sdx_path,
-            &LoadOptions {
-                ane: args.ane.into(),
-                calib_dir: args.calib_dir.clone(),
-                ..LoadOptions::default()
-            },
-        )
+        .load_model(&sdx_path, &load)
         .with_context(|| format!("loading {}", sdx_path.display()))?;
     let info = model.info()?;
     ensure!(

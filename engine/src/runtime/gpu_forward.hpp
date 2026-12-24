@@ -14,6 +14,7 @@
 #include "runtime/ane_offload.hpp"
 #include "runtime/ane_products.hpp"
 #include "runtime/execution_plan.hpp"
+#include "runtime/state_layout.hpp"
 
 namespace sydrix::runtime {
 
@@ -37,19 +38,10 @@ class ForwardTap {
 inline constexpr uint32_t kGenSlots = 2;
 inline constexpr uint32_t kGenSlotWords = 4;
 
-// Chunks one pass can take through the layers side by side (RunOptions::chunk_rows).
-inline constexpr uint32_t kPassChunks = backends::ane::kSlots;
-
-// The state of a layer's Blocks: the mixer's, then the FFN's.
+// The state of a layer's Blocks: the buffer, and where in it each of them keeps what.
 struct LayerState {
   MTL::Buffer* buffer = nullptr;  // null when neither keeps any
-  uint32_t mixer_capacity = 0;    // positions held, see BlockIo::state_capacity
-  uint32_t ffn_capacity = 0;
-  uint64_t ffn_offset = 0;  // bytes
-  // Their recurrent state (BlockFootprint::carry_bytes): a number of slots, see CarrySlots.
-  uint64_t carry_offset = 0;      // of slot 0 in `buffer`
-  uint64_t carry_stride = 0;      // from one slot to the next
-  uint64_t ffn_carry_offset = 0;  // in a slot
+  LayerStateLayout layout;
 };
 
 // Where a pass finds the recurrent state of the tokens before it, and where it leaves its own. A

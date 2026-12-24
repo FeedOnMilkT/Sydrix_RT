@@ -39,7 +39,7 @@ Sydrix_RT/
 │   │   ├── core/               #   基础类型、Status/Result、ArchDescriptor、日志
 │   │   ├── format/             #   .sdx 读取与 mmap、dtype 表、权重引用（WeightRef / MatrixRef）
 │   │   ├── resource/           #   防卡死：内存记账、压力看门狗、跨进程 GPU 排队、ResourcePolicy（不认识模型和后端）
-│   │   ├── runtime/            #   Runtime、Model、Session、ExecutionPlan、GpuForward（层循环）、GpuPacer、StatePool、内存预估
+│   │   ├── runtime/            #   Runtime、Model、Session、ExecutionPlan、GpuForward（层循环）、GpuPacer、StatePool、内存预估、WeightStore（权重的映射、预读、保温）、AneShare（ANE 分担的加载与让出）、ModelSource（文件头、计划、ANE 图的来源）、state_layout（每层状态的偏移与大小）
 │   │   ├── hetero/             #   （P3 新建）RooflineModel、CostTable、Planner、PlacementPlan
 │   │   ├── blocks/             #   attention/ linear_attn/ ssm/ ffn/ moe/ mtp/（每种 Block 一个子目录）
 │   │   ├── sampling/

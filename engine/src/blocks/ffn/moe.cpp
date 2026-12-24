@@ -15,9 +15,6 @@ using backends::metal::MoeRouting;
 Status bad(const std::string& what) { return {Code::kFormat, "moe: " + what}; }
 Status unsupported(const std::string& what) { return {Code::kUnsupported, "moe: " + what}; }
 
-constexpr uint64_t kAlign = 256;
-constexpr uint64_t aligned(uint64_t bytes) { return (bytes + kAlign - 1) / kAlign * kAlign; }
-
 }  // namespace
 
 Result<MoeParams> parse_moe(const core::SubBlockDesc& ffn) {
@@ -104,20 +101,8 @@ Result<std::unique_ptr<Block>> MoeBlock::create(const core::SubBlockDesc& desc,
 }
 
 BlockFootprint MoeBlock::footprint() const {
-  // The regions of encode(): per row the router's logits, per entry the routing (4 values), a share
-  // of a tile, the activations and the result; besides, the grids, the partial tiles of every
-  // expert and the alignment of 10 regions.
-  const uint64_t per_entry =
-      4 * sizeof(uint32_t) + sizeof(SdxMoeTile) +
-      (static_cast<uint64_t>(hidden_) + p_.expert_intermediate) * sizeof(float);
-  return {
-      .scratch_bytes_per_row = p_.n_experts * sizeof(float) + p_.per_token() * per_entry,
-      .scratch_bytes_fixed =
-          MoeRouting::kGridsBytes +
-          (sdx_moe_tiles_at(0, p_.stacked(), SDX_GEMM_SHAPES) + p_.stacked()) * sizeof(SdxMoeTile) +
-          10 * kAlign,
-      // Enough for an average expert to fill the largest matrix tile.
-      .full_speed_rows = (SDX_GEMM_TOKENS(0) * p_.n_experts + p_.top_k - 1) / p_.top_k};
+  // Enough for an average expert to fill the largest matrix tile.
+  return {.full_speed_rows = (SDX_GEMM_TOKENS(0) * p_.n_experts + p_.top_k - 1) / p_.top_k};
 }
 
 Status MoeBlock::bind(WeightBinder& binder, const std::string& layer) {
@@ -142,33 +127,34 @@ Status MoeBlock::bind(WeightBinder& binder, const std::string& layer) {
                         format::MatrixUse::kExpertDown, w_.down);
 }
 
-struct MoeBlock::Regions {
+struct MoeBlock::Layout {
   MoeRouting routing;
   BufView act;
   BufView results;
 };
 
-MoeBlock::Regions MoeBlock::regions(const BlockIo& io) const {
-  const uint64_t entries = static_cast<uint64_t>(io.rows) * p_.per_token();
-  uint64_t at = 0;
-  const auto take = [&](uint64_t bytes) {
-    const BufView v = io.scratch.bytes_at(at);
-    at += aligned(bytes);
-    return v;
-  };
-  Regions s;
-  MoeRouting& r = s.routing;
-  r.grids = take(MoeRouting::kGridsBytes);
-  r.tiles = take(sdx_moe_tiles_at(static_cast<uint32_t>(entries), p_.stacked(), SDX_GEMM_SHAPES) *
-                 sizeof(SdxMoeTile));
-  r.picked = take(p_.stacked() * sizeof(SdxMoeTile));
-  r.logits = take(static_cast<uint64_t>(io.rows) * p_.n_experts * sizeof(float));
+MoeBlock::Layout MoeBlock::layout(uint32_t rows, Regions& scratch) const {
+  const uint64_t entries = static_cast<uint64_t>(rows) * p_.per_token();
+  Layout l;
+  MoeRouting& r = l.routing;
+  r.grids = scratch.take(MoeRouting::kGridsBytes);
+  r.tiles =
+      scratch.take(sdx_moe_tiles_at(static_cast<uint32_t>(entries), p_.stacked(), SDX_GEMM_SHAPES) *
+                   sizeof(SdxMoeTile));
+  r.picked = scratch.take(p_.stacked() * sizeof(SdxMoeTile));
+  r.logits = scratch.take_f32(static_cast<uint64_t>(rows) * p_.n_experts);
   for (BufView* v : {&r.experts, &r.probs, &r.order, &r.place}) {
-    *v = take(entries * sizeof(uint32_t));
+    *v = scratch.take(entries * sizeof(uint32_t));
   }
-  s.act = take(entries * p_.expert_intermediate * sizeof(float));
-  s.results = take(entries * hidden_ * sizeof(float));
-  return s;
+  l.act = scratch.take_f32(entries * p_.expert_intermediate);
+  l.results = scratch.take_f32(entries * hidden_);
+  return l;
+}
+
+uint64_t MoeBlock::scratch_bytes(uint32_t rows) const {
+  Regions counted;
+  static_cast<void>(layout(rows, counted));
+  return counted.bytes();
 }
 
 backends::metal::MoeSpec MoeBlock::spec() const {
@@ -200,18 +186,22 @@ Result<std::unique_ptr<Block>> MoeBlock::without_experts(std::span<const uint32_
 
 void MoeBlock::route(backends::metal::MetalOps& ops, const BlockIo& io, BufView rows,
                      uint32_t stride) const {
-  const MoeRouting r = regions(io).routing;
+  Regions scratch(io.scratch);
+  const MoeRouting r = layout(io.rows, scratch).routing;
   ops.moe_route(io.in, w_.router, w_.router_bias, r, spec(), io.rows);
   ops.moe_channel_rows(r, missing_, rows, spec(), io.rows, stride);
 }
 
 Routes MoeBlock::routes(const BlockIo& io) const {
-  return {
-      .chosen = regions(io).routing.experts, .per_token = p_.per_token(), .experts = p_.stacked()};
+  Regions scratch(io.scratch);
+  return {.chosen = layout(io.rows, scratch).routing.experts,
+          .per_token = p_.per_token(),
+          .experts = p_.stacked()};
 }
 
 void MoeBlock::encode(backends::metal::MetalOps& ops, const BlockIo& io) const {
-  const auto [r, act, results] = regions(io);
+  Regions scratch(io.scratch);
+  const auto [r, act, results] = layout(io.rows, scratch);
   auto spec = this->spec();
   if (missing_.empty()) {
     ops.moe_route(io.in, w_.router, w_.router_bias, r, spec, io.rows);

@@ -52,8 +52,18 @@ struct SideBuffers {
 // gets is decided by the GPU for every chunk.
 class AneProducts {
  public:
-  // With all sets of graphs, or those that there is memory for with which prefill takes the least
-  // time by the calibration. kOutOfMemory if there is none for any.
+  // Which sets of `artifact` take `available` bytes: all of them, or those with which prefill takes
+  // the least time by the calibration. Without a choice that fits, all of them, so that a request
+  // that cannot be met names what it lacks: it is met when `bytes <= available`.
+  struct Choice {
+    ProductsArtifact artifact;  // with only the sets chosen
+    uint64_t bytes = 0;         // bytes_of() them
+  };
+  static Choice choose(const ProductsArtifact& artifact, const ExecutionPlan& plan,
+                       uint64_t available);
+  // Has the ledger grant the memory of choose() for what is available then, which may take the
+  // headroom down to the minimum for what is useful (Need::kUseful), loads the graphs and runs each
+  // one once. kOutOfMemory if there is room for none.
   static Result<std::unique_ptr<AneProducts>> create(backends::metal::MetalDevice& gpu,
                                                      resource::MemoryLedger& ledger,
                                                      const ExecutionPlan& plan,

@@ -154,7 +154,7 @@ const char* sdx_last_error(void);
 
 1. **拓扑描述 → `.sdx` 自描述**：转换器把 HF `config.json` 翻译成规范化的 ArchDescriptor 写进头部。引擎只读描述符。
 2. **算子组合 → BlockRegistry**：每种 `kind` 对应一个 Block 实现，提供：
-   - `state_requirements()`：需要多少 KV、循环状态、scratch → StatePool 分配；
+   - `footprint()` 和 `scratch_bytes(rows)`：需要多少 KV、循环状态、临时缓冲 → StatePool 分配（状态的布局见 `runtime/state_layout`，临时缓冲的见 `blocks/regions.hpp`）；
    - `ops()`：把 Block 展开成标准算子序列（GEMM、attention、norm……），交给异构 Planner 决定放在哪个单元（§5）；
    - `validate()`：不支持的参数组合在加载期就报错。
 3. **文本协议 → `sydrix-chat` 家族适配器**：优先使用模型自带的 Jinja 模板；工具调用解析器按 `chat_format` 选择。

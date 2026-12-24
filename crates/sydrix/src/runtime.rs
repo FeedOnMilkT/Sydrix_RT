@@ -109,7 +109,8 @@ pub struct Stats {
     pub weights_bytes: u64,
     pub state_bytes: u64,
     pub activations_bytes: u64,
-    pub staging_bytes: u64,
+    /// The Neural Engine's graphs. weights + state + activations + this = `resident_bytes`.
+    pub neural_engine_bytes: u64,
     pub peak_resident_bytes: u64,
     pub memory_budget_bytes: u64,
     pub available_bytes: u64,
@@ -261,24 +262,9 @@ impl Runtime {
     /// Maps a `.sdx` file, validates its ArchDescriptor and prepares the execution plan.
     pub fn load_model(&self, path: &Path, options: &LoadOptions) -> Result<Model<'_>> {
         let c_path = path_to_cstring(path)?;
-        // SAFETY: zeroed is valid for this POD struct; init fills every field.
-        let mut opts: sys::sdx_load_options = unsafe { std::mem::zeroed() };
-        // SAFETY: opts is a valid, writable sdx_load_options.
-        unsafe { sys::sdx_load_options_init(&mut opts) };
-        if options.verify_checksums {
-            opts.flags |= sys::SDX_LOAD_VERIFY_CHECKSUMS;
-        }
-        opts.ane_weights = options.ane.to_sys();
-        let calib_dir = options
-            .calib_dir
-            .as_deref()
-            .map(path_to_cstring)
-            .transpose()?;
-        if let Some(dir) = &calib_dir {
-            opts.calib_dir = dir.as_ptr();
-        }
+        let (opts, _calib_dir) = options.to_raw()?;
         let mut raw = std::ptr::null_mut();
-        // SAFETY: the runtime handle is live; c_path, calib_dir and opts outlive the call. `Runtime` is not
+        // SAFETY: the runtime handle is live; c_path, opts and the calib_dir that it points to outlive the call. `Runtime` is not
         // Sync, so no other thread uses this runtime concurrently (c-abi.md §1.1).
         check(unsafe { sys::sdx_model_load(self.raw.as_ptr(), c_path.as_ptr(), &opts, &mut raw) })?;
         NonNull::new(raw)
@@ -289,17 +275,32 @@ impl Runtime {
             .ok_or_else(|| internal("null model"))
     }
 
-    /// Header-only memory estimate against the current profile budget and live system memory
-    /// (ADR-007 ③). Does not mmap weights or allocate GPU buffers.
-    pub fn estimate_memory(&self, path: &Path, options: &SessionOptions) -> Result<MemoryPlan> {
+    /// Memory estimate against the current profile budget and live system memory (ADR-007 ③).
+    /// Reads only the file's header and the calibration data: does not mmap weights or allocate GPU
+    /// buffers. Pass the options that `load_model` will get, they decide which graphs of the Neural
+    /// Engine count.
+    pub fn estimate_memory(
+        &self,
+        path: &Path,
+        load: &LoadOptions,
+        options: &SessionOptions,
+    ) -> Result<MemoryPlan> {
         let c_path = path_to_cstring(path)?;
+        let (load_opts, _calib_dir) = load.to_raw()?;
         let opts = options.to_raw();
         let mut plan = sys::sdx_memory_plan::default();
         // SAFETY: plan is a valid, writable sdx_memory_plan.
         unsafe { sys::sdx_memory_plan_init(&mut plan) };
-        // SAFETY: live runtime handle; c_path, opts and plan outlive the call.
+        // SAFETY: live runtime handle; c_path, the options (and the calib_dir of load_opts) and plan
+        // outlive the call.
         check(unsafe {
-            sys::sdx_memory_estimate(self.raw.as_ptr(), c_path.as_ptr(), &opts, &mut plan)
+            sys::sdx_memory_estimate(
+                self.raw.as_ptr(),
+                c_path.as_ptr(),
+                &load_opts,
+                &opts,
+                &mut plan,
+            )
         })?;
         Ok(MemoryPlan {
             max_context: plan.max_context,
@@ -316,6 +317,7 @@ impl Runtime {
             headroom_bytes: plan.headroom_bytes,
             fits: plan.fits != 0,
             pressure: MemoryPressure::from_raw(plan.pressure_level),
+            neural_engine_bytes: plan.neural_engine_bytes,
         })
     }
 
@@ -337,7 +339,7 @@ impl Runtime {
             weights_bytes: s.weights_bytes,
             state_bytes: s.state_bytes,
             activations_bytes: s.activations_bytes,
-            staging_bytes: s.staging_bytes,
+            neural_engine_bytes: s.neural_engine_bytes,
             peak_resident_bytes: s.peak_resident_bytes,
             memory_budget_bytes: s.memory_budget_bytes,
             available_bytes: s.available_bytes,

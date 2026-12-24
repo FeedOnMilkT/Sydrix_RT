@@ -37,7 +37,10 @@ Result<std::unique_ptr<MappedFile>> MappedFile::open(const std::filesystem::path
   const auto page = static_cast<uint64_t>(::getpagesize());
   const auto size = static_cast<uint64_t>(st.st_size);
   const uint64_t mapped = (std::min(size, first_bytes) + page - 1) / page * page;
-  void* addr = ::mmap(nullptr, mapped, PROT_READ, MAP_PRIVATE, fd, 0);
+  // Shared, though nobody writes: the GPU driver locks pages as if it would, and a private mapping
+  // answers that with a copy of every page, in memory that can only be compressed or swapped.
+  // The ledger counts on it: see Reservation::mark_taken().
+  void* addr = ::mmap(nullptr, mapped, PROT_READ, MAP_SHARED, fd, 0);
   const auto map_errno = errno;
   ::close(fd);
   if (addr == MAP_FAILED) {

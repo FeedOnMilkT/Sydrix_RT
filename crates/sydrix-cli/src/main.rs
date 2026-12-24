@@ -83,6 +83,9 @@ enum Command {
         /// Context length in tokens (0 = fit to profile card default or available memory).
         #[arg(long, default_value_t = 0)]
         ctx: u32,
+        // The graphs the estimate counts are the ones `serve` and `run` would load.
+        #[command(flatten)]
+        ane: AneOpt,
     },
     /// Chat with a model in the terminal (or answer one --prompt and exit).
     Run {
@@ -301,7 +304,12 @@ fn main() -> anyhow::Result<()> {
                 units.contains(sydrix::Units::ANE)
             );
         }
-        Command::Mem { model, quant, ctx } => {
+        Command::Mem {
+            model,
+            quant,
+            ctx,
+            ane,
+        } => {
             let resolved = model
                 .map(|m| sydrix_server::card::resolve(&m, quant.as_deref()))
                 .transpose()?;
@@ -338,6 +346,7 @@ fn main() -> anyhow::Result<()> {
                 };
                 let plan = rt.estimate_memory(
                     &resolved.sdx,
+                    &sydrix_server::worker::load_options(ane.into()),
                     &sydrix::SessionOptions {
                         max_context: req_ctx,
                         allow_clamp_context: allow_clamp,
@@ -361,6 +370,12 @@ fn main() -> anyhow::Result<()> {
                     plan.max_context,
                     plan.state_bytes_per_token as f64 / 1024.0
                 );
+                if plan.neural_engine_bytes != 0 {
+                    println!(
+                        "neural engine      {:.1} MiB",
+                        plan.neural_engine_bytes as f64 / (1u64 << 20) as f64
+                    );
+                }
                 println!("total needed       {:.2} GiB", gib(plan.total_bytes));
                 println!("left to the system {:.2} GiB", gib(plan.headroom_bytes));
                 println!(
@@ -369,9 +384,12 @@ fn main() -> anyhow::Result<()> {
                 );
                 // `serve` and `run` may have the system compress idle programs first.
                 let most = u64::from(resolved.card.profiles.get(profile).squeeze_mib) << 20;
-                let short = plan.total_bytes.saturating_sub(plan.available_bytes);
+                // The Neural Engine's graphs are optional: they take what is left, and the verdict is
+                // about what the model cannot run without.
+                let essential = plan.total_bytes.saturating_sub(plan.neural_engine_bytes);
+                let short = essential.saturating_sub(plan.available_bytes);
                 let after_squeeze =
-                    !plan.fits && short <= most && plan.total_bytes <= plan.profile_budget_bytes;
+                    !plan.fits && short <= most && essential <= plan.profile_budget_bytes;
                 println!(
                     "verdict            {}",
                     if plan.fits {
@@ -391,7 +409,7 @@ fn main() -> anyhow::Result<()> {
                         "model {} at ctx {} does not fit (needs {:.2} GiB, available {:.2} GiB, at most {} tokens fit)",
                         resolved.name,
                         req_ctx,
-                        gib(plan.total_bytes),
+                        gib(essential),
                         gib(plan.available_bytes),
                         plan.fit_context
                     );

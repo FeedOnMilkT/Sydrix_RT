@@ -11,8 +11,6 @@ namespace sydrix::blocks {
 
 namespace {
 
-using backends::metal::LatentSpec;
-
 Status bad(const std::string& what) { return {Code::kFormat, "gated_mla: " + what}; }
 Status unsupported(const std::string& what) { return {Code::kUnsupported, "gated_mla: " + what}; }
 
@@ -71,27 +69,61 @@ GatedMlaBlock::GatedMlaBlock(const GatedMlaParams& p, const core::ArchDescriptor
             .scale = 1.0F / std::sqrt(static_cast<float>(p.head_dim()))} {}
 
 BlockFootprint GatedMlaBlock::footprint() const {
-  // The regions of encode(). The attention in the space of the latent takes much for every token,
-  // but if there is another way it is only for a few of them.
-  const uint64_t folded =
-      p_.n_heads * (p_.kv_rank * sizeof(float) + p_.cache_width() * sizeof(uint16_t));
-  const uint64_t folded_fixed =
-      folded * LatentSpec::kMaxTileRows / p_.n_heads + spec_.parts_bytes();
-  const uint32_t few = spec_.max_folded_rows();
-  const bool unfolds = few != std::numeric_limits<uint32_t>::max();
-  const uint64_t unfolded = spec_.unfolded_bytes_per_row();
   return {
       .state_bytes_per_position = p_.cache_width() * sizeof(uint16_t),
       .state_run_bytes = p_.cache_width() * sizeof(uint16_t),
-      .scratch_bytes_per_row =
-          (uint64_t{p_.down_width()} + p_.q_rank + p_.q_width() + p_.v_width()) * sizeof(float) +
-          (unfolds ? unfolded : folded),
-      .scratch_bytes_fixed =
-          unfolds ? std::max(folded_fixed + few * folded,
-                             spec_.unfolded_bytes_fixed() + SDX_LATENT_UNFOLDED_ROWS * unfolded)
-                  : folded_fixed,
       .rope = p_.rope,
   };
+}
+
+struct GatedMlaBlock::Layout {
+  backends::metal::BufView down;      // [rows, down_width]
+  backends::metal::BufView q_latent;  // [rows, q_rank]
+  backends::metal::BufView q;         // [rows, q_width]
+  backends::metal::BufView v;         // [rows, v_width]
+  // Folded: the queries in the space of the latent, [padded rows, kv_rank] f32, which the attention
+  // overwrites with its result; then [padded rows, cache_width] f16; then the unfinished results.
+  backends::metal::BufView latent;
+  backends::metal::BufView tiles;
+  backends::metal::BufView parts;
+  // Unfolded: whatever latent_attention_unfolded() needs.
+  backends::metal::BufView unfolded;
+};
+
+GatedMlaBlock::Layout GatedMlaBlock::layout(uint32_t rows, bool unfolded, Regions& scratch) const {
+  Layout l;
+  l.down = scratch.take_f32(uint64_t{rows} * p_.down_width());
+  l.q_latent = scratch.take_f32(uint64_t{rows} * p_.q_rank);
+  l.q = scratch.take_f32(uint64_t{rows} * p_.q_width());
+  l.v = scratch.take_f32(uint64_t{rows} * p_.v_width());
+  if (unfolded) {
+    // The op works on whole tiles of tokens.
+    const uint64_t tiles =
+        (uint64_t{rows} + SDX_LATENT_UNFOLDED_ROWS - 1) / SDX_LATENT_UNFOLDED_ROWS;
+    l.unfolded = scratch.take(spec_.unfolded_bytes_fixed() +
+                              tiles * SDX_LATENT_UNFOLDED_ROWS * spec_.unfolded_bytes_per_row());
+    return l;
+  }
+  const uint64_t padded = spec_.padded_rows(rows);
+  l.latent = scratch.take_f32(padded * p_.kv_rank);
+  l.tiles = scratch.take(padded * p_.cache_width() * sizeof(uint16_t));
+  l.parts = scratch.take(spec_.parts_bytes());
+  return l;
+}
+
+uint64_t GatedMlaBlock::scratch_bytes(uint32_t rows) const {
+  // A chunk of more than `few` tokens goes the unfolded way at any position, so the folded layout
+  // is needed for `few` tokens at most. The unfolded one is the only one that grows with `rows`.
+  const uint32_t few = spec_.max_folded_rows();
+  Regions folded;
+  static_cast<void>(layout(std::min(rows, few), /*unfolded=*/false, folded));
+  uint64_t most = folded.bytes();
+  if (few != std::numeric_limits<uint32_t>::max()) {
+    Regions unfolded;
+    static_cast<void>(layout(rows, /*unfolded=*/true, unfolded));
+    most = std::max(most, unfolded.bytes());
+  }
+  return most;
 }
 
 Status GatedMlaBlock::bind(WeightBinder& binder, const std::string& layer) {
@@ -124,42 +156,35 @@ Status GatedMlaBlock::bind(WeightBinder& binder, const std::string& layer) {
 }
 
 void GatedMlaBlock::encode(backends::metal::MetalOps& ops, const BlockIo& io) const {
-  const uint64_t rows = io.rows;
-  const auto down = io.scratch;
-  const auto q_latent = down.f32_at(rows * p_.down_width());
-  const auto q = q_latent.f32_at(rows * p_.q_rank);
-  const auto v = q.f32_at(rows * p_.q_width());
-  const auto rest = v.f32_at(rows * p_.v_width());
+  const bool unfolds = spec_.unfolds(io.rows, io.pos0);
+  Regions scratch(io.scratch);
+  const Layout l = layout(io.rows, unfolds, scratch);
 
-  product(ops, io, io.in, w_.down, down, p_.down_width(), hidden_);
+  product(ops, io, io.in, w_.down, l.down, p_.down_width(), hidden_);
   // A chunk next to this one waits for what goes into the cache, not for the attention.
   if (io.unit != nullptr) {
     io.unit->begin_state();
   }
-  ops.latent_prep(down, w_.q_norm, w_.kv_norm, io.rope_inv_freq, io.state, q_latent, spec_, io.rows,
-                  io.pos0);
+  ops.latent_prep(l.down, w_.q_norm, w_.kv_norm, io.rope_inv_freq, io.state, l.q_latent, spec_,
+                  io.rows, io.pos0);
   if (io.unit != nullptr) {
     io.unit->end_state();
   }
-  ops.matmul(q_latent, w_.q_up, q, io.rows, p_.q_width(), p_.q_rank);
+  ops.matmul(l.q_latent, w_.q_up, l.q, io.rows, p_.q_width(), p_.q_rank);
   using backends::metal::Input;
-  if (spec_.unfolds(io.rows, io.pos0)) {
-    ops.latent_attention_unfolded(q, w_.k_up_t, w_.v_up, io.rope_inv_freq, io.state, down, rest, v,
-                                  spec_, io.rows, io.pos0);
+  if (unfolds) {
+    ops.latent_attention_unfolded(l.q, w_.k_up_t, w_.v_up, io.rope_inv_freq, io.state, l.down,
+                                  l.unfolded, l.v, spec_, io.rows, io.pos0);
   } else {
-    const uint64_t padded = spec_.padded_rows(io.rows);
-    const auto latent = rest;
-    const auto tiles = latent.f32_at(padded * p_.kv_rank);
-    const auto parts = tiles.bytes_at(padded * p_.cache_width() * sizeof(uint16_t));
-    ops.grouped_matmul(q, w_.k_up_t, {p_.n_heads, p_.kv_rank, p_.nope_dim, p_.head_dim()}, latent,
-                       io.rows, Input::kF32);
-    ops.latent_queries(latent, q, io.rope_inv_freq, tiles, spec_, io.rows, io.pos0);
-    const auto attended = latent;  // done with
-    ops.latent_attention(tiles, io.state, down, parts, attended, spec_, io.rows, io.pos0);
-    ops.grouped_matmul(attended, w_.v_up, {p_.n_heads, p_.v_dim, p_.kv_rank, p_.kv_rank}, v,
+    ops.grouped_matmul(l.q, w_.k_up_t, {p_.n_heads, p_.kv_rank, p_.nope_dim, p_.head_dim()},
+                       l.latent, io.rows, Input::kF32);
+    ops.latent_queries(l.latent, l.q, io.rope_inv_freq, l.tiles, spec_, io.rows, io.pos0);
+    const auto attended = l.latent;  // done with
+    ops.latent_attention(l.tiles, io.state, l.down, l.parts, attended, spec_, io.rows, io.pos0);
+    ops.grouped_matmul(attended, w_.v_up, {p_.n_heads, p_.v_dim, p_.kv_rank, p_.kv_rank}, l.v,
                        io.rows);
   }
-  product(ops, io, v, w_.o, io.out, hidden_, p_.v_width(), Input::kF32);
+  product(ops, io, l.v, w_.o, io.out, hidden_, p_.v_width(), Input::kF32);
 }
 
 }  // namespace sydrix::blocks

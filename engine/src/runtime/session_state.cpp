@@ -37,20 +37,17 @@ void for_each_piece(size_t first, size_t n, size_t capacity, Fn&& fn) {
 
 template <typename Fn>
 void Session::for_each_state_array(Fn&& fn) const {
-  const auto& layers = model_.plan().layers;
   const auto& state = pool_->gpu_state();
-  for (size_t i = 0; i < layers.size(); ++i) {
-    const LayerState& held = state.layer_state[i];
+  for (const LayerState& held : state.layer_state) {
     if (held.buffer == nullptr) {
       continue;
     }
-    auto* at = static_cast<std::byte*>(held.buffer->contents());
-    for (const auto& [block, capacity] : {std::pair{layers[i].mixer.get(), held.mixer_capacity},
-                                          std::pair{layers[i].ffn.get(), held.ffn_capacity}}) {
-      const auto fp = block->footprint();
-      for (uint64_t done = 0; done < fp.state_bytes_per_position; done += fp.state_run_bytes) {
-        fn(StateArray{at, fp.state_run_bytes, capacity, fp.state_window != 0});
-        at += fp.state_run_bytes * capacity;
+    auto* const base = static_cast<std::byte*>(held.buffer->contents());
+    for (const BlockState* block : {&held.layout.mixer, &held.layout.ffn}) {
+      std::byte* at = base + block->offset;
+      for (uint64_t done = 0; done < block->bytes_per_position; done += block->run_bytes) {
+        fn(StateArray{at, block->run_bytes, block->capacity, block->window != 0});
+        at += block->run_bytes * block->capacity;
       }
     }
   }

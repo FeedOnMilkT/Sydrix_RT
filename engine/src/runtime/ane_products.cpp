@@ -191,33 +191,48 @@ uint64_t AneProducts::bytes_of(const ProductsArtifact& artifact, const Execution
   return bytes;
 }
 
+AneProducts::Choice AneProducts::choose(const ProductsArtifact& artifact, const ExecutionPlan& plan,
+                                        uint64_t available) {
+  Choice all{artifact, bytes_of(artifact, plan)};
+  if (all.bytes <= available) {
+    return all;
+  }
+  for (const auto& sets : best_choices(artifact.manifest)) {
+    Choice fewer{artifact, 0};
+    fewer.artifact.manifest.sets.clear();
+    for (const uint32_t i : sets) {
+      fewer.artifact.manifest.sets.push_back(artifact.manifest.sets[i]);
+    }
+    fewer.bytes = bytes_of(fewer.artifact, plan);
+    if (fewer.bytes <= available) {
+      return fewer;
+    }
+  }
+  return all;
+}
+
 Result<std::unique_ptr<AneProducts>> AneProducts::create(backends::metal::MetalDevice& gpu,
                                                          resource::MemoryLedger& ledger,
                                                          const ExecutionPlan& plan,
                                                          const ProductsArtifact& artifact) {
-  constexpr const char* kWhat = "the Neural Engine's surfaces";
-  constexpr auto kCategory = resource::MemCategory::kNeuralEngine;
-  auto reserved = ledger.reserve(kCategory, bytes_of(artifact, plan), kWhat);
-  ProductsArtifact fits = artifact;
-  if (reserved.status().code() == Code::kOutOfMemory) {
-    for (const auto& sets : best_choices(artifact.manifest)) {
-      fits.manifest.sets.clear();
-      for (const uint32_t i : sets) {
-        fits.manifest.sets.push_back(artifact.manifest.sets[i]);
-      }
-      auto fewer = ledger.reserve(kCategory, bytes_of(fits, plan), kWhat);
-      if (fewer.is_ok()) {
-        reserved = std::move(fewer);
-        break;
-      }
-    }
+  using resource::MemoryLedger;
+  // They hold no weights, so it is some hundred MiB, whatever the size of the model: next to one
+  // that fills the machine they would never fit otherwise (ADR-016 ⑥).
+  const MemoryLedger::Room room{.bytes = bytes_of(artifact, plan), .need = resource::Need::kUseful};
+  std::optional<Choice> choice;
+  auto granted = ledger.grant(
+      "the Neural Engine's surfaces", room,
+      [&](const resource::AdmissionView& v) -> Result<std::vector<MemoryLedger::Part>> {
+        choice = choose(artifact, plan, v.available);
+        return std::vector<MemoryLedger::Part>{
+            {resource::MemCategory::kNeuralEngine, choice->bytes}};
+      });
+  if (!granted.is_ok()) {
+    return granted.status();
   }
-  if (!reserved.is_ok()) {
-    return reserved.status();
-  }
-  std::unique_ptr<AneProducts> o(new AneProducts(fits.manifest));
-  o->reservation_ = std::move(reserved.value());
-  if (auto st = o->load(gpu, plan, fits); !st.is_ok()) {
+  std::unique_ptr<AneProducts> o(new AneProducts(choice->artifact.manifest));
+  o->reservation_ = std::move(granted.value().front());
+  if (auto st = o->load(gpu, plan, choice->artifact); !st.is_ok()) {
     return st;
   }
   o->reservation_.mark_taken();

@@ -1,9 +1,21 @@
 // MemoryLedger, admission and session sizing (ADR-007 ①-③).
+#include <unistd.h>
+
+#include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <mutex>
+#include <optional>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include "resource/memory.hpp"
+#include "runtime/memory_estimate.hpp"
+#include "runtime/model_source.hpp"
+#include "runtime/state_pool.hpp"
 #include "support/engine_fixture.hpp"
 #include "sydrix/sydrix.h"
 #include "test_harness.hpp"
@@ -11,8 +23,12 @@
 namespace {
 
 using sydrix::Code;
+using sydrix::Result;
+using sydrix::Status;
+using sydrix::resource::AdmissionView;
 using sydrix::resource::MemCategory;
 using sydrix::resource::MemoryLedger;
+using sydrix::resource::Need;
 using sydrix::resource::Reservation;
 using sydrix::runtime::Model;
 using sydrix::runtime::Session;
@@ -22,6 +38,25 @@ using sydrix::test::kMiB;
 using sydrix::test::make_runtime;
 using sydrix::test::TinyConfig;
 using sydrix::test::write_tiny_model;
+
+using Part = MemoryLedger::Part;
+using Room = MemoryLedger::Room;
+
+// A 16 GiB machine with nothing in this process's footprint.
+sydrix::resource::SystemMemorySnapshot fake_machine(uint64_t reclaimable) {
+  sydrix::resource::SystemMemorySnapshot snap;
+  snap.valid = true;
+  snap.total_bytes = 16 * kGiB;
+  snap.reclaimable_bytes = reclaimable;
+  return snap;
+}
+
+// A SizeFn that takes the given parts whatever is available.
+MemoryLedger::SizeFn take(std::vector<Part> parts) {
+  return [parts = std::move(parts)](const AdmissionView&) -> Result<std::vector<Part>> {
+    return parts;
+  };
+}
 
 }  // namespace
 
@@ -401,12 +436,14 @@ TEST_CASE("memory: sdx_memory_estimate reads header without GPU allocation") {
   so.max_context = 1024;
   sdx_memory_plan plan;
   sdx_memory_plan_init(&plan);
-  CHECK(sdx_memory_estimate(rt, path.c_str(), &so, &plan) == SDX_OK);
+  CHECK(sdx_memory_estimate(rt, path.c_str(), nullptr, &so, &plan) == SDX_OK);
   CHECK(plan.model_context_length == 2048);
   CHECK(plan.max_context == 1024);
   CHECK(plan.weight_bytes > 0);
   CHECK(plan.state_bytes == plan.state_bytes_per_token * 1024);
-  CHECK(plan.total_bytes == plan.weight_bytes + plan.state_bytes + plan.activations_bytes);
+  CHECK(plan.neural_engine_bytes == 0);
+  CHECK(plan.total_bytes ==
+        plan.weight_bytes + plan.state_bytes + plan.activations_bytes + plan.neural_engine_bytes);
   CHECK(plan.profile_budget_bytes > 0);
   CHECK(plan.headroom_bytes > 0);
 
@@ -415,7 +452,7 @@ TEST_CASE("memory: sdx_memory_estimate reads header without GPU allocation") {
   sdx_pacing_init(&p);
   p.memory_budget_bytes = 4096;
   CHECK(sdx_runtime_set_pacing(rt, &p) == SDX_OK);
-  CHECK(sdx_memory_estimate(rt, path.c_str(), &so, &plan) == SDX_OK);
+  CHECK(sdx_memory_estimate(rt, path.c_str(), nullptr, &so, &plan) == SDX_OK);
   CHECK(plan.fits == 0);
   CHECK(plan.fit_context == 0);
 
@@ -459,4 +496,574 @@ TEST_CASE("memory: layers that read a window keep no more than a ring") {
   CHECK(StatePool::fit_context(plan, shape, fixed + (9000 + 2 * 1152) * row) == 8192);
   CHECK(StatePool::fit_context(plan, shape, fixed) == 0);
   CHECK(StatePool::fit_context(plan, shape, fixed - 1) == 0);
+}
+
+TEST_CASE("memory: grant sizes the parts from what is really available") {
+  MemoryLedger ledger(10 * kGiB);
+  uint64_t seen = 0;
+  auto granted = ledger.grant("buffers", Room{}, [&](const AdmissionView& v) {
+    seen = v.available;
+    return Result<std::vector<Part>>(std::vector<Part>{{MemCategory::kState, v.available / 2},
+                                                       {MemCategory::kActivations, 100 * kMiB}});
+  });
+  REQUIRE(granted.is_ok());
+  CHECK(seen == 10 * kGiB);
+  // One Reservation per part, in the order of the parts.
+  REQUIRE(granted.value().size() == 2);
+  CHECK(granted.value()[0].bytes() == 5 * kGiB);
+  CHECK(granted.value()[1].bytes() == 100 * kMiB);
+  CHECK(ledger.usage().of(MemCategory::kState) == 5 * kGiB);
+  CHECK(ledger.usage().of(MemCategory::kActivations) == 100 * kMiB);
+  CHECK(ledger.usage().total == 5 * kGiB + 100 * kMiB);
+  CHECK(ledger.usage().peak == ledger.usage().total);
+
+  // The next one is sized from what is left.
+  uint64_t seen_next = 0;
+  auto next = ledger.grant("more", Room{}, [&](const AdmissionView& v) {
+    seen_next = v.available;
+    return Result<std::vector<Part>>(std::vector<Part>{});
+  });
+  CHECK(next.is_ok());
+  CHECK(seen_next == 5 * kGiB - 100 * kMiB);
+
+  // Each part goes back by itself.
+  granted.value().erase(granted.value().begin());
+  CHECK(ledger.usage().of(MemCategory::kState) == 0);
+  CHECK(ledger.usage().total == 100 * kMiB);
+  granted.value().clear();
+  CHECK(ledger.usage().total == 0);
+}
+
+TEST_CASE("memory: grant gives all of its parts or none, and exactly what is available") {
+  MemoryLedger ledger(100 * kMiB);
+  auto both = ledger.grant(
+      "pair", Room{}, take({{MemCategory::kState, 60 * kMiB}, {MemCategory::kWeights, 60 * kMiB}}));
+  CHECK(both.status().code() == Code::kOutOfMemory);
+  // The same message as reserve() gives, for the sum of the parts.
+  CHECK(both.status().message().find("pair needs 120 MiB but only 100 MiB is available") !=
+        std::string::npos);
+  CHECK(ledger.usage().total == 0);
+  CHECK(ledger.usage().peak == 0);
+
+  // One byte more than is available is refused; exactly what is available is granted.
+  auto over = ledger.grant("over", Room{}, take({{MemCategory::kState, 100 * kMiB + 1}}));
+  CHECK(over.status().code() == Code::kOutOfMemory);
+  CHECK(ledger.usage().total == 0);
+  auto exact =
+      ledger.grant("exact", Room{},
+                   take({{MemCategory::kState, 60 * kMiB}, {MemCategory::kWeights, 40 * kMiB}}));
+  REQUIRE(exact.is_ok());
+  CHECK(ledger.usage().total == 100 * kMiB);
+  CHECK(ledger.available() == 0);
+  // reserve() is a grant of one part: it refuses with the same words.
+  auto reserved = ledger.reserve(MemCategory::kNeuralEngine, 1, "one byte");
+  CHECK(reserved.status().code() == Code::kOutOfMemory);
+  CHECK(reserved.status().message().find("one byte needs 1 MiB but only 0 MiB is available") !=
+        std::string::npos);
+  // Parts that add up to more than 64 bits are refused, not wrapped around.
+  exact.value().clear();
+  auto huge = ledger.grant("huge", Room{},
+                           take({{MemCategory::kState, UINT64_MAX}, {MemCategory::kWeights, 2}}));
+  CHECK(huge.status().code() == Code::kOutOfMemory);
+}
+
+TEST_CASE("memory: an error of the size function comes back as it is") {
+  MemoryLedger ledger(100 * kMiB);
+  auto failed = ledger.grant("buffers", Room{}, [](const AdmissionView&) {
+    return Result<std::vector<Part>>(Status(Code::kContextFull, "no room for that context"));
+  });
+  CHECK(failed.status().code() == Code::kContextFull);
+  CHECK(failed.status().message() == "no room for that context");
+  CHECK(ledger.usage().total == 0);
+}
+
+TEST_CASE("memory: grant restores the headroom if it grants nothing, and keeps it if it does") {
+  auto fake = fake_machine(9 * kGiB + 512 * kMiB);
+  MemoryLedger ledger(10 * kGiB);
+  ledger.set_system_policy([&]() { return fake; }, 2 * kGiB, 1 * kGiB);
+  CHECK(ledger.headroom_bytes() == 2 * kGiB);
+
+  // The size function sees the room that was made: what is left over, less the slack.
+  uint64_t seen_headroom = 0;
+  uint64_t seen_available = 0;
+  const Room room{.bytes = 8 * kGiB, .need = Need::kEssential};
+  auto failed = ledger.grant("weights", room, [&](const AdmissionView& v) {
+    seen_headroom = v.headroom;
+    seen_available = v.available;
+    return Result<std::vector<Part>>(Status(Code::kInvalidArgument, "changed my mind"));
+  });
+  CHECK(failed.status().code() == Code::kInvalidArgument);
+  CHECK(seen_headroom == 1 * kGiB + 448 * kMiB);
+  CHECK(seen_available == 8 * kGiB + 64 * kMiB);
+  CHECK(ledger.headroom_bytes() == 2 * kGiB);
+
+  // One byte too many: refused, and the headroom is as it was.
+  auto over = ledger.grant("weights", room, take({{MemCategory::kWeights, seen_available + 1}}));
+  CHECK(over.status().code() == Code::kOutOfMemory);
+  CHECK(ledger.headroom_bytes() == 2 * kGiB);
+
+  // Exactly enough: granted, and the room stays made.
+  auto weights = ledger.grant("weights", room, take({{MemCategory::kWeights, seen_available}}));
+  REQUIRE(weights.is_ok());
+  CHECK(ledger.headroom_bytes() == 1 * kGiB + 448 * kMiB);
+
+  // A grant that asks for no room leaves the headroom as it is, not at the full one.
+  fake.reclaimable_bytes = 20 * kGiB;
+  ledger.set_budget(20 * kGiB);
+  auto more = ledger.grant("state", Room{}, take({{MemCategory::kState, 1 * kMiB}}));
+  REQUIRE(more.is_ok());
+  CHECK(ledger.headroom_bytes() == 1 * kGiB + 448 * kMiB);
+
+  // The full headroom is back with the last reservation, and not before.
+  more.value().clear();
+  CHECK(ledger.headroom_bytes() == 1 * kGiB + 448 * kMiB);
+  weights.value().clear();
+  CHECK(ledger.headroom_bytes() == 2 * kGiB);
+}
+
+TEST_CASE("memory: grant lets what is useful go only down to the higher minimum") {
+  auto fake = fake_machine(5 * kGiB + 512 * kMiB);
+  MemoryLedger ledger(10 * kGiB);
+  ledger.set_system_policy([&]() { return fake; }, 2 * kGiB, 256 * kMiB, 1 * kGiB);
+
+  const Room essential{.bytes = 5 * kGiB, .need = Need::kEssential};
+  auto model = ledger.grant("weights", essential, take({{MemCategory::kWeights, 5 * kGiB}}));
+  REQUIRE(model.is_ok());
+  CHECK(ledger.headroom_bytes() == 448 * kMiB);
+
+  // 0.5 GiB is left, then 1.3 and 1.8: the rest is refused as long as it would leave less than 1.
+  const Room useful{.bytes = 400 * kMiB, .need = Need::kUseful};
+  const auto engine = take({{MemCategory::kNeuralEngine, 400 * kMiB}});
+  CHECK(!ledger.grant("graphs", useful, engine).is_ok());
+  CHECK(ledger.headroom_bytes() == 448 * kMiB);
+  fake.reclaimable_bytes = 6 * kGiB + 300 * kMiB;
+  CHECK(!ledger.grant("graphs", useful, engine).is_ok());
+  CHECK(ledger.headroom_bytes() == 448 * kMiB);
+  fake.reclaimable_bytes = 6 * kGiB + 800 * kMiB;
+  auto graphs = ledger.grant("graphs", useful, engine);
+  CHECK(graphs.is_ok());
+  CHECK(ledger.headroom_bytes() == 1 * kGiB + 336 * kMiB);
+}
+
+TEST_CASE("memory: taken memory counts as taken until its time is up") {
+  double now = 100.0;
+  auto fake = fake_machine(8 * kGiB);
+  MemoryLedger ledger(10 * kGiB);
+  ledger.set_clock([&]() { return now; });
+  ledger.set_system_policy([&]() { return fake; }, 2 * kGiB, 1 * kGiB);
+
+  auto weights = ledger.reserve(MemCategory::kWeights, 2 * kGiB, "weights");
+  REQUIRE(weights.is_ok());
+  CHECK(ledger.self_uncommitted() == 2 * kGiB);
+  CHECK(ledger.available() == 4 * kGiB);
+
+  // Before the time the system is known to have handed the memory out.
+  weights.value().mark_taken(now + 10.0);
+  CHECK(ledger.self_uncommitted() == 0);
+  CHECK(ledger.admission_view().self_uncommitted == 0);
+  CHECK(ledger.available() == 6 * kGiB);
+  now = 109.5;
+  CHECK(ledger.self_uncommitted() == 0);
+  // At the time and after it, it is still to be handed out again.
+  now = 110.0;
+  CHECK(ledger.self_uncommitted() == 2 * kGiB);
+  CHECK(ledger.available() == 4 * kGiB);
+
+  // Renewing: a later call moves the time forward, or back.
+  weights.value().mark_taken(now + 10.0);
+  CHECK(ledger.self_uncommitted() == 0);
+  now = 119.0;
+  weights.value().mark_taken(now + 10.0);
+  now = 125.0;
+  CHECK(ledger.self_uncommitted() == 0);
+  weights.value().mark_taken(now + 1.0);
+  now = 126.5;
+  CHECK(ledger.self_uncommitted() == 2 * kGiB);
+
+  // The time goes with the Reservation when it moves.
+  weights.value().mark_taken(now + 10.0);
+  Reservation moved = std::move(weights.value());
+  CHECK(ledger.self_uncommitted() == 0);
+  now = 130.0;
+  CHECK(ledger.self_uncommitted() == 0);
+  now = 137.0;
+  CHECK(ledger.self_uncommitted() == 2 * kGiB);
+  // No time at all means for good.
+  moved.mark_taken();
+  now = 1e9;
+  CHECK(ledger.self_uncommitted() == 0);
+  moved = Reservation{};
+  CHECK(ledger.usage().total == 0);
+}
+
+TEST_CASE("memory: the ledger tells its listener of each change, outside its lock") {
+  double now = 50.0;
+  auto fake = fake_machine(12 * kGiB);
+  MemoryLedger ledger(10 * kGiB);
+  ledger.set_clock([&]() { return now; });
+  ledger.set_system_policy([&]() { return fake; }, 2 * kGiB, 1 * kGiB);
+
+  int calls = 0;
+  uint64_t seen_total = 0;
+  uint64_t seen_headroom = 0;
+  // Reading the ledger from the listener would not come back if the lock were still held.
+  ledger.set_on_change([&]() {
+    ++calls;
+    seen_total = ledger.usage().total;
+    seen_headroom = ledger.headroom_bytes();
+    (void)ledger.self_uncommitted();
+    (void)ledger.available();
+  });
+
+  auto a = ledger.reserve(MemCategory::kWeights, 1 * kGiB, "a");
+  REQUIRE(a.is_ok());
+  CHECK(calls == 1);
+  CHECK(seen_total == 1 * kGiB);
+
+  // One call for a grant of several parts.
+  auto parts =
+      ledger.grant("parts", Room{},
+                   take({{MemCategory::kState, 1 * kMiB}, {MemCategory::kActivations, 1 * kMiB}}));
+  REQUIRE(parts.is_ok());
+  CHECK(calls == 2);
+  CHECK(seen_total == 1 * kGiB + 2 * kMiB);
+
+  // Nothing granted, nothing changed.
+  CHECK(!ledger.grant("too big", Room{}, take({{MemCategory::kState, 20 * kGiB}})).is_ok());
+  CHECK(!ledger
+             .grant("error", Room{},
+                    [](const AdmissionView&) {
+                      return Result<std::vector<Part>>(Status(Code::kInternal, "no"));
+                    })
+             .is_ok());
+  CHECK(calls == 2);
+
+  // From not taken to taken, once; the same mark again, or a renewal, is not a change.
+  a.value().mark_taken(now + 10.0);
+  CHECK(calls == 3);
+  a.value().mark_taken(now + 10.0);
+  a.value().mark_taken(now + 20.0);
+  a.value().mark_taken(now + 5.0);
+  CHECK(calls == 3);
+  // Once the time is up, a mark is a change again.
+  now = 80.0;
+  a.value().mark_taken(now + 10.0);
+  CHECK(calls == 4);
+  // A mark that is already over takes nothing.
+  a.value().mark_taken(now - 1.0);
+  CHECK(calls == 4);
+
+  // The headroom: a change tells, no change does not.
+  fake.reclaimable_bytes = 2 * kGiB + 512 * kMiB;
+  const int before_room = calls;
+  CHECK(ledger.make_room(1 * kGiB) < 2 * kGiB);
+  CHECK(calls == before_room + 1);
+  CHECK(ledger.make_room(1 * kGiB) < 2 * kGiB);
+  CHECK(calls == before_room + 1);
+  CHECK(seen_headroom < 2 * kGiB);
+
+  // Giving back tells, and the full headroom is back with the last of it.
+  const int before_release = calls;
+  parts.value().clear();
+  CHECK(calls == before_release + 2);
+  CHECK(seen_headroom < 2 * kGiB);
+  a.value() = Reservation{};
+  CHECK(calls == before_release + 3);
+  CHECK(seen_total == 0);
+  CHECK(seen_headroom == 2 * kGiB);
+  CHECK(ledger.headroom_bytes() == 2 * kGiB);
+}
+
+TEST_CASE("memory: the ledger holds together while threads reserve, mark and read") {
+  const auto machine = fake_machine(12 * kGiB);
+  MemoryLedger ledger(10 * kGiB);
+  ledger.set_system_policy([machine]() { return machine; }, 2 * kGiB, 1 * kGiB);
+
+  // The listener serializes itself and reads the ledger inside, as the Runtime does: whichever
+  // call comes last has to leave the latest state.
+  std::mutex report_mu;
+  uint64_t reported_total = ~uint64_t{0};
+  ledger.set_on_change([&]() {
+    std::lock_guard lock(report_mu);
+    reported_total = ledger.usage().total;
+    (void)ledger.self_uncommitted();
+  });
+
+  std::atomic<bool> stop{false};
+  std::thread reader([&]() {
+    while (!stop.load()) {
+      (void)ledger.usage();
+      (void)ledger.admission_view();
+    }
+  });
+  std::vector<std::thread> workers;
+  for (int t = 0; t < 4; ++t) {
+    workers.emplace_back([&]() {
+      for (int i = 0; i < 300; ++i) {
+        auto held = ledger.grant(
+            "worker", Room{},
+            take({{MemCategory::kState, 1 * kMiB}, {MemCategory::kNeuralEngine, 1 * kMiB}}));
+        if (!held.is_ok()) {
+          continue;
+        }
+        for (int mark = 0; mark < 10; ++mark) {
+          held.value()[0].mark_taken(1e18);
+          held.value()[1].mark_taken(static_cast<double>(mark));
+        }
+      }
+    });
+  }
+  for (auto& w : workers) {
+    w.join();
+  }
+  stop.store(true);
+  reader.join();
+  CHECK(ledger.usage().total == 0);
+  CHECK(ledger.headroom_bytes() == 2 * kGiB);
+  std::lock_guard lock(report_mu);
+  CHECK(reported_total == 0);
+}
+
+TEST_CASE("memory: the runtime reports what the ledger holds to the coordinator") {
+  // The coordinator of a Runtime writes to $SYDRIX_HOME/run, which must not be the user's.
+  const auto home = sydrix::test::test_tmp_dir() / "ledger_home";
+  std::error_code ec;
+  std::filesystem::remove_all(home, ec);
+  std::filesystem::create_directories(home);
+  const char* saved_env = std::getenv("SYDRIX_HOME");
+  const std::optional<std::string> saved =
+      saved_env != nullptr ? std::optional<std::string>(saved_env) : std::nullopt;
+  setenv("SYDRIX_HOME", home.c_str(), 1);
+  auto rt = make_runtime();
+  if (saved) {
+    setenv("SYDRIX_HOME", saved->c_str(), 1);
+  } else {
+    unsetenv("SYDRIX_HOME");
+  }
+  if (!rt) {
+    SKIP("GPU runtime / metallib unavailable");
+  }
+  // A machine whose footprint of this process is nothing, so that what is uncommitted is exactly
+  // what is reserved less what is marked as taken.
+  const auto machine = fake_machine(12 * kGiB);
+  rt->memory().set_system_policy([machine]() { return machine; }, rt->policy().headroom_bytes,
+                                 rt->policy().min_headroom_bytes);
+
+  const auto self = static_cast<int32_t>(getpid());
+  const auto record = [&]() -> std::optional<sydrix::resource::ProcessRecord> {
+    for (const auto& r : rt->coordinator().live_processes()) {
+      if (r.pid == self) {
+        return r;
+      }
+    }
+    return std::nullopt;
+  };
+  CHECK(!record());
+
+  {
+    auto state = rt->memory().reserve(MemCategory::kState, 64 * kMiB, "state");
+    REQUIRE(state.is_ok());
+    auto found = record();
+    REQUIRE(found.has_value());
+    CHECK(found->reserved_bytes == 64 * kMiB);
+    // Nothing of it has been handed out by the system yet.
+    CHECK(found->uncommitted_bytes == 64 * kMiB);
+
+    state.value().mark_taken();
+    found = record();
+    REQUIRE(found.has_value());
+    CHECK(found->reserved_bytes == 64 * kMiB);
+    CHECK(found->uncommitted_bytes == 0);
+
+    auto parts = rt->memory().grant(
+        "parts", Room{},
+        take({{MemCategory::kWeights, 16 * kMiB}, {MemCategory::kNeuralEngine, 16 * kMiB}}));
+    REQUIRE(parts.is_ok());
+    found = record();
+    REQUIRE(found.has_value());
+    CHECK(found->reserved_bytes == 96 * kMiB);
+    CHECK(found->uncommitted_bytes == 32 * kMiB);
+  }
+  // Everything is given back: the coordinator forgets this process.
+  CHECK(!record());
+  std::filesystem::remove_all(home, ec);
+}
+
+TEST_CASE("memory: the estimate equals what a model and a session hold, to the byte") {
+  TinyConfig plain;
+  plain.context_length = 512;
+  TinyConfig window;  // two layers that read a window and one that reads it all
+  window.n_layers = 3;
+  window.window = 100;
+  window.rotary_dim = window.head_dim;
+  window.context_length = 4096;
+  TinyConfig recurrent;  // a recurrent state in the slots of CarryBook
+  recurrent.mixers = {"kda", "gated_mla"};
+  recurrent.context_length = 1024;
+  recurrent.seed = 50;
+  const std::pair<const char*, TinyConfig> cases[] = {{"estimate_plain.sdx", plain},
+                                                      {"estimate_window.sdx", window},
+                                                      {"estimate_recurrent.sdx", recurrent}};
+  for (const auto& [name, c] : cases) {
+    auto rt = make_runtime();
+    if (!rt) {
+      SKIP("GPU runtime / metallib unavailable");
+    }
+    const auto path = write_tiny_model(c, name);
+    for (const uint32_t max_context : {0U, 200U}) {
+      SessionOptions o;
+      o.max_context = max_context;
+      const auto est = sydrix::runtime::estimate_memory(*rt, path, {}, o);
+      REQUIRE(est.is_ok());
+      CHECK(est.value().fits);
+      CHECK(est.value().neural_engine_bytes == 0);
+      auto model = Model::load(*rt, path, {});
+      REQUIRE(model.is_ok());
+      auto session = Session::create(*model.value(), o);
+      REQUIRE(session.is_ok());
+      const auto usage = rt->memory().usage();
+      std::fprintf(stderr, "  %s, max_context %u: weights %llu, activations %llu, state %llu\n",
+                   name, max_context,
+                   static_cast<unsigned long long>(usage.of(MemCategory::kWeights)),
+                   static_cast<unsigned long long>(usage.of(MemCategory::kActivations)),
+                   static_cast<unsigned long long>(usage.of(MemCategory::kState)));
+      CHECK(usage.of(MemCategory::kWeights) == est.value().weight_bytes);
+      CHECK(usage.of(MemCategory::kActivations) == est.value().activations_bytes);
+      CHECK(usage.of(MemCategory::kState) == est.value().state_bytes);
+      CHECK(usage.of(MemCategory::kNeuralEngine) == est.value().neural_engine_bytes);
+      CHECK(usage.total == est.value().total_bytes);
+      CHECK(session.value()->max_context() == est.value().max_context);
+    }
+  }
+}
+
+TEST_CASE("memory: a model is refused one byte short of its weights and first session") {
+  TinyConfig c;
+  c.context_length = 2048;
+  const auto path = write_tiny_model(c, "memory_essential_tiny.sdx");
+  auto rt = make_runtime();
+  if (!rt) {
+    SKIP("GPU runtime / metallib unavailable");
+  }
+  const auto source = sydrix::runtime::find_model(*rt, path, {});
+  REQUIRE(source.is_ok());
+  const auto& plan = source.value().plan;
+  using sydrix::runtime::StatePool;
+  // The session that a model is made for is the one that SessionOptions{} asks for.
+  const StatePool::Shape shape = StatePool::default_shape(plan);
+  const StatePool::Shape asked = SessionOptions{}.pool_shape(plan);
+  CHECK(shape.max_ctx == asked.max_ctx);
+  CHECK(shape.max_rows == asked.max_rows);
+  CHECK(shape.max_logit_rows == asked.max_logit_rows);
+  CHECK(shape.rewind == asked.rewind);
+  CHECK(shape.carry_slots == asked.carry_slots);
+
+  const uint64_t essential =
+      source.value().weight_bytes() + StatePool::essential_bytes(plan, shape, true);
+  auto& ledger = rt->memory();
+  const uint64_t device_before = rt->gpu()->current_allocated_bytes();
+  ledger.set_budget(essential - 1);
+  auto refused = Model::load(*rt, path, {});
+  CHECK(refused.status().code() == Code::kOutOfMemory);
+  CHECK(refused.status().message().find("weights of") != std::string::npos);
+  CHECK(ledger.usage().total == 0);
+  CHECK(rt->gpu()->current_allocated_bytes() == device_before);
+
+  ledger.set_budget(essential);
+  auto model = Model::load(*rt, path, {});
+  REQUIRE(model.is_ok());
+  CHECK(ledger.usage().of(MemCategory::kWeights) == source.value().weight_bytes());
+  // Exactly the room for the session that it is made for.
+  auto session = Session::create(*model.value(), {});
+  CHECK(session.is_ok());
+  if (session.is_ok()) {
+    CHECK(session.value()->max_context() == 2048);
+  }
+}
+
+TEST_CASE("memory: destroying a model leaves the ledger empty and the coordinator without it") {
+  const auto home = sydrix::test::test_tmp_dir() / "model_home";
+  std::error_code ec;
+  std::filesystem::remove_all(home, ec);
+  std::filesystem::create_directories(home);
+  const char* saved_env = std::getenv("SYDRIX_HOME");
+  const std::optional<std::string> saved =
+      saved_env != nullptr ? std::optional<std::string>(saved_env) : std::nullopt;
+  setenv("SYDRIX_HOME", home.c_str(), 1);
+  auto rt = make_runtime();
+  if (saved) {
+    setenv("SYDRIX_HOME", saved->c_str(), 1);
+  } else {
+    unsetenv("SYDRIX_HOME");
+  }
+  if (!rt) {
+    SKIP("GPU runtime / metallib unavailable");
+  }
+  const auto self = static_cast<int32_t>(getpid());
+  const auto record = [&]() -> std::optional<sydrix::resource::ProcessRecord> {
+    for (const auto& r : rt->coordinator().live_processes()) {
+      if (r.pid == self) {
+        return r;
+      }
+    }
+    return std::nullopt;
+  };
+  CHECK(!record());
+  const auto path = write_tiny_model(TinyConfig{}, "memory_destroy_tiny.sdx");
+  {
+    auto model = Model::load(*rt, path, {});
+    REQUIRE(model.is_ok());
+    {
+      auto session = Session::create(*model.value(), {});
+      REQUIRE(session.is_ok());
+      const auto found = record();
+      REQUIRE(found.has_value());
+      CHECK(found->reserved_bytes == rt->memory().usage().total);
+    }
+    // The model alone: what the session held is given back, the weights and the slot are not.
+    CHECK(rt->memory().usage().of(MemCategory::kState) == 0);
+    CHECK(rt->memory().usage().of(MemCategory::kActivations) == 0);
+    const auto found = record();
+    REQUIRE(found.has_value());
+    CHECK(found->reserved_bytes == model.value()->weight_bytes());
+  }
+  CHECK(rt->memory().usage().total == 0);
+  CHECK(!record());
+  std::filesystem::remove_all(home, ec);
+}
+
+TEST_CASE("memory: the estimate refuses where the load refuses, whatever chunk the session asks") {
+  TinyConfig c;
+  c.context_length = 2048;
+  const auto path = write_tiny_model(c, "memory_same_refusal.sdx");
+  auto rt = make_runtime();
+  if (!rt) {
+    SKIP("GPU runtime / metallib unavailable");
+  }
+  const auto source = sydrix::runtime::find_model(*rt, path, {});
+  REQUIRE(source.is_ok());
+  using sydrix::runtime::StatePool;
+  SessionOptions small;
+  small.max_chunk = 1;
+  const uint64_t own =
+      source.value().weight_bytes() +
+      StatePool::essential_bytes(source.value().plan, small.pool_shape(source.value().plan), true);
+  const uint64_t essential = source.value().essential_bytes();
+  std::fprintf(stderr, "  session of its own %llu, essential %llu\n",
+               static_cast<unsigned long long>(own), static_cast<unsigned long long>(essential));
+  // A small chunk leaves the session of the options cheaper than the one the load counts on.
+  REQUIRE(own < essential);
+
+  auto& ledger = rt->memory();
+  ledger.set_budget(essential - 1);
+  const auto short_by_one = sydrix::runtime::estimate_memory(*rt, path, {}, small);
+  REQUIRE(short_by_one.is_ok());
+  CHECK(!short_by_one.value().fits);
+  CHECK(Model::load(*rt, path, {}).status().code() == Code::kOutOfMemory);
+
+  ledger.set_budget(essential);
+  const auto enough = sydrix::runtime::estimate_memory(*rt, path, {}, small);
+  REQUIRE(enough.is_ok());
+  CHECK(enough.value().fits);
+  CHECK(Model::load(*rt, path, {}).is_ok());
 }

@@ -4,6 +4,7 @@
 #include <memory>
 
 #include "blocks/block.hpp"
+#include "blocks/regions.hpp"
 #include "core/arch_descriptor.hpp"
 #include "core/status.hpp"
 
@@ -49,12 +50,17 @@ class GatedMlaBlock final : public Block {
   [[nodiscard]] BlockFootprint footprint() const override;
   Status bind(WeightBinder& binder, const std::string& layer) override;
   void encode(backends::metal::MetalOps& ops, const BlockIo& io) const override;
+  [[nodiscard]] uint64_t scratch_bytes(uint32_t rows) const override;
 
   [[nodiscard]] const GatedMlaParams& params() const { return p_; }
   [[nodiscard]] const GatedMlaWeights& weights() const { return w_; }
 
  private:
+  struct Layout;  // the regions of the scratch
+
   GatedMlaBlock(const GatedMlaParams& p, const core::ArchDescriptor& arch);
+  // `unfolded`: the attention goes the way of MetalOps::latent_attention_unfolded().
+  [[nodiscard]] Layout layout(uint32_t rows, bool unfolded, Regions& scratch) const;
 
   GatedMlaParams p_;
   GatedMlaWeights w_;

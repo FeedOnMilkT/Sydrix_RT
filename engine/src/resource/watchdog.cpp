@@ -248,9 +248,14 @@ void MemoryWatchdog::set_probe(MemoryLedger::ProbeFn probe) {
 void MemoryWatchdog::set_headroom(uint64_t headroom_bytes) {
   std::lock_guard lock(mu_);
   evaluator_.set_headroom(headroom_bytes);
-  if (ledger_.usage().peak == 0) {
-    evaluator_.start_over();
-  }
+  publish_locked();
+  const auto& st = evaluator_.state();
+  ledger_.set_growth_veto(st.level >= WatchdogLevel::kL1Tighten, st.reason);
+}
+
+void MemoryWatchdog::start_over() {
+  std::lock_guard lock(mu_);
+  evaluator_.start_over();
   publish_locked();
   const auto& st = evaluator_.state();
   ledger_.set_growth_veto(st.level >= WatchdogLevel::kL1Tighten, st.reason);
@@ -288,13 +293,14 @@ void MemoryWatchdog::handle_sample(const SystemMemorySnapshot& snap, double now_
     if (changed) {
       st = evaluator_.state();
       cb = callback_;
+      // Under the lock: a start_over() must not be followed by the veto of a level it dropped.
+      ledger_.set_growth_veto(st.level >= WatchdogLevel::kL1Tighten, st.reason);
     }
   }
   if (!changed) {
     return;  // Steady state: zero heap allocations.
   }
 
-  ledger_.set_growth_veto(st.level >= WatchdogLevel::kL1Tighten, st.reason);
   if (st.level == WatchdogLevel::kL3Release) {
     log::error("memory watchdog entered L3 (release): " + std::string(st.reason));
   } else if (st.level >= WatchdogLevel::kL1Tighten) {

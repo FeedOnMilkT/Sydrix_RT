@@ -81,16 +81,20 @@ add_library(sydrix STATIC
   src/runtime/execution_plan.cpp
   src/runtime/ane_offload.cpp
   src/runtime/ane_products.cpp
+  src/runtime/ane_share.cpp
   src/runtime/gpu_forward.cpp
   src/runtime/gpu_pacer.cpp
   src/runtime/memory_estimate.cpp
   src/runtime/model.cpp
+  src/runtime/model_source.cpp
   src/runtime/pass_planner.cpp
   src/runtime/runtime.cpp
   src/runtime/session.cpp
   src/runtime/session_generate.cpp
   src/runtime/session_state.cpp
+  src/runtime/state_layout.cpp
   src/runtime/state_pool.cpp
+  src/runtime/weight_store.cpp
   src/sampling/sampler.cpp)
 add_dependencies(sydrix sydrix_metallib)
 
@@ -135,10 +139,13 @@ if(SYDRIX_BUILD_TESTS)
     tests/test_ref_ops.cpp
     tests/test_sampler.cpp
     tests/test_sampler_gpu.cpp
+    tests/test_scratch.cpp
     tests/test_sdx_file.cpp
     tests/test_session_state.cpp
     tests/test_squeeze.cpp
+    tests/test_state_layout.cpp
     tests/test_watchdog.cpp
+    tests/test_weight_store.cpp
     tests/reference/dtype_codec.cpp
     tests/reference/ref_forward.cpp
     tests/reference/ref_ops.cpp

@@ -31,9 +31,24 @@ Result<std::unique_ptr<Block>> DenseSwigluBlock::create(const core::SubBlockDesc
   return std::unique_ptr<Block>(new DenseSwigluBlock(p.value(), arch.hidden));
 }
 
-BlockFootprint DenseSwigluBlock::footprint() const {
-  // gate | up rows, then the activation rows.
-  return {.scratch_bytes_per_row = 3ULL * p_.intermediate * sizeof(float)};
+BlockFootprint DenseSwigluBlock::footprint() const { return {}; }
+
+struct DenseSwigluBlock::Layout {
+  backends::metal::BufView gate_up;  // [rows, 2 * intermediate], gate | up
+  backends::metal::BufView act;      // [rows, intermediate]
+};
+
+DenseSwigluBlock::Layout DenseSwigluBlock::layout(uint32_t rows, Regions& scratch) const {
+  Layout l;
+  l.gate_up = scratch.take_f32(2ULL * rows * p_.intermediate);
+  l.act = scratch.take_f32(uint64_t{rows} * p_.intermediate);
+  return l;
+}
+
+uint64_t DenseSwigluBlock::scratch_bytes(uint32_t rows) const {
+  Regions counted;
+  static_cast<void>(layout(rows, counted));
+  return counted.bytes();
 }
 
 Status DenseSwigluBlock::bind(WeightBinder& binder, const std::string& layer) {
@@ -47,8 +62,8 @@ Status DenseSwigluBlock::bind(WeightBinder& binder, const std::string& layer) {
 
 void DenseSwigluBlock::encode(backends::metal::MetalOps& ops, const BlockIo& io) const {
   const uint32_t inter = p_.intermediate;
-  const auto gate_up = io.scratch;
-  const auto act = io.scratch.f32_at(2ULL * io.rows * inter);
+  Regions scratch(io.scratch);
+  const auto [gate_up, act] = layout(io.rows, scratch);
   ops.matmul(io.in, w_.gate_up, gate_up, io.rows, 2 * inter, hidden_);
   ops.swiglu(gate_up, act, io.rows, inter);
   ops.matmul(act, w_.down, io.out, io.rows, hidden_, inter);

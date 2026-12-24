@@ -32,10 +32,6 @@ struct BlockFootprint {
   // BlockIo::carry_in and writes the new one to carry_out, so that the engine can keep the old one
   // to go back to (ADR-018).
   uint64_t carry_bytes = 0;
-  // Temporaries: per token of a forward chunk, and whatever its length. One scratch region is
-  // shared by every Block, since Blocks run one after another.
-  uint64_t scratch_bytes_per_row = 0;
-  uint64_t scratch_bytes_fixed = 0;
   // Tokens of a forward chunk from which on more of them make the Block no faster per token; 0 = as
   // many as suit any matrix. The engine may choose fewer.
   uint32_t full_speed_rows = 0;
@@ -105,7 +101,7 @@ class ProductUnit {
 struct BlockIo {
   backends::metal::BufView in;       // [rows, hidden] f32, normed by the layer loop
   backends::metal::BufView out;      // [rows, hidden] f32, added to the residual after
-  backends::metal::BufView scratch;  // what footprint() asks for
+  backends::metal::BufView scratch;  // at least Block::scratch_bytes(rows)
   backends::metal::BufView state;    // see BlockFootprint::state_run_bytes
   // BlockFootprint::carry_bytes each; at pos0 = 0 carry_in holds anything and stands for zeros. The
   // two may be the same.
@@ -139,19 +135,24 @@ class Block {
   // start with, "layers.3." for example.
   virtual Status bind(WeightBinder& binder, const std::string& layer) = 0;
   virtual void encode(backends::metal::MetalOps& ops, const BlockIo& io) const = 0;
+  // Bytes of BlockIo::scratch that encode() of any chunk of 1 ... `rows` tokens, at any position,
+  // may use. One scratch is shared by every Block, since Blocks run one after another. Comes from
+  // the same layout function as the regions that encode() cuts.
+  [[nodiscard]] virtual uint64_t scratch_bytes(uint32_t rows) const = 0;
   // Outputs of the matrix that the Block multiplies its input with before anything else, for a
   // Block that takes this product from another compute unit (BlockIo::projected); 0 = it does not.
   [[nodiscard]] virtual uint32_t input_projection() const { return 0; }
   // For an FFN whose output is a sum over intermediate units: a Block over all but the last
   // `units` of them, on the same weights (called after bind()). Another compute unit adds the rest
-  // (ADR-010). Null when nothing is left to compute. Its footprint is at most this Block's.
+  // (ADR-010). Null when nothing is left to compute. Its footprint and scratch_bytes() are at most
+  // this Block's.
   virtual Result<std::unique_ptr<Block>> without_last_units(uint32_t /*units*/,
                                                             WeightBinder& /*binder*/) const {
     return Status(Code::kUnsupported, "this Block cannot be split by units");
   }
   // For an FFN of experts: a Block without the shares of `experts`, on the same weights (called
   // after bind()), which another compute unit adds. route() goes before every encode(), with the
-  // same `io`. Its footprint is at most this Block's.
+  // same `io`. Its footprint and scratch_bytes() are at most this Block's.
   virtual Result<std::unique_ptr<Block>> without_experts(
       std::span<const uint32_t> /*experts*/) const {
     return Status(Code::kUnsupported, "this Block has no experts");

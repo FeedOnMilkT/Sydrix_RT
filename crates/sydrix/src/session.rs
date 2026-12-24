@@ -322,6 +322,16 @@ impl Session<'_> {
             )
         })
     }
+
+    /// Gives back the memory of the session's state and of the Neural Engine's graphs at once and
+    /// keeps the model loaded: what the engine does by itself when memory runs out during
+    /// [`Session::generate`]. The history is gone; every call that needs the state then fails
+    /// with `ErrorKind::MemoryPressure`, so drop the session and create another to go on. Calling
+    /// it again is fine.
+    pub fn release(&mut self) -> Result<()> {
+        // SAFETY: live session, exclusively borrowed.
+        check(unsafe { sys::sdx_session_release(self.raw.as_ptr()) })
+    }
 }
 
 impl Drop for Session<'_> {

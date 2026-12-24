@@ -84,10 +84,26 @@ BlockFootprint GqaBlock::footprint() const {
       .state_bytes_per_position = 2ULL * h.kv_width() * sizeof(uint16_t),
       .state_run_bytes = h.head_dim * sizeof(uint16_t),
       .state_window = p_.window == SDX_ATTN_NO_WINDOW ? 0 : p_.window,
-      // Fused QKV rows, then the attention output rows.
-      .scratch_bytes_per_row = (static_cast<uint64_t>(h.qkv_width()) + h.q_width()) * sizeof(float),
       .rope = p_.rope,
   };
+}
+
+struct GqaBlock::Layout {
+  backends::metal::BufView qkv;   // [rows, qkv_width], the first region: the projection's output
+  backends::metal::BufView attn;  // [rows, q_width]
+};
+
+GqaBlock::Layout GqaBlock::layout(uint32_t rows, Regions& scratch) const {
+  Layout l;
+  l.qkv = scratch.take_f32(uint64_t{rows} * heads_.qkv_width());
+  l.attn = scratch.take_f32(uint64_t{rows} * heads_.q_width());
+  return l;
+}
+
+uint64_t GqaBlock::scratch_bytes(uint32_t rows) const {
+  Regions counted;
+  static_cast<void>(layout(rows, counted));
+  return counted.bytes();
 }
 
 Status GqaBlock::bind(WeightBinder& binder, const std::string& layer) {
@@ -115,8 +131,8 @@ Status GqaBlock::bind(WeightBinder& binder, const std::string& layer) {
 
 void GqaBlock::encode(backends::metal::MetalOps& ops, const BlockIo& io) const {
   const auto& h = heads_;
-  const auto qkv = io.scratch;
-  const auto attn = io.scratch.f32_at(static_cast<uint64_t>(io.rows) * h.qkv_width());
+  Regions scratch(io.scratch);
+  const auto [qkv, attn] = layout(io.rows, scratch);
   // State layout: the K cache, then the V cache.
   const backends::metal::KvView kv{
       io.state,

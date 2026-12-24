@@ -66,7 +66,7 @@ TEST_CASE("watchdog: a first load is not held up by what it saw of earlier progr
   s.reclaimable_bytes = 12 * kGiB;
   watchdog.evaluate_now(s, 0.25);
   CHECK(watchdog.level() == WatchdogLevel::kL2Throttle);
-  watchdog.set_headroom(2 * kGiB);  // a model is let in
+  watchdog.start_over();  // this process begins to hold memory
   CHECK(watchdog.level() == WatchdogLevel::kL0Normal);
   const auto weights = ledger.reserve(MemCategory::kWeights, 8 * kGiB, "weights");
   REQUIRE(weights.is_ok());
@@ -80,6 +80,102 @@ TEST_CASE("watchdog: a first load is not held up by what it saw of earlier progr
   watchdog.set_headroom(2 * kGiB);
   CHECK(watchdog.level() == WatchdogLevel::kL2Throttle);
   CHECK(ledger.available() == 0);
+}
+
+TEST_CASE("watchdog: swap that grew before a start over is not counted after it") {
+  using namespace sydrix::resource;
+  WatchdogConfig cfg;
+  cfg.headroom_bytes = 2 * kGiB;
+  SystemMemorySnapshot s;
+  s.valid = true;
+  s.total_bytes = 16 * kGiB;
+  s.reclaimable_bytes = 6 * kGiB;
+  s.swap_used_bytes = 1 * kGiB;
+
+  // Without it, 2 GiB of growth is L3.
+  WatchdogEvaluator kept(cfg);
+  CHECK(!kept.step(s, 0.0));
+  s.swap_used_bytes = 3 * kGiB;
+  CHECK(kept.step(s, 0.25));
+  CHECK(kept.state().level == WatchdogLevel::kL3Release);
+
+  // Squeezing idle programs into swap came first: it is not what this process does.
+  WatchdogEvaluator ev(cfg);
+  s.swap_used_bytes = 1 * kGiB;
+  CHECK(!ev.step(s, 0.0));
+  s.swap_used_bytes = 3 * kGiB;
+  ev.start_over();
+  CHECK(!ev.step(s, 0.25));
+  CHECK(ev.state().level == WatchdogLevel::kL0Normal);
+  CHECK(!ev.step(s, 0.5));
+  // Growth after it is.
+  s.swap_used_bytes = 5 * kGiB;
+  CHECK(ev.step(s, 0.75));
+  CHECK(ev.state().level == WatchdogLevel::kL3Release);
+}
+
+TEST_CASE("watchdog: a level reached before the first reservation does not veto the second") {
+  using namespace sydrix::resource;
+  WatchdogConfig cfg;
+  cfg.headroom_bytes = 2 * kGiB;
+  SystemMemorySnapshot s;
+  s.valid = true;
+  s.total_bytes = 16 * kGiB;
+  s.reclaimable_bytes = 500 * kMiB;  // the program before is exiting
+  MemoryLedger ledger(10 * kGiB);
+  ledger.set_system_policy([&] { return s; }, 2 * kGiB, 1 * kGiB);
+  MemoryWatchdog watchdog(ledger, {}, cfg);
+
+  watchdog.evaluate_now(s, 0.0);
+  CHECK(watchdog.level() == WatchdogLevel::kL2Throttle);
+  s.reclaimable_bytes = 12 * kGiB;
+  watchdog.start_over();
+  CHECK(watchdog.level() == WatchdogLevel::kL0Normal);
+
+  auto weights = ledger.reserve(MemCategory::kWeights, 8 * kGiB, "weights");
+  REQUIRE(weights.is_ok());
+  auto session = ledger.reserve(MemCategory::kState, 1 * kGiB, "session");
+  CHECK(session.is_ok());
+
+  // The same level, kept, does bind a process that holds memory.
+  s.reclaimable_bytes = 500 * kMiB;
+  watchdog.evaluate_now(s, 1.0);
+  s.reclaimable_bytes = 12 * kGiB;
+  watchdog.evaluate_now(s, 1.25);
+  CHECK(watchdog.level() == WatchdogLevel::kL2Throttle);
+  CHECK(!ledger.reserve(MemCategory::kState, 1 * kMiB, "more").is_ok());
+}
+
+TEST_CASE("watchdog: the runtime starts it over when it begins to hold memory, headroom or not") {
+  using namespace sydrix::resource;
+  auto rt = make_runtime();
+  if (!rt) {
+    SKIP("GPU runtime / metallib unavailable");
+  }
+  // The full headroom of the profile is the one the runtime last reported: the reservations below
+  // do not change it, and the start over must not depend on that.
+  rt->memory().set_system_policy(healthy_memory, rt->policy().headroom_bytes,
+                                 rt->policy().min_headroom_bytes);
+  REQUIRE(rt->memory().headroom_bytes() == rt->policy().headroom_bytes);
+
+  SystemMemorySnapshot low = healthy_memory();
+  low.reclaimable_bytes = 100 * kMiB;
+  rt->watchdog().evaluate_now(low, sydrix::core::monotonic_seconds() + 20.0);
+  CHECK(rt->watchdog_level() >= WatchdogLevel::kL2Throttle);
+
+  auto first = rt->memory().reserve(MemCategory::kState, 64 * kMiB, "first");
+  REQUIRE(first.is_ok());
+  CHECK(rt->memory().headroom_bytes() == rt->policy().headroom_bytes);
+  CHECK(rt->watchdog_level() == WatchdogLevel::kL0Normal);
+  auto second = rt->memory().reserve(MemCategory::kState, 64 * kMiB, "second");
+  CHECK(second.is_ok());
+
+  // Once it holds something, a level that comes stays: nothing starts over for the second one.
+  rt->watchdog().evaluate_now(low, sydrix::core::monotonic_seconds() + 40.0);
+  CHECK(rt->watchdog_level() >= WatchdogLevel::kL2Throttle);
+  auto third = rt->memory().reserve(MemCategory::kState, 64 * kMiB, "third");
+  CHECK(!third.is_ok());
+  CHECK(rt->watchdog_level() >= WatchdogLevel::kL2Throttle);
 }
 
 TEST_CASE("watchdog: L1/L2/L3 escalation triggers and 5s step-down hysteresis") {

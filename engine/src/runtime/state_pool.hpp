@@ -10,6 +10,7 @@
 #include "resource/memory.hpp"
 #include "runtime/execution_plan.hpp"
 #include "runtime/gpu_forward.hpp"
+#include "runtime/state_layout.hpp"
 
 namespace sydrix::runtime {
 
@@ -19,36 +20,16 @@ namespace sydrix::runtime {
 // are reserved in the MemoryLedger before anything is allocated (ADR-007 ①).
 class StatePool {
  public:
-  struct Shape {
-    uint32_t max_ctx = 0;
-    uint32_t max_rows = 0;        // tokens per forward chunk
-    uint32_t max_logit_rows = 1;  // rows of logits kept (1 = last token only)
-    // How far a session can always go back (Session::truncate()) in layers that read a window.
-    uint32_t rewind = kRewind;
-    // Copies of the recurrent state, for models that have one: two for the passes, the others to go
-    // back to (CarryBook).
-    uint32_t carry_slots = kCarrySlots;
-  };
-  // The next prompt of a conversation differs from what the session holds in the last reply at
-  // most, usually in a few dozen tokens: chat templates render tool calls anew. A pass may write
-  // that many positions anyway, so this costs nothing.
-  static constexpr uint32_t kRewind = 1024;
-  // In a conversation of five turns with tool calls, 3 and 4 slots kept as much as 8; with 2, one
-  // prompt had to be computed from the start. The fourth is for going back further than usual.
-  static constexpr uint32_t kCarrySlots = 4;
+  using Shape = StateShape;
+  static constexpr uint32_t kRewind = kDefaultRewind;
+  static constexpr uint32_t kCarrySlots = kDefaultCarrySlots;
 
   // Bytes of everything but the per-position state: activations, Block scratch, logits, RoPE
   // table (independent of max_ctx).
   static uint64_t fixed_bytes(const ExecutionPlan& plan, const Shape& shape);
-  // Positions allocated for a context of max_ctx: whole groups of 8, as the matrix attention kernel
-  // reads the keys. Without this a prefill into the last, partial group needs the slow kernel.
-  static uint32_t capacity(uint32_t max_ctx) { return (max_ctx + 7) / 8 * 8; }
-  // The same for the state of one Block: no more than a ring of its window, the positions that a
-  // pass writes before it reads, and those to go back (ADR-016).
-  static uint32_t capacity(const blocks::BlockFootprint& block, const Shape& shape);
-  // State of every layer: per position, and the slots of the recurrent one.
+  // State of every layer: the sum of their layouts' bytes.
   static uint64_t state_bytes(const ExecutionPlan& plan, const Shape& shape);
-  // A Block that reads the latest `window` positions and keeps `capacity` of them.
+  // A Block that reads the latest `window` positions and keeps `capacity` of them (BlockState).
   struct Window {
     uint32_t window = 0;
     uint32_t capacity = 0;
@@ -75,10 +56,23 @@ class StatePool {
   static Result<Sizing> size(const ExecutionPlan& plan, const Shape& wanted, bool clamp,
                              uint64_t available);
 
+  // The shape of the session that a model is loaded for: whatever context fits, in the chunks that
+  // suit the plan.
+  static Shape default_shape(const ExecutionPlan& plan) {
+    return {.max_ctx = 0, .max_rows = plan.prefill_rows};
+  }
+
+  // What the ledger is asked for a pool of `shape`: its activations, then its state, the two that
+  // create() takes.
+  static std::vector<resource::MemoryLedger::Part> parts(const ExecutionPlan& plan,
+                                                         const Shape& shape);
+  // `activations` and `state` are what the ledger granted for parts(); the pool gives them back
+  // when it is destroyed. kInvalidArgument if they are not what that says.
   static Result<std::unique_ptr<StatePool>> create(backends::metal::MetalDevice& gpu,
-                                                   resource::MemoryLedger& ledger,
                                                    const ExecutionPlan& plan, const Shape& shape,
-                                                   std::span<const float> rope_inv_freq);
+                                                   std::span<const float> rope_inv_freq,
+                                                   resource::Reservation activations,
+                                                   resource::Reservation state);
 
   [[nodiscard]] const runtime::GpuState& gpu_state() const { return state_; }
   [[nodiscard]] size_t buffer_count() const { return buffers_.size(); }
@@ -87,7 +81,7 @@ class StatePool {
   StatePool() = default;
   Result<MTL::Buffer*> add(backends::metal::MetalDevice& gpu, uint64_t bytes);
 
-  resource::Reservation fixed_;  // activations, scratch, logits, RoPE table
+  resource::Reservation activations_;  // activations, scratch, logits, RoPE table
   resource::Reservation state_reservation_;
   std::vector<NS::SharedPtr<MTL::Buffer>> buffers_;
   std::vector<runtime::LayerState> layer_state_;

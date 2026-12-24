@@ -7,8 +7,12 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <iterator>
+#include <limits>
 #include <thread>
 #include <utility>
+
+#include "core/clock.hpp"
 
 namespace sydrix::resource {
 
@@ -20,8 +24,6 @@ std::string_view category_name(MemCategory c) {
       return "state";
     case MemCategory::kActivations:
       return "activations";
-    case MemCategory::kStaging:
-      return "staging";
     case MemCategory::kNeuralEngine:
       return "neural engine";
   }
@@ -114,39 +116,39 @@ SystemMemorySnapshot SystemMemory::probe() {
 }
 
 Reservation::Reservation(Reservation&& other) noexcept
-    : ledger_(std::exchange(other.ledger_, nullptr)),
-      category_(other.category_),
-      bytes_(std::exchange(other.bytes_, 0)),
-      taken_(std::exchange(other.taken_, false)) {}
+    : ledger_(std::exchange(other.ledger_, nullptr)), held_(other.held_) {}
 
 Reservation& Reservation::operator=(Reservation&& other) noexcept {
   if (this != &other) {
     release();
     ledger_ = std::exchange(other.ledger_, nullptr);
-    category_ = other.category_;
-    bytes_ = std::exchange(other.bytes_, 0);
-    taken_ = std::exchange(other.taken_, false);
+    held_ = other.held_;
   }
   return *this;
 }
 
 void Reservation::release() {
   if (ledger_ != nullptr) {
-    ledger_->give_back(category_, bytes_, taken_);
+    ledger_->give_back(held_);
     ledger_ = nullptr;
-    bytes_ = 0;
-    taken_ = false;
   }
 }
 
-void Reservation::mark_taken() {
-  if (ledger_ == nullptr || taken_) {
+void Reservation::mark_taken(double until) {
+  if (ledger_ == nullptr) {
     return;
   }
-  std::lock_guard lock(ledger_->mu_);
-  ledger_->taken_ += bytes_;
-  taken_ = true;
+  const double before = held_->taken_until.exchange(until, std::memory_order_relaxed);
+  if (before == until) {
+    return;
+  }
+  const double now = ledger_->clock_();
+  if (before <= now && until > now) {
+    ledger_->notify_changed();
+  }
 }
+
+MemoryLedger::MemoryLedger(uint64_t budget) : budget_(budget), clock_(core::monotonic_seconds) {}
 
 void MemoryLedger::set_system_policy(ProbeFn probe, uint64_t headroom_bytes,
                                      uint64_t min_headroom_bytes, uint64_t useful_headroom_bytes) {
@@ -159,9 +161,18 @@ void MemoryLedger::set_system_policy(ProbeFn probe, uint64_t headroom_bytes,
 }
 
 uint64_t MemoryLedger::make_room(uint64_t bytes, Need need) {
-  std::lock_guard lock(mu_);
-  headroom_bytes_ = fitted_headroom(admission_view_locked(), bytes, need);
-  return headroom_bytes_;
+  uint64_t headroom = 0;
+  bool changed = false;
+  {
+    std::lock_guard lock(mu_);
+    headroom = fitted_headroom(admission_view_locked(), bytes, need);
+    changed = headroom != headroom_bytes_;
+    headroom_bytes_ = headroom;
+  }
+  if (changed) {
+    notify_changed();
+  }
+  return headroom;
 }
 
 uint64_t MemoryLedger::fitted_headroom(const AdmissionView& v, uint64_t bytes, Need need) const {
@@ -202,14 +213,34 @@ AdmissionView MemoryLedger::admission_view_locked() const {
       if (peer_reserved_) {
         v.peer_uncommitted = peer_reserved_();
       }
-      // Reservations the system has not handed out yet must not be granted twice. What it has shows
-      // up in the footprint or was marked as taken.
-      const uint64_t accounted = snap.process_footprint_bytes + taken_;
-      v.self_uncommitted = usage_.total > accounted ? usage_.total - accounted : 0;
+      v.self_uncommitted = self_uncommitted_locked(snap);
     }
   }
   set_headroom(v, headroom_bytes_);
   return v;
+}
+
+uint64_t MemoryLedger::self_uncommitted_locked(const SystemMemorySnapshot& snap) const {
+  // Reservations the system has not handed out yet must not be granted twice. What it has shows
+  // up in the footprint or was marked as taken, and a mark runs out.
+  const double now = clock_();
+  uint64_t taken = 0;
+  for (const HeldBlock& block : held_) {
+    if (block.taken_until.load(std::memory_order_relaxed) > now) {
+      taken += block.bytes;
+    }
+  }
+  const uint64_t accounted = snap.process_footprint_bytes + taken;
+  return usage_.total > accounted ? usage_.total - accounted : 0;
+}
+
+uint64_t MemoryLedger::self_uncommitted() const {
+  std::lock_guard lock(mu_);
+  if (!probe_) {
+    return 0;
+  }
+  const SystemMemorySnapshot snap = probe_();
+  return snap.valid ? self_uncommitted_locked(snap) : 0;
 }
 
 void MemoryLedger::set_headroom(AdmissionView& v, uint64_t headroom) const {
@@ -226,23 +257,68 @@ void MemoryLedger::set_headroom(AdmissionView& v, uint64_t headroom) const {
   }
 }
 
-Result<Reservation> MemoryLedger::reserve(MemCategory c, uint64_t bytes, std::string_view what) {
-  std::lock_guard lock(mu_);
-  const AdmissionView v = admission_view_locked();
-  if (bytes > v.available) {
-    std::string msg = std::string(what) + " needs " + format_bytes(bytes) + " but only " +
-                      format_bytes(v.available) + " is available (" + describe_locked(v) + ")";
-    if (vetoed_locked() && !veto_reason_.empty()) {
-      msg += "; growth blocked: " + veto_reason_;
-    } else if (v.system_checked && v.pressure != PressureLevel::kNormal) {
-      msg += "; system memory pressure is " + std::string(pressure_name(v.pressure));
-    }
-    return Status(Code::kOutOfMemory, std::move(msg));
+Status MemoryLedger::refusal_locked(std::string_view what, uint64_t bytes,
+                                    const AdmissionView& v) const {
+  std::string msg = std::string(what) + " needs " + format_bytes(bytes) + " but only " +
+                    format_bytes(v.available) + " is available (" + describe_locked(v) + ")";
+  if (vetoed_locked() && !veto_reason_.empty()) {
+    msg += "; growth blocked: " + veto_reason_;
+  } else if (v.system_checked && v.pressure != PressureLevel::kNormal) {
+    msg += "; system memory pressure is " + std::string(pressure_name(v.pressure));
   }
-  usage_.bytes[static_cast<size_t>(c)] += bytes;
-  usage_.total += bytes;
-  usage_.peak = std::max(usage_.peak, usage_.total);
-  return Reservation(this, c, bytes);
+  return Status(Code::kOutOfMemory, std::move(msg));
+}
+
+Result<std::vector<Reservation>> MemoryLedger::grant(std::string_view what, const Room& room,
+                                                     const SizeFn& size) {
+  std::vector<Reservation> granted;
+  bool changed = false;
+  {
+    std::lock_guard lock(mu_);
+    AdmissionView v = admission_view_locked();
+    const uint64_t headroom_before = headroom_bytes_;
+    if (room.bytes != 0) {
+      headroom_bytes_ = fitted_headroom(v, room.bytes, room.need);
+      set_headroom(v, headroom_bytes_);
+    }
+    auto parts = size(v);
+    if (!parts.is_ok()) {
+      headroom_bytes_ = headroom_before;
+      return parts.status();
+    }
+    constexpr uint64_t kMost = std::numeric_limits<uint64_t>::max();
+    uint64_t total = 0;
+    for (const Part& part : parts.value()) {
+      total = part.bytes > kMost - total ? kMost : total + part.bytes;
+    }
+    if (total > v.available) {
+      headroom_bytes_ = headroom_before;
+      return refusal_locked(what, total, v);
+    }
+    granted.reserve(parts.value().size());
+    for (const Part& part : parts.value()) {
+      held_.emplace_back(part.category, part.bytes);
+      usage_.bytes[static_cast<size_t>(part.category)] += part.bytes;
+      granted.push_back(Reservation(this, std::prev(held_.end())));
+    }
+    usage_.total += total;
+    usage_.peak = std::max(usage_.peak, usage_.total);
+    changed = total != 0 || headroom_bytes_ != headroom_before;
+  }
+  if (changed) {
+    notify_changed();
+  }
+  return Result<std::vector<Reservation>>(std::move(granted));
+}
+
+Result<Reservation> MemoryLedger::reserve(MemCategory c, uint64_t bytes, std::string_view what) {
+  auto granted = grant(what, Room{}, [&](const AdmissionView&) -> Result<std::vector<Part>> {
+    return std::vector<Part>{Part{c, bytes}};
+  });
+  if (!granted.is_ok()) {
+    return granted.status();
+  }
+  return std::move(granted.value().front());
 }
 
 bool MemoryLedger::wait_available(uint64_t bytes, double max_wait_seconds) const {
@@ -260,11 +336,24 @@ bool MemoryLedger::wait_available(uint64_t bytes, double max_wait_seconds) const
   }
 }
 
-void MemoryLedger::give_back(MemCategory c, uint64_t bytes, bool taken) {
-  std::lock_guard lock(mu_);
-  taken_ -= taken ? bytes : 0;
-  usage_.bytes[static_cast<size_t>(c)] -= bytes;
-  usage_.total -= bytes;
+void MemoryLedger::give_back(std::list<HeldBlock>::iterator held) {
+  bool changed = false;
+  {
+    std::lock_guard lock(mu_);
+    const uint64_t bytes = held->bytes;
+    usage_.bytes[static_cast<size_t>(held->category)] -= bytes;
+    usage_.total -= bytes;
+    held_.erase(held);
+    // A headroom that a grant gave up is for what it took; nothing is held any more.
+    const uint64_t headroom_before = headroom_bytes_;
+    if (usage_.total == 0) {
+      headroom_bytes_ = full_headroom_bytes_;
+    }
+    changed = bytes != 0 || headroom_bytes_ != headroom_before;
+  }
+  if (changed) {
+    notify_changed();
+  }
 }
 
 uint64_t MemoryLedger::available() const {

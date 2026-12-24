@@ -66,35 +66,48 @@ std::optional<OffloadArtifact> find_offload(const std::filesystem::path& root, u
   return std::nullopt;
 }
 
+AneOffload::Choice AneOffload::choose(const format::AneManifest& manifest, uint64_t available) {
+  Choice choice{.graphs = 0, .bytes = manifest.fixed_bytes};
+  for (const auto& g : manifest.graphs) {
+    if (choice.graphs != 0 && choice.bytes + g.bytes > available) {
+      break;
+    }
+    choice.bytes += g.bytes;
+    ++choice.graphs;
+  }
+  return choice;
+}
+
 Result<std::unique_ptr<AneOffload>> AneOffload::create(backends::metal::MetalDevice& gpu,
                                                        resource::MemoryLedger& ledger,
                                                        const OffloadArtifact& artifact) {
+  using resource::MemoryLedger;
   const auto& m = artifact.manifest;
+  Choice choice;
+  auto granted = ledger.grant(
+      "the Neural Engine's copy of weights", MemoryLedger::Room{},
+      [&](const resource::AdmissionView& v) -> Result<std::vector<MemoryLedger::Part>> {
+        choice = choose(m, v.available);
+        return std::vector<MemoryLedger::Part>{
+            {resource::MemCategory::kNeuralEngine, choice.bytes}};
+      });
+  if (!granted.is_ok()) {
+    return granted.status();
+  }
   std::unique_ptr<AneOffload> o(new AneOffload());
+  o->reservation_ = std::move(granted.value().front());
   o->tokens_ = m.tokens;
   o->min_tokens_asleep_ = m.min_tokens_asleep;
   o->hidden_ = m.hidden;
-  const uint64_t room = ledger.available();
-  uint64_t bytes = m.fixed_bytes;
   std::vector<uint32_t> per_share(m.shares.size(), 0);
   std::set<uint32_t> layers;
-  for (const auto& g : m.graphs) {
-    if (!o->loaded_.empty() && bytes + g.bytes > room) {
-      break;
-    }
-    bytes += g.bytes;
+  for (const auto& g : std::span(m.graphs).first(choice.graphs)) {
     layers.insert(g.layer);
     const uint64_t copies = std::max<size_t>(g.experts.size(), 1);
     o->loaded_.push_back(
         {g.share, g.layer, per_share[g.share]++, m.shares[g.share].flops() * copies * m.tokens});
   }
   o->layers_ = static_cast<uint32_t>(layers.size());
-  auto reserved = ledger.reserve(resource::MemCategory::kNeuralEngine, bytes,
-                                 "the Neural Engine's copy of weights");
-  if (!reserved.is_ok()) {
-    return reserved.status();
-  }
-  o->reservation_ = std::move(reserved.value());
   if (auto st = o->load(gpu, artifact); !st.is_ok()) {
     return st;
   }

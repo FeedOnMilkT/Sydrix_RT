@@ -3,11 +3,15 @@
 #include <mach/vm_statistics.h>
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <functional>
+#include <limits>
+#include <list>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "core/status.hpp"
 
@@ -15,8 +19,8 @@ namespace sydrix::resource {
 
 // What a reserved block of memory holds (ADR-007 ①). kNeuralEngine: weights the system wires for
 // the Neural Engine; they never show up in this process's footprint.
-enum class MemCategory : uint8_t { kWeights, kState, kActivations, kStaging, kNeuralEngine };
-inline constexpr size_t kMemCategoryCount = 5;
+enum class MemCategory : uint8_t { kWeights, kState, kActivations, kNeuralEngine };
+inline constexpr size_t kMemCategoryCount = 4;
 
 std::string_view category_name(MemCategory c);
 
@@ -81,8 +85,20 @@ enum class Need : uint8_t {
 
 class MemoryLedger;
 
-// Bytes granted by MemoryLedger::reserve, returned when the Reservation is destroyed. Whoever
-// allocates the memory holds the Reservation for as long as the memory lives.
+// What the ledger keeps of one reservation. The ledger owns it, the Reservation points to it, and
+// it lives in a std::list so that its place holds while others come and go.
+struct HeldBlock {
+  HeldBlock(MemCategory c, uint64_t b) : category(c), bytes(b) {}
+
+  const MemCategory category;
+  const uint64_t bytes;
+  // Until when (core::monotonic_seconds()) the system is known to have handed this memory out.
+  // Written by the holder without a lock, read by the ledger under its own.
+  std::atomic<double> taken_until{-std::numeric_limits<double>::infinity()};
+};
+
+// Bytes granted by MemoryLedger::grant or reserve, returned when the Reservation is destroyed.
+// Whoever allocates the memory holds the Reservation for as long as the memory lives.
 class Reservation {
  public:
   Reservation() = default;
@@ -92,39 +108,58 @@ class Reservation {
   Reservation& operator=(const Reservation&) = delete;
   ~Reservation() { release(); }
 
-  [[nodiscard]] uint64_t bytes() const { return bytes_; }
+  [[nodiscard]] uint64_t bytes() const { return ledger_ != nullptr ? held_->bytes : 0; }
 
   // Tells the ledger that the system has handed out this memory although it never shows up in the
-  // process's footprint: weights the GPU has used, anything the Neural Engine holds. Until then
-  // it counts as still to be taken from what the system has left. Cheap to repeat.
-  void mark_taken();
+  // process's footprint (weights the GPU has used, anything the Neural Engine holds), and that it
+  // stays out of the system's hands until `until` (the ledger's clock, core::monotonic_seconds()
+  // unless set_clock() says otherwise). Before that time the memory does not count as still to be
+  // taken from what the system has left; after it, it does again. A later call moves the time
+  // forward or back. Weights need such a time because MappedFile maps them MAP_SHARED: once macOS
+  // lets go of them they are pages of the file cache, which the reading of reclaimable memory
+  // contains (ADR-020). Takes no lock, so it may be called for every token; only a change from not
+  // taken to taken tells the ledger's listener.
+  void mark_taken(double until = std::numeric_limits<double>::infinity());
 
  private:
   friend class MemoryLedger;
-  Reservation(MemoryLedger* ledger, MemCategory c, uint64_t bytes)
-      : ledger_(ledger), category_(c), bytes_(bytes) {}
+  Reservation(MemoryLedger* ledger, std::list<HeldBlock>::iterator held)
+      : ledger_(ledger), held_(held) {}
   void release();
 
-  MemoryLedger* ledger_ = nullptr;
-  MemCategory category_ = MemCategory::kStaging;
-  uint64_t bytes_ = 0;
-  bool taken_ = false;
+  MemoryLedger* ledger_ = nullptr;  // null: holds nothing
+  std::list<HeldBlock>::iterator held_{};
 };
 
 // The one place that records the memory a Runtime holds (ADR-007 ①) and admits new allocations
 // (②): every Metal buffer and the mapped weights are reserved here before they exist, so a
 // request that does not fit fails before anything is allocated. Thread-safe (the watchdog reads
-// it while the engine thread reserves).
+// it while the engine thread reserves), except for the set_* calls that say they are not.
 class MemoryLedger {
  public:
   using ProbeFn = std::function<SystemMemorySnapshot()>;
   using PeerReservedFn = std::function<uint64_t()>;
 
+  // How far a grant may cut into the headroom (make_room()): for `bytes`, which can be more than
+  // the grant itself takes. 0 bytes: not at all, the headroom stays as it is.
+  struct Room {
+    uint64_t bytes = 0;
+    Need need = Need::kEssential;
+  };
+  struct Part {
+    MemCategory category;
+    uint64_t bytes = 0;
+  };
+  // Chooses what to take of `v.available` bytes. Runs under the ledger's lock: it must not call it.
+  using SizeFn = std::function<Result<std::vector<Part>>(const AdmissionView& v)>;
+  // Called, with no lock of the ledger held, after usage or headroom has changed.
+  using ChangeFn = std::function<void()>;
+
   // budget: the profile's ceiling for everything this runtime holds.
-  explicit MemoryLedger(uint64_t budget) : budget_(budget) {}
+  explicit MemoryLedger(uint64_t budget);
 
   // Attaches a system memory probe and the headroom to leave to the rest of the system (ADR-007
-  // ②), all but `min_headroom_bytes` of which make_room() may give up. A model may be allowed a
+  // ②), all but `min_headroom_bytes` of which a grant may give up. A model may be allowed a
   // lower minimum than others, for what it cannot run without: `useful_headroom_bytes`, if it is
   // more, is the minimum for the rest. Passing an empty ProbeFn disables system-level admission
   // (profile budget only, used by unit tests).
@@ -134,15 +169,34 @@ class MemoryLedger {
   // the minimum and the full one, and returns it. What a model cannot run without is worth some
   // headroom, and so are the buffers through which the Neural Engine shares prefill; a longer
   // context or a second copy of the weights is not, and since they are reserved without a call to
-  // this, they only get what the headroom leaves. 0: the full headroom.
+  // this, they only get what the headroom leaves. 0: the full headroom. The headroom also goes
+  // back to the full one when the last reservation is given back.
   uint64_t make_room(uint64_t bytes, Need need = Need::kEssential);
   void set_peer_reserved_probe(PeerReservedFn fn);
   // External veto (e.g., watchdog L1/L2/L3 refusing growth). The watchdog keeps a level for seconds
   // after its cause is gone, so that what this process holds does not swing. It does not bind a
   // process that has never held anything: what the system has free right now decides about that.
   void set_growth_veto(bool veto, std::string reason = {});
+  // Who is told when usage or the headroom has changed, or when a reservation has gone from not
+  // taken to taken (Reservation::mark_taken); not for a repeated mark_taken(), and not for the
+  // veto. The call is made by the thread that made the change, after the ledger's lock is
+  // released, and may come from any thread that holds or gives back a reservation, so it must do
+  // its own serializing and read the state it reports from the ledger. It must not reserve or give
+  // back memory. Not thread-safe: install it once, before the first reservation.
+  void set_on_change(ChangeFn fn) { on_change_ = std::move(fn); }
+  // Replaces the clock that Reservation::mark_taken times are measured with (default
+  // core::monotonic_seconds). For tests; not thread-safe: set it before the first reservation.
+  void set_clock(std::function<double()> clock) { clock_ = std::move(clock); }
 
-  // Grants `bytes` if they fit; otherwise kOutOfMemory naming `what` and the current breakdown.
+  // Under one lock: probes the system once, fits the headroom to `room`, asks `size` what to take
+  // of what is available, and reserves it: one Reservation per part, in the same order. All or
+  // none. An error of `size` is returned as it is; parts that add up to more than is available
+  // give kOutOfMemory naming `what` and the current breakdown. If nothing is granted the headroom
+  // is what it was before the call.
+  Result<std::vector<Reservation>> grant(std::string_view what, const Room& room,
+                                         const SizeFn& size);
+  // Grants `bytes` if they fit; otherwise kOutOfMemory naming `what` and the current breakdown. A
+  // grant of one part that does not touch the headroom.
   Result<Reservation> reserve(MemCategory c, uint64_t bytes, std::string_view what);
   // Waits for up to `max_wait_seconds` while only the system's free memory is short of `bytes`:
   // macOS takes a moment to reclaim the wired pages of a process that has just exited. Returns
@@ -153,6 +207,9 @@ class MemoryLedger {
   [[nodiscard]] AdmissionView admission_view() const;
   // The same after make_room(bytes, need).
   [[nodiscard]] AdmissionView admission_view(uint64_t bytes, Need need = Need::kEssential) const;
+  // Reserved bytes that the system has not handed out yet (AdmissionView::self_uncommitted),
+  // without looking at the other processes. 0 without a system probe.
+  [[nodiscard]] uint64_t self_uncommitted() const;
   [[nodiscard]] MemoryUsage usage() const;
   [[nodiscard]] uint64_t budget() const;
   [[nodiscard]] uint64_t headroom_bytes() const;
@@ -163,16 +220,29 @@ class MemoryLedger {
 
  private:
   friend class Reservation;
-  void give_back(MemCategory c, uint64_t bytes, bool taken);
+  void give_back(std::list<HeldBlock>::iterator held);
+  void notify_changed() const {
+    if (on_change_) {
+      on_change_();
+    }
+  }
   [[nodiscard]] AdmissionView admission_view_locked() const;
+  // Reserved bytes that neither this process's footprint nor a mark of Reservation::mark_taken
+  // accounts for, seen from `snap`.
+  [[nodiscard]] uint64_t self_uncommitted_locked(const SystemMemorySnapshot& snap) const;
   // What make_room() would set, seen from `v`; and `v` with that headroom.
   [[nodiscard]] uint64_t fitted_headroom(const AdmissionView& v, uint64_t bytes, Need need) const;
   void set_headroom(AdmissionView& v, uint64_t headroom) const;
   [[nodiscard]] bool vetoed_locked() const { return growth_veto_ && usage_.peak != 0; }
   [[nodiscard]] std::string describe_locked(const AdmissionView& view) const;
+  // The error for `bytes` that `v` has no room for.
+  [[nodiscard]] Status refusal_locked(std::string_view what, uint64_t bytes,
+                                      const AdmissionView& v) const;
 
   mutable std::mutex mu_;
   uint64_t budget_;
+  std::function<double()> clock_;
+  ChangeFn on_change_;
   uint64_t headroom_bytes_ = 0;  // in force
   uint64_t full_headroom_bytes_ = 0;
   uint64_t min_headroom_bytes_ = 0;
@@ -182,7 +252,7 @@ class MemoryLedger {
   bool growth_veto_ = false;
   std::string veto_reason_;
   MemoryUsage usage_;
-  uint64_t taken_ = 0;  // bytes of reservations marked as taken
+  std::list<HeldBlock> held_;  // one per live Reservation
 };
 
 // Human-readable size: "512 MiB", "3.98 GiB".
