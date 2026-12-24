@@ -4,12 +4,14 @@
 This one asks how far a model gets on its own: write code to a specification, fix faults, extend a
 small project, find things out, carry things out, follow written instructions; each from easy (1)
 to hard (3). The tools are those of the pi agent (agent_box.py); hidden checks run on the files that
-are left, never on what the model says about them.
+are left, never on what the model says about them. A context that gets too long is shortened as in
+pi (agent_context.py).
 
 Outputs in .scratch/agent/<YYYYMMDD-HHMMSS>[-<topic>]/: agent.json, summary.md, every conversation.
 
 Usage: scripts/dev agent --models ling-3.0-tiny,mellum2.1-12b-instruct [--runs 3]
                          [--tasks fix,do-csv] [--thinking on|off] [--greedy] [--topic NAME]
+       scripts/dev agent --go-on .scratch/agent/<folder> --runs 3
 """
 
 from __future__ import annotations
@@ -27,7 +29,8 @@ from pathlib import Path
 from statistics import median
 from typing import Any
 
-from agent_box import TOOLS, Box, ToolError, load_tasks
+from agent_box import TASKS, TOOLS, Box, ToolError, load_task, load_tasks
+from agent_context import Context, limits
 from run_eval import REPO_ROOT, SYDRIX_BIN, resolve, server
 from tasks import ask
 
@@ -35,7 +38,7 @@ Json = dict[str, Any]
 
 SCHEMA = "sydrix.agent/1"
 OUT_DIR = REPO_ROOT / ".scratch" / "agent"
-MAX_REPLIES, MAX_SECONDS, REPLY_TOKENS = 30, 300, 4096
+MAX_REPLIES, MAX_SECONDS = 30, 300
 SAME_CALLS = 3  # one after the other, with the same result: it will not get any further
 # In the words of pi 1.9, without the paths of its own documentation.
 SYSTEM = """You are a coding assistant running inside pi, a coding agent harness. Help users \
@@ -62,36 +65,65 @@ inspect files, run commands, and modify code.
 </cwd>"""
 
 
-def attempt(url: str, task: Json, root: Path, options: Json) -> tuple[Json, list[Json]]:
+def attempt(
+    url: str, task: Json, root: Path, options: Json, limits: Json
+) -> tuple[Json, list[Json]]:
     """One attempt at one task: the record and the conversation."""
     box = Box(root, task)
-    messages: list[Json] = [{"role": "system", "content": SYSTEM.format(cwd=box.work)},
-                            {"role": "user", "content": task["prompt"]}]  # fmt: skip
+    context = Context(SYSTEM.format(cwd=box.work), task["prompt"])
     r: Json = {"id": task["id"], "end": "replies", "replies": 0, "calls": 0, "failed_calls": 0,
-               "tokens": 0, "context": 0, "model_seconds": 0.0, "tool_seconds": 0.0}  # fmt: skip
-    answer, last = "", Counter()
+               "tokens": 0, "context": 0, "shortened": 0, "model_seconds": 0.0,
+               "tool_seconds": 0.0}  # fmt: skip
+    options = options | {"max_tokens": limits["reply"]}
+
+    def send(body: Json) -> Json:
+        reply = ask(url, body | options)
+        r["tokens"] += reply["usage"]["completion_tokens"]
+        r["model_seconds"] += reply["seconds"]
+        return reply
+
+    def shorten() -> bool:
+        try:
+            done = context.shorten(send, limits["keep"]) is not None
+        except urllib.error.HTTPError as e:
+            r["why"] = e.read().decode(errors="replace")[:300]
+            return False
+        r["shortened"] += done
+        return done
+
+    answer, last, retried = "", Counter(), False
     started = time.monotonic()
     while r["replies"] < MAX_REPLIES and r["end"] == "replies":
         if time.monotonic() - started > MAX_SECONDS:
             r["end"] = "time"
             break
+        if context.size() > limits["shorten_at"]:
+            shorten()
         try:
-            reply = ask(url, {"messages": messages, "tools": TOOLS, "max_tokens": REPLY_TOKENS,
-                              **options})  # fmt: skip
+            reply = send({"messages": context.messages, "tools": TOOLS})
         except urllib.error.HTTPError as e:
             what = e.read().decode(errors="replace")
+            if e.code == 400 and not retried and shorten():
+                retried = True
+                continue
             r |= {"end": "context" if e.code == 400 else f"refused {e.code}", "why": what[:300]}
             break
         message, usage = reply["message"], reply["usage"]
-        messages.append(message)
+        context.add(message, usage)
         r["replies"] += 1
-        r["tokens"] += usage["completion_tokens"]
-        r["context"] = usage["prompt_tokens"] + usage["completion_tokens"]
-        r["model_seconds"] += reply["seconds"]
+        r["context"] = max(r["context"], usage["prompt_tokens"] + usage["completion_tokens"])
         calls = message.get("tool_calls") or []
-        if not calls:
+        if not calls and reply["finish"] == "length":
+            full = usage["completion_tokens"] < limits["reply"]  # the context, not the reply
+            if full and not retried:
+                retried = True
+                context.drop_last()
+                if shorten():
+                    continue
+            r["end"] = "context" if full else "cut off"
+        elif not calls:
             answer = message.get("content") or ""
-            r["end"] = "cut off" if reply["finish"] == "length" else "answered"
+            r["end"] = "answered"
         for call in calls:
             name, arguments = call["function"]["name"], call["function"]["arguments"]
             before = time.monotonic()
@@ -102,15 +134,15 @@ def attempt(url: str, task: Json, root: Path, options: Json) -> tuple[Json, list
                 r["failed_calls"] += 1
             r["tool_seconds"] += time.monotonic() - before
             r["calls"] += 1
-            messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "name": name,
-                             "content": result})  # fmt: skip
+            context.add({"role": "tool", "tool_call_id": call.get("id", ""), "name": name,
+                         "content": result})  # fmt: skip
             key = (name, arguments, result)
             last = Counter({key: last[key] + 1})
             if last[key] >= SAME_CALLS:
                 r["end"] = "loop"
     r["points"] = box.judge(answer)
     r["ok"] = all(p["ok"] for p in r["points"])
-    return r, messages
+    return r, context.log
 
 
 def transcript(task: Json, r: Json, messages: list[Json]) -> str:
@@ -176,6 +208,7 @@ def summarize(doc: Json) -> str:
              f"{sum(r['failed_calls'] for r in runs)}"),
         line("replies, median", mid("replies")), line("tokens written, median", mid("tokens")),
         line("longest context, median", mid("context")),
+        line("contexts shortened", lambda runs: sum(r.get("shortened", 0) for r in runs)),
         line("seconds of the model, median", mid("model_seconds")),
         line("seconds of the model, all",
              lambda runs: round(sum(r["model_seconds"] for r in runs))),
@@ -186,54 +219,75 @@ def summarize(doc: Json) -> str:
 def main() -> int:
     plain = argparse.RawDescriptionHelpFormatter
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=plain)
-    parser.add_argument("--models", required=True, help="installed ones, separated by commas")
+    parser.add_argument("--models", default="", help="installed ones, separated by commas")
     parser.add_argument("--runs", type=int, default=1, help="attempts at every task")
     parser.add_argument("--tasks", default="", help="names or groups, separated by commas")
     parser.add_argument("--thinking", choices=("on", "off"), default="off")
     parser.add_argument("--greedy", action="store_true", help="instead of the card's sampling")
     parser.add_argument("--topic", default="")
+    parser.add_argument("--go-on", type=Path, metavar="DIR", help="do what is missing up to --runs")
     args = parser.parse_args()
 
-    chosen = {x for x in args.tasks.split(",") if x}
-    tasks = [t for t in load_tasks() if not chosen or chosen & {t["id"], t["group"]}]
-    if not tasks:
-        raise SystemExit("no such task; there are " + ", ".join(t["id"] for t in load_tasks()))
-    now = dt.datetime.now().astimezone()
-    out = OUT_DIR / (now.strftime("%Y%m%d-%H%M%S") + (f"-{args.topic}" if args.topic else ""))
-    out.mkdir(parents=True)
-    options: Json = {"chat_template_kwargs": {"enable_thinking": args.thinking == "on"}}
-    if args.greedy:
-        options["temperature"] = 0
-    doc: Json = {"schema": SCHEMA, "created": now.isoformat(timespec="seconds"),
-                 "settings": f"{args.runs} run(s), thinking {args.thinking}, "
-                             f"{'greedy' if args.greedy else 'sampling of the model card'}",
-                 "tasks": [{k: t[k] for k in ("id", "group", "level", "trap")} for t in tasks],
-                 "models": []}  # fmt: skip
+    if args.go_on:
+        out = args.go_on
+        doc = json.loads((out / "agent.json").read_text(encoding="utf-8"))
+        tasks = [load_task(TASKS / t["id"]) for t in doc["tasks"]]
+    else:
+        chosen = {x for x in args.tasks.split(",") if x}
+        tasks = [t for t in load_tasks() if not chosen or chosen & {t["id"], t["group"]}]
+        if not tasks or not args.models:
+            raise SystemExit("--models, and some of " + ", ".join(t["id"] for t in load_tasks()))
+        now = dt.datetime.now().astimezone()
+        name = now.strftime("%Y%m%d-%H%M%S") + (f"-{args.topic}" if args.topic else "")
+        out = OUT_DIR / name
+        out.mkdir(parents=True)
+        options: Json = {"chat_template_kwargs": {"enable_thinking": args.thinking == "on"}}
+        if args.greedy:
+            options["temperature"] = 0
+        sampling = "greedy" if args.greedy else "sampling of the model card"
+        doc = {
+            "schema": SCHEMA,
+            "created": now.isoformat(timespec="seconds"),
+            "settings": f"thinking {args.thinking}, {sampling}",
+            "options": options,
+            "tasks": [{k: t[k] for k in ("id", "group", "level", "trap")} for t in tasks],
+            "models": [
+                {"name": m, "quant": q, "runs": []}
+                for m, q, _ in (resolve(name) for name in args.models.split(","))
+            ],
+        }
     boxes = Path(tempfile.mkdtemp(prefix="box", dir="/private/tmp"))
     try:
-        for name in args.models.split(","):
-            model, quant, _ = resolve(name)
-            record: Json = {"name": model, "quant": quant, "runs": []}
-            doc["models"].append(record)
-            log = out / f"{model}-serve.log"
-            with server([str(SYDRIX_BIN), "serve", model, "--quant", quant], log) as (url, seconds):
-                record["load_seconds"] = seconds
-                for n in range(args.runs):
+        # Every model once, then again: there is something to compare early on.
+        for n in range(args.runs):
+            for record in doc["models"]:
+                model = record["name"]
+                done = {r["id"] for r in record["runs"] if r["run"] == n}
+                if len(done) == len(tasks):
+                    continue
+                log = out / f"{model}-serve-{n}.log"
+                sizes = limits(model)
+                serve = [str(SYDRIX_BIN), "serve", model, "--quant", record["quant"],
+                         "--ctx", str(sizes["context"])]  # fmt: skip
+                time.sleep(4)  # until the memory of the last one is free again
+                with server(serve, log) as (url, _):
                     for i, task in enumerate(tasks):
+                        if task["id"] in done:
+                            continue
                         # Short, for the model copies it often; and without the name of the task.
                         room = boxes / str(i)
-                        seed = {"seed": 1000 * n + i}
-                        r, messages = attempt(url, task, room, options | seed)
+                        more = doc["options"] | {"seed": 1000 * n + i}
+                        r, messages = attempt(url, task, room, more, sizes)
                         record["runs"].append(r | {"run": n})
                         text = transcript(task, r, messages)
                         (out / f"{model}-{task['id']}-{n}.md").write_text(text, encoding="utf-8")
                         shutil.rmtree(room, ignore_errors=True)
                         good = sum(p["ok"] for p in r["points"])
-                        print(f"{model} {task['id']} {'ok' if r['ok'] else 'FAILED'} "
+                        print(f"{n} {model} {task['id']} {'ok' if r['ok'] else 'FAILED'} "
                               f"{good}/{len(r['points'])} {r['end']}, {r['replies']} replies, "
                               f"{r['model_seconds']:.1f} s", flush=True)  # fmt: skip
                         (out / "agent.json").write_text(json.dumps(doc, ensure_ascii=False))
-            record["ane"] = "GPU alone" not in log.read_text()
+                record["gpu_alone"] = "GPU alone" in log.read_text()
     finally:
         shutil.rmtree(boxes, ignore_errors=True)
     text = summarize(doc)

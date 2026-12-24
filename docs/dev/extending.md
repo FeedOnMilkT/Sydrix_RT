@@ -52,6 +52,7 @@ P6 接 Ling-3.0-tiny 时走的顺序。引擎里不出现模型名；每一步�
 5. **黄金数据**：`scripts/dev golden` 对切片模型导出每层输出，写进 `tests/golden/`。
 6. **对话格式**：`formats/<family>.rs`。解析器从 `ReplyContext` 得到请求里的工具定义，因此能按参数的类型还原文本里的值。
 7. **评测与校准**：`scripts/dev eval --quick --models <id>/<quant>`，然后 `scripts/dev ane-calibrate <id>`。校准自己从权重表里找值得分担的矩阵。
+8. **接入 pi**：在 `configs/pi/models.json` 加窗口和回复上限，在 `configs/pi/settings.json` 加压缩阈值（[规则](development-plan.md)，3.3 节）。漏了任何一个，`tools/eval/test_pi_settings.py` 会失败。
 
 **检查旧常数。** 在原来的模型上调出来的数，换一个形状就可能不成立。Ling 查出的几个：按专家排序的门槛（`ChipProfile::moe_sort_min_rows`）、每块 512 个 token、评测文本一定会经过 ANE。能由形状推出来的就推；取决于模型内容的（哪些专家忙、激活有多大）由校准在真实文本上量；取决于芯片的放进 `ChipProfile`。`tune-gpu` 还不会量按专家排序的门槛，要用 `sydrix_kernel_profile --moe-sort-min-rows` 手动比较。
 

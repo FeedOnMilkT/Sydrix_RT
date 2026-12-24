@@ -18,8 +18,8 @@ top_k = 20
 min_p = 0.0
 
 # Default context = the KV cache allocated up front (ADR-007 ③). Only the 6 MLA layers cache
-# anything per position: 576 values (512 latent + 64 rope) at f16 = 6.75 KiB / token, so 108 MiB
-# at 16K; the 18 KDA layers hold a state of a fixed size. Longer contexts with --ctx; admission
+# anything per position: 576 values (512 latent + 64 rope) at f16 = 6.75 KiB / token, so 216 MiB
+# at 32K; the 18 KDA layers hold a state of a fixed size. Longer contexts with --ctx; admission
 # (budget, system headroom, safety floor) decides whether they fit.
 # min_headroom_mib: on 2026-12-24 the user decided that Ling, like Mellum, may leave less to the
 # system than the profile's 1 GiB (ADR-007 ②), because it takes so much of a 16 GB machine and
@@ -29,7 +29,7 @@ min_p = 0.0
 # up to this much of what idle programs hold (ADR-007 ②). Otherwise it does so after loading, and
 # the first requests are refused meanwhile.
 [profiles.dedicated]
-max_context = 16384
+max_context = 32768
 min_headroom_mib = 256
 squeeze_mib = 2048
 

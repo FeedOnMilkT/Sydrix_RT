@@ -8,6 +8,22 @@
       "sydrix/mellum2.1-12b-thinking": {
         "reserveTokens": 8704,
         "keepRecentTokens": 8000
+      },
+      "sydrix/ling-3.0-tiny": {
+        "reserveTokens": 8704,
+        "keepRecentTokens": 8000
+      },
+      "sydrix/qwen3-0.6b": {
+        "reserveTokens": 8704,
+        "keepRecentTokens": 3000
+      },
+      "sydrix/qwen3-1.7b": {
+        "reserveTokens": 8704,
+        "keepRecentTokens": 3000
+      },
+      "sydrix/qwen3-4b": {
+        "reserveTokens": 8704,
+        "keepRecentTokens": 3000
       }
     }
   }

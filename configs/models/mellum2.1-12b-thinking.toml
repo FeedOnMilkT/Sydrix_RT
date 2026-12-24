@@ -28,8 +28,10 @@ min_p = 0.0
 # squeeze_mib: when memory is short, `serve` and `run` first have the system compress up to this much
 # of what idle programs hold (ADR-007 ②). No program is ended, it stops as soon as the system
 # reports pressure or swaps, and the check of the memory afterwards is as strict as before.
+# 32768: the reasoning of the current turn stays in the context. Only the 7 full-attention layers grow
+# with it, by 14 KiB / token, and when memory is short the context is cut to what fits.
 [profiles.dedicated]
-max_context = 16384
+max_context = 32768
 min_headroom_mib = 256
 squeeze_mib = 3584
 

@@ -59,6 +59,7 @@ class Closed(unittest.TestCase):
         self.fails("curl -s -m 3 http://127.0.0.1:1 || nc -z -w 2 1.1.1.1 80")
         self.fails(f"cat '{agent_box.TASKS}/find-log/solve.sh'")
         self.fails("open -a Calculator")
+        self.fails("echo x > ../beside.txt")
         self.assertEqual(self.outside.read_text(), "before")
 
     def test_other_programs_are_safe(self):
@@ -70,7 +71,7 @@ class Closed(unittest.TestCase):
 
     def test_file_tools_stay_inside(self):
         (self.box.work / "link").symlink_to(self.outside)
-        for path in (str(self.outside), "../../outside.txt", "link"):
+        for path in (str(self.outside), "../../outside.txt", "link", "../beside.txt"):
             edits = [{"oldText": "before", "newText": "x"}]
             for tool, more in (
                 ("read", {}),

@@ -113,14 +113,14 @@ ENV = _toolchain()
 
 
 class Box:
-    """The folder of one attempt: `work` is what the model sees."""
+    """The folder of one attempt: `work` is the project that the model works on."""
 
     def __init__(self, root: Path, task: Json) -> None:
         self.root = root.resolve()
         self.task = task
-        self.work = self.root / "work"
-        for name in ("work", "tmp", "home"):
-            (self.root / name).mkdir(parents=True)
+        self.work = self.root / "project"
+        for path in (self.work, self.root / "tmp", self.root / "home"):
+            path.mkdir(parents=True)
         start = task["folder"] / "start"
         if start.is_dir():
             shutil.copytree(start, self.work, dirs_exist_ok=True)
@@ -133,12 +133,14 @@ class Box:
 
     def _profile(self) -> str:
         closed = " ".join(f'(literal "{p}")' for p in _CLOSED)
+        # Not the folder around them: a model that gets the path wrong has to hear so.
+        own = " ".join(f'(subpath "{self.root / p}")' for p in ("project", "tmp", "home", "judge"))
         return (
             "(version 1)(allow default)(deny network*)(deny appleevent-send)"
             "(deny signal)(allow signal (target same-sandbox))"
             f"(deny process-exec {closed})"
             '(deny file-read* (subpath "/Users") (subpath "/Volumes"))'
-            f'(deny file-write*)(allow file-read* file-write* (subpath "{self.root}"))'
+            f'(allow file-read* (subpath "{self.root}"))(deny file-write*)(allow file-write* {own})'
             '(allow file-write* (literal "/dev/null") (literal "/dev/tty") (subpath "/dev/fd"))'
         )
 
@@ -170,8 +172,8 @@ class Box:
 
     def path(self, name: Any) -> Path:
         path = (self.work / str(name)).resolve()
-        if not path.is_relative_to(self.root):
-            raise ToolError(f"{name} is outside of the working directory")
+        if not any(path.is_relative_to(p) for p in (self.work, self.root / "tmp")):
+            raise ToolError(f"{name} is outside of the working directory {self.work}")
         return path
 
     def call(self, name: str, arguments: str) -> str:

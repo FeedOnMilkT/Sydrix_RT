@@ -360,7 +360,7 @@ class AB(unittest.TestCase):
 
 class Tasks(unittest.TestCase):
     def test_a_refused_request_fails_its_task_only(self):
-        body = io.BytesIO(b"prompt is 8657 tokens; the context is 8192")
+        body = io.BytesIO(b"prompt is too long: 8657 tokens; the context is 8192")
         refused = urllib.error.HTTPError("url", 400, "Bad Request", None, body)
         task = {"id": "t", "kind": "text", "prompt": "?", "any": ["x"]}
         with mock.patch.object(tasks, "ask", side_effect=refused):
