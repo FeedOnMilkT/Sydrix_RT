@@ -391,20 +391,36 @@ class Calibration:
                  f"{sum(map(nothing.ms, prompts)):.0f} ms")  # fmt: skip
         return chosen
 
+    def balance(self, size: int) -> int:
+        """How many matrices of a model without experts to hand over, by a pass of two chunks: with
+        all of them the GPU waits for the Neural Engine. This hardly depends on the chunk's size,
+        while a size that is only tried with too many never looks worth it."""
+        tried = [Variant(size, 0, 0, n) for n in range(1, len(self.shapes.products) + 1)]
+        self.time(tried)
+        known = [v for v in tried if v in self.ratios]  # there was memory for these
+        if not known:
+            return len(self.shapes.products)
+        return min(known, key=lambda v: self.ratios[v][max(self.ratios[v])]).products
+
     def measure(self, sizes: Sequence[int], prompts: list[int], memory: int) -> list[Timed]:
         long = 2 * max(sizes)
         self.alone_runs.append(self.engine.seconds([*SHORT, long, 2 * long], [[]], None, ROUNDS)[0])
-        head = HEAD if self.shapes.experts else 0
+        if not self.shapes.experts:
+            first = sizes[len(sizes) // 2]
+            products = self.balance(first)
+            for size in sizes:
+                if size != first:
+                    self.time([Variant(size, 0, 0, products)])
+            return self.choose(prompts, memory)
         for size in sizes:
-            self.time([Variant(size, calls, head, len(self.shapes.products))
+            self.time([Variant(size, calls, HEAD, len(self.shapes.products))
                        for calls in self.shapes.calls])  # fmt: skip
         # Once the Neural Engine is what the GPU waits for, a smaller matrix is better off with it.
         for s in self.choose(prompts, memory):
             if fewer := [replace(s.variant, products=n) for n in range(1, s.variant.products)]:
                 self.time(fewer)
-        if self.shapes.experts:
-            for s in self.choose(prompts, memory):
-                self.time([replace(s.variant, head=other) for other in OTHER_HEADS])
+        for s in self.choose(prompts, memory):
+            self.time([replace(s.variant, head=other) for other in OTHER_HEADS])
         return self.choose(prompts, memory)
 
     def lock(self, chosen: list[Timed], memory: int) -> bool:

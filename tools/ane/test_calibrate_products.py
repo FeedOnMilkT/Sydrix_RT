@@ -176,15 +176,29 @@ class Dense(unittest.TestCase):
         self.assertEqual({g["kind"] for g in found["graphs"]}, {"product"})
         self.assertEqual((found["experts_head"], doc["version"]), (0, 4))
 
-    def test_only_the_matrices_are_measured(self):
+    def measured(self, slower_than_alone: float) -> list[Variant]:
+        """What is timed when one matrix is faster than the GPU alone and two take so much of it."""
         run, timed = calibration(), []
         run.shapes = DENSE
-        run.alone_runs, run.engine = [], SimpleNamespace(seconds=lambda *_: [{}])
-        run.time = timed.extend
-        run.choose = lambda *_: [c.Timed(Variant(512, 0, 0, 2), {512: 1.0})]
-        run.measure([512], [512], 0)
-        self.assertEqual({(v.calls, v.head) for v in timed}, {(0, 0)})
-        self.assertEqual({v.products for v in timed}, {1, 2})
+        run.alone_runs, run.engine, run.ratios = [], SimpleNamespace(seconds=lambda *_: [{}]), {}
+
+        def time(variants):
+            timed.extend(variants)
+            for v in variants:
+                pair = 0.9 if v.products == 1 else slower_than_alone
+                run.ratios[v] = {v.tokens: 1.5, 2 * v.tokens: pair}
+
+        run.time, run.choose = time, lambda *_: []
+        run.measure([256, 512, 1024], [512], 0)
+        return timed
+
+    def test_how_many_matrices_is_found_on_one_size(self):
+        for of_two, best in ((0.6, 2), (1.2, 1)):
+            timed = self.measured(of_two)
+            self.assertEqual({(v.calls, v.head) for v in timed}, {(0, 0)})
+            self.assertEqual({v.products for v in timed if v.tokens == 512}, {1, 2})
+            others = [(v.tokens, v.products) for v in timed if v.tokens != 512]
+            self.assertEqual(others, [(256, best), (1024, best)])
 
     def test_a_model_with_nothing_to_hand_over_is_refused(self):
         with self.assertRaises(SystemExit):
