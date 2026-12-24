@@ -1,9 +1,10 @@
 """Measures the ChipProfile row of this Mac's GPU (docs/dev/extending.md).
 
-For every model given, sweeps for each dtype of its matrices the launch shape of the GEMV and the row
-count from which the GEMM wins, then the simdgroups of the decode attention, and prints the values to
-put in this chip's row in engine/src/backends/metal/chip_profile.cpp. A shape only replaces the current one
-when it is more than 1% faster, so noise does not change the table. Runs one model at a time.
+For every model given, sweeps for each dtype of its matrices the launch shape of the GEMV and the
+row count from which the GEMM wins, then the simdgroups of the decode attention, and prints the
+values to put in this chip's row in engine/src/backends/metal/chip_profile.cpp. A shape only
+replaces the current one when it is more than 1% faster, so noise does not change the table. Runs
+one model at a time.
 
 Take the largest model that fits comfortably: small ones hide the matmuls behind fixed costs.
 A file tunes the dtypes that make up most of what a token reads; those below MIN_SHARE are left out,
