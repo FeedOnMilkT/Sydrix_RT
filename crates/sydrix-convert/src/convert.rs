@@ -2,12 +2,12 @@
 //! out tensors -> `.sdx` (sdx-format.md §2.5). Only quantized models are converted (ADR-002,
 //! ADR-004): every value is kept bit-exact.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
-use crate::arch::{self, ArchError, ArchPlan, OutTensor};
+use crate::arch::{self, ArchError, ArchPlan, OutTensor, RowRuns};
 use crate::dtype::{self, DtypeError};
 use crate::sdx::{self, Dtype, TENSOR_ALIGNMENT, TensorSpec, WriteError, align_up};
 use crate::source::{HfSnapshot, SourceError, SourceTensor, SrcType, WeightSet};
@@ -79,8 +79,11 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> ConvertError + '_ {
 
 /// The shape of a source tensor as compared with the planned output. A plain tensor may come
 /// from a source with extra singleton dims (GGUF stores a conv kernel as `[c, 1, k]` and a
-/// per-head scalar as `[h, 1]`); they are dropped.
+/// per-head scalar as `[h, 1]`); they are dropped. A vector is its source's values in order.
 fn source_shape(out: &OutTensor, shape: &[usize]) -> Vec<u64> {
+    if out.shape.len() == 1 {
+        return vec![shape.iter().map(|&d| d as u64).product()];
+    }
     let keep_all = out.groups > 1 || shape.len() <= out.shape.len();
     shape
         .iter()
@@ -90,15 +93,18 @@ fn source_shape(out: &OutTensor, shape: &[usize]) -> Vec<u64> {
 }
 
 /// Checks the plan against the actual weights before anything is written: every planned source
-/// exists with a matching shape, every source tensor is used exactly once (an unmapped tensor
+/// exists with a matching shape, every row of every source tensor is used exactly once (an unmapped tensor
 /// means the family module misunderstands this checkpoint), and dropped duplicates really are
 /// bit-identical. Unused sources are only tolerated when `truncated` drops layers on purpose.
 fn check_plan(plan: &ArchPlan, weights: &WeightSet, truncated: bool) -> Result<(), ConvertError> {
     let mut used = BTreeSet::new();
+    let mut picked: BTreeMap<&str, Vec<bool>> = BTreeMap::new(); // which rows are used
     for out in &plan.tensors {
         let mut rows = 0_u64;
         for (idx, name) in out.sources.iter().enumerate() {
-            if !used.insert(name.as_str()) {
+            let runs = out.picked_rows(idx);
+            let first_use = used.insert(name.as_str());
+            if !first_use && (runs.is_none() || !picked.contains_key(name.as_str())) {
                 return Err(ConvertError::Check(format!("source '{name}' used twice")));
             }
             let src = weights.get(name).ok_or_else(|| {
@@ -124,6 +130,25 @@ fn check_plan(plan: &ArchPlan, weights: &WeightSet, truncated: bool) -> Result<(
             }
             rows += if grouped {
                 shape[0] * shape[1]
+            } else if let Some(runs) = runs {
+                let bad = |what| {
+                    ConvertError::Check(format!("'{}': {runs:?} of '{name}' {what}", out.name))
+                };
+                let taken = picked
+                    .entry(name)
+                    .or_insert_with(|| vec![false; shape[0] as usize]);
+                let mut count = 0;
+                for row in runs
+                    .ranges(shape[0])
+                    .ok_or_else(|| bad("do not fit"))?
+                    .flatten()
+                {
+                    if std::mem::replace(&mut taken[row as usize], true) {
+                        return Err(bad("are used twice"));
+                    }
+                    count += 1;
+                }
+                count
             } else {
                 shape[0]
             };
@@ -134,6 +159,11 @@ fn check_plan(plan: &ArchPlan, weights: &WeightSet, truncated: bool) -> Result<(
                 out.name, out.shape[0]
             )));
         }
+    }
+    if let Some((name, _)) = picked.iter().find(|(_, rows)| rows.contains(&false)) {
+        return Err(ConvertError::Check(format!(
+            "'{name}': some rows are not used"
+        )));
     }
     for (dup, original) in &plan.dropped_duplicates {
         let Some(d) = weights.get(dup) else { continue };
@@ -178,12 +208,30 @@ fn matrix_dtype(name: &str, src: SrcType) -> Result<Dtype, ConvertError> {
     })
 }
 
+/// A source tensor, or the rows of it that count.
+#[derive(Clone)]
+struct Source {
+    name: String,
+    rows: Option<RowRuns>,
+}
+
+fn sources_of(t: &OutTensor) -> Vec<Source> {
+    t.sources
+        .iter()
+        .enumerate()
+        .map(|(idx, name)| Source {
+            name: name.clone(),
+            rows: t.picked_rows(idx),
+        })
+        .collect()
+}
+
 /// One tensor as written to the file: a planned output tensor, or a row part of one.
 struct Segment {
     name: String,
     dtype: Dtype,
     shape: Vec<u64>,
-    sources: Vec<String>,
+    sources: Vec<Source>,
     /// See [`OutTensor::groups`].
     groups: u64,
     /// See [`OutTensor::tail`].
@@ -204,7 +252,7 @@ fn segments(plan: &ArchPlan, weights: &WeightSet) -> Result<Vec<Segment>, Conver
                 name: t.name.clone(),
                 dtype: Dtype::F32,
                 shape: t.shape.clone(),
-                sources: t.sources.clone(),
+                sources: sources_of(t),
                 groups: 1,
                 tail: 0,
             });
@@ -229,30 +277,31 @@ fn segments(plan: &ArchPlan, weights: &WeightSet) -> Result<Vec<Segment>, Conver
                 name: t.name.clone(),
                 dtype: Dtype::F32,
                 shape: t.shape.clone(),
-                sources: t.sources.clone(),
+                sources: sources_of(t),
                 groups: 1,
                 tail: 0,
             });
             continue;
         }
         // (dtype, rows, sources) per run of consecutive sources with the same stored dtype.
-        let mut runs: Vec<(Dtype, u64, Vec<String>)> = Vec::new();
-        for (idx, name) in t.sources.iter().enumerate() {
+        let mut runs: Vec<(Dtype, u64, Vec<Source>)> = Vec::new();
+        for (idx, source) in sources_of(t).into_iter().enumerate() {
+            let name = &source.name;
             let src = weights
                 .get(name)
                 .ok_or_else(|| ConvertError::Check(format!("missing source '{name}'")))?;
             let dtype = matrix_dtype(name, src.dtype)?;
-            let rows = if t.is_grouped(idx) {
-                (src.shape[0] * src.shape[1]) as u64
-            } else {
-                src.shape[0] as u64
+            let rows = match source.rows {
+                _ if t.is_grouped(idx) => (src.shape[0] * src.shape[1]) as u64,
+                Some(runs) => src.shape[0] as u64 / runs.step * runs.count,
+                None => src.shape[0] as u64,
             };
             match runs.last_mut() {
-                Some((d, r, names)) if *d == dtype => {
+                Some((d, r, sources)) if *d == dtype => {
                     *r += rows;
-                    names.push(name.clone());
+                    sources.push(source);
                 }
-                _ => runs.push((dtype, rows, vec![name.clone()])),
+                _ => runs.push((dtype, rows, vec![source])),
             }
         }
         if t.groups > 1 && runs.len() > 1 {
@@ -297,7 +346,7 @@ fn produce(seg: &Segment, weights: &WeightSet) -> Result<Vec<u8>, ConvertError> 
     let sources = seg
         .sources
         .iter()
-        .map(|name| {
+        .map(|Source { name, .. }| {
             weights
                 .get(name)
                 .ok_or_else(|| ConvertError::Check(format!("missing source '{name}'")))
@@ -327,7 +376,14 @@ fn produce(seg: &Segment, weights: &WeightSet) -> Result<Vec<u8>, ConvertError> 
     };
     let (stacks, tail) = sources.split_at(sources.len() - seg.tail);
     for group in 0..groups {
-        for (src, name) in stacks.iter().zip(&seg.sources) {
+        for (src, Source { name, rows }) in stacks.iter().zip(&seg.sources) {
+            if let Some(runs) = rows {
+                let row = src.data.len() / src.shape[0];
+                for r in runs.ranges(src.shape[0] as u64).into_iter().flatten() {
+                    append(src, &src.data[r.start as usize * row..r.end as usize * row])?;
+                }
+                continue;
+            }
             let run = src.data.len() / groups;
             let data = src
                 .data
@@ -349,7 +405,9 @@ fn produce(seg: &Segment, weights: &WeightSet) -> Result<Vec<u8>, ConvertError> 
 fn read_config(dir: &Path) -> Result<Value, ConvertError> {
     let path = dir.join("config.json");
     let text = std::fs::read_to_string(&path).map_err(io(&path))?;
-    serde_json::from_str(&text).map_err(ConvertError::ConfigJson)
+    serde_json::from_str(&text)
+        .map(arch::text_config)
+        .map_err(ConvertError::ConfigJson)
 }
 
 /// Converts one snapshot. Output is deterministic: same snapshot + options + converter version
@@ -379,7 +437,7 @@ pub fn convert(opts: &ConvertOptions) -> Result<ConvertReport, ConvertError> {
     if let Some(n) = opts.max_layers {
         arch::truncate_layers(&mut config, n)?;
     }
-    let plan = arch::plan(&config)?;
+    let mut plan = arch::plan(&config)?;
     let quant_label = gguf.quant_label().unwrap_or_else(|| "GGUF".into());
     let source = json!({
         "kind": "hf",
@@ -400,7 +458,13 @@ pub fn convert(opts: &ConvertOptions) -> Result<ConvertReport, ConvertError> {
         if let Some(n) = opts.max_layers {
             arch::truncate_layers(&mut base_config, n)?;
         }
-        let base_arch = arch::plan(&base_config)?.arch;
+        let mut base_arch = arch::plan(&base_config)?.arch;
+        // One architecture may be published with several limits; the lowest one is safe.
+        let limit = |arch: &Value| arch["context_length"].as_u64();
+        if let (Some(a), Some(b)) = (limit(&plan.arch), limit(&base_arch)) {
+            plan.arch["context_length"] = a.min(b).into();
+            base_arch["context_length"] = a.min(b).into();
+        }
         if base_arch != plan.arch {
             return Err(ConvertError::Check(format!(
                 "{} describes a different model than the weights:\n  weights: {}\n  {}: {}",

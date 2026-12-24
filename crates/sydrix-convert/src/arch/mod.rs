@@ -8,12 +8,40 @@
 //! safetensors or from GGUF gets the same ArchDescriptor and fusion.
 
 pub mod bailing;
+mod gguf_plan;
 pub mod mellum;
+pub mod nemotron_h;
 pub mod qwen3;
+pub mod qwen35;
+
+use std::ops::Range;
 
 use serde_json::Value;
 
 use crate::gguf::GgufFile;
+
+/// Some rows of a source: `count` of them from `first` on, and again every `step` rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowRuns {
+    pub first: u64,
+    pub count: u64,
+    pub step: u64,
+}
+
+impl RowRuns {
+    /// The runs in a source of `rows` rows, which must be a whole number of steps.
+    pub fn ranges(self, rows: u64) -> Option<impl Iterator<Item = Range<u64>>> {
+        let fits = self.count > 0
+            && self.first + self.count <= self.step
+            && rows.is_multiple_of(self.step);
+        fits.then(|| {
+            (0..rows / self.step).map(move |i| {
+                let at = i * self.step + self.first;
+                at..at + self.count
+            })
+        })
+    }
+}
 
 /// One canonical output tensor (arch-descriptor.md §5).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +66,9 @@ pub struct OutTensor {
     /// With `groups > 1`: how many of the last sources are plain 2-D matrices appended whole
     /// after the interleaved block (the shared experts follow the routed ones).
     pub tail: usize,
+    /// By index into `sources`: those that give only some of their rows. The rest must be used
+    /// elsewhere, by this tensor or another.
+    pub picked: Vec<(usize, RowRuns)>,
 }
 
 impl OutTensor {
@@ -49,7 +80,21 @@ impl OutTensor {
             groups: 1,
             full_precision: false,
             tail: 0,
+            picked: Vec::new(),
         }
+    }
+
+    pub fn picking(mut self, source: usize, rows: RowRuns) -> Self {
+        self.picked.push((source, rows));
+        self
+    }
+
+    /// The rows that source `idx` gives; `None`: all.
+    pub fn picked_rows(&self, idx: usize) -> Option<RowRuns> {
+        self.picked
+            .iter()
+            .find(|(i, _)| *i == idx)
+            .map(|(_, rows)| *rows)
     }
 
     pub fn interleaved(mut self, groups: u64) -> Self {
@@ -106,7 +151,8 @@ struct Family {
     gguf_arch: &'static str,
     plan: fn(&Value) -> Result<ArchPlan, ArchError>,
     config_from_gguf: fn(&GgufFile) -> Result<Value, ArchError>,
-    /// llama.cpp tensor name -> HF name.
+    /// llama.cpp tensor name -> the name in the plan's sources: HF's, or its own where
+    /// llama.cpp's converter changed the tensors as well.
     rename: fn(&str) -> String,
     /// Writes into config.json the per-layer facts that derive from the full layer count, so
     /// that [`truncate_layers`] keeps the kind of every layer it keeps.
@@ -140,11 +186,42 @@ const FAMILIES: &[Family] = &[
         rename: bailing::hf_name,
         pin_layers: Some(bailing::pin_layer_types),
     },
+    Family {
+        model_type: "qwen3_5_text",
+        gguf_arch: "qwen35",
+        plan: qwen35::plan,
+        config_from_gguf: qwen35::config_from_gguf,
+        rename: str::to_string,
+        pin_layers: None,
+    },
+    Family {
+        model_type: "nemotron_h",
+        gguf_arch: "nemotron_h",
+        plan: nemotron_h::plan,
+        config_from_gguf: nemotron_h::config_from_gguf,
+        rename: str::to_string,
+        pin_layers: None,
+    },
 ];
 
 fn supported() -> String {
     let names: Vec<_> = FAMILIES.iter().map(|f| f.model_type).collect();
     names.join(", ")
+}
+
+/// The language model's part of a config.json: multimodal checkpoints nest it.
+pub fn text_config(mut config: Value) -> Value {
+    let Some(mut text) = config
+        .get_mut("text_config")
+        .filter(|t| t.is_object())
+        .map(Value::take)
+    else {
+        return config;
+    };
+    if text.get("tie_word_embeddings").is_none() {
+        text["tie_word_embeddings"] = config["tie_word_embeddings"].take();
+    }
+    text
 }
 
 /// Plans the conversion of the family named by `config.json`'s `model_type`.
