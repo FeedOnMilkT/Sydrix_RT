@@ -73,11 +73,12 @@
 
 | Local File | Topic | Status | Summary |
 | :--- | :--- | :--- | :--- |
-| [`../dev/development-plan.md`](../dev/development-plan.md) | 正式开发计划 | `accepted` | BaseRT 蓝本 + CPU/GPU/ANE 极致异构（roofline/profiling/DP 放置、NPUMoE 式 ANE-MoE）、dedicated/companion 档位、模型解耦、P0–P7 里程碑；P0、P1 已完成（P1：量化 GGUF 闭环 + pi 工具调用对话，§3.3 有 pi 接入步骤）；P2、P3、P4 已完成（验收见 bench-p2-gpu-m2pro、bench-p3-split-calibration-m2pro、bench-p4-hetero-m2pro），下一步 P5。 |
+| [`../dev/development-plan.md`](../dev/development-plan.md) | 正式开发计划 | `accepted` | BaseRT 蓝本 + CPU/GPU/ANE 极致异构（roofline/profiling/DP 放置、NPUMoE 式 ANE-MoE）、dedicated/companion 档位、模型解耦、P0–P7 里程碑；P0、P1 已完成（P1：量化 GGUF 闭环 + pi 工具调用对话，§3.3 有 pi 接入步骤）；P2、P3、P4 已完成（验收见 bench-p2-gpu-m2pro、bench-p3-split-calibration-m2pro、bench-p4-hetero-m2pro）；P5 的 Mellum 已跑通并优化完一轮（见最新交接），收尾后进入 P6（Ling）。 |
 | [`../dev/p4-okr.md`](../dev/p4-okr.md) | P4 OKR | `accepted` | 按实测 roofline 天花板定的、几乎无法完成的 P4 目标（速度、档位、评测、KV、Core AI、架构约束）；2026-12-23 打分 0.63；退出标准仍以开发计划为准。 |
 | [`../dev/p5-okr.md`](../dev/p5-okr.md) | P5 OKR | `draft` | Mellum2.1-12B-A2.5B 的努力方向：对话时间按 roofline 定（agent 7.0 s、chat 6.5 s），ANE 分担热专家且不丢 token，校准以整段对话为目标、内存和精度为约束；退出标准仍以开发计划为准。 |
 | [`../dev/extending.md`](../dev/extending.md) | 扩展与移植指南 | `accepted` | 每种扩展（芯片、档位、dtype、Block、模型家族、对话格式）改哪一处表；换一台 Mac 的步骤（测试 → `scripts/dev tune-gpu` → 加一行参数）；内核契约与可调参数；目前限制（只在 M2 Pro 实测，不支持 iOS）。 |
-| [`../dev/handoffs/2026-12-23-p4-complete.md`](../dev/handoffs/2026-12-23-p4-complete.md) | 交接 2026-12-23：P4 完成，从 P5 开始 | `accepted` | P4 各部分的结果与代码位置、验证快照、ANE 图 / 评测 / 磁盘的注意事项、P5 起点与遗留项；写作时改动未提交。**最新交接，接手先读。** |
+| [`../dev/handoffs/2026-12-24-p5-mellum-on-both-units.md`](../dev/handoffs/2026-12-24-p5-mellum-on-both-units.md) | 交接 2026-12-24：P5 的 Mellum 跑通并优化完一轮 | `accepted` | Mellum2.1 Instruct 与 Thinking 在 16 GB 上用 GPU + ANE 跑并接入 pi；提交清单、速度与剩余空间、代码位置、验证快照、注意事项、踩过的坑（系统、评测、pi、操作）；P5 剩余两项测试、P6（Ling）的起点。**最新交接，接手先读。** |
+| [`../dev/handoffs/2026-12-23-p4-complete.md`](../dev/handoffs/2026-12-23-p4-complete.md) | 交接 2026-12-23：P4 完成，从 P5 开始 | `accepted` | P4 各部分的结果与代码位置、验证快照、ANE 图 / 评测 / 磁盘的注意事项、P5 起点与遗留项；写作时改动未提交。 |
 | [`../dev/handoffs/2026-12-22-macos27-core-ai-and-eval.md`](../dev/handoffs/2026-12-22-macos27-core-ai-and-eval.md) | 交接 2026-12-22：macOS 27、Core AI 与 P4 起点 | `accepted` | 升级 macOS 27 后的检查单和对照数据；Core AI 后端的接口、做法和要先回答的问题；已确认的 P4 顺序（先做评测）。 |
 | [`../dev/handoffs/2026-12-22-p3-complete.md`](../dev/handoffs/2026-12-22-p3-complete.md) | 交接 2026-12-22：P3 完成，从 P4 开始 | `accepted` | GPU + ANE 切分 prefill 的结果与代码位置、NaN 与死锁的修复、验证快照、ANE 图 / 缓存 / golden 的注意事项、P4 起点与遗留项。 |
 | [`../dev/handoffs/2026-12-22-p2-merged-start-p3.md`](../dev/handoffs/2026-12-22-p2-merged-start-p3.md) | 交接 2026-12-22：P2 已合并，从 P3 开始 | `accepted` | P2 与整理已快进合并进 main 并推送；gguf-f32 缓存已删；P3 的起点、建议顺序、约束与遗留项。 |
