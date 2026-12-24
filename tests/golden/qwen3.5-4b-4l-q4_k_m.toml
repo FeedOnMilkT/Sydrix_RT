@@ -1,0 +1,59 @@
+# Golden cases for Qwen3.5-4B (qwen3_5, ADR-003 tier 3, P7): the text model only (the repo's
+# vision tower is not built). Three gated delta net layers (linear attention, recurrent, 32 value
+# heads on 16 key heads) then one full-attention layer with an output gate and partial RoPE,
+# repeated; every layer has a dense SwiGLU FFN; embeddings are tied. Both sides are cut to 4 layers
+# (0-2 linear_attention, 3 full_attention, the first period of layer_types): the reference is HF's
+# transformers `qwen3_5` text model with the Q4_K_M GGUF's dequantized weights of those layers
+# (llama.cpp's changes to the weights are undone in tools/golden/gguf_reference.py: norm weights
+# + 1, value heads reordered, -exp(A_log)); the engine runs the same cut converted by
+# `sydrix convert --layers 4` into the golden directory (see test_golden.cpp). A truncated model
+# writes nonsense, so there are no greedy or chat cases. Exported by
+# `scripts/dev golden tests/golden/qwen3.5-4b-4l-q4_k_m.toml`.
+
+[model]
+id = "qwen3.5-4b-4l-q4_k_m"
+hf = "Qwen/Qwen3.5-4B"     # config + tokenizer
+revision = "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a"
+dtype = "float32"
+
+[model.gguf]
+hf = "unsloth/Qwen3.5-4B-GGUF"
+revision = "e87f176479d0855a907a41277aca2f8ee7a09523"
+file = "Qwen3.5-4B-Q4_K_M.gguf"
+layers = 4
+
+# Thresholds (cosine >= 0.999, top-1 >= 99%) live in engine/tests/test_golden.cpp.
+
+[[case]]
+name = "prefill-en"
+kind = "prefill"
+text = "The capital of France is"
+
+[[case]]
+name = "prefill-zh"
+kind = "prefill"
+text = "统一内存架构让 CPU、GPU 和神经网络引擎共享同一块物理内存，"
+
+[[case]]
+name = "prefill-code"
+kind = "prefill"
+text = "fn align_up(value: u64, alignment: u64) -> u64 {\n"
+
+# The three prompts above are 5 to 23 tokens: too short for a recurrent state to show drift. This
+# one is 256 tokens (the start of the text tf-long reads), with all the per-layer dumps; the
+# gated delta net prefill beyond 64 tokens runs in chunks in the original.
+[[case]]
+name = "prefill-long"
+kind = "prefill"
+git_commit = "815396e"
+path = "docs/dev/development-plan.md"
+max_tokens = 256
+
+# Long enough to run the delta-rule state through 1400 steps; per-position argmax / top-k only.
+[[case]]
+name = "tf-long"
+kind = "teacher_forced"
+git_commit = "815396e"
+path = "docs/dev/development-plan.md"  # mixed Chinese / English / Markdown, 9k+ tokens
+max_tokens = 1400
+topk = 32

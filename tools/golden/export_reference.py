@@ -14,13 +14,16 @@ Keys per case kind (all float arrays are float32; token arrays int32):
                   [N,K]; step_logsumexp [N]           (step s = logits that chose generated[s])
 
 `layers.{i}.attn_out` is the mixer output before the residual add, `ffn_out` the FFN output
-before its residual add, `out` the residual stream after layer i (arch-descriptor.md §3.2).
+before its residual add, `out` the residual stream after layer i (arch-descriptor.md §3.2). A
+layer without a mixer or without an FFN has no such key: Nemotron-H's layers have one
+sub-block each, so each has either attn_out (Mamba-2 or attention) or ffn_out (MLP).
 
 The reference is the HF architecture with the GGUF's dequantized weights (ADR-002 Q7, see
 gguf_reference.py): the HF repo in [model] supplies config and tokenizer only, the GGUF file in
 [model.gguf] supplies the (memory-mapped) weights. An architecture without a transformers class
 (Ling, CUSTOM_FAMILIES in gguf_reference.py) runs on a plain PyTorch re-implementation in
-tools/golden/ instead; its case file may sit next to it. Float models are not a target (ADR-004).
+tools/golden/ instead; its case file may sit next to it. A repo that holds a multimodal config
+(Qwen3.5) gives its text model only. Float models are not a target (ADR-004).
 `cases_from` names the shared case file. It runs on CPU with eager attention in the case
 file's dtype, so results are deterministic; files come from $HF_HUB_CACHE only
 (scripts/dev hf-fetch first), no network.
@@ -40,6 +43,7 @@ import hashlib
 import json
 import subprocess
 import tomllib
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -63,20 +67,58 @@ def f32(x: torch.Tensor) -> np.ndarray:
     return x.detach().float().cpu().numpy()
 
 
+@dataclass(frozen=True)
+class TapSpec:
+    """Where the taps of a model family sit: `embed` and `norm` are attributes of model.model;
+    a layer's mixer is the first of `mixers` it has, its FFN the first of `ffns`. A layer with
+    one sub-block only (Nemotron-H) keeps it in the attribute `single`, and the config's
+    layer_types say which of the two it is."""
+
+    embed: str = "embed_tokens"
+    norm: str = "norm"
+    mixers: tuple[str, ...] = ("self_attn", "linear_attn")
+    ffns: tuple[str, ...] = ("mlp",)
+    single: str | None = None
+
+
+# Keyed by config.model_type; everything else is the standard HF decoder layout.
+TAP_SPECS = {
+    "nemotron_h": TapSpec(embed="embeddings", norm="norm_f", mixers=(), ffns=(), single="mixer")
+}
+# config.layer_types of a one-sub-block layer -> the key it is stored under
+SINGLE_ROLES = {
+    "linear_attention": "attn_out",
+    "full_attention": "attn_out",
+    "mlp": "ffn_out",
+    "moe": "ffn_out",
+}
+
+
 class LayerTaps:
-    """Forward hooks on the standard HF decoder layout (model.model.{embed_tokens,layers,norm}).
-    A MoE block that returns (output, expert ids) also stores its routing."""
+    """Forward hooks on the decoder of model.model, found by role (see TapSpec): embd, per layer
+    attn_out (the mixer) and ffn_out (a layer may have only one of them) and out, and
+    output_norm. A MoE block that returns (output, expert ids) also stores its routing."""
 
     def __init__(self, model: torch.nn.Module) -> None:
         self.store: dict[str, np.ndarray] = {}
         self.handles = []
         inner = model.model
-        self._hook(inner.embed_tokens, "embd")
+        spec = TAP_SPECS.get(getattr(model.config, "model_type", ""), TapSpec())
+        self._hook(getattr(inner, spec.embed), "embd")
         for i, layer in enumerate(inner.layers):
-            self._hook(layer.self_attn, f"layers.{i}.attn_out")
-            self._hook(layer.mlp, f"layers.{i}.ffn_out")
+            roles = {}
+            for role, names in (("attn_out", spec.mixers), ("ffn_out", spec.ffns)):
+                found = next((n for n in names if hasattr(layer, n)), None)
+                if found:
+                    roles[role] = getattr(layer, found)
+            if spec.single:
+                roles[SINGLE_ROLES[model.config.layer_types[i]]] = getattr(layer, spec.single)
+            if not roles:
+                raise SystemExit(f"layer {i} has neither a mixer nor an FFN to tap")
+            for role, module in roles.items():
+                self._hook(module, f"layers.{i}.{role}")
             self._hook(layer, f"layers.{i}.out")
-        self._hook(inner.norm, "output_norm")
+        self._hook(getattr(inner, spec.norm), "output_norm")
 
     def _hook(self, module: torch.nn.Module, key: str) -> None:
         def fn(_module: torch.nn.Module, _inputs: Any, output: Any) -> None:

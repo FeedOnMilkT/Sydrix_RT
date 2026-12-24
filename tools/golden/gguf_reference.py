@@ -9,12 +9,13 @@ an .npy cache under .scratch/gguf-f32/, and the parameters are memory-mapped fro
 pages weights in from disk during the forward pass instead of holding all of them. The HF
 repo's own safetensors are never needed (config + tokenizer only).
 
-Only architectures whose GGUF tensors map 1:1 onto HF tensors (or are plain concatenations of
-them, like Mellum's fused gate/up experts) are listed; an architecture whose llama.cpp
-conversion transforms weights (e.g. LLaMA's Q/K row permutation) needs the inverse transform
-here before it can be added. A family without a transformers class (CUSTOM_FAMILIES) has its own
-module here in tools/golden/ and chooses its parameter layout, so it can hold such transformed
-tensors as they are (Ling's MLA k_b / v_b).
+Architectures whose GGUF tensors map 1:1 onto HF tensors (or are plain concatenations of them,
+like Mellum's fused gate/up experts) need only a name map. One whose llama.cpp conversion
+changed values (Qwen3.5: norm weights + 1, value heads reordered, A_log as -exp(A_log); Nemotron-H:
+Q/K row permutation, reshaped SSM parameters) lists the inverse of each change in UNDO; it runs
+once per tensor, on the dequantized values, before they land in the cache. A family without a
+transformers class (CUSTOM_FAMILIES) has its own module here in tools/golden/ and chooses its
+parameter layout, so it can hold such transformed tensors as they are (Ling's MLA k_b / v_b).
 
 `layers` truncates the model (ADR-003 tier 3, families without a small model): only the tensors
 of the first `layers` blocks are dequantized and loaded, so HF's config must be cut the same way
@@ -28,8 +29,9 @@ import contextlib
 import importlib
 import json
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
@@ -112,6 +114,48 @@ BAILING_NAMES = {
     "ffn_down_shexp": "mlp.shared_experts.down_proj",
 }
 BLOCK_NAMES["bailingmoe3"] = BAILING_NAMES
+# Qwen3.5 (qwen3_5, text model only): gated delta net layers (ssm_*, attn_qkv / attn_gate) and
+# full attention layers (attn_q ...), each followed by a dense SwiGLU FFN; embeddings are tied.
+BLOCK_NAMES["qwen35"] = {
+    "attn_norm": "input_layernorm",
+    "post_attention_norm": "post_attention_layernorm",
+    "attn_q": "self_attn.q_proj",
+    "attn_k": "self_attn.k_proj",
+    "attn_v": "self_attn.v_proj",
+    "attn_output": "self_attn.o_proj",
+    "attn_q_norm": "self_attn.q_norm",
+    "attn_k_norm": "self_attn.k_norm",
+    "attn_qkv": "linear_attn.in_proj_qkv",
+    "attn_gate": "linear_attn.in_proj_z",
+    "ssm_beta": "linear_attn.in_proj_b",
+    "ssm_alpha": "linear_attn.in_proj_a",
+    "ssm_a": "linear_attn.A_log",
+    "ssm_dt": "linear_attn.dt_bias",
+    "ssm_conv1d": "linear_attn.conv1d",
+    "ssm_norm": "linear_attn.norm",
+    "ssm_out": "linear_attn.out_proj",
+    "ffn_gate": "mlp.gate_proj",
+    "ffn_up": "mlp.up_proj",
+    "ffn_down": "mlp.down_proj",
+}
+# Nemotron-H: every block has an attn_norm and exactly one sub-block, in HF always `mixer`: a
+# Mamba-2 mixer (ssm_*), an attention (attn_*) or a plain up / down MLP (ffn_*).
+BLOCK_NAMES["nemotron_h"] = {
+    "attn_norm": "norm",
+    "attn_q": "mixer.q_proj",
+    "attn_k": "mixer.k_proj",
+    "attn_v": "mixer.v_proj",
+    "attn_output": "mixer.o_proj",
+    "ssm_in": "mixer.in_proj",
+    "ssm_conv1d": "mixer.conv1d",
+    "ssm_a": "mixer.A_log",
+    "ssm_d": "mixer.D",
+    "ssm_dt": "mixer.dt_bias",
+    "ssm_norm": "mixer.norm",
+    "ssm_out": "mixer.out_proj",
+    "ffn_up": "mixer.up_proj",
+    "ffn_down": "mixer.down_proj",
+}
 # Families without a transformers class: GGUF architecture -> module in this directory with
 # load_config(hf_dir) -> config and build(config) -> model (parameters on the meta device).
 CUSTOM_FAMILIES = {"bailingmoe3": "bailing_hybrid"}
@@ -128,6 +172,7 @@ BARE_PARAMS = {
     "attn_k_b",
     "attn_v_b",
     "ssm_a",
+    "ssm_d",
     "ssm_dt",
 }
 CHUNK_FLOATS = 1 << 24  # dequantize at most this many values at a time (64 MB of float32)
@@ -136,12 +181,145 @@ GLOBAL_NAMES = {
     "output_norm.weight": "model.norm.weight",
     "output.weight": "lm_head.weight",
 }
+GLOBAL_OVERRIDES = {
+    "nemotron_h": {
+        "token_embd.weight": "model.embeddings.weight",
+        "output_norm.weight": "model.norm_f.weight",
+    }
+}
 BLOCK_RE = re.compile(r"^blk\.(\d+)\.([a-z0-9_]+?)(?:\.(weight|bias))?$")
+
+# --- Undoing llama.cpp's conversion ---------------------------------------------------------
+# HF value = undo(GGUF value), on a float32 array in numpy (outermost-first) shape; `cfg` is the
+# HF config. UNDO[arch] is keyed by the tensor name without "blk.<N>.".
+Undo = Callable[[np.ndarray, Any], np.ndarray]
+
+
+def minus_one(x: np.ndarray, cfg: Any) -> np.ndarray:
+    """Qwen3.5's RMSNorm computes (1 + w) * x and llama.cpp stored 1 + w."""
+    return x - 1.0
+
+
+def grouped_v(x: np.ndarray, axis: int, k_heads: int, v_heads: int, head_dim: int) -> np.ndarray:
+    """Inverse of llama.cpp's _reorder_v_heads along `axis`. HF groups the value heads by key head
+    (value head h belongs to key head h // r); llama.cpp tiled them (head i to key head i mod
+    k_heads) so that ggml can broadcast. Fails if the axis is not v_heads * head_dim long."""
+    shape = x.shape
+    tiled = x.reshape(*shape[:axis], v_heads // k_heads, k_heads, head_dim, *shape[axis + 1 :])
+    return np.swapaxes(tiled, axis, axis + 1).reshape(shape)
+
+
+def log_of_negated(x: np.ndarray) -> np.ndarray:
+    """A_log from the stored -exp(A_log); fails when x is not strictly negative and finite."""
+    if not (np.isfinite(x).all() and (x < 0).all()):
+        raise SystemExit(f"ssm_a is not -exp(A_log): min {x.min()}, max {x.max()}")
+    return np.log(-x.astype(np.float64)).astype(np.float32)
+
+
+def qwen_v_heads(per_head: str) -> Callable[[np.ndarray, Any], np.ndarray]:
+    """Rows (axis 0) of a tensor with one block of `per_head` ("v": head_v_dim, "1": one row)
+    per value head."""
+
+    def undo(x: np.ndarray, cfg: Any) -> np.ndarray:
+        dim = cfg.linear_value_head_dim if per_head == "v" else 1
+        return grouped_v(x, 0, cfg.linear_num_key_heads, cfg.linear_num_value_heads, dim)
+
+    return undo
+
+
+def qwen_qkv(x: np.ndarray, cfg: Any) -> np.ndarray:
+    """in_proj_qkv: q and k rows were kept, only the value rows (after them) were reordered."""
+    qk = 2 * cfg.linear_num_key_heads * cfg.linear_key_head_dim
+    v = qwen_v_heads("v")(x[qk:], cfg)
+    return np.concatenate([x[:qk], v])
+
+
+def qwen_out(x: np.ndarray, cfg: Any) -> np.ndarray:
+    """out_proj: the columns (axis 1) follow the value heads."""
+    return grouped_v(
+        x,
+        1,
+        cfg.linear_num_key_heads,
+        cfg.linear_num_value_heads,
+        cfg.linear_value_head_dim,
+    )
+
+
+def qwen_a_log(x: np.ndarray, cfg: Any) -> np.ndarray:
+    return qwen_v_heads("1")(log_of_negated(x), cfg)
+
+
+def unpermute_heads(heads: str) -> Undo:
+    """Inverse of LlamaModel.permute (rows of Q / K swap from halves to pairs inside every head),
+    which the converter applies to every `q_proj` / `k_proj` of a GraniteHybrid-derived model,
+    Nemotron-H included. Nemotron-H has no RoPE and the same permutation hits Q and K, so the
+    attention scores do not depend on it; undone anyway so that the weights are HF's. `heads` names
+    the config attribute with the head count (num_attention_heads for Q, num_key_value_heads for
+    K)."""
+
+    def undo(x: np.ndarray, cfg: Any) -> np.ndarray:
+        n = getattr(cfg, heads)
+        paired = x.reshape(n, x.shape[0] // n // 2, 2, *x.shape[1:])
+        return np.swapaxes(paired, 1, 2).reshape(x.shape)
+
+    return undo
+
+
+def depthwise(x: np.ndarray, cfg: Any) -> np.ndarray:
+    """conv1d weight [C, K] -> [C, 1, K]."""
+    return x.reshape(x.shape[0], 1, x.shape[1])
+
+
+def qwen_conv(x: np.ndarray, cfg: Any) -> np.ndarray:
+    """conv1d [C, K] -> [C, 1, K]; its channels are laid out like the rows of in_proj_qkv."""
+    return depthwise(qwen_qkv(x, cfg), cfg)
+
+
+def flat(x: np.ndarray, cfg: Any) -> np.ndarray:
+    """Nemotron-H's ssm_d [H, 1] and ssm_norm [groups, W / groups] back to one dimension."""
+    return x.reshape(-1)
+
+
+def nemotron_a_log(x: np.ndarray, cfg: Any) -> np.ndarray:
+    return log_of_negated(x).reshape(-1)
+
+
+UNDO: dict[str, dict[str, Undo]] = {
+    "qwen35": {
+        **{
+            n: minus_one
+            for n in (
+                "attn_norm.weight",
+                "post_attention_norm.weight",
+                "attn_q_norm.weight",
+                "attn_k_norm.weight",
+                "output_norm.weight",
+            )
+        },  # ssm_norm (linear_attn.norm) is a plain weight and stays as it is
+        "attn_qkv.weight": qwen_qkv,
+        "attn_gate.weight": qwen_v_heads("v"),
+        "ssm_alpha.weight": qwen_v_heads("1"),
+        "ssm_beta.weight": qwen_v_heads("1"),
+        "ssm_a": qwen_a_log,
+        "ssm_dt.bias": qwen_v_heads("1"),
+        "ssm_conv1d.weight": qwen_conv,
+        "ssm_out.weight": qwen_out,
+    },
+    "nemotron_h": {
+        "attn_q.weight": unpermute_heads("num_attention_heads"),
+        "attn_k.weight": unpermute_heads("num_key_value_heads"),
+        "ssm_a": nemotron_a_log,
+        "ssm_d": flat,
+        "ssm_norm.weight": flat,
+        "ssm_conv1d.weight": depthwise,
+    },
+}
 
 
 def hf_name(arch: str, name: str) -> str:
-    if name in GLOBAL_NAMES:
-        return GLOBAL_NAMES[name]
+    global_names = {**GLOBAL_NAMES, **GLOBAL_OVERRIDES.get(arch, {})}
+    if name in global_names:
+        return global_names[name]
     m = BLOCK_RE.match(name)
     if not m or m.group(2) not in BLOCK_NAMES[arch]:
         raise SystemExit(f"no HF name for GGUF tensor {name!r} ({arch})")
@@ -153,18 +331,35 @@ def hf_name(arch: str, name: str) -> str:
     return f"{base}.{m.group(3)}"
 
 
+# Per-layer lists of an HF config (cut to the first `layers` entries) and the settings of its MTP
+# block, an extra block after the last layer (all switched off). Nemotron-H derives
+# num_hidden_layers from `layer_types` (an alias of layers_block_type, built from
+# hybrid_override_pattern), so cutting that list is what cuts the model.
+LAYER_LISTS = ("layer_types", "mlp_layer_types")
+MTP_OFF = {
+    "num_mtp_layers": 0,
+    "mtp_num_hidden_layers": 0,
+    "num_nextn_predict_layers": 0,
+    "mtp_layer_types": None,
+    "mtp_mlp_layer_types": None,
+    "mtp_layers_block_type": None,
+}
+
+
 def truncate_config(config, layers: int) -> None:
     """Cuts an HF config to its first `layers` blocks, per-layer lists included, and drops the
     MTP block (ADR-003 tier 3)."""
     if not 0 < layers <= config.num_hidden_layers:
         raise SystemExit(f"layers = {layers} is not within 1..{config.num_hidden_layers}")
     config.num_hidden_layers = layers
-    for key in ("layer_types", "mlp_layer_types"):
+    for key in LAYER_LISTS:
         if getattr(config, key, None) is not None:
             setattr(config, key, getattr(config, key)[:layers])
-    for key in ("num_mtp_layers", "mtp_layer_types", "mtp_mlp_layer_types"):
+    for key, off in MTP_OFF.items():
         if getattr(config, key, None):
-            setattr(config, key, None if key != "num_mtp_layers" else 0)
+            setattr(config, key, off)
+    if config.num_hidden_layers != layers:
+        raise SystemExit(f"cutting the config left {config.num_hidden_layers} layers, not {layers}")
 
 
 def write_dequantized(tensors: list, out: Path) -> None:
@@ -209,12 +404,27 @@ def gguf_architecture(reader: GGUFReader) -> str:
     return bytes(field.parts[field.data[0]]).decode()
 
 
+def undo_conversion(path: Path, arch: str, name: str, cfg: Any) -> None:
+    """Rewrites the cached .npy of GGUF tensor `name` with llama.cpp's conversion undone, if
+    UNDO lists one for it (the tensors it applies to are at most a few hundred MB)."""
+    undo = UNDO.get(arch, {}).get(re.sub(r"^blk\.\d+\.", "", name))
+    if undo is None:
+        return
+    if cfg is None:
+        raise SystemExit(f"{arch} tensors need the HF config to be converted back")
+    x = undo(np.load(path), cfg)
+    tmp = path.with_name(path.stem + ".tmp.npy")
+    np.save(tmp, np.ascontiguousarray(x, dtype=np.float32))
+    tmp.rename(path)
+
+
 def read_state_dict(
-    path: Path, cache: Path, layers: int | None = None
+    path: Path, cache: Path, layers: int | None = None, config: Any = None
 ) -> tuple[dict[str, torch.Tensor], dict]:
     """Dequantized float32 tensors under HF names, memory-mapped from `cache` (filled on first
     use, one .npy per tensor), plus a summary of the GGUF tensor types. Only the first `layers`
-    blocks are read (all blocks of the HF model when None; anything past them is skipped)."""
+    blocks are read (all blocks of the HF model when None; anything past them is skipped).
+    `config` is the HF config the UNDO functions of the architecture read."""
     reader = GGUFReader(path)
     arch = gguf_architecture(reader)
     if arch not in BLOCK_NAMES:
@@ -249,6 +459,7 @@ def read_state_dict(
         cache.mkdir(parents=True, exist_ok=True)
         for name, tensors in jobs.items():
             write_dequantized(tensors, cache / f"{name}.npy")
+            undo_conversion(cache / f"{name}.npy", arch, name, config)
         done.write_text(json.dumps({"file": path.name, "layers": layers, "tensor_types": types}))
     state: dict[str, torch.Tensor] = {}
     for name in jobs:
@@ -285,7 +496,12 @@ def build_model(
         raise SystemExit("GGUF references run in float32 (the .npy cache is float32)")
     family = CUSTOM_FAMILIES.get(gguf_architecture(GGUFReader(gguf_path)))
     module = importlib.import_module(family) if family else None
-    config = module.load_config(hf_dir) if module else AutoConfig.from_pretrained(hf_dir)
+    # A multimodal repo (Qwen3.5) holds a text config inside: only the text model is built.
+    config = (
+        module.load_config(hf_dir)
+        if module
+        else AutoConfig.from_pretrained(hf_dir).get_text_config()
+    )
     if layers is not None:
         truncate_config(config, layers)
     with params_on_meta():
@@ -294,7 +510,7 @@ def build_model(
             if module
             else AutoModelForCausalLM.from_config(config, dtype=dtype, attn_implementation="eager")
         )
-    state, summary = read_state_dict(gguf_path, cache, config.num_hidden_layers)
+    state, summary = read_state_dict(gguf_path, cache, config.num_hidden_layers, config)
     load_into(model, state)
     return model, summary
 
