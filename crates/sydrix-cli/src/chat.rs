@@ -1,13 +1,14 @@
 //! `sydrix run` (interactive chat), `sydrix smoke` (ADR-003 fixed questions) and `sydrix serve`.
 
 use std::io::{BufRead, IsTerminal, Write};
+use std::time::Duration;
 
 use anyhow::Context;
 use sydrix::Sampling;
 use sydrix_chat::{OutputEvent, RenderOptions};
 use sydrix_format::store::ModelStore;
-use sydrix_server::cache::CacheOptions;
-use sydrix_server::card::{self, ModelCard, ResolvedModel};
+use sydrix_server::card::{self, ModelCard};
+use sydrix_server::host::{self, ModelHost};
 use sydrix_server::worker::{
     ChatRequest, GenErrorKind, GenEvent, GenParams, Usage, Worker, WorkerOptions,
 };
@@ -16,38 +17,12 @@ use tokio::sync::mpsc::unbounded_channel;
 pub struct ModelArgs {
     pub model: String,
     pub quant: Option<String>,
-    /// 0 = the card's value for the profile.
-    pub ctx: u32,
-    pub profile: sydrix::Profile,
-    /// Seconds to wait for the machine-wide GPU heavy-task slot (0 = env or immediate).
-    pub memory_wait_seconds: u32,
-    pub ane: sydrix::AneWeights,
-    /// Keeps the state of idle sessions on disk (ADR-009).
-    pub cache: Option<CacheOptions>,
+    pub options: WorkerOptions,
 }
 
 pub fn start_worker(args: &ModelArgs) -> anyhow::Result<Worker> {
     let model = card::resolve(&args.model, args.quant.as_deref())?;
-    eprintln!("loading  {} ({})", model.name, model.sdx.display());
-    let started = std::time::Instant::now();
-    let worker = Worker::start(
-        model,
-        &WorkerOptions {
-            profile: args.profile,
-            max_context: args.ctx,
-            memory_wait_seconds: args.memory_wait_seconds,
-            ane: args.ane,
-            cache: args.cache.clone(),
-            idle_release: None,
-        },
-    )?;
-    eprintln!(
-        "ready    context {} tokens on {}, {:.1} s",
-        worker.max_context,
-        worker.units,
-        started.elapsed().as_secs_f64()
-    );
-    Ok(worker)
+    host::load(model, &args.options)
 }
 
 /// The card's recommended sampling for the thinking mode, `temperature` overriding.
@@ -122,6 +97,7 @@ fn turn(
     let mut reasoning = String::new();
     while let Some(ev) = rx.blocking_recv() {
         match ev {
+            GenEvent::Started => {}
             GenEvent::Output(OutputEvent::Reasoning(t)) => {
                 if reasoning.is_empty() {
                     write!(out, "{dim}[thinking] ")?;
@@ -230,6 +206,16 @@ pub fn smoke(models: &[ModelArgs]) -> anyhow::Result<()> {
 }
 
 /// Every converted model under `$SYDRIX_HOME/models` (for `smoke --all`).
+/// The smoke questions are short, and wait for another program to leave the GPU.
+pub fn smoke_options(profile: sydrix::Profile) -> WorkerOptions {
+    WorkerOptions {
+        profile,
+        max_context: 512,
+        memory_wait_seconds: 600,
+        ..WorkerOptions::default()
+    }
+}
+
 pub fn all_models(profile: sydrix::Profile) -> anyhow::Result<Vec<ModelArgs>> {
     let store = ModelStore::open()?;
     let out: Vec<ModelArgs> = store
@@ -239,11 +225,7 @@ pub fn all_models(profile: sydrix::Profile) -> anyhow::Result<Vec<ModelArgs>> {
             store.quants(&id).into_iter().map(move |q| ModelArgs {
                 model: id.clone(),
                 quant: Some(q),
-                ctx: 512,
-                profile,
-                memory_wait_seconds: 600,
-                ane: sydrix::AneWeights::default(),
-                cache: None,
+                options: smoke_options(profile),
             })
         })
         .collect();
@@ -255,13 +237,48 @@ pub fn all_models(profile: sydrix::Profile) -> anyhow::Result<Vec<ModelArgs>> {
     Ok(out)
 }
 
-pub fn serve(model: &ModelArgs, host: &str, port: u16) -> anyhow::Result<()> {
-    let worker = start_worker(model)?;
-    let resolved: &ResolvedModel = &worker.model;
-    eprintln!("serving  {} on http://{host}:{port}/v1", resolved.name);
+/// How long a model that a request loaded stays without another request.
+const UNLOAD_AFTER: Duration = Duration::from_secs(5 * 60);
+
+/// Serves `model`, or without one whatever the requests name, one model at a time.
+pub fn serve(
+    model: Option<String>,
+    quant: Option<String>,
+    mut options: WorkerOptions,
+    address: &str,
+    port: u16,
+) -> anyhow::Result<()> {
+    let models = match model {
+        Some(model) => {
+            let worker = start_worker(&ModelArgs {
+                model,
+                quant,
+                options,
+            })?;
+            eprintln!(
+                "serving  {} on http://{address}:{port}/v1",
+                worker.model.name
+            );
+            ModelHost::fixed(worker)
+        }
+        None => {
+            options.idle_release.get_or_insert(UNLOAD_AFTER);
+            let models = ModelHost::on_demand(options);
+            let ids: Vec<String> = models.list()?.into_iter().map(|m| m.id).collect();
+            anyhow::ensure!(
+                !ids.is_empty(),
+                "no model is converted; see `sydrix convert`"
+            );
+            eprintln!(
+                "serving  on http://{address}:{port}/v1, a model is loaded when it is asked for"
+            );
+            eprintln!("models   {}", ids.join(", "));
+            models
+        }
+    };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("starting tokio")?;
-    rt.block_on(sydrix_server::api::serve(worker, host, port))
+    rt.block_on(sydrix_server::api::serve(models, address, port))
 }

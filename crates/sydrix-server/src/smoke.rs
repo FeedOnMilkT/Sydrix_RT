@@ -96,7 +96,7 @@ pub fn run(worker: &Worker) -> anyhow::Result<Vec<Outcome>> {
         while let Some(ev) = rx.blocking_recv() {
             match ev {
                 GenEvent::Output(OutputEvent::Content(t)) => answer.push_str(&t),
-                GenEvent::Output(_) => {}
+                GenEvent::Started | GenEvent::Output(_) => {}
                 GenEvent::Done { .. } => break,
                 GenEvent::Error(e) => anyhow::bail!("{}: {e}", case.name),
             }

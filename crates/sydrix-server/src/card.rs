@@ -125,34 +125,87 @@ pub struct ResolvedModel {
     pub name: String,
 }
 
+impl ResolvedModel {
+    /// Whether a client that asks for `name` means this model: its id, or id and quant.
+    pub fn is_called(&self, name: &str) -> bool {
+        name == self.card.model.id || name == self.name
+    }
+
+    /// A model without files.
+    #[cfg(test)]
+    pub fn named(id: &str) -> anyhow::Result<Self> {
+        let mut card = ModelCard::built_in("qwen3-0.6b")?;
+        card.model.id = id.into();
+        Ok(Self {
+            sdx: PathBuf::new(),
+            dir: PathBuf::new(),
+            card,
+            name: format!("{id}:q4"),
+        })
+    }
+}
+
+/// The model of the store that a client calls `name` (`<id>` or `<id>:<quant>`). Unlike the
+/// argument of [`resolve`], a name from a request is never taken for a path.
+pub fn find(name: &str) -> anyhow::Result<Option<ResolvedModel>> {
+    find_in(&ModelStore::open()?, name)
+}
+
+fn find_in(store: &ModelStore, name: &str) -> anyhow::Result<Option<ResolvedModel>> {
+    let (id, quant) = match name.split_once(':') {
+        Some((id, quant)) => (id, Some(quant)),
+        None => (name, None),
+    };
+    let known = store.models().iter().any(|m| m == id)
+        && quant.is_none_or(|q| store.quants(id).iter().any(|have| have == q));
+    known.then(|| resolve_in(store, id, quant)).transpose()
+}
+
+/// Every model of the store that can be served by its id alone. One without a usable card or file
+/// is left out: it must not keep the others from being served.
+pub fn available() -> anyhow::Result<Vec<ResolvedModel>> {
+    let store = ModelStore::open()?;
+    let models = store.models();
+    Ok(models
+        .iter()
+        .filter_map(|id| resolve_in(&store, id, None).ok())
+        .collect())
+}
+
 /// `model`: a `.sdx` path, or a model id (`qwen3-4b`) found under `$SYDRIX_HOME/models/<id>/`,
 /// with `quant` (`q8_0`) or the card's default quant.
 pub fn resolve(model: &str, quant: Option<&str>) -> anyhow::Result<ResolvedModel> {
     let as_path = Path::new(model);
-    let sdx = if as_path.extension().is_some_and(|e| e == "sdx") {
+    if as_path.extension().is_some_and(|e| e == "sdx") {
         if !as_path.is_file() {
             bail!("{model} does not exist");
         }
-        as_path.to_path_buf()
+        of_file(as_path.to_path_buf())
     } else {
-        let store = ModelStore::open()?;
-        let card = ModelCard::of(model, &store.model_dir(model))?;
-        let quant = quant.unwrap_or(&card.model.default_quant);
-        let sdx = store.sdx_path(model, quant);
-        if !sdx.is_file() {
-            let available = store.quants(model);
-            bail!(
-                "{} not found (available quants: {}); convert it with `sydrix convert`",
-                sdx.display(),
-                if available.is_empty() {
-                    "none".into()
-                } else {
-                    available.join(", ")
-                }
-            );
-        }
-        sdx
-    };
+        resolve_in(&ModelStore::open()?, model, quant)
+    }
+}
+
+fn resolve_in(store: &ModelStore, id: &str, quant: Option<&str>) -> anyhow::Result<ResolvedModel> {
+    let card = ModelCard::of(id, &store.model_dir(id))?;
+    let quant = quant.unwrap_or(&card.model.default_quant);
+    let sdx = store.sdx_path(id, quant);
+    if !sdx.is_file() {
+        let available = store.quants(id);
+        bail!(
+            "{} not found (available quants: {}); convert it with `sydrix convert`",
+            sdx.display(),
+            if available.is_empty() {
+                "none".into()
+            } else {
+                available.join(", ")
+            }
+        );
+    }
+    of_file(sdx)
+}
+
+fn of_file(sdx: PathBuf) -> anyhow::Result<ResolvedModel> {
     sydrix::inspect_file(&sdx).with_context(|| format!("reading {}", sdx.display()))?;
     let model_id = model_id_of(&sdx)?;
     let dir = sdx.parent().unwrap_or(Path::new(".")).to_path_buf();
@@ -189,6 +242,31 @@ mod tests {
             assert!(card.profiles.companion.max_context <= card.profiles.dedicated.max_context);
         }
         assert!(ModelCard::built_in("nope").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_name_from_a_request_is_not_a_path() -> anyhow::Result<()> {
+        let root = std::env::temp_dir().join(format!("sydrix-find-{}", std::process::id()));
+        let store = ModelStore::at(root.join("models"));
+        std::fs::create_dir_all(store.model_dir("qwen3-0.6b"))?;
+        std::fs::write(store.sdx_path("qwen3-0.6b", "q4_k_m"), b"not a model")?;
+        std::fs::write(root.join("other.sdx"), b"not a model")?;
+        for name in [
+            "",
+            "..",
+            "../other.sdx",
+            "qwen3-0.6b:../../other",
+            "qwen3-0.6b:q8_0",
+        ] {
+            assert!(find_in(&store, name)?.is_none(), "{name}");
+        }
+        let path = root.join("other.sdx").display().to_string();
+        assert!(find_in(&store, &path)?.is_none());
+        // This one is found, and then it is no model.
+        assert!(find_in(&store, "qwen3-0.6b").is_err());
+        assert!(find_in(&store, "qwen3-0.6b:q4_k_m").is_err());
+        std::fs::remove_dir_all(&root)?;
         Ok(())
     }
 

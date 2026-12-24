@@ -8,8 +8,8 @@
 
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{StatusCode, header};
@@ -24,36 +24,52 @@ use sydrix::{Sampling, WatchdogLevel};
 use sydrix_chat::template::json_to_value;
 use sydrix_chat::{OutputEvent, RenderOptions};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use tokio::sync::watch;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
+use crate::host::{ModelHost, Refusal};
 use crate::worker::{
-    ChatRequest, FinishReason, GenError, GenErrorKind, GenEvent, GenParams, Usage, Worker,
+    ChatRequest, FinishReason, GenError, GenErrorKind, GenEvent, GenParams, Usage,
 };
 
 struct AppState {
-    worker: Worker,
+    host: ModelHost,
     next_id: AtomicU64,
+    /// Programs that hold `/sydrix/presence` open.
+    present: AtomicUsize,
+    /// Closed when the server is about to stop.
+    closing: watch::Receiver<()>,
 }
 
-pub fn router(worker: Worker) -> Router {
+/// How long after the last program has left the model goes. pi leaves and comes back when it starts
+/// another session.
+const COMES_BACK: Duration = Duration::from_secs(3);
+
+/// The server stops taking part in open-ended replies once the sender of `closing` is gone.
+pub fn router(models: ModelHost, closing: watch::Receiver<()>) -> Router {
     let state = Arc::new(AppState {
-        worker,
+        host: models,
         next_id: AtomicU64::new(1),
+        present: AtomicUsize::new(0),
+        closing,
     });
     Router::new()
         .route("/v1/chat/completions", post(chat_completions))
-        .route("/v1/models", get(models))
+        .route("/v1/models", get(list_models))
+        .route("/sydrix/presence", get(presence))
         .route("/health", get(|| async { "ok" }))
         // pi resends the whole conversation every turn.
         .layer(DefaultBodyLimit::max(256 << 20))
         .with_state(state)
 }
 
-pub async fn serve(worker: Worker, host: &str, port: u16) -> anyhow::Result<()> {
+pub async fn serve(models: ModelHost, host: &str, port: u16) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind((host, port)).await?;
-    axum::serve(listener, router(worker))
-        .with_graceful_shutdown(async {
+    let (open, closing) = watch::channel(());
+    axum::serve(listener, router(models, closing))
+        .with_graceful_shutdown(async move {
             let _ = tokio::signal::ctrl_c().await;
+            drop(open);
         })
         .await?;
     Ok(())
@@ -67,6 +83,38 @@ fn now() -> u64 {
 
 fn error(status: StatusCode, message: impl Into<String>) -> Response {
     let body = json!({"error": {"message": message.into(), "type": "invalid_request_error"}});
+    (status, Json(body)).into_response()
+}
+
+/// Why no model answers a request. A name that is not served is an error: another model's answer
+/// would pass for one of the model that was asked for.
+fn refusal_response(refusal: &Refusal) -> Response {
+    let (status, message) = match refusal {
+        Refusal::NotServed { asked, serves } => (
+            StatusCode::NOT_FOUND,
+            format!(
+                "this server runs {serves}, not {asked}: serve {asked} instead, or ask for {serves}"
+            ),
+        ),
+        Refusal::Unknown { asked } => (
+            StatusCode::NOT_FOUND,
+            format!("there is no model {asked} here; /v1/models lists those that there are"),
+        ),
+        Refusal::Unnamed => (
+            StatusCode::BAD_REQUEST,
+            "no model is loaded: name one of /v1/models".into(),
+        ),
+        Refusal::Load(e) => {
+            eprintln!("error    {e}");
+            return gen_error_response(e);
+        }
+    };
+    let body = json!({"error": {
+        "message": message,
+        "type": "invalid_request_error",
+        "param": "model",
+        "code": "model_not_found",
+    }});
     (status, Json(body)).into_response()
 }
 
@@ -116,19 +164,48 @@ fn memory_pressure_503(level: WatchdogLevel) -> Response {
     (StatusCode::SERVICE_UNAVAILABLE, RETRY_LATER, Json(body)).into_response()
 }
 
-async fn models(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let m = &state.worker.model;
-    Json(json!({
-        "object": "list",
-        "data": [{
-            "id": m.card.model.id,
-            "object": "model",
-            "created": 0,
-            "owned_by": "sydrix",
-            "context_length": state.worker.max_context,
-            "sydrix_file": m.name,
-        }]
-    }))
+/// A reply without an end, which a program keeps open for as long as it may ask something. When the
+/// last of them is gone, whether it said so or not, so is the reason to keep a model in memory.
+async fn presence(State(state): State<Arc<AppState>>) -> Response {
+    let (events, reply) = unbounded_channel::<Result<Event, Infallible>>();
+    state.present.fetch_add(1, Ordering::AcqRel);
+    let mut closing = state.closing.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            () = events.closed() => {}
+            _ = closing.changed() => return, // ends the reply, which the server would wait for
+        }
+        if state.present.fetch_sub(1, Ordering::AcqRel) == 1 {
+            tokio::time::sleep(COMES_BACK).await;
+            if state.present.load(Ordering::Acquire) == 0 {
+                state.host.unload().await;
+            }
+        }
+    });
+    Sse::new(UnboundedReceiverStream::new(reply))
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+async fn list_models(State(state): State<Arc<AppState>>) -> Response {
+    let models = match state.host.list() {
+        Ok(models) => models,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+    };
+    let data: Vec<Value> = models
+        .iter()
+        .map(|m| {
+            json!({
+                "id": m.id,
+                "object": "model",
+                "created": 0,
+                "owned_by": "sydrix",
+                "context_length": m.context,
+                "sydrix_file": m.file,
+            })
+        })
+        .collect();
+    Json(json!({"object": "list", "data": data})).into_response()
 }
 
 #[derive(Deserialize)]
@@ -283,10 +360,6 @@ fn usage_json(u: &Usage) -> Value {
 }
 
 async fn chat_completions(State(state): State<Arc<AppState>>, body: axum::body::Bytes) -> Response {
-    let wd = state.worker.watchdog_level();
-    if wd >= WatchdogLevel::Throttle {
-        return memory_pressure_503(wd);
-    }
     let req: CompletionRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return error(StatusCode::BAD_REQUEST, format!("bad request body: {e}")),
@@ -331,7 +404,17 @@ async fn chat_completions(State(state): State<Arc<AppState>>, body: axum::body::
         extra.push(("enable_thinking".into(), thinking.into()));
     }
 
-    let card = &state.worker.model.card;
+    // Only a request that is right may change the model. It keeps the model until the engine thread
+    // has the request, and not while it is answered: the next model waits for that thread anyway.
+    let worker = match state.host.model(req.model.as_deref()).await {
+        Ok(worker) => worker,
+        Err(refusal) => return refusal_response(&refusal),
+    };
+    let level = worker.watchdog_level();
+    if level >= WatchdogLevel::Throttle {
+        return memory_pressure_503(level);
+    }
+    let card = &worker.model.card;
     let base = if thinking {
         card.sampling.think
     } else {
@@ -366,14 +449,15 @@ async fn chat_completions(State(state): State<Arc<AppState>>, body: axum::body::
         params,
         events: tx,
     };
-    if let Err(e) = state.worker.chat(request) {
+    if let Err(e) = worker.chat(request) {
         return error(StatusCode::SERVICE_UNAVAILABLE, e.to_string());
     }
-    let id = format!("chatcmpl-{}", state.next_id.fetch_add(1, Ordering::Relaxed));
     let model = req.model.unwrap_or_else(|| card.model.id.clone());
+    drop(worker);
+    let id = format!("chatcmpl-{}", state.next_id.fetch_add(1, Ordering::Relaxed));
     let include_usage = req.stream_options.is_some_and(|o| o.include_usage);
     if req.stream {
-        stream_response(rx, id, model, include_usage)
+        stream_response(rx, id, model, include_usage).await
     } else {
         full_response(rx, id, model).await
     }
@@ -394,12 +478,20 @@ fn log_done(id: &str, finish: FinishReason, u: &Usage) {
     );
 }
 
-fn stream_response(
+/// Answers with a stream once the prompt is known to fit. Until then nothing has been sent, so a
+/// request that is refused gets the status that clients act on: an agent shortens its conversation
+/// after a 400 `context_length_exceeded`, but may see only the text of an error inside a stream.
+async fn stream_response(
     mut rx: UnboundedReceiver<GenEvent>,
     id: String,
     model: String,
     include_usage: bool,
 ) -> Response {
+    let first = rx.recv().await;
+    if let Some(GenEvent::Error(e)) = &first {
+        eprintln!("{id}: error: {e}");
+        return gen_error_response(e);
+    }
     let (out_tx, out_rx) = unbounded_channel::<Result<Event, Infallible>>();
     let created = now();
     tokio::spawn(async move {
@@ -418,8 +510,10 @@ fn stream_response(
             return;
         }
         let mut calls = 0usize;
-        while let Some(ev) = rx.recv().await {
+        let mut next = first;
+        while let Some(ev) = next {
             let ok = match ev {
+                GenEvent::Started => true,
                 GenEvent::Output(OutputEvent::Reasoning(t)) => {
                     send(chunk(json!({"reasoning_content": t}), None))
                 }
@@ -457,6 +551,7 @@ fn stream_response(
             if !ok {
                 return; // client gone: dropping rx cancels generation
             }
+            next = rx.recv().await;
         }
         let _ = out_tx.send(Ok(Event::default().data("[DONE]")));
     });
@@ -471,6 +566,7 @@ async fn full_response(mut rx: UnboundedReceiver<GenEvent>, id: String, model: S
     let mut calls = Vec::new();
     while let Some(ev) = rx.recv().await {
         match ev {
+            GenEvent::Started => {}
             GenEvent::Output(OutputEvent::Reasoning(t)) => reasoning.push_str(&t),
             GenEvent::Output(OutputEvent::Content(t)) => content.push_str(&t),
             GenEvent::Output(OutputEvent::ToolCall(c)) => calls.push(json!({
@@ -546,7 +642,7 @@ mod tests {
     fn gen_error(kind: GenErrorKind) -> GenError {
         GenError {
             kind,
-            message: "prompt is 9000 tokens; the context is 4096".into(),
+            message: "prompt is too long: 9000 tokens; the context is 4096".into(),
         }
     }
 
@@ -588,6 +684,125 @@ mod tests {
         let _ = tx.send(GenEvent::Error(gen_error(GenErrorKind::ContextOverflow)));
         let resp = full_response(rx, "chatcmpl-1".into(), "m".into()).await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_stream_is_refused_before_it_starts() {
+        for (kind, status) in [
+            (GenErrorKind::ContextOverflow, StatusCode::BAD_REQUEST),
+            (GenErrorKind::OutOfMemory, StatusCode::SERVICE_UNAVAILABLE),
+            (GenErrorKind::Internal, StatusCode::INTERNAL_SERVER_ERROR),
+        ] {
+            let (tx, rx) = unbounded_channel();
+            let _ = tx.send(GenEvent::Error(gen_error(kind)));
+            let resp = stream_response(rx, "chatcmpl-1".into(), "m".into(), true).await;
+            assert_eq!(resp.status(), status);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_started_sends_everything() -> Result<(), String> {
+        let (tx, rx) = unbounded_channel();
+        for ev in [
+            GenEvent::Started,
+            GenEvent::Output(OutputEvent::Content("one".into())),
+            GenEvent::Output(OutputEvent::Content("two".into())),
+            GenEvent::Done {
+                finish: FinishReason::Stop,
+                usage: Usage::default(),
+            },
+        ] {
+            let _ = tx.send(ev);
+        }
+        let resp = stream_response(rx, "chatcmpl-1".into(), "m".into(), true).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .map_err(|e| e.to_string())?;
+        let text = String::from_utf8_lossy(&body);
+        let at = |what: &str| text.find(what).ok_or(format!("no {what} in {text}"));
+        assert!(at("\"one\"")? < at("\"two\"")?);
+        assert!(at("\"two\"")? < at("\"stop\"")?);
+        assert!(at("\"stop\"")? < at("[DONE]")?);
+        Ok(())
+    }
+
+    /// A server that is only asked who is there, and what its worker is told.
+    fn state() -> anyhow::Result<(
+        Arc<AppState>,
+        watch::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )> {
+        let (told, unloads) = std::sync::mpsc::channel();
+        let model = crate::card::ResolvedModel::named("a")?;
+        let worker = crate::worker::Worker::with_thread(model, move |jobs| {
+            while let Ok(job) = jobs.recv() {
+                if matches!(job, crate::worker::Job::Unload) {
+                    let _ = told.send(());
+                }
+            }
+        });
+        let (open, closing) = watch::channel(());
+        let state = AppState {
+            host: ModelHost::fixed(worker),
+            next_id: AtomicU64::new(1),
+            present: AtomicUsize::new(0),
+            closing,
+        };
+        Ok((Arc::new(state), open, unloads))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_model_goes_when_the_last_program_has_left() -> anyhow::Result<()> {
+        let (state, _open, unloads) = state()?;
+        let wait = || tokio::time::sleep(COMES_BACK * 2);
+        let first = presence(State(Arc::clone(&state))).await;
+        let second = presence(State(Arc::clone(&state))).await;
+        drop(first);
+        wait().await;
+        assert!(unloads.try_recv().is_err(), "another one is still there");
+        drop(second);
+        tokio::time::sleep(COMES_BACK / 2).await;
+        let back = presence(State(Arc::clone(&state))).await;
+        wait().await;
+        assert!(unloads.try_recv().is_err(), "it came back in time");
+        drop(back);
+        wait().await;
+        assert!(unloads.recv_timeout(Duration::from_secs(5)).is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_open_presence_does_not_keep_the_server_from_stopping() -> anyhow::Result<()> {
+        let (state, open, _unloads) = state()?;
+        let reply = presence(State(state)).await;
+        drop(open);
+        let end = axum::body::to_bytes(reply.into_body(), 1 << 10);
+        tokio::time::timeout(Duration::from_secs(5), end).await??;
+        Ok(())
+    }
+
+    #[test]
+    fn a_refusal_has_the_status_that_fits_its_reason() {
+        let asked = || "mellum".to_string();
+        let status = |r| refusal_response(&r).status();
+        let serves = "ling".into();
+        assert_eq!(
+            status(Refusal::NotServed {
+                asked: asked(),
+                serves
+            }),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status(Refusal::Unknown { asked: asked() }),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(status(Refusal::Unnamed), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            status(Refusal::Load(gen_error(GenErrorKind::OutOfMemory))),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 
     #[test]

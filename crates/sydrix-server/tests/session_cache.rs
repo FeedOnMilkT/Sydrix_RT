@@ -64,7 +64,7 @@ fn complete(worker: &Worker, prompt: &str) -> anyhow::Result<(String, Usage)> {
     while let Some(ev) = rx.blocking_recv() {
         match ev {
             GenEvent::Output(OutputEvent::Content(t)) => text.push_str(&t),
-            GenEvent::Output(_) => {}
+            GenEvent::Started | GenEvent::Output(_) => {}
             GenEvent::Done { usage, .. } => return Ok((text, usage)),
             GenEvent::Error(e) => anyhow::bail!("{e}"),
         }

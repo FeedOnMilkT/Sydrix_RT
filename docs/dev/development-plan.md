@@ -133,17 +133,21 @@ const char* sdx_last_error(void);
 
 ### 3.3 pi agent 接入
 
-- 启动服务：`sydrix serve <model>`（默认 `127.0.0.1:8765`，如 `sydrix serve qwen3-4b`）。
-- 把 `configs/pi/models.json` 复制为 `~/.pi/agent/models.json`（已有文件时合并 `providers.sydrix`），把 `configs/pi/settings.json` 合并进 `~/.pi/agent/settings.json`，然后 `pi --model sydrix/qwen3-4b`。后者按模型设压缩阈值：pi 默认在剩余不到 16384 token 时压缩历史，窗口本来就只有 16K 的模型会每一轮都压缩。
-- Mellum：`sydrix serve mellum2.1-12b-instruct --ctx 16384`，然后 `pi --model sydrix/mellum2.1-12b-instruct`。要写明 `--ctx`：不写时，内存紧就自动缩短，会比 pi 以为的短。
-- **Mellum 几乎占满 16 GB**：系统要能腾出 8.14 GiB（16K 上下文、纯 GPU）。不够时，`serve` 和 `run` 会先让系统压缩闲置程序的内存，最多 3.5 GiB，约 7 秒，仍不够才拒绝（[ADR-007](../kb/decisions/adr-007-memory-ledger-and-awareness.md) ②，模型卡的 `squeeze_mib`）。先用 `sydrix mem <model> --ctx <n>` 查看。运行时不要再开大程序。
-- Mellum Thinking：`sydrix serve mellum2.1-12b-thinking --ctx 32768`，然后 `pi --model sydrix/mellum2.1-12b-thinking`。思考内容占上下文，所以窗口给到 32K。同一时间只能开一个 Mellum。
+- 启动服务：`sydrix serve`，默认在 `127.0.0.1:8765`。**在 pi 里选哪个模型，它就加载哪个**；同一时间只留一个，换的时候先答完手上的请求，再释放旧的、加载新的（Ling 约 1 秒，Mellum 约 9 秒）。5 分钟没有请求就释放内存，下次用到再加载（`--unload-after <分钟>`，0 为不释放）；装了下面的 `sydrix-presence.ts`，关掉最后一个 pi 约 3 秒后就释放。理由见 [ADR-021](../kb/decisions/adr-021-models-on-demand.md)。
+- 只用一个模型时也可以写 `sydrix serve <model>`，能另配 `--quant` 和 `--ctx`。这时请求别的模型返回 404 `model_not_found`，并说明正在运行的是哪个，不会用现有的模型冒名回答。
+- 把 `configs/pi/models.json` 复制为 `~/.pi/agent/models.json`（已有文件时合并 `providers.sydrix`），把 `configs/pi/settings.json` 合并进 `~/.pi/agent/settings.json`，然后 `pi --model sydrix/qwen3-4b`。后者给每个模型设压缩阈值：pi 默认在剩余不到 16384 token 时压缩历史，窗口本来就只有 16K 的模型会每一轮都压缩。规则是 `reserveTokens` = `maxTokens` + 512（总能放下一条完整回复），`keepRecentTokens` 要给系统提示、摘要和后续工作留出至少 3500；`tools/eval/test_pi_settings.py` 检查每个模型都配了，且窗口与模型卡一致。工具输出一下子超出窗口时，服务端在开始流式输出之前就返回 400 和 `context_length_exceeded`，pi 1.9 会压缩后重试一次。报错必须在流开始之前给出：流里的错误，pi 只拿到文字；所以文字也写成它认得的 `prompt is too long`（用真正的 pi 1.9 连模拟服务端验证过，2026-12-24；同一天用 Ling 32K 验证了到达压缩线时的自动压缩，压缩后对话接着进行）。
+- 把 `configs/pi/extensions/` 里的两个文件复制到 `~/.pi/agent/extensions/`：
+  - `sydrix-presence.ts`：pi 开着时与服务端保持一条连接，断开就说明 pi 不在了。
+  - `sydrix-tool-output.ts`：pi 允许一次工具输出占 50 KB，约 15000 token，16K 的窗口一条就满，而压缩总是保留最后一次调用的结果，救不回来。所以把单次结果限制在窗口的四分之一，只影响 `sydrix` 的模型。
+- 上下文用模型卡的值，与 `configs/pi/models.json` 的 `contextWindow` 一致（有测试检查）：Ling 和 Mellum Thinking 32K，其余 16K。Ling 每个位置只占 6.8 KiB，32K 比 16K 多 0.11 GiB；Thinking 的思考内容占上下文，所以也给 32K。**内存紧时会自动缩短**，这时比 pi 以为的短：服务端会打印 `note     memory is short`，超出时的报错也写明原因，pi 收到后压缩并重试。
+- **Mellum 几乎占满 16 GB**：系统要能腾出 8.14 GiB（16K 上下文、纯 GPU）。不够时，`serve` 和 `run` 会先让系统压缩闲置程序的内存，最多 3.5 GiB，约 7 秒，仍不够才拒绝（[ADR-007](../kb/decisions/adr-007-memory-ledger-and-awareness.md) ②，模型卡的 `squeeze_mib`）。先用 `sydrix mem <model> --ctx <n>` 查看。运行时不要再开大程序。同一时间只能开一个 Mellum。
 - 模板里的 `compat` 是实测确定的：`thinkingFormat: "qwen-chat-template"`（思考开关走 `chat_template_kwargs.enable_thinking`）、不用 `developer` 角色、`max_tokens` 字段。
 - 服务端已实现（`crates/sydrix-server/src/api.rs`）：SSE 流式输出、`tools` / `tool_calls`、`finish_reason`、`stream_options.include_usage`（`prompt_tokens_details.cached_tokens` = 前缀复用的 token 数）、思考内容放在 `reasoning_content`。
 - 模型写坏的工具调用（`crates/sydrix-chat/src/formats/qwen3.rs`），两种都在 Mellum Thinking 上见过：
   - 调用已闭合、但 JSON 不合法：仍作为 `tool_calls` 发出，`arguments` 是模型的原文。由客户端校验并让模型重写（OpenAI 的约定；pi 会这样做，不会执行）。当成正文的话，pi 会以为模型说完了。
   - 没有写 `</think>`，就在思考里以完整的调用结束：算作调用。后面还有别的文字的，仍是思考内容。
   - 被 token 上限截断的调用一律当正文，免得执行半截命令。
+  - pi 会在之后的每次请求里带着这个写坏的调用。有的模板接受文字形式的参数，有的（Ling）会渲染失败；失败时把文字作为唯一参数再渲染一次（`crates/sydrix-chat/src/template.rs`）。
 - **前缀 KV 复用是第一优先级**：pi 每轮重发整段历史（arXiv:2610.31479 在 M2 Pro 上测得多轮加速 33%–57%）。这也意味着 pi 场景的 **Prefill 占比高**，正是异构计算最能发挥作用的阶段。
 
 ---

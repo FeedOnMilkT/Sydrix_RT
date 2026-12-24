@@ -13,6 +13,7 @@ use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Weak};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -86,8 +87,14 @@ pub struct Usage {
 
 #[derive(Debug, Clone)]
 pub enum GenEvent {
+    /// The prompt fits and is about to run: always the first event of a request that is not
+    /// refused. A refused one gets `Error` instead, so a front end can still choose its status.
+    Started,
     Output(OutputEvent),
-    Done { finish: FinishReason, usage: Usage },
+    Done {
+        finish: FinishReason,
+        usage: Usage,
+    },
     Error(GenError),
 }
 
@@ -110,7 +117,7 @@ pub struct GenError {
 
 impl GenError {
     /// Classifies what loading, creating a session, or `State::generate` returned.
-    fn from_anyhow(e: &anyhow::Error) -> Self {
+    pub(crate) fn from_anyhow(e: &anyhow::Error) -> Self {
         let engine = e.downcast_ref::<sydrix::Error>().map(|e| e.kind);
         let kind = if e.downcast_ref::<ContextOverflow>().is_some() {
             GenErrorKind::ContextOverflow
@@ -138,15 +145,23 @@ impl std::fmt::Display for GenError {
 struct ContextOverflow {
     prompt_tokens: usize,
     context: usize,
+    /// The context without a lack of memory.
+    wanted: usize,
 }
 
+/// "prompt is too long" are the words by which agents such as pi know that they have to shorten the
+/// conversation, where only the text of an error reaches them.
 impl std::fmt::Display for ContextOverflow {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "prompt is {} tokens; the context is {}",
+            "prompt is too long: {} tokens; the context is {}",
             self.prompt_tokens, self.context
-        )
+        )?;
+        if self.context < self.wanted {
+            write!(f, ", not {}, because memory is short", self.wanted)?;
+        }
+        Ok(())
     }
 }
 
@@ -155,19 +170,23 @@ impl std::error::Error for ContextOverflow {}
 pub(crate) enum Job {
     Chat(ChatRequest),
     Raw(RawRequest),
+    /// Nobody needs the model any more: free what it holds until the next request.
+    Unload,
     /// The memory watchdog changed its level: wakes the engine thread when it is idle.
     Watchdog,
 }
 
-/// Handle to the worker thread; cheap to clone.
-#[derive(Clone)]
+/// Handle to the engine thread, which ends when this is dropped.
 pub struct Worker {
     jobs: Arc<Sender<Job>>,
     pub model: Arc<ResolvedModel>,
     pub max_context: u32,
+    /// What `max_context` would be if there were enough memory.
+    pub wanted_context: u32,
     /// Compute units in use when the worker became ready.
     pub units: sydrix::Units,
     watchdog_level: Arc<AtomicU8>,
+    thread: JoinHandle<()>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -229,7 +248,7 @@ impl Worker {
             cache: options.cache.clone(),
             idle_release: options.idle_release,
         };
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("sydrix-engine".into())
             .spawn(move || engine.run(jobs_rx, ready_tx))
             .context("spawning the engine thread")?;
@@ -240,9 +259,45 @@ impl Worker {
             jobs: jobs_tx,
             model,
             max_context,
+            wanted_context: requested_context,
             units,
             watchdog_level,
+            thread,
         })
+    }
+
+    /// Frees the memory of the model and the GPU slot, after the requests that are already here. The
+    /// next request loads the model again.
+    pub fn unload(&self) {
+        // A thread that has stopped holds nothing.
+        let _ = self.jobs.send(Job::Unload);
+    }
+
+    /// Ends the engine thread and waits until its memory and the GPU slot are free. It answers the
+    /// requests that it already has first.
+    pub fn stop(self) {
+        drop(self.jobs);
+        if self.thread.join().is_err() {
+            eprintln!("[engine] the thread had panicked");
+        }
+    }
+
+    /// A worker whose thread does `run` in place of an engine.
+    #[cfg(test)]
+    pub(crate) fn with_thread(
+        model: ResolvedModel,
+        run: impl FnOnce(Receiver<Job>) + Send + 'static,
+    ) -> Self {
+        let (jobs, received) = channel();
+        Self {
+            jobs: Arc::new(jobs),
+            model: Arc::new(model),
+            max_context: 4096,
+            wanted_context: 4096,
+            units: sydrix::Units::GPU,
+            watchdog_level: Arc::new(AtomicU8::new(WatchdogLevel::Normal as u8)),
+            thread: std::thread::spawn(move || run(received)),
+        }
     }
 
     pub fn watchdog_level(&self) -> WatchdogLevel {
@@ -269,6 +324,8 @@ struct State<'m, 'c> {
     history: Vec<i32>,
     chat: &'c ChatModel,
     max_context: usize,
+    /// What `max_context` would be if there were enough memory.
+    wanted_context: usize,
     /// `SYDRIX_DEBUG_TOKENS=1`: log every generated token on stderr.
     debug_tokens: bool,
 }
@@ -382,7 +439,8 @@ impl EngineThread {
                         if policy.release_model_on_pressure {
                             break;
                         }
-                        match next_request(&jobs) {
+                        match next_job(&jobs) {
+                            Some(Job::Unload) => break,
                             Some(job) => {
                                 pending_job = Some(job);
                                 continue;
@@ -401,6 +459,7 @@ impl EngineThread {
                     history: Vec::new(),
                     chat: &chat,
                     max_context: actual_context as usize,
+                    wanted_context: self.session.max_context as usize,
                     debug_tokens,
                 };
                 if let (Some(options), None) = (&self.cache, &cache) {
@@ -426,7 +485,7 @@ impl EngineThread {
                             let events = req.events.clone();
                             (events, state.raw_job(req, cache.as_mut()))
                         }
-                        Job::Watchdog => continue,
+                        Job::Unload | Job::Watchdog => continue,
                     };
                     if let Err(e) = result {
                         let error = GenError::from_anyhow(&e);
@@ -454,13 +513,15 @@ impl EngineThread {
                     break;
                 }
                 // Wait for the next request after pressure subsides (or channel closes).
-                match next_request(&jobs) {
+                match next_job(&jobs) {
+                    Some(Job::Unload) => break,
                     Some(job) => pending_job = Some(job),
                     None => return,
                 }
             }
             // Unmap the weights before waiting for the next job.
             drop(engine_model);
+            eprintln!("freed    {}, until the next request", self.model.name);
             match next_request(&jobs) {
                 Some(job) => pending_job = Some(job),
                 None => return,
@@ -485,6 +546,7 @@ impl EngineThread {
     ) -> Next {
         let idle = Instant::now();
         let mut saved = cache.is_none();
+        let mut unload = false;
         loop {
             // The memory goes back now, not at the next request: a fresh session holds as much of it
             // as a used one.
@@ -495,11 +557,16 @@ impl EngineThread {
                 return Next::Release { idle: false };
             }
             let save_in = match &cache {
-                Some(_) if !saved && self.level() > WatchdogLevel::Normal => Some(Duration::ZERO),
+                Some(_) if !saved && (unload || self.level() > WatchdogLevel::Normal) => {
+                    Some(Duration::ZERO)
+                }
                 Some(cache) if !saved => Some(cache.idle_delay().saturating_sub(idle.elapsed())),
                 _ => None,
             };
-            let release_in = idle_release.map(|after| after.saturating_sub(idle.elapsed()));
+            let release_in = match idle_release {
+                _ if unload => Some(Duration::ZERO),
+                after => after.map(|after| after.saturating_sub(idle.elapsed())),
+            };
             let job = match (save_in, cache.as_mut()) {
                 (Some(Duration::ZERO), Some(cache)) => {
                     saved = true;
@@ -525,6 +592,10 @@ impl EngineThread {
             match job {
                 // Pressure interrupts a save like a request does, and then makes it go on at once.
                 Job::Watchdog => saved = cache.as_ref().is_none_or(|c| !c.interrupted()),
+                Job::Unload => {
+                    saved = cache.as_ref().is_none_or(|c| !c.interrupted());
+                    unload = true;
+                }
                 job => return Next::Job(job),
             }
         }
@@ -548,11 +619,21 @@ enum Next {
     Closed,
 }
 
-/// The next request while there is no session to look after.
-fn next_request(jobs: &Receiver<Job>) -> Option<Job> {
+/// The next request, or the order to unload, while the model has no session.
+fn next_job(jobs: &Receiver<Job>) -> Option<Job> {
     loop {
         match jobs.recv().ok()? {
             Job::Watchdog => {}
+            job => return Some(job),
+        }
+    }
+}
+
+/// The next request while nothing is loaded.
+fn next_request(jobs: &Receiver<Job>) -> Option<Job> {
+    loop {
+        match next_job(jobs)? {
+            Job::Unload => {}
             job => return Some(job),
         }
     }
@@ -562,7 +643,7 @@ fn send_job_error(job: Job, e: &anyhow::Error) {
     let events = match job {
         Job::Chat(req) => req.events,
         Job::Raw(req) => req.events,
-        Job::Watchdog => return,
+        Job::Unload | Job::Watchdog => return,
     };
     let _ = events.send(GenEvent::Error(GenError::from_anyhow(e)));
 }
@@ -611,9 +692,11 @@ impl State<'_, '_> {
             return Err(ContextOverflow {
                 prompt_tokens: prompt.len(),
                 context: self.max_context,
+                wanted: self.wanted_context,
             }
             .into());
         }
+        let _ = events.send(GenEvent::Started);
         let mut usage = Usage {
             prompt_tokens: prompt.len() as u32,
             ..Usage::default()
@@ -779,12 +862,20 @@ mod tests {
         let overflow = anyhow::Error::from(ContextOverflow {
             prompt_tokens: 9000,
             context: 4096,
+            wanted: 4096,
         })
         .context("while serving");
         let e = GenError::from_anyhow(&overflow);
         assert_eq!(e.kind, GenErrorKind::ContextOverflow);
         assert!(e.message.contains("9000") && e.message.contains("4096"));
-        assert!(!e.message.contains("--ctx"));
+        assert!(!e.message.contains("--ctx") && !e.message.contains("memory"));
+        let clamped = ContextOverflow {
+            prompt_tokens: 9000,
+            context: 4096,
+            wanted: 16384,
+        };
+        let text = clamped.to_string();
+        assert!(text.ends_with("the context is 4096, not 16384, because memory is short"));
         let other = GenError::from_anyhow(&anyhow::anyhow!("device lost"));
         assert_eq!(other.kind, GenErrorKind::Internal);
     }
@@ -825,6 +916,7 @@ mod tests {
         for _ in 0..1000 {
             assert!(tx.send(Job::Watchdog).is_ok());
         }
+        assert!(tx.send(Job::Unload).is_ok()); // there is nothing left to unload
         let (events, _kept) = tokio::sync::mpsc::unbounded_channel();
         let raw = Job::Raw(RawRequest {
             prompt: "hello".into(),
@@ -913,7 +1005,7 @@ mod tests {
                 match rx.blocking_recv() {
                     Some(GenEvent::Done { usage, .. }) => break usage,
                     Some(GenEvent::Error(e)) => anyhow::bail!("after a release: {e}"),
-                    Some(GenEvent::Output(_)) => {}
+                    Some(GenEvent::Started | GenEvent::Output(_)) => {}
                     None => anyhow::bail!("the engine thread is gone"),
                 }
             };

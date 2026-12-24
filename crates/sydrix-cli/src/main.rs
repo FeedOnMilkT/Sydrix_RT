@@ -5,9 +5,11 @@ mod cache;
 mod chat;
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand, ValueEnum};
+use sydrix_server::worker::WorkerOptions;
 
 #[derive(Parser)]
 #[command(name = "sydrix", version, about = "Sydrix_RT local inference engine")]
@@ -116,8 +118,23 @@ enum Command {
     },
     /// OpenAI-compatible HTTP server (/v1/chat/completions, /v1/models) for pi agent.
     Serve {
+        /// Model id (qwen3-4b, looked up in $SYDRIX_HOME/models/<id>/) or a .sdx path. Without it,
+        /// the server loads the model that a request names, and frees the last one first.
+        model: Option<String>,
+        /// Quant file under the model directory (default: the model card's default_quant).
+        #[arg(long, requires = "model")]
+        quant: Option<String>,
+        /// Context length in tokens (default: the model card's value for --profile).
+        #[arg(long, default_value_t = 0, requires = "model")]
+        ctx: u32,
         #[command(flatten)]
-        model: ModelOpt,
+        ane: AneOpt,
+        #[command(flatten)]
+        cache: cache::CacheOpt,
+        /// Free the memory of the model after this long without a request; 0 = keep it. The next
+        /// request loads it again. Default: 5 without <MODEL>, else as --profile has it.
+        #[arg(long, value_name = "MINUTES")]
+        unload_after: Option<u32>,
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
         #[arg(long, default_value_t = 8765)]
@@ -237,14 +254,12 @@ fn main() -> anyhow::Result<()> {
         profile,
         ..Default::default()
     };
-    let model_args = |m: ModelOpt| chat::ModelArgs {
-        model: m.model,
-        quant: m.quant,
-        ctx: m.ctx,
+    let worker_options = |ctx, ane: AneOpt, cache: cache::CacheOpt| WorkerOptions {
         profile,
-        memory_wait_seconds: 0,
-        ane: m.ane.into(),
-        cache: m.cache.into(),
+        max_context: ctx,
+        ane: ane.into(),
+        cache: cache.into(),
+        ..WorkerOptions::default()
     };
     match cli.command {
         Command::Run {
@@ -255,7 +270,11 @@ fn main() -> anyhow::Result<()> {
             temperature,
             seed,
         } => chat::run(chat::RunArgs {
-            model: model_args(model),
+            model: chat::ModelArgs {
+                options: worker_options(model.ctx, model.ane, model.cache),
+                model: model.model,
+                quant: model.quant,
+            },
             no_think,
             prompt,
             max_tokens,
@@ -268,18 +287,30 @@ fn main() -> anyhow::Result<()> {
                 (Some(model), false) => vec![chat::ModelArgs {
                     model,
                     quant,
-                    ctx: 512,
-                    profile,
-                    memory_wait_seconds: 600,
-                    ane: sydrix::AneWeights::default(),
-                    cache: None,
+                    options: chat::smoke_options(profile),
                 }],
                 (None, false) => anyhow::bail!("give a model or --all"),
             };
             chat::smoke(&models)?;
         }
         Command::Cache { action } => cache::run(&action)?,
-        Command::Serve { model, host, port } => chat::serve(&model_args(model), &host, port)?,
+        Command::Serve {
+            model,
+            quant,
+            ctx,
+            ane,
+            cache,
+            unload_after,
+            host,
+            port,
+        } => {
+            let mut options = worker_options(ctx, ane, cache);
+            options.idle_release = unload_after.map(|minutes| match minutes {
+                0 => Duration::MAX,
+                m => Duration::from_secs(60 * u64::from(m)),
+            });
+            chat::serve(model, quant, options, &host, port)?;
+        }
         Command::Info => {
             let rt = sydrix::Runtime::new(&options).context("creating runtime")?;
             let info = rt.device_info()?;
