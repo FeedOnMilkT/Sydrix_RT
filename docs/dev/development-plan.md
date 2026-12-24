@@ -334,6 +334,8 @@ const char* sdx_last_error(void);
 
 ### P7 Qwen3.5-4B、Nemotron-3-Nano-4B
 
+> 努力方向见 [P7 OKR](p7-okr.md)，是否结束只看下面的退出标准。
+
 用户 2026-12-24 决定加入，排在 Ling 之后。两者之间的先后是建议，按可复用的程度排。Gemma 4 E4B 同日移出范围（agent 任务上的公开分数明显偏低）。
 
 - Qwen3.5-4B：Gated DeltaNet（与 KDA 同族，复用 P6 的循环状态和快照）、注意力输出门控。

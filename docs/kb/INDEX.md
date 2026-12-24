@@ -81,6 +81,7 @@
 | [`../dev/p4-okr.md`](../dev/p4-okr.md) | P4 OKR | `accepted` | 按实测 roofline 天花板定的、几乎无法完成的 P4 目标（速度、档位、评测、KV、Core AI、架构约束）；2026-12-23 打分 0.63；退出标准仍以开发计划为准。 |
 | [`../dev/p5-okr.md`](../dev/p5-okr.md) | P5 OKR | `draft` | Mellum2.1-12B-A2.5B 的努力方向：对话时间按 roofline 定（agent 7.0 s、chat 6.5 s），ANE 分担热专家且不丢 token，校准以整段对话为目标、内存和精度为约束；退出标准仍以开发计划为准。 |
 | [`../dev/p6-okr.md`](../dev/p6-okr.md) | P6 OKR | `draft` | Ling-3.0-tiny 的努力方向：对话时间按 roofline 定（agent 3.0 s、chat 3.5 s），查出并修掉引擎里只对旧模型成立的假设，带循环状态的会话也能回退和复用；附试验记录；退出标准仍以开发计划为准。 |
+| [`../dev/p7-okr.md`](../dev/p7-okr.md) | P7 OKR | `draft` | Qwen3.5-4B 和 Nemotron-3-Nano-4B 的努力方向：稠密模型的解码按带宽定（≤ 16.0 / 15.5 ms 每 token），prefill 两个单元一起 ≥ 1500 tok/s；同时把接入模型做成别人能照着做的流程和 skill；退出标准仍以开发计划为准。 |
 | [`../dev/extending.md`](../dev/extending.md) | 扩展与移植指南 | `accepted` | 每种扩展（芯片、档位、dtype、Block、模型家族、对话格式）改哪一处表；换一台 Mac 的步骤（测试 → `scripts/dev tune-gpu` → 加一行参数）；内核契约与可调参数；目前限制（只在 M2 Pro 实测，不支持 iOS）。 |
 | [`../dev/handoffs/2026-12-25-p6-ling-and-models-on-demand.md`](../dev/handoffs/2026-12-25-p6-ling-and-models-on-demand.md) | 交接 2026-12-25：Ling 接入完成，服务按请求换模型 | `accepted` | 提交清单与代码位置、怎么用、验证快照、踩过的坑（冒名回答、溢出错误、写坏的调用、换模型后的内存）、代理任务结论、下一步。**最新交接，接手先读。** |
 | [`../dev/handoffs/2026-12-24-p5-merged-mellum-needs-idle-machine.md`](../dev/handoffs/2026-12-24-p5-merged-mellum-needs-idle-machine.md) | 交接 2026-12-24：P5 合并；日常使用时 Mellum 启动不了 | `accepted` | Mellum 需要 8.14 GiB，日常状态只能腾出 5.9–6.4 GiB；之前的测试为什么没有发现；对验收和选模型的影响。|
