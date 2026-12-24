@@ -81,6 +81,7 @@ Sydrix_RT/
 │   ├── dev/                    #   开发计划、开发规范等工程治理文档
 │   │   └── handoffs/           #     会话交接记录 YYYY-MM-DD-<topic>.md（只增不改）
 │   ├── specs/                  #   接口与格式规范：c-abi.md、sdx-format.md、arch-descriptor.md
+│   ├── skills/                 #   给 AI agent 用的技能，每个一个目录：SKILL.md + references/；.claude/skills/ 里是指向这里的链接
 │   └── kb/                     #   知识库（规则见 AGENTS.md）
 │       ├── docs/               #     Google Drive 镜像（只读，同步会覆盖）
 │       ├── thesis/notes/       #     论文阅读笔记

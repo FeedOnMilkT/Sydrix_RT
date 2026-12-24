@@ -32,6 +32,8 @@ M2 Pro 实测（[roofline](../kb/decisions/bench-roofline-m2pro.md)）：GPU 矩
 
 天花板没有计入注意力随上下文增长的部分、归一化和调度，因此偏乐观。
 
+**prefill 的 GPU+ANE 天花板定得过高（写完之后才量出来的）**：8.73 TFLOPS 是权重固化在图里的数字。权重作为输入时（[ADR-015](../kb/decisions/adr-015-run-time-weights.md) ⑦），ANE 最多约 5.0 TFLOPS，GPU 在这两个模型上约 3.8–4.1，两个单元完全重叠也只有约 1250 / 1400 tok/s。目标 1.2 因此不可能达到；仍按原目标打分，不改目标。
+
 ## 目标
 
 | KR | 目标 |
