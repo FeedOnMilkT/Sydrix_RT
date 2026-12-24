@@ -98,6 +98,6 @@ def words_option(sdx: Path, out: Path) -> list[str]:
         header = json.loads(f.read(int.from_bytes(f.read(16)[8:], "little")))
     layers = header["arch"]["layers"]  # all of them, or a pattern that repeats
     pattern = layers["pattern"] if isinstance(layers, dict) else layers
-    if all(layer["ffn"]["kind"] != "moe" for layer in pattern):
+    if all((layer.get("ffn") or {}).get("kind") != "moe" for layer in pattern):
         return []
     return ["--words", str(write(out / f"{sdx.parent.name}-words.json", spoken(sdx)))]

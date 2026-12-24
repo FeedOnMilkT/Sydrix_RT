@@ -33,15 +33,15 @@ class Sdx:
         return self.header["arch"]
 
     def layer(self, i: int) -> dict:
-        """The {mixer, ffn} description of a layer."""
+        """The {mixer, ffn} description of a layer; a missing or null part is one it does not have."""
         layers = self.arch["layers"]  # all of them, or a pattern that repeats
         pattern = layers["pattern"] if isinstance(layers, dict) else layers
         return pattern[i % len(pattern)]
 
     def mixture(self) -> dict | None:
         """The description of the mixture-of-experts FFN, which need not be in every layer."""
-        ffns = (self.layer(i)["ffn"] for i in range(self.arch["n_layers"]))
-        return next((f for f in ffns if f["kind"] == "moe"), None)
+        ffns = (self.layer(i).get("ffn") for i in range(self.arch["n_layers"]))  # null: none
+        return next((f for f in ffns if f and f["kind"] == "moe"), None)
 
     def parts(self, name: str) -> list[dict]:
         """The tensor itself, or its row parts."""
