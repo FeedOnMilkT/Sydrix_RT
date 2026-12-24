@@ -45,6 +45,12 @@ fn check(stem: &str, format: &str, stop: i32) -> TestResult {
         if !thinking.is_undefined() {
             extra.push(("enable_thinking".to_string(), thinking));
         }
+        let kwargs = case.get_attr("kwargs")?;
+        if !kwargs.is_undefined() {
+            for key in kwargs.try_iter()? {
+                extra.push((key.to_string(), kwargs.get_item(&key)?));
+            }
+        }
         let tools = case.get_attr("tools")?;
         let options = RenderOptions {
             tools: (!tools.is_undefined()).then_some(tools),
@@ -95,4 +101,14 @@ fn qwen3_template_and_tokenizer_match_transformers() -> TestResult {
 #[test]
 fn ling_template_and_tokenizer_match_transformers() -> TestResult {
     check("chat-ling", "ling", 156895) // <|role_end|>
+}
+
+#[test]
+fn qwen35_template_and_tokenizer_match_transformers() -> TestResult {
+    check("chat-qwen35", "function_xml", 248046) // <|im_end|>
+}
+
+#[test]
+fn nemotron_template_and_tokenizer_match_transformers() -> TestResult {
+    check("chat-nemotron", "function_xml", 11) // <|im_end|>
 }

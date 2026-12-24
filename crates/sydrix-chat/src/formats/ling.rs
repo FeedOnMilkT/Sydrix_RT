@@ -20,33 +20,26 @@
 //! text: it strips `\n` at both ends of the reasoning and at the start of the answer, and only
 //! after reasoning (without any, the answer is written as it is).
 //!
-//! A call inside reasoning that is never closed and ends the turn is meant (see qwen3.rs); a call
-//! that the token limit cut off is not, and neither is one that more text follows. A call that
-//! was closed but is malformed reaches the client with the arguments as the model wrote them, so
-//! that an agent can tell the model what is wrong.
+//! The rest (calls in reasoning, calls that were cut off, malformed calls) is in calls.rs.
 
-use super::scan::{Held, Runs, partial_tag_len};
-use super::{ChatFormat, OutputEvent, OutputParser, ReplyContext, ToolCall, ToolSchemas};
+use super::calls::{CALL_CLOSE, CallBody, CallParser, Layout, valid_name};
+use super::{ChatFormat, ToolCall, ToolSchemas};
 
 pub const FORMAT: ChatFormat = ChatFormat {
     name: "ling",
     stop_strings: &["<|role_end|>", "<|endoftext|>"],
-    parser: |ctx| Box::new(LingParser::new(ctx)),
+    parser: |ctx| Box::new(CallParser::<Call>::new(ctx, LAYOUT)),
 };
 
-const THINK_CLOSE: &str = "</think>";
-const CALL_OPEN: &str = "<tool_call>";
-const CALL_CLOSE: &str = "</tool_call>";
+/// Without reasoning the answer is written as it is, leading newlines included.
+const LAYOUT: Layout = Layout {
+    trim_bare_answer: false,
+};
+
 const KEY_OPEN: &str = "<arg_key>";
 const KEY_CLOSE: &str = "</arg_key>";
 const VALUE_OPEN: &str = "<arg_value>";
 const VALUE_CLOSE: &str = "</arg_value>";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    Content,
-    Thinking,
-}
 
 /// Where a call stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,7 +68,7 @@ struct Call {
     broken: bool,
 }
 
-impl Call {
+impl CallBody for Call {
     fn new(in_reasoning: bool) -> Self {
         Self {
             in_reasoning,
@@ -89,19 +82,19 @@ impl Call {
         }
     }
 
+    fn in_reasoning(&self) -> bool {
+        self.in_reasoning
+    }
+
     /// The tags that matter in the current part. Nothing but `</arg_value>` ends a value, so a
     /// value may hold the other tags.
     fn tags(&self) -> Vec<&'static str> {
-        let mut tags = match self.part {
+        match self.part {
             Part::Head => vec![KEY_OPEN, CALL_CLOSE],
             Part::Key => vec![KEY_CLOSE, CALL_CLOSE],
             Part::AfterKey => vec![VALUE_OPEN, CALL_CLOSE],
             Part::Value => vec![VALUE_CLOSE],
-        };
-        if self.in_reasoning {
-            tags.push(THINK_CLOSE);
         }
-        tags
     }
 
     fn add(&mut self, text: &str) {
@@ -109,8 +102,7 @@ impl Call {
         self.text.push_str(text);
     }
 
-    /// Reads a tag; true when the call is complete.
-    fn tag(&mut self, tag: &str) -> bool {
+    fn tag(&mut self, tag: &'static str) -> bool {
         let text = std::mem::take(&mut self.text);
         if tag != CALL_CLOSE {
             self.raw.push_str(tag);
@@ -151,8 +143,8 @@ impl Call {
         }
     }
 
-    /// At the end of the turn: a value whose `</arg_value>` is missing, followed by the end of the
-    /// call, is a closed (and malformed) call. Anything else is cut off.
+    /// A value whose `</arg_value>` is missing, followed by the end of the call, is a closed (and
+    /// malformed) call. Anything else is cut off.
     fn closed_at_end(&mut self) -> bool {
         if self.part != Part::Value {
             return false;
@@ -165,7 +157,10 @@ impl Call {
         true
     }
 
-    /// The call as the client gets it; `None` if there is no tool's name.
+    fn raw(&self) -> &str {
+        &self.raw
+    }
+
     fn done(mut self, tools: &ToolSchemas) -> Option<ToolCall> {
         let name = self.name.take().filter(|n| valid_name(n))?;
         let arguments = if self.broken {
@@ -190,174 +185,10 @@ impl Call {
     }
 }
 
-fn valid_name(name: &str) -> bool {
-    !name.is_empty() && !name.contains(|c: char| c.is_whitespace() || c == '<' || c == '>')
-}
-
-pub struct LingParser {
-    mode: Mode,
-    call: Option<Call>,
-    /// Undecided text (may hold a partial tag).
-    buf: String,
-    runs: Runs,
-    held: Held<Option<ToolCall>>,
-    tools: ToolSchemas,
-}
-
-impl LingParser {
-    pub fn new(ctx: &ReplyContext) -> Self {
-        Self {
-            mode: if ctx.reasoning_open {
-                Mode::Thinking
-            } else {
-                Mode::Content
-            },
-            call: None,
-            buf: String::new(),
-            // Without reasoning the answer is written as it is, leading newlines included.
-            runs: Runs {
-                trim_start: ctx.reasoning_open,
-                ..Runs::new()
-            },
-            held: Held::new(),
-            tools: ctx.tools.clone(),
-        }
-    }
-
-    fn tags(&self) -> Vec<&'static str> {
-        match (&self.call, self.mode) {
-            (Some(call), _) => call.tags(),
-            (None, Mode::Content) => vec![CALL_OPEN],
-            (None, Mode::Thinking) => vec![THINK_CLOSE, CALL_OPEN],
-        }
-    }
-
-    fn text(&mut self, text: &str, out: &mut Vec<OutputEvent>) {
-        match (&mut self.call, self.mode) {
-            (Some(call), _) => call.add(text),
-            (None, Mode::Content) => self.runs.content(text, out),
-            (None, Mode::Thinking) => self.held.reasoning(&mut self.runs, text, out),
-        }
-    }
-
-    fn end_reasoning(&mut self) {
-        self.runs.reasoning_ws.clear();
-        self.mode = Mode::Content;
-        self.runs.trim_start = self.runs.reasoned;
-    }
-
-    fn close_call(&mut self, call: Call, out: &mut Vec<OutputEvent>) {
-        let in_reasoning = call.in_reasoning;
-        let text = format!("{CALL_OPEN}{}{CALL_CLOSE}", call.raw);
-        let parsed = call.done(&self.tools);
-        if in_reasoning {
-            self.held.hold(parsed, &text);
-            return;
-        }
-        match parsed {
-            Some(call) => {
-                self.runs.content_ws.clear(); // whitespace before a tool call is not content
-                out.push(OutputEvent::ToolCall(call));
-            }
-            // Not even a tool's name: show it as text rather than lose it.
-            None => self.runs.content(&text, out),
-        }
-        self.runs.trim_start = true;
-    }
-
-    fn on_tag(&mut self, before: &str, tag: &'static str, out: &mut Vec<OutputEvent>) {
-        let Some(mut call) = self.call.take() else {
-            match (self.mode, tag) {
-                (Mode::Content, _) => {
-                    self.runs.content(before, out);
-                    self.call = Some(Call::new(false));
-                }
-                (Mode::Thinking, CALL_OPEN) => {
-                    self.held.reasoning(&mut self.runs, before, out);
-                    self.call = Some(Call::new(true));
-                }
-                (Mode::Thinking, _) => {
-                    self.held.release(&mut self.runs, out);
-                    self.runs.reasoning(before, out);
-                    self.end_reasoning();
-                }
-            }
-            return;
-        };
-        call.add(before);
-        if tag == THINK_CLOSE {
-            // The call was only mentioned in the reasoning.
-            self.held.text.push_str(CALL_OPEN);
-            self.held.text.push_str(&call.raw);
-            self.held.release(&mut self.runs, out);
-            self.end_reasoning();
-        } else if call.tag(tag) {
-            self.close_call(call, out);
-        } else {
-            self.call = Some(call);
-        }
-    }
-}
-
-impl OutputParser for LingParser {
-    fn push(&mut self, text: &str) -> Vec<OutputEvent> {
-        let mut out = Vec::new();
-        self.buf.push_str(text);
-        loop {
-            let tags = self.tags();
-            let found = tags
-                .iter()
-                .filter_map(|t| self.buf.find(t).map(|at| (at, *t)))
-                .min_by_key(|(at, _)| *at);
-            let Some((at, tag)) = found else {
-                // No complete tag: release everything except a possible partial tag.
-                let keep = partial_tag_len(&self.buf, &tags);
-                let ready: String = self.buf.drain(..self.buf.len() - keep).collect();
-                self.text(&ready, &mut out);
-                return out;
-            };
-            let before: String = self.buf.drain(..at).collect();
-            self.buf.drain(..tag.len());
-            self.on_tag(&before, tag, &mut out);
-        }
-    }
-
-    fn finish(&mut self) -> Vec<OutputEvent> {
-        let mut out = Vec::new();
-        let rest = std::mem::take(&mut self.buf);
-        if let Some(mut call) = self.call.take() {
-            call.add(&rest);
-            if call.closed_at_end() {
-                self.close_call(call, &mut out);
-            } else {
-                // Cut off (by the token limit, say): keep it visible, but never run it.
-                let text = format!("{CALL_OPEN}{}", call.raw);
-                if call.in_reasoning {
-                    self.held.text.push_str(&text);
-                    self.held.release(&mut self.runs, &mut out);
-                } else {
-                    self.runs.content(&text, &mut out);
-                }
-            }
-        } else {
-            self.text(&rest, &mut out);
-        }
-        if self.mode == Mode::Thinking {
-            // The turn ends in the reasoning: calls there were meant, if they are all calls.
-            let calls: Option<Vec<_>> = self.held.calls.iter().cloned().collect();
-            match calls {
-                Some(calls) => out.extend(calls.into_iter().map(OutputEvent::ToolCall)),
-                None => self.held.release(&mut self.runs, &mut out),
-            }
-        }
-        self.mode = Mode::Content;
-        out
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::scan::push_merged;
+    use super::super::{OutputEvent, OutputParser, ReplyContext};
     use super::*;
     use crate::template::json_to_value;
 
@@ -376,7 +207,7 @@ mod tests {
     }
 
     fn run_in(ctx: &ReplyContext, pieces: &[&str]) -> Vec<OutputEvent> {
-        let mut p = LingParser::new(ctx);
+        let mut p = CallParser::<Call>::new(ctx, LAYOUT);
         let mut out = Vec::new();
         for piece in pieces {
             for ev in p.push(piece) {

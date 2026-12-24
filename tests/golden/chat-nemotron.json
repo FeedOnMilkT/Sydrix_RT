@@ -1,0 +1,1949 @@
+{
+ "_comment": "Chat template / tokenizer parity cases for the function_xml chat_format with NVIDIA-Nemotron-3-Nano-4B's template. Expected text and token ids come from transformers' apply_chat_template + encode (scripts/dev chat-golden tests/golden/chat-nemotron.json --model-dir <hf snapshot of nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16>); checked by crates/sydrix-chat/tests/template_parity.rs. Tool-call arguments are objects: the template calls |items on them.",
+ "cases": [
+  {
+   "name": "user-only",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    }
+   ]
+  },
+  {
+   "name": "user-only-no-thinking",
+   "enable_thinking": false,
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    }
+   ]
+  },
+  {
+   "name": "system-thinking-on",
+   "enable_thinking": true,
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a terse assistant."
+    },
+    {
+     "role": "user",
+     "content": "统一内存是什么？用一句话回答。"
+    }
+   ]
+  },
+  {
+   "name": "system-no-thinking",
+   "enable_thinking": false,
+   "messages": [
+    {
+     "role": "system",
+     "content": "你是一个简洁的助手。"
+    },
+    {
+     "role": "user",
+     "content": "统一内存是什么？用一句话回答。"
+    }
+   ]
+  },
+  {
+   "name": "system-with-blanks",
+   "messages": [
+    {
+     "role": "system",
+     "content": "\n  Be brief.  \n\n"
+    },
+    {
+     "role": "user",
+     "content": "  Hi \n"
+    }
+   ]
+  },
+  {
+   "name": "tools-with-system",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "read",
+      "description": "Read a file. Paths are relative to the \"cwd\";\nreturns UTF-8 text (中文 ok).",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string",
+         "description": "File path"
+        },
+        "offset": {
+         "type": "integer",
+         "minimum": 1
+        },
+        "limit": {
+         "type": "number",
+         "default": 2.0
+        }
+       },
+       "required": [
+        "path"
+       ],
+       "additionalProperties": false
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "edit",
+      "description": "Edit a file",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string"
+        },
+        "edits": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "oldText": {
+            "type": "string"
+           },
+           "newText": {
+            "type": "string"
+           }
+          }
+         }
+        },
+        "dry_run": {
+         "type": [
+          "boolean",
+          "null"
+         ]
+        }
+       },
+       "required": [
+        "path",
+        "edits"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a coding agent."
+    },
+    {
+     "role": "user",
+     "content": "Show me README.md"
+    }
+   ]
+  },
+  {
+   "name": "tools-no-system-no-thinking",
+   "enable_thinking": false,
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "read",
+      "description": "Read a file. Paths are relative to the \"cwd\";\nreturns UTF-8 text (中文 ok).",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string",
+         "description": "File path"
+        },
+        "offset": {
+         "type": "integer",
+         "minimum": 1
+        },
+        "limit": {
+         "type": "number",
+         "default": 2.0
+        }
+       },
+       "required": [
+        "path"
+       ],
+       "additionalProperties": false
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "edit",
+      "description": "Edit a file",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string"
+        },
+        "edits": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "oldText": {
+            "type": "string"
+           },
+           "newText": {
+            "type": "string"
+           }
+          }
+         }
+        },
+        "dry_run": {
+         "type": [
+          "boolean",
+          "null"
+         ]
+        }
+       },
+       "required": [
+        "path",
+        "edits"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "Show me README.md"
+    }
+   ]
+  },
+  {
+   "name": "tools-many-schema-keys",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "set_options",
+      "description": "  Sets options.\nSecond line.  ",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "mode": {
+         "type": "string",
+         "enum": [
+          "fast",
+          "slow",
+          null
+         ],
+         "description": " How. ",
+         "default": "fast"
+        },
+        "retries": {
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 5
+        },
+        "verbose": {
+         "type": [
+          "boolean",
+          "null"
+         ],
+         "description": "Chatty"
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         },
+         "uniqueItems": true
+        },
+        "limits": {
+         "type": "object",
+         "properties": {
+          "cpu": {
+           "type": "number"
+          }
+         },
+         "additionalProperties": false
+        },
+        "ratio": {
+         "type": "number",
+         "default": 0.5,
+         "examples": [
+          0.25,
+          1e-07
+         ]
+        },
+        "note": {
+         "description": "no type at all"
+        }
+       },
+       "required": [
+        "mode"
+       ],
+       "additionalProperties": false
+      },
+      "strict": true
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "ping"
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "now",
+      "description": "Time",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "system",
+     "content": "Use the tools."
+    },
+    {
+     "role": "user",
+     "content": "go"
+    }
+   ]
+  },
+  {
+   "name": "tools-many-schema-keys-no-system",
+   "enable_thinking": false,
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "set_options",
+      "description": "  Sets options.\nSecond line.  ",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "mode": {
+         "type": "string",
+         "enum": [
+          "fast",
+          "slow",
+          null
+         ],
+         "description": " How. ",
+         "default": "fast"
+        },
+        "retries": {
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 5
+        },
+        "verbose": {
+         "type": [
+          "boolean",
+          "null"
+         ],
+         "description": "Chatty"
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         },
+         "uniqueItems": true
+        },
+        "limits": {
+         "type": "object",
+         "properties": {
+          "cpu": {
+           "type": "number"
+          }
+         },
+         "additionalProperties": false
+        },
+        "ratio": {
+         "type": "number",
+         "default": 0.5,
+         "examples": [
+          0.25,
+          1e-07
+         ]
+        },
+        "note": {
+         "description": "no type at all"
+        }
+       },
+       "required": [
+        "mode"
+       ],
+       "additionalProperties": false
+      },
+      "strict": true
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "ping"
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "now",
+      "description": "Time",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "go"
+    }
+   ]
+  },
+  {
+   "name": "multi-turn-reasoning-content",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are helpful."
+    },
+    {
+     "role": "user",
+     "content": "Capital of France?"
+    },
+    {
+     "role": "assistant",
+     "content": "Paris.",
+     "reasoning_content": "\nSimple geography.\n"
+    },
+    {
+     "role": "user",
+     "content": "And of Japan? 日本的首都是？"
+    },
+    {
+     "role": "assistant",
+     "content": "\n\n东京。",
+     "reasoning_content": "The answer is Tokyo."
+    },
+    {
+     "role": "user",
+     "content": "Thanks"
+    },
+    {
+     "role": "assistant",
+     "content": "You are welcome."
+    },
+    {
+     "role": "user",
+     "content": "One more: Italy?"
+    }
+   ]
+  },
+  {
+   "name": "assistant-thinking-in-content",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "assistant",
+     "content": "<think>\nGreet back.\n</think>\n\nHello!"
+    },
+    {
+     "role": "user",
+     "content": "Hi again"
+    }
+   ]
+  },
+  {
+   "name": "assistant-thinking-in-content-last-turn",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "assistant",
+     "content": "<think>\nGreet back.\n</think>\n\nHello!"
+    }
+   ]
+  },
+  {
+   "name": "assistant-unclosed-thinking",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "assistant",
+     "content": "<think>\nGreet back."
+    },
+    {
+     "role": "user",
+     "content": "Hi again"
+    }
+   ]
+  },
+  {
+   "name": "assistant-empty-reasoning",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "assistant",
+     "content": "\nHello!\n",
+     "reasoning_content": ""
+    },
+    {
+     "role": "user",
+     "content": "Hi again"
+    }
+   ]
+  },
+  {
+   "name": "assistant-reasoning-after-the-last-user-turn",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "assistant",
+     "content": "\nHello!\n",
+     "reasoning_content": "\n Hm. \n"
+    }
+   ]
+  },
+  {
+   "name": "assistant-empty-content",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "assistant",
+     "content": ""
+    },
+    {
+     "role": "user",
+     "content": "Hi again"
+    }
+   ]
+  },
+  {
+   "name": "system-in-the-middle",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "assistant",
+     "content": "Hello!"
+    },
+    {
+     "role": "system",
+     "content": "Answer in Chinese from now on."
+    },
+    {
+     "role": "user",
+     "content": "What is 1+1?"
+    }
+   ]
+  },
+  {
+   "name": "tool-calls-string-and-other-arguments",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "read",
+      "description": "Read a file. Paths are relative to the \"cwd\";\nreturns UTF-8 text (中文 ok).",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string",
+         "description": "File path"
+        },
+        "offset": {
+         "type": "integer",
+         "minimum": 1
+        },
+        "limit": {
+         "type": "number",
+         "default": 2.0
+        }
+       },
+       "required": [
+        "path"
+       ],
+       "additionalProperties": false
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "edit",
+      "description": "Edit a file",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string"
+        },
+        "edits": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "oldText": {
+            "type": "string"
+           },
+           "newText": {
+            "type": "string"
+           }
+          }
+         }
+        },
+        "dry_run": {
+         "type": [
+          "boolean",
+          "null"
+         ]
+        }
+       },
+       "required": [
+        "path",
+        "edits"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a coding agent."
+    },
+    {
+     "role": "user",
+     "content": "Fix the typo in a.txt"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "Read it first.",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "read",
+        "arguments": {
+         "path": "a.txt",
+         "offset": 3,
+         "limit": 2.5
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "teh\nquick"
+    },
+    {
+     "role": "assistant",
+     "content": "Fixing.",
+     "reasoning_content": "One edit.",
+     "tool_calls": [
+      {
+       "id": "call_2",
+       "type": "function",
+       "function": {
+        "name": "edit",
+        "arguments": {
+         "path": "a.txt",
+         "edits": [
+          {
+           "oldText": "teh",
+           "newText": "the"
+          }
+         ],
+         "dry_run": false
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_2",
+     "content": "ok"
+    },
+    {
+     "role": "user",
+     "content": "Thanks. 再读一次"
+    }
+   ]
+  },
+  {
+   "name": "tool-calls-in-the-last-turn-keep-their-reasoning",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "read",
+      "description": "Read a file. Paths are relative to the \"cwd\";\nreturns UTF-8 text (中文 ok).",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string",
+         "description": "File path"
+        },
+        "offset": {
+         "type": "integer",
+         "minimum": 1
+        },
+        "limit": {
+         "type": "number",
+         "default": 2.0
+        }
+       },
+       "required": [
+        "path"
+       ],
+       "additionalProperties": false
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "edit",
+      "description": "Edit a file",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string"
+        },
+        "edits": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "oldText": {
+            "type": "string"
+           },
+           "newText": {
+            "type": "string"
+           }
+          }
+         }
+        },
+        "dry_run": {
+         "type": [
+          "boolean",
+          "null"
+         ]
+        }
+       },
+       "required": [
+        "path",
+        "edits"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a coding agent."
+    },
+    {
+     "role": "user",
+     "content": "Fix the typo in a.txt"
+    },
+    {
+     "role": "assistant",
+     "content": "Reading.",
+     "reasoning_content": "Read it first.",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "read",
+        "arguments": {
+         "path": "a.txt",
+         "offset": 3,
+         "limit": 2.5
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "teh\nquick"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "One edit.",
+     "tool_calls": [
+      {
+       "id": "call_2",
+       "type": "function",
+       "function": {
+        "name": "edit",
+        "arguments": {
+         "path": "a.txt",
+         "edits": [
+          {
+           "oldText": "teh",
+           "newText": "the"
+          }
+         ],
+         "dry_run": false
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_2",
+     "content": "ok"
+    }
+   ]
+  },
+  {
+   "name": "tool-call-argument-types",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "set_options",
+      "description": "  Sets options.\nSecond line.  ",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "mode": {
+         "type": "string",
+         "enum": [
+          "fast",
+          "slow",
+          null
+         ],
+         "description": " How. ",
+         "default": "fast"
+        },
+        "retries": {
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 5
+        },
+        "verbose": {
+         "type": [
+          "boolean",
+          "null"
+         ],
+         "description": "Chatty"
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         },
+         "uniqueItems": true
+        },
+        "limits": {
+         "type": "object",
+         "properties": {
+          "cpu": {
+           "type": "number"
+          }
+         },
+         "additionalProperties": false
+        },
+        "ratio": {
+         "type": "number",
+         "default": 0.5,
+         "examples": [
+          0.25,
+          1e-07
+         ]
+        },
+        "note": {
+         "description": "no type at all"
+        }
+       },
+       "required": [
+        "mode"
+       ],
+       "additionalProperties": false
+      },
+      "strict": true
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "ping"
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "now",
+      "description": "Time",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "go"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "set_options",
+        "arguments": {
+         "mode": "fast",
+         "retries": 3,
+         "verbose": true,
+         "tags": [
+          "a",
+          "b é"
+         ],
+         "limits": {
+          "cpu": 1.5,
+          "z": null
+         },
+         "ratio": 1e-07,
+         "note": null,
+         "more": false,
+         "n": 2.0
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "ok"
+    }
+   ]
+  },
+  {
+   "name": "tool-call-argument-strings-that-look-like-other-types",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "set_options",
+      "description": "  Sets options.\nSecond line.  ",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "mode": {
+         "type": "string",
+         "enum": [
+          "fast",
+          "slow",
+          null
+         ],
+         "description": " How. ",
+         "default": "fast"
+        },
+        "retries": {
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 5
+        },
+        "verbose": {
+         "type": [
+          "boolean",
+          "null"
+         ],
+         "description": "Chatty"
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         },
+         "uniqueItems": true
+        },
+        "limits": {
+         "type": "object",
+         "properties": {
+          "cpu": {
+           "type": "number"
+          }
+         },
+         "additionalProperties": false
+        },
+        "ratio": {
+         "type": "number",
+         "default": 0.5,
+         "examples": [
+          0.25,
+          1e-07
+         ]
+        },
+        "note": {
+         "description": "no type at all"
+        }
+       },
+       "required": [
+        "mode"
+       ],
+       "additionalProperties": false
+      },
+      "strict": true
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "ping"
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "now",
+      "description": "Time",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "go"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "set_options",
+        "arguments": {
+         "mode": "42",
+         "note": "true",
+         "tags": "[1, 2]",
+         "x": "null",
+         "y": "",
+         "z": " padded \n"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "ok"
+    }
+   ]
+  },
+  {
+   "name": "tool-call-values-that-look-like-markup",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "read",
+      "description": "Read a file. Paths are relative to the \"cwd\";\nreturns UTF-8 text (中文 ok).",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string",
+         "description": "File path"
+        },
+        "offset": {
+         "type": "integer",
+         "minimum": 1
+        },
+        "limit": {
+         "type": "number",
+         "default": 2.0
+        }
+       },
+       "required": [
+        "path"
+       ],
+       "additionalProperties": false
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "edit",
+      "description": "Edit a file",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string"
+        },
+        "edits": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "oldText": {
+            "type": "string"
+           },
+           "newText": {
+            "type": "string"
+           }
+          }
+         }
+        },
+        "dry_run": {
+         "type": [
+          "boolean",
+          "null"
+         ]
+        }
+       },
+       "required": [
+        "path",
+        "edits"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "go"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "edit",
+        "arguments": {
+         "path": "x.rs",
+         "edits": [
+          {
+           "oldText": "a < b </parameter>",
+           "newText": "<tool_call>\n\t中文\"q\""
+          }
+         ],
+         "dry_run": null
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": ""
+    }
+   ]
+  },
+  {
+   "name": "two-calls-in-one-turn-and-two-results",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "bash",
+      "description": "Run a shell command",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "command": {
+         "type": "string"
+        },
+        "timeout": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "command"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a coding agent."
+    },
+    {
+     "role": "user",
+     "content": "List files, then count them."
+    },
+    {
+     "role": "assistant",
+     "content": "Running both.",
+     "reasoning_content": "I should run ls and pwd.",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "bash",
+        "arguments": {
+         "command": "ls"
+        }
+       }
+      },
+      {
+       "id": "call_2",
+       "type": "function",
+       "function": {
+        "name": "bash",
+        "arguments": {
+         "command": "pwd",
+         "timeout": 5
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "a.txt\nb.rs"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_2",
+     "content": "/tmp/x"
+    }
+   ]
+  },
+  {
+   "name": "call-without-arguments-or-content",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "bash",
+      "description": "Run a shell command",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "command": {
+         "type": "string"
+        },
+        "timeout": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "command"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "go"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "bash",
+        "arguments": {}
+       }
+      },
+      {
+       "id": "call_2",
+       "type": "function",
+       "function": {
+        "name": "bash",
+        "arguments": {
+         "command": "ls"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "x"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_2",
+     "content": "y"
+    },
+    {
+     "role": "assistant",
+     "content": "Done."
+    },
+    {
+     "role": "user",
+     "content": "ok"
+    }
+   ]
+  },
+  {
+   "name": "call-with-the-function-key-missing",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "bash",
+      "description": "Run a shell command",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "command": {
+         "type": "string"
+        },
+        "timeout": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "command"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "go"
+    },
+    {
+     "role": "assistant",
+     "content": "x",
+     "tool_calls": [
+      {
+       "id": "c",
+       "type": "function",
+       "name": "bash",
+       "arguments": {
+        "command": "ls"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_c",
+     "content": "y"
+    }
+   ]
+  },
+  {
+   "name": "tool-calls-and-results-with-the-final-answer",
+   "enable_thinking": false,
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "bash",
+      "description": "Run a shell command",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "command": {
+         "type": "string"
+        },
+        "timeout": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "command"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in 北京?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "bash",
+        "arguments": {
+         "command": "curl wttr.in/北京?format=3"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "北京: ☀️ +3°C"
+    },
+    {
+     "role": "assistant",
+     "content": "北京现在 3°C，晴。"
+    },
+    {
+     "role": "user",
+     "content": "And tomorrow?"
+    }
+   ]
+  },
+  {
+   "name": "assistant-null-content-with-a-call",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "bash",
+      "description": "Run a shell command",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "command": {
+         "type": "string"
+        },
+        "timeout": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "command"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "go"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "bash",
+        "arguments": {
+         "command": "ls"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "x"
+    }
+   ]
+  },
+  {
+   "name": "tool-call-numbers",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "set_options",
+      "description": "  Sets options.\nSecond line.  ",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "mode": {
+         "type": "string",
+         "enum": [
+          "fast",
+          "slow",
+          null
+         ],
+         "description": " How. ",
+         "default": "fast"
+        },
+        "retries": {
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 5
+        },
+        "verbose": {
+         "type": [
+          "boolean",
+          "null"
+         ],
+         "description": "Chatty"
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         },
+         "uniqueItems": true
+        },
+        "limits": {
+         "type": "object",
+         "properties": {
+          "cpu": {
+           "type": "number"
+          }
+         },
+         "additionalProperties": false
+        },
+        "ratio": {
+         "type": "number",
+         "default": 0.5,
+         "examples": [
+          0.25,
+          1e-07
+         ]
+        },
+        "note": {
+         "description": "no type at all"
+        }
+       },
+       "required": [
+        "mode"
+       ],
+       "additionalProperties": false
+      },
+      "strict": true
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "ping"
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "now",
+      "description": "Time",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "go"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "set_options",
+        "arguments": {
+         "retries": 12345678901234,
+         "ratio": -2.5,
+         "big": 1e+16,
+         "small": 1e-07,
+         "zero": 0.0,
+         "tags": [
+          1.5,
+          2.0,
+          1e-07
+         ],
+         "limits": {
+          "a": [
+           null,
+           true
+          ],
+          "b": 100.0
+         },
+         "text": "1e-7"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "ok"
+    }
+   ]
+  },
+  {
+   "name": "history-thinking-kept",
+   "kwargs": {
+    "truncate_history_thinking": false
+   },
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "bash",
+      "description": "Run a shell command",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "command": {
+         "type": "string"
+        },
+        "timeout": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "command"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "content": "A",
+     "reasoning_content": "Why."
+    },
+    {
+     "role": "user",
+     "content": "b"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "Hm.",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "bash",
+        "arguments": {
+         "command": "ls"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "r"
+    },
+    {
+     "role": "user",
+     "content": "c"
+    }
+   ]
+  },
+  {
+   "name": "history-thinking-dropped",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "bash",
+      "description": "Run a shell command",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "command": {
+         "type": "string"
+        },
+        "timeout": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "command"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "content": "A",
+     "reasoning_content": "Why."
+    },
+    {
+     "role": "user",
+     "content": "b"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "Hm.",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "bash",
+        "arguments": {
+         "command": "ls"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "r"
+    },
+    {
+     "role": "user",
+     "content": "c"
+    }
+   ]
+  },
+  {
+   "name": "history-thinking-in-content-dropped",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "bash",
+      "description": "Run a shell command",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "command": {
+         "type": "string"
+        },
+        "timeout": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "command"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "content": "<think>\nWhy.\n</think>\nA"
+    },
+    {
+     "role": "user",
+     "content": "b"
+    },
+    {
+     "role": "assistant",
+     "content": "<think>unclosed\nB"
+    },
+    {
+     "role": "user",
+     "content": "c"
+    },
+    {
+     "role": "assistant",
+     "content": "<think>x</think>",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "bash",
+        "arguments": {
+         "command": "ls"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "r"
+    },
+    {
+     "role": "user",
+     "content": "d"
+    }
+   ]
+  },
+  {
+   "name": "tool-result-then-user-turn-in-between",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "bash",
+      "description": "Run a shell command",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "command": {
+         "type": "string"
+        },
+        "timeout": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "command"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "bash",
+        "arguments": {
+         "command": "ls"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "r"
+    },
+    {
+     "role": "user",
+     "content": "b"
+    },
+    {
+     "role": "assistant",
+     "content": "c",
+     "tool_calls": [
+      {
+       "id": "call_2",
+       "type": "function",
+       "function": {
+        "name": "bash",
+        "arguments": {
+         "command": "pwd"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_2",
+     "content": "r2"
+    }
+   ]
+  }
+ ],
+ "texts": [
+  "Hello world",
+  "  leading spaces and trailing  ",
+  "line1\n\nline3\r\n\ttabbed",
+  "Numbers: 12345 3.14159 1e-7 0x1F",
+  "中文、日本語、한국어 mixed with English.",
+  "<|im_start|>user\nraw special tokens<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+  "<tool_call>\n<function=bash>\n<parameter=command>\nls -la\n</parameter>\n</function>\n</tool_call>",
+  "\n<tool_response>\n北京: 3°C\n</tool_response>",
+  "fn align_up(value: u64, alignment: u64) -> u64 {\n    (value + alignment - 1) & !(alignment - 1)\n}\n"
+ ]
+}

@@ -3,6 +3,7 @@ tests/golden/chat-qwen3.json (rendered text + token ids per case, token ids per 
 
 The tokenizer and chat template are the ones copied next to a converted model
 ($SYDRIX_HOME/models/<model-id>/tokenizer*.json), i.e. exactly what the Rust front end loads.
+A case sets `enable_thinking` and any other template variable under "kwargs".
 Output: .scratch/golden/<case-file stem>/expected.json, read by
 crates/sydrix-chat/tests/template_parity.rs.
 
@@ -39,7 +40,8 @@ def main() -> None:
     tok = AutoTokenizer.from_pretrained(args.model_dir)
     out: dict = {"model_dir": str(args.model_dir), "cases": {}, "texts": []}
     for case in spec["cases"]:
-        kwargs = {}
+        # `enable_thinking`, and any other template variable of the case under "kwargs".
+        kwargs = dict(case.get("kwargs", {}))
         if "enable_thinking" in case:
             kwargs["enable_thinking"] = case["enable_thinking"]
         text = tok.apply_chat_template(

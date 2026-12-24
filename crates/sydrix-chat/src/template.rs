@@ -5,6 +5,8 @@
 //! `json.dumps(x, ensure_ascii=False)`: `", "` / `": "` separators, insertion key order, no HTML
 //! escaping. minijinja's pycompat callback covers the methods; `tojson` is reimplemented here so
 //! tool schemas render byte-identically (key order is kept: minijinja `preserve_order`).
+//! [`python_semantics`] gives the few tests, filters and output formats on which minijinja and
+//! Jinja2 still disagree.
 
 use std::cell::Cell;
 use std::path::Path;
@@ -100,6 +102,7 @@ impl ChatTemplate {
         );
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
         env.add_filter("tojson", tojson);
+        python_semantics(&mut env);
         env.add_function(
             "raise_exception",
             |msg: String| -> std::result::Result<Value, Error> {
@@ -147,6 +150,47 @@ impl ChatTemplate {
             .render(context! { ..extra, ..base })
             .map_err(|e| ChatError::Template(format!("{e:#}")))
     }
+}
+
+/// What a template sees differently in minijinja than in Jinja2, as far as the templates of models
+/// show it:
+///
+/// - `none is iterable` is false in Python (a template guards `tools | length` with it);
+/// - `is sequence` is true for strings and mappings in Python, which have a length and items;
+/// - floats print as `repr(float)` does (`1e-07`, not `0.0000001`), by `{{ }}` and by `|string`.
+///   A float inside a list or a map still prints minijinja's way; templates write those with
+///   `tojson`.
+///
+/// Not covered: `trim` and `strip` treat the control characters `\x1c` to `\x1f` as text, Python
+/// as blanks; `~` joins a float the minijinja way.
+fn python_semantics(env: &mut Environment<'static>) {
+    env.add_test("iterable", |v: &Value| !v.is_none() && v.try_iter().is_ok());
+    env.add_test("sequence", |v: &Value| {
+        v.is_undefined()
+            || matches!(
+                v.kind(),
+                ValueKind::Seq | ValueKind::String | ValueKind::Map
+            )
+    });
+    env.add_filter("string", |v: &Value| match python_float_of(v) {
+        Some(text) => Value::from(text),
+        None if v.kind() == ValueKind::String => v.clone(),
+        None => Value::from(v.to_string()),
+    });
+    env.set_formatter(|out, state, value| match python_float_of(value) {
+        Some(text) => out
+            .write_str(&text)
+            .map_err(|_| Error::from(ErrorKind::WriteFailure)),
+        None => minijinja::escape_formatter(out, state, value),
+    });
+}
+
+/// A float that is no integer, as Python writes it.
+fn python_float_of(v: &Value) -> Option<String> {
+    if v.kind() != ValueKind::Number || v.is_integer() {
+        return None;
+    }
+    f64::try_from(v.clone()).ok().map(python_float)
 }
 
 /// `messages` with an object for the arguments of every tool call, or `None` if nothing changes.
@@ -406,6 +450,32 @@ mod tests {
         // What is wrong with the template itself is still said.
         assert!(render("{{ raise_exception('no') }}", messages).is_err());
         assert!(render("{{ raise_exception('no') }}", "[]").is_err());
+        Ok(())
+    }
+
+    /// The expected texts are what Jinja2 (transformers' environment) prints for the same
+    /// templates.
+    #[test]
+    fn tests_and_floats_are_as_in_jinja2() -> Result<()> {
+        let render = |source: &str, messages: &str| {
+            ChatTemplate::new(source.into(), String::new(), String::new())?
+                .render(&json_to_value(messages)?, &RenderOptions::default())
+        };
+        // `tools is iterable and tools | length > 0` with no tools.
+        let guarded = "{{ none is iterable and none | length > 0 }}|{{ [] is iterable }}|{{ 'a' is iterable }}";
+        assert_eq!(render(guarded, "[]")?, "False|True|True");
+        let sequences = "{{ 'a' is sequence }}|{{ {'k': 1} is sequence }}|{{ [1] is sequence }}|{{ 1 is sequence }}|{{ none is sequence }}";
+        assert_eq!(render(sequences, "[]")?, "True|True|True|False|False");
+        let floats = "{% for f in messages %}{{ f|string }}={{ f }};{% endfor %}";
+        assert_eq!(
+            render(
+                floats,
+                "[1e-7, 1e16, 2.5, 100.0, -0.5, 3, 0.0001, 12345678.5]"
+            )?,
+            "1e-07=1e-07;1e+16=1e+16;2.5=2.5;100.0=100.0;-0.5=-0.5;3=3;0.0001=0.0001;12345678.5=12345678.5;"
+        );
+        let others = "{{ true|string }}|{{ none|string }}|{{ 'x'|string }}|{{ [1, 'a']|string }}";
+        assert_eq!(render(others, "[]")?, "True|None|x|[1, 'a']");
         Ok(())
     }
 

@@ -1,5 +1,8 @@
 //! Typing the arguments of tool calls whose values are written as bare text (`<arg_value>42
 //! </arg_value>`): whether `42` is a number or a string can only be told from the tool's schema.
+//!
+//! Some templates write a scalar with Python's `str`, so a boolean is `True` and null is `None`
+//! ([`ToolSchemas::argument_from_python`]).
 
 use serde_json::Value;
 
@@ -36,7 +39,14 @@ impl ToolSchemas {
 
     /// The value of `tool`'s `parameter` as JSON text, typed by the schema (see [`typed`]).
     pub fn argument(&self, tool: &str, parameter: &str, text: &str) -> String {
-        typed(text, self.parameter(tool, parameter))
+        typed(text, self.parameter(tool, parameter), false)
+    }
+
+    /// As [`Self::argument`] for text that a template wrote with Python's `str`: `True`, `False`
+    /// and `None` are the JSON `true`, `false` and `null` where the schema allows that type. A
+    /// parameter without a schema keeps them as strings: there is no telling.
+    pub fn argument_from_python(&self, tool: &str, parameter: &str, text: &str) -> String {
+        typed(text, self.parameter(tool, parameter), true)
     }
 }
 
@@ -97,10 +107,26 @@ impl Allowed {
 ///   unescaped, as the chat template writes strings;
 /// - else valid JSON is that value (kept as the model wrote it) and anything else a string;
 /// - no usable schema: valid JSON that is not a string is that value, else a string.
-fn typed(text: &str, schema: Option<&Value>) -> String {
+///
+/// `python`: the Python spelling of a literal counts as the JSON value, if the schema allows it.
+fn typed(text: &str, schema: Option<&Value>, python: bool) -> String {
     let mut allowed = Allowed::default();
     if let Some(schema) = schema {
         allowed.collect(schema);
+    }
+    if python {
+        let literal = match text.trim() {
+            "True" => Some("true"),
+            "False" => Some("false"),
+            "None" => Some("null"),
+            _ => None,
+        };
+        let json = literal.and_then(|l| Some((l, serde_json::from_str::<Value>(l).ok()?)));
+        if let Some((literal, json)) = json
+            && (allowed.allows_type(&json) || allowed.values.contains(&json))
+        {
+            return literal.to_string();
+        }
     }
     let string = || Value::String(text.to_string()).to_string();
     let json = serde_json::from_str::<Value>(text).ok();
@@ -135,7 +161,7 @@ mod tests {
     use serde_json::json;
 
     fn typed_by(text: &str, schema: Value) -> String {
-        typed(text, Some(&schema))
+        typed(text, Some(&schema), false)
     }
 
     #[test]
@@ -193,13 +219,46 @@ mod tests {
 
     #[test]
     fn without_a_schema_json_that_is_not_a_string_wins() {
-        assert_eq!(typed("42", None), "42");
-        assert_eq!(typed("[1]", None), "[1]");
-        assert_eq!(typed("null", None), "null");
-        assert_eq!(typed("hello", None), r#""hello""#);
-        assert_eq!(typed(r#""q""#, None), r#""\"q\"""#);
-        assert_eq!(typed("{}", Some(&json!({"description": "x"}))), "{}");
-        assert_eq!(typed("1", Some(&json!(true))), "1");
+        assert_eq!(typed("42", None, false), "42");
+        assert_eq!(typed("[1]", None, false), "[1]");
+        assert_eq!(typed("null", None, false), "null");
+        assert_eq!(typed("hello", None, false), r#""hello""#);
+        assert_eq!(typed(r#""q""#, None, false), r#""\"q\"""#);
+        assert_eq!(typed("{}", Some(&json!({"description": "x"})), false), "{}");
+        assert_eq!(typed("1", Some(&json!(true)), false), "1");
+    }
+
+    #[test]
+    fn python_literals_need_a_schema_that_allows_them() {
+        let by = |text: &str, schema: Value| typed(text, Some(&schema), true);
+        assert_eq!(by("True", json!({"type": "boolean"})), "true");
+        assert_eq!(by("False\n", json!({"type": ["boolean", "null"]})), "false");
+        assert_eq!(by("None", json!({"type": ["boolean", "null"]})), "null");
+        assert_eq!(
+            by(
+                "None",
+                json!({"anyOf": [{"type": "null"}, {"type": "string"}]})
+            ),
+            "null"
+        );
+        assert_eq!(by("True", json!({"enum": [true, "x"]})), "true");
+        // Strings stay strings, and so does anything the schema does not allow.
+        assert_eq!(by("True", json!({"type": "string"})), r#""True""#);
+        assert_eq!(by("None", json!({"type": "boolean"})), r#""None""#);
+        assert_eq!(by("True", json!({"type": "integer"})), r#""True""#);
+        assert_eq!(typed("True", None, true), r#""True""#);
+        assert_eq!(
+            typed("None", Some(&json!({"description": "x"})), true),
+            r#""None""#
+        );
+        // The same text read as JSON is a string.
+        assert_eq!(
+            typed("True", Some(&json!({"type": "boolean"})), false),
+            r#""True""#
+        );
+        // What JSON already says is unchanged.
+        assert_eq!(by("true", json!({"type": "boolean"})), "true");
+        assert_eq!(by("7", json!({"type": "integer"})), "7");
     }
 
     #[test]

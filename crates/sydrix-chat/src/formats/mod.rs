@@ -3,6 +3,8 @@
 //! content and tool calls.
 
 mod arguments;
+mod calls;
+pub mod function_xml;
 pub mod ling;
 pub mod qwen3;
 mod scan;
@@ -65,7 +67,7 @@ pub struct ChatFormat {
 }
 
 impl ChatFormat {
-    pub const ALL: &'static [ChatFormat] = &[qwen3::FORMAT, ling::FORMAT];
+    pub const ALL: &'static [ChatFormat] = &[qwen3::FORMAT, ling::FORMAT, function_xml::FORMAT];
 
     pub fn from_name(name: &str) -> Option<&'static ChatFormat> {
         Self::ALL.iter().find(|f| f.name == name)
