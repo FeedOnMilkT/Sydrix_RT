@@ -174,7 +174,7 @@ const char* sdx_last_error(void);
 | 步骤 | 位置 | 已有算子的模型 | 需要新算子的模型 |
 | :--- | :--- | :--- | :--- |
 | 1. 权重名映射 + 描述符生成 | `crates/sydrix-convert/src/arch/<family>.rs` | ✅ | ✅ |
-| 2. 模型卡 | `configs/models/<id>.toml` | ✅ | ✅ |
+| 2. 模型卡 | 模型目录里的 `card.toml`（不必重新编译），或内置的默认值 `configs/models/<id>.toml` | ✅ | ✅ |
 | 3. chat/tool 解析器 | `crates/sydrix-chat/src/formats/` | 通常复用 | 视情况而定 |
 | 4. 新 Block 和各单元的实现（至少 GPU；ANE/CPU 可后补） | `engine/src/blocks/`、`engine/shaders/`、`engine/src/backends/*/` | — | ✅ |
 | 5. 离线校准：生成代价表 + ANE 子图 | `sydrix calibrate <model>` → `$SYDRIX_HOME/calib/` | ✅ | ✅ |

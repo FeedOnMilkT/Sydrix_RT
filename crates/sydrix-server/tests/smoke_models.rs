@@ -7,7 +7,7 @@
 //! machine that is too full never looks green.
 use sydrix::{Error as EngineError, ErrorKind};
 use sydrix_format::store::ModelStore;
-use sydrix_server::card::{self, ModelCard};
+use sydrix_server::card;
 use sydrix_server::worker::{Worker, WorkerOptions};
 
 /// The engine's typed refusal from admission, if `err` carries one anywhere in its chain.
@@ -24,14 +24,10 @@ fn converted_models_answer_the_smoke_questions() -> anyhow::Result<()> {
     let mut models_found = 0;
     let mut models_ran = 0;
     let mut cases = 0;
-    for id in ModelCard::ids() {
-        let quants = store.quants(id);
-        if quants.is_empty() {
-            eprintln!("skip: no {id} models");
-        }
-        for quant in quants {
+    for id in store.models() {
+        for quant in store.quants(&id) {
             models_found += 1;
-            let model = card::resolve(id, Some(&quant))?;
+            let model = card::resolve(&id, Some(&quant))?;
             let name = model.name.clone();
             let options = WorkerOptions {
                 max_context: 256,

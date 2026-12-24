@@ -1,5 +1,6 @@
-//! Model cards (`configs/models/<id>.toml`, development-plan.md §4.3 step 2), embedded into the
-//! binary, and resolving a model argument to a `.sdx` file plus its card.
+//! Model cards (development-plan.md §4.3 step 2): `card.toml` next to the model's files, or else
+//! the default from `configs/models/<id>.toml`, embedded into the binary. And resolving a model
+//! argument to a `.sdx` file plus its card.
 
 use std::path::{Path, PathBuf};
 
@@ -8,26 +9,14 @@ use serde::Deserialize;
 use sydrix_chat::ChatFormat;
 use sydrix_format::store::ModelStore;
 
-const CARDS: &[(&str, &str)] = &[
-    (
-        "qwen3-0.6b",
-        include_str!("../../../configs/models/qwen3-0.6b.toml"),
-    ),
-    (
-        "qwen3-1.7b",
-        include_str!("../../../configs/models/qwen3-1.7b.toml"),
-    ),
-    (
-        "qwen3-4b",
-        include_str!("../../../configs/models/qwen3-4b.toml"),
-    ),
-    (
-        "mellum2.1-12b-instruct",
-        include_str!("../../../configs/models/mellum2.1-12b-instruct.toml"),
-    ),
-];
+/// A model's own card in its directory, so that changing it or adding a model needs no new build.
+pub const CARD_FILE: &str = "card.toml";
+
+// CARDS: (id, text) of every file in configs/models/ (build.rs).
+include!(concat!(env!("OUT_DIR"), "/cards.rs"));
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CardModel {
     pub id: String,
     pub chat_format: String,
@@ -52,11 +41,16 @@ pub struct CardSamplingSet {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CardProfile {
     pub max_context: u32,
+    /// `RuntimeOptions::min_headroom_mib`, for a model that needs nearly the whole machine.
+    #[serde(default)]
+    pub min_headroom_mib: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CardProfiles {
     pub dedicated: CardProfile,
     pub companion: CardProfile,
@@ -73,6 +67,7 @@ impl CardProfiles {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModelCard {
     pub model: CardModel,
     pub sampling: CardSamplingSet,
@@ -80,17 +75,32 @@ pub struct ModelCard {
 }
 
 impl ModelCard {
-    pub fn get(id: &str) -> anyhow::Result<Self> {
+    /// The card of model `id`, whose files are in `dir`: its own, else the built-in one.
+    pub fn of(id: &str, dir: &Path) -> anyhow::Result<Self> {
+        let own = dir.join(CARD_FILE);
+        match std::fs::read_to_string(&own) {
+            Ok(text) => Self::parse(id, &text, &own.display().to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::built_in(id)
+                .with_context(|| format!("neither {} nor a default", own.display())),
+            Err(e) => Err(e).with_context(|| format!("reading {}", own.display())),
+        }
+    }
+
+    fn built_in(id: &str) -> anyhow::Result<Self> {
         let (_, text) = CARDS
             .iter()
             .find(|(card_id, _)| *card_id == id)
             .with_context(|| {
                 let known: Vec<&str> = CARDS.iter().map(|(i, _)| *i).collect();
-                format!("no model card for '{id}' (known: {})", known.join(", "))
+                format!("no built-in card for '{id}' (known: {})", known.join(", "))
             })?;
-        let card: Self = toml::from_str(text).with_context(|| format!("model card {id}"))?;
+        Self::parse(id, text, &format!("built-in card {id}"))
+    }
+
+    fn parse(id: &str, text: &str, source: &str) -> anyhow::Result<Self> {
+        let card: Self = toml::from_str(text).with_context(|| source.to_string())?;
         if card.model.id != id {
-            bail!("model card {id} declares id '{}'", card.model.id);
+            bail!("{source} declares id '{}', not '{id}'", card.model.id);
         }
         Ok(card)
     }
@@ -98,10 +108,6 @@ impl ModelCard {
     pub fn chat_format(&self) -> anyhow::Result<&'static ChatFormat> {
         ChatFormat::from_name(&self.model.chat_format)
             .with_context(|| format!("unknown chat_format '{}'", self.model.chat_format))
-    }
-
-    pub fn ids() -> impl Iterator<Item = &'static str> {
-        CARDS.iter().map(|(id, _)| *id)
     }
 }
 
@@ -125,8 +131,8 @@ pub fn resolve(model: &str, quant: Option<&str>) -> anyhow::Result<ResolvedModel
         }
         as_path.to_path_buf()
     } else {
-        let card = ModelCard::get(model)?;
         let store = ModelStore::open()?;
+        let card = ModelCard::of(model, &store.model_dir(model))?;
         let quant = quant.unwrap_or(&card.model.default_quant);
         let sdx = store.sdx_path(model, quant);
         if !sdx.is_file() {
@@ -145,15 +151,12 @@ pub fn resolve(model: &str, quant: Option<&str>) -> anyhow::Result<ResolvedModel
     };
     sydrix::inspect_file(&sdx).with_context(|| format!("reading {}", sdx.display()))?;
     let model_id = model_id_of(&sdx)?;
-    let card = ModelCard::get(&model_id)?;
+    let dir = sdx.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let card = ModelCard::of(&model_id, &dir)?;
     let quant = sdx
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let dir = sdx
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
     Ok(ResolvedModel {
         name: format!("{model_id}:{quant}"),
         sdx,
@@ -176,12 +179,37 @@ mod tests {
 
     #[test]
     fn embedded_cards_parse() -> anyhow::Result<()> {
-        for id in ModelCard::ids() {
-            let card = ModelCard::get(id)?;
+        for (id, _) in CARDS {
+            let card = ModelCard::built_in(id)?;
             assert_eq!(card.chat_format()?.name, card.model.chat_format);
             assert!(card.profiles.companion.max_context <= card.profiles.dedicated.max_context);
         }
-        assert!(ModelCard::get("nope").is_err());
+        assert!(ModelCard::built_in("nope").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_card_next_to_the_model_wins() -> anyhow::Result<()> {
+        let id = "mellum2.1-12b-instruct";
+        let dir = std::env::temp_dir().join(format!("sydrix-card-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let built_in = include_str!("../../../configs/models/mellum2.1-12b-instruct.toml");
+        let write = |text: &str| std::fs::write(dir.join(CARD_FILE), text);
+
+        assert_eq!(
+            ModelCard::of(id, &dir)?.profiles.dedicated.min_headroom_mib,
+            256
+        );
+        write(&built_in.replace("min_headroom_mib = 256", "min_headroom_mib = 512"))?;
+        let own = ModelCard::of(id, &dir)?;
+        assert_eq!(own.profiles.dedicated.min_headroom_mib, 512);
+        assert_eq!(own.profiles.companion.min_headroom_mib, 0);
+        // A misspelt setting is an error, and so is the card of another model.
+        write(&built_in.replace("min_headroom_mib = 256", "min_headrom_mib = 512"))?;
+        assert!(ModelCard::of(id, &dir).is_err());
+        write(built_in)?;
+        assert!(ModelCard::of("another-model", &dir).is_err());
+        std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 }

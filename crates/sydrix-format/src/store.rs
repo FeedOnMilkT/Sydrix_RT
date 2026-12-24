@@ -45,6 +45,19 @@ impl ModelStore {
         self.model_dir(model_id).join(format!("{quant}.sdx"))
     }
 
+    /// Ids of the models with at least one converted quant, sorted.
+    pub fn models(&self) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(&self.root) else {
+            return Vec::new();
+        };
+        let mut ids: Vec<String> = entries
+            .filter_map(|e| Some(e.ok()?.file_name().to_string_lossy().into_owned()))
+            .filter(|id| !self.quants(id).is_empty())
+            .collect();
+        ids.sort();
+        ids
+    }
+
     /// Converted quants of `model_id` (the `.sdx` file stems), sorted; empty if none.
     pub fn quants(&self, model_id: &str) -> Vec<String> {
         let Ok(entries) = std::fs::read_dir(self.model_dir(model_id)) else {
@@ -75,6 +88,8 @@ mod tests {
             std::fs::write(store.model_dir("m").join(f), b"")?;
         }
         assert_eq!(store.quants("m"), ["q4_k_m", "q8_0"]);
+        std::fs::create_dir_all(store.model_dir("only-a-tokenizer"))?;
+        assert_eq!(store.models(), ["m"]);
         assert_eq!(store.sdx_path("m", "q8_0"), root.join("m/q8_0.sdx"));
         Ok(())
     }

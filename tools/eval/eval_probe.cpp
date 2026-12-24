@@ -3,6 +3,7 @@
 //
 //   sydrix_eval_probe <model.sdx> --out <file.json> [--ane-bits 8|4|0] [--calib-dir D]
 //                     [--framework coreml|coreai] [--profile dedicated|companion]
+//                     [--min-headroom-mib N]
 //                     --scenarios scenarios.json [--words tokens.json] [--seconds 20]
 //                     [--rounds 1] [--deep] [--graph-sets sets.json]
 //                     [--inject-delay-ms MS] [--inject-error E] [--inject-graph N]
@@ -94,8 +95,9 @@ struct Args {
   bool companion = false;
   bool deep = false;
   uint32_t ane_bits = 8;
-  uint32_t rounds = 1;       // at least, besides --seconds
-  uint32_t text_rows = 512;  // of --texts in a pass: all their logits are kept
+  uint32_t min_headroom_mib = 0;  // as the model's card says; 0 = the profile's
+  uint32_t rounds = 1;            // at least, besides --seconds
+  uint32_t text_rows = 512;       // of --texts in a pass: all their logits are kept
 };
 
 double g_delay_ms = 0.0;
@@ -168,6 +170,8 @@ Args parse(int argc, char** argv) {
       a.seconds = std::strtod(value.c_str(), nullptr);
     } else if (arg == "--profile") {
       a.companion = value == "companion";
+    } else if (arg == "--min-headroom-mib") {
+      a.min_headroom_mib = number;
     } else if (arg == "--inject-delay-ms") {
       g_delay_ms = std::strtod(value.c_str(), nullptr);
     } else if (arg == "--inject-error") {
@@ -937,6 +941,7 @@ int main(int argc, char** argv) {
   sydrix::runtime::RuntimeConfig config;
   config.metallib_path = SYDRIX_METALLIB_PATH;
   config.memory_wait_seconds = 600;
+  config.min_headroom_mib = a.min_headroom_mib;
   config.profile =
       a.companion ? sydrix::resource::Profile::kCompanion : sydrix::resource::Profile::kDedicated;
   const auto rt = take(sydrix::runtime::Runtime::create(config));

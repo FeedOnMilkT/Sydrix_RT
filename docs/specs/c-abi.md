@@ -64,6 +64,7 @@ typedef struct sdx_runtime_config {      /* 32 bytes */
   uint32_t allowed_units;       /* SDX_UNIT_* mask; units not present on the machine are ignored */
   const char* metallib_path;    /* NULL = built-in default path */
   uint32_t memory_wait_seconds; /* 0 = use $SYDRIX_MEMORY_WAIT or fail immediately (ADR-007 ⑥) */
+  uint32_t min_headroom_mib;    /* 模型需要时最少给系统留多少；0 = 按档位。只能调低（ADR-007 ②） */
 } sdx_runtime_config;
 
 typedef struct sdx_device_info {         /* 104 bytes */

@@ -26,6 +26,9 @@ struct RuntimeConfig {
   std::string metallib_path;
   // Seconds to wait for the machine-wide GPU heavy-task slot (0 = use $SYDRIX_MEMORY_WAIT or 0).
   uint32_t memory_wait_seconds = 0;
+  // Lowers the profile's ResourcePolicy::min_headroom_bytes for a model that needs nearly the whole
+  // machine (0 = the profile's).
+  uint32_t min_headroom_mib = 0;
   // Kernel launch parameters; unset = the tuned values for this chip (find_chip_profile). Set by
   // the kernel benchmark and by tests.
   std::optional<backends::metal::ChipProfile> chip;

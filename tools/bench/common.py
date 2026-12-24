@@ -7,9 +7,10 @@ import fcntl
 import os
 import subprocess
 import sys
+import tomllib
 from collections.abc import Iterator
 from pathlib import Path
-from typing import IO
+from typing import IO, Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SYDRIX_BIN = REPO_ROOT / "build" / "cargo" / "release" / "sydrix"
@@ -19,6 +20,23 @@ BUILD_SYDRIX = ["cargo", "build", "--release", "-p", "sydrix-cli"]
 def sydrix_home() -> Path:
     """$SYDRIX_HOME, or ~/.sydrix when it is unset or empty (as in coordinator.cpp)."""
     return Path(os.environ.get("SYDRIX_HOME") or Path.home() / ".sydrix")
+
+
+def dedicated_profile(model: str) -> dict[str, Any]:
+    """[profiles.dedicated] of the model's card, empty without one. As in card.rs: card.toml next
+    to the model's files, else configs/models/<model>.toml."""
+    own = sydrix_home() / "models" / model / "card.toml"
+    for path in (own, REPO_ROOT / "configs" / "models" / f"{model}.toml"):
+        if path.is_file():
+            return tomllib.loads(path.read_text())["profiles"]["dedicated"]
+    return {}
+
+
+def headroom_option(sdx: Path) -> list[str]:
+    """What sydrix_eval_probe needs to leave as much memory to the system as `sydrix` does for the
+    model <model>/<quant>.sdx, whose card only the front end reads."""
+    mib = dedicated_profile(sdx.parent.name).get("min_headroom_mib", 0)
+    return ["--min-headroom-mib", str(mib)] if mib else []
 
 
 def tool_env() -> dict[str, str]:

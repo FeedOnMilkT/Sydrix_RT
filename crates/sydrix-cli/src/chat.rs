@@ -229,13 +229,15 @@ pub fn smoke(models: &[ModelArgs]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Every converted model of every known card under `$SYDRIX_HOME/models` (for `smoke --all`).
+/// Every converted model under `$SYDRIX_HOME/models` (for `smoke --all`).
 pub fn all_models(profile: sydrix::Profile) -> anyhow::Result<Vec<ModelArgs>> {
     let store = ModelStore::open()?;
-    let out: Vec<ModelArgs> = ModelCard::ids()
+    let out: Vec<ModelArgs> = store
+        .models()
+        .into_iter()
         .flat_map(|id| {
-            store.quants(id).into_iter().map(move |q| ModelArgs {
-                model: id.to_string(),
+            store.quants(&id).into_iter().map(move |q| ModelArgs {
+                model: id.clone(),
                 quant: Some(q),
                 ctx: 512,
                 profile,

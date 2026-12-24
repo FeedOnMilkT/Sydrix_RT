@@ -302,7 +302,16 @@ fn main() -> anyhow::Result<()> {
             );
         }
         Command::Mem { model, quant, ctx } => {
-            let rt = sydrix::Runtime::new(&options).context("creating runtime")?;
+            let resolved = model
+                .map(|m| sydrix_server::card::resolve(&m, quant.as_deref()))
+                .transpose()?;
+            let rt = sydrix::Runtime::new(&sydrix::RuntimeOptions {
+                min_headroom_mib: resolved
+                    .as_ref()
+                    .map_or(0, |r| r.card.profiles.get(profile).min_headroom_mib),
+                ..options
+            })
+            .context("creating runtime")?;
             let stats = rt.stats(false)?;
             let profile_name = match profile {
                 sydrix::Profile::Dedicated => "dedicated",
@@ -321,8 +330,7 @@ fn main() -> anyhow::Result<()> {
             println!("available now      {:.2} GiB", gib(stats.available_bytes));
             println!("swap used          {:.2} GiB", gib(stats.swap_used_bytes));
             println!("pressure           {}", stats.pressure.as_str());
-            if let Some(model_spec) = model {
-                let resolved = sydrix_server::card::resolve(&model_spec, quant.as_deref())?;
+            if let Some(resolved) = resolved {
                 let (req_ctx, allow_clamp) = if ctx > 0 {
                     (ctx, false)
                 } else {

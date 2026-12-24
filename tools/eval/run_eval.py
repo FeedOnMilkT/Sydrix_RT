@@ -59,6 +59,7 @@ from common import (  # noqa: E402
     build_sydrix,
     git_revision,
     gpu_lock,
+    headroom_option,
     sydrix_home,
 )
 from pass_plan import at  # noqa: E402
@@ -294,7 +295,7 @@ def evaluate(name: str, args: argparse.Namespace, roofline: Json, macos: str, ou
     def run_probe(what: str, options: list[str]) -> Json:
         file = out / f"{tag}-{what}.json"
         cmd = [str(PROBE), str(path), "--out", str(file), "--ane-bits", str(args.ane_bits)]
-        cmd += [*options, *shlex.split(args.probe_args)]
+        cmd += [*headroom_option(path), *options, *shlex.split(args.probe_args)]
         if args.framework:
             cmd += ["--framework", args.framework]
         run(cmd, out / f"{tag}-{what}.log")

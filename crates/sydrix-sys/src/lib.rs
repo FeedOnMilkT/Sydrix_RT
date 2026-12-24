@@ -42,6 +42,7 @@ pub struct sdx_runtime_config {
     pub allowed_units: u32,
     pub metallib_path: *const c_char,
     pub memory_wait_seconds: u32,
+    pub min_headroom_mib: u32,
 }
 
 #[repr(C)]

@@ -3,7 +3,7 @@ title: "ADR-007：不让整机卡死——内存记账、准入、压力看门�
 slug: "adr-007-memory-ledger-and-awareness"
 source: "local"
 status: "accepted"
-updated: "2026-12-23"
+updated: "2026-12-24"
 tags: [adr, memory, gpu, resource-governor, companion, c-abi, p2]
 summary: "硬目标：引擎在任何档位下都不能把整机拖到卡死。两条卡死机制都要管住：内存超量（GPU 用到的权重和 KV 是 wired、换不出去，压力全落到前台应用和 WindowServer 上）和 GPU 被长命令缓冲独占（P1 的 prefill 一个命令缓冲跑数秒）。手段：统一记账 + 按系统实际余量和保底线准入 + 每 250 ms 采样的压力 / 换页看门狗、分级降级到释放内存 + 命令缓冲时长上限 + 全机 GPU 重任务排队。附带修复 companion 预算从未生效的缺陷。"
 ---
@@ -70,6 +70,9 @@ summary: "硬目标：引擎在任何档位下都不能把整机拖到卡死。�
     - `stress --scenarios single`，上下文 32000，准入留 1.10 GiB，连续回答 10 类问题（共 3000 token）：swap 增长 0，压力 normal，探针 p99 0.70 ms，最大 40.6 ms。系统可回收内存从 11.0 GB 降到约 1.3 GB 后稳定，减少的量与估算的 9.65 GiB 一致。
     - `stress --scenarios floor`，上下文 1024，加载后剩 2.4 GB，气球继续占内存：剩余约 1.3 GB 时压力到 warn，swap 已涨 534 MB，气球按安全上限放手，看门狗到 L2。0.9 GB 及以下的档位没有走到。气球每秒约占 640 MB，比前台应用平时增长快，所以这是偏严的结果。
     - 因此最紧的加载正好停在换页的边缘，前台应用再增长就靠看门狗。上下文不需要很长时，不要把它设满。
+  - **单个模型可以调低最低线（用户 2026-12-24 决定）。** 模型卡片的 `[profiles.dedicated] min_headroom_mib` 经 `sdx_runtime_config.min_headroom_mib` 传给引擎，只能调低，不能调高；引擎不知道是哪个模型。目前只有 Mellum 用它：256 MiB。它几乎占满 16 GB，用户运行它时不会同时跑别的模型。
+    - 代价：准入不再保证停在换页边缘之内。上一条的实测仍然成立，别的程序此时再要内存，系统就可能换页、界面变卡。
+    - 没有放开的：系统压力为 warn 时拒绝增长，持续换页时节流，压力为 critical 或 swap 增长超过 1 GB 时释放；档位上限；companion 档位。
 - **档位上限：** dedicated 取 `recommendedMaxWorkingSetSize` 的 90%；companion 取 7 GiB；`sdx_pacing.memory_budget_bytes` 可以覆盖。
 - **压力级别否决增长：** 级别为 warn 或 critical 时，一切会让占用增长的请求直接拒绝。
 - **权重保守地按全量计。** 因为它会被 wire（见背景），页缓存里已有的部分也不扣除。

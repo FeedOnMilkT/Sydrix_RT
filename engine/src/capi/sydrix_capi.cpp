@@ -151,6 +151,7 @@ void sdx_runtime_config_init(sdx_runtime_config* config) {
   config->allowed_units = SDX_UNIT_ALL;
   config->metallib_path = nullptr;
   config->memory_wait_seconds = 0;
+  config->min_headroom_mib = 0;
 }
 
 sdx_status sdx_runtime_create(const sdx_runtime_config* config, sdx_runtime** out_runtime) {
@@ -169,6 +170,7 @@ sdx_status sdx_runtime_create(const sdx_runtime_config* config, sdx_runtime** ou
     cfg.allowed_units = in.allowed_units;
     cfg.metallib_path = in.metallib_path != nullptr ? in.metallib_path : SYDRIX_DEFAULT_METALLIB;
     cfg.memory_wait_seconds = in.memory_wait_seconds;
+    cfg.min_headroom_mib = in.min_headroom_mib;
 
     auto rt = sydrix::runtime::Runtime::create(cfg);
     if (!rt.is_ok()) {

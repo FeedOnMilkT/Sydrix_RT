@@ -16,7 +16,7 @@ from pathlib import Path
 for tools in ("bench", "eval"):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / tools))
 import texts  # noqa: E402
-from common import REPO_ROOT, gpu_lock  # noqa: E402
+from common import REPO_ROOT, gpu_lock, headroom_option  # noqa: E402
 
 PROBE = REPO_ROOT / "build/release/tools/eval/sydrix_eval_probe"
 SCENARIOS = REPO_ROOT / "tools/eval/scenarios.json"
@@ -69,7 +69,7 @@ class Engine:
         be in use."""
         out = self.scratch / "probe.json"
         cmd = [str(PROBE), str(self.sdx_path), "--out", str(out), *options]
-        cmd += ["--ane-bits", str(self.bits if root else 0)]
+        cmd += [*headroom_option(self.sdx_path), "--ane-bits", str(self.bits if root else 0)]
         cmd += ["--calib-dir", str(root), "--framework", self.framework] if root else []
         with gpu_lock():
             done = subprocess.run(cmd, capture_output=True, text=True)

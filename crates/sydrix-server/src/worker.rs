@@ -207,6 +207,7 @@ impl Worker {
             runtime: RuntimeOptions {
                 profile: options.profile,
                 memory_wait_seconds: options.memory_wait_seconds,
+                min_headroom_mib: model.card.profiles.get(options.profile).min_headroom_mib,
                 ..RuntimeOptions::default()
             },
             load: LoadOptions {

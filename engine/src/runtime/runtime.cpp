@@ -55,6 +55,7 @@ Result<std::unique_ptr<Runtime>> Runtime::create(const RuntimeConfig& config) {
   rt->info_.available_units = present & config.allowed_units;
   rt->policy_ = resource::resource_policy(config.profile, rt->info_.unified_memory_bytes,
                                           rt->info_.gpu_recommended_working_set_bytes);
+  resource::lower_min_headroom(rt->policy_, config.min_headroom_mib);
   rt->reset_stats();
   rt->ledger_.set_budget(rt->memory_budget_bytes());
   rt->memory_wait_seconds_ =

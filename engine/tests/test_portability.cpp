@@ -119,3 +119,14 @@ TEST_CASE("policy: budgets and headroom scale with the machine") {
   CHECK(resource_policy(Profile::kDedicated, 64 * kGiB, 0).headroom_bytes == 64 * kGiB * 12 / 100);
   CHECK(resource_policy(Profile::kCompanion, 64 * kGiB, 0).headroom_bytes == 16 * kGiB);
 }
+
+TEST_CASE("policy: a model can lower the least headroom, never raise it") {
+  auto p = resource_policy(Profile::kDedicated, 16 * kGiB, 12 * kGiB);
+  sydrix::resource::lower_min_headroom(p, 0);
+  CHECK(p.min_headroom_bytes == 1 * kGiB);
+  sydrix::resource::lower_min_headroom(p, 4096);
+  CHECK(p.min_headroom_bytes == 1 * kGiB);
+  sydrix::resource::lower_min_headroom(p, 256);
+  CHECK(p.min_headroom_bytes == kGiB / 4);
+  CHECK(p.headroom_bytes == 2 * kGiB);  // what everything else has to leave
+}

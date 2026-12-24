@@ -23,7 +23,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
 
 import texts  # noqa: E402
-from common import REPO_ROOT, gpu_lock, sydrix_home  # noqa: E402
+from common import REPO_ROOT, gpu_lock, headroom_option, sydrix_home  # noqa: E402
 
 Json = dict[str, Any]
 
@@ -203,7 +203,11 @@ def run_ab(spec: str, model: str, pairs: int, rounds: int, out: Path, extra: str
     out.mkdir(parents=True, exist_ok=True)
     base_extra = [*shlex.split(extra), *texts.words_option(path, out)]
     ref = None if spec.startswith("probe:") else Build(spec, out / "ab-build.log")
-    cand_extra = base_extra + (shlex.split(spec.removeprefix("probe:")) if ref is None else [])
+    # An older revision may not know the option for the memory left to the system.
+    cand_extra = [*headroom_option(path), *base_extra]
+    if ref is None:
+        base_extra = cand_extra
+        cand_extra = [*cand_extra, *shlex.split(spec.removeprefix("probe:"))]
     runs: list[tuple[str, dict[str, float]]] = []
     with contextlib.ExitStack() as stack:
         base_probe = stack.enter_context(ref) if ref else PROBE

@@ -34,4 +34,10 @@ ResourcePolicy resource_policy(Profile profile, uint64_t ram_bytes,
   return p;
 }
 
+void lower_min_headroom(ResourcePolicy& policy, uint32_t mib) {
+  if (mib != 0) {
+    policy.min_headroom_bytes = std::min(policy.min_headroom_bytes, uint64_t{mib} << 20);
+  }
+}
+
 }  // namespace sydrix::resource

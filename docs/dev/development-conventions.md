@@ -62,7 +62,7 @@ Sydrix_RT/
 │   └── sydrix-cli/             #   `sydrix` 可执行文件
 │
 ├── configs/                    # 持久配置（小、可审阅的文本）
-│   ├── models/<model-id>.toml  #   模型卡
+│   ├── models/<model-id>.toml  #   模型卡的默认值，编进 sydrix；模型目录里的 card.toml 优先
 │   └── pi/models.json          #   pi agent 接入模板
 │
 ├── tools/                      # 离线工具（不参与运行期），一个 uv 项目：pyproject.toml + uv.lock
@@ -122,7 +122,7 @@ core ← resource, sampling ←────────────────�
 | 构建产物 | `build/` | ❌ | ✅ | 目标文件、`.metallib`、Cargo target |
 | 临时区 | `.scratch/` | ❌ | ✅ | 见下方子目录 |
 | 论文 PDF 缓存 | `docs/kb/thesis/raw/` | ❌ | ✅ | 由同步脚本维护 |
-| 模型与转换产物 | `$SYDRIX_HOME`（默认 `~/.sydrix/`）：`models/<model-id>/<quant>.sdx`、`calib/<chip>/<model-id>/`（代价表、ANE 子图）、`hf-cache/`、`cache/`、`tools/<name>/<version>/`（对照工具的源码构建，如 llama.cpp，ADR-006） | ❌（仓库外） | 可以重新生成 | 权重、`.sdx`、校准结果、下载缓存、对照工具 |
+| 模型与转换产物 | `$SYDRIX_HOME`（默认 `~/.sydrix/`）：`models/<model-id>/<quant>.sdx`（旁边可放 `card.toml`，改设置或加模型不必重新编译）、`calib/<chip>/<model-id>/`（代价表、ANE 子图）、`hf-cache/`、`cache/`、`tools/<name>/<version>/`（对照工具的源码构建，如 llama.cpp，ADR-006） | ❌（仓库外） | 可以重新生成 | 权重、`.sdx`、校准结果、下载缓存、对照工具 |
 | Python 环境 | `tools/.venv/`（`uv.lock` 要进 git） | ❌ | ✅ | `scripts/dev py-sync` 重建 |
 
 `.scratch/` 子目录约定（按需创建，不要在里面再嵌一层乱目录）：

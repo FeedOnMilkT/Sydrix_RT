@@ -57,7 +57,6 @@ import re
 import subprocess
 import sys
 import time
-import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -65,7 +64,14 @@ STRESS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(STRESS_DIR.parent))  # tools/bench
 
 from balloon import probe_reclaimable_mb, probe_swap_used_mb  # noqa: E402
-from common import REPO_ROOT, SYDRIX_BIN, build_sydrix, git_revision, sydrix_home  # noqa: E402
+from common import (  # noqa: E402
+    REPO_ROOT,
+    SYDRIX_BIN,
+    build_sydrix,
+    dedicated_profile,
+    git_revision,
+    sydrix_home,
+)
 from gpu_slot import locked_registry, reserved_memory  # noqa: E402
 from observe import (  # noqa: E402
     SWAP_RATE_LIMIT_MB_S,
@@ -284,11 +290,7 @@ def used_units(text: str) -> str | None:
 
 def card_default_context(model: str) -> int | None:
     """Dedicated-profile default context from configs/models/<model>.toml, or None."""
-    path = REPO_ROOT / "configs" / "models" / f"{model}.toml"
-    if not path.is_file():
-        return None
-    with path.open("rb") as fh:
-        return int(tomllib.load(fh)["profiles"]["dedicated"]["max_context"])
+    return dedicated_profile(model).get("max_context")
 
 
 def classify_refusal(

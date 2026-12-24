@@ -26,4 +26,8 @@ struct ResourcePolicy {
 // `gpu_working_set_bytes`: Metal's recommended maximum, 0 when there is no GPU.
 ResourcePolicy resource_policy(Profile profile, uint64_t ram_bytes, uint64_t gpu_working_set_bytes);
 
+// Lets a model take more of the headroom than the profile would give up: down to `mib` MiB. Never
+// raises the least headroom; 0 changes nothing.
+void lower_min_headroom(ResourcePolicy& policy, uint32_t mib);
+
 }  // namespace sydrix::resource

@@ -65,6 +65,9 @@ pub struct RuntimeOptions {
     pub metallib: Option<std::path::PathBuf>,
     /// Seconds to wait for the machine-wide GPU heavy-task slot (0 = `$SYDRIX_MEMORY_WAIT` or 0).
     pub memory_wait_seconds: u32,
+    /// Least memory (MiB) left to the system when a model needs the rest; 0 = the profile's, which
+    /// this can only lower.
+    pub min_headroom_mib: u32,
 }
 
 impl Default for RuntimeOptions {
@@ -74,6 +77,7 @@ impl Default for RuntimeOptions {
             units: Units::ALL,
             metallib: None,
             memory_wait_seconds: 0,
+            min_headroom_mib: 0,
         }
     }
 }
@@ -201,6 +205,7 @@ impl Runtime {
             config.metallib_path = path.as_ptr();
         }
         config.memory_wait_seconds = options.memory_wait_seconds;
+        config.min_headroom_mib = options.min_headroom_mib;
         let mut raw = std::ptr::null_mut();
         // SAFETY: config and metallib outlive the call; raw is a valid out-pointer.
         check(unsafe { sys::sdx_runtime_create(&config, &mut raw) })?;
