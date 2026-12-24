@@ -17,6 +17,15 @@ Result<DeltaNetParams> parse_delta_net(const core::SubBlockDesc& mixer) {
   DeltaNetParams p;
   p.gated = mixer.kind == "gated_delta_net";
   const auto& j = mixer.params;
+  std::vector<std::string_view> known = {"kind", "n_heads", "head_dim", "conv_kernel",
+                                         "o_norm_offset"};
+  for (const auto key : p.gated ? std::vector<std::string_view>{"n_qk_heads", "qk_layout"}
+                                : std::vector<std::string_view>{"decay_floor"}) {
+    known.push_back(key);
+  }
+  if (auto st = check_keys(j, known, mixer.kind); !st.is_ok()) {
+    return st;
+  }
   if (!read_u32(j, "n_heads", p.n_heads) || !read_u32(j, "head_dim", p.head_dim) ||
       !read_u32(j, "conv_kernel", p.conv_kernel) || p.conv_kernel < 2) {
     return bad("n_heads, head_dim and conv_kernel (>= 2) must be positive integers");

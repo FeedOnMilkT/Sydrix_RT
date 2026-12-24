@@ -18,6 +18,14 @@ Status unsupported(const std::string& what) { return {Code::kUnsupported, "gqa: 
 Result<GqaParams> parse_gqa(const core::SubBlockDesc& mixer, const core::ArchDescriptor& arch) {
   GqaParams p;
   const auto& j = mixer.params;
+  std::vector<std::string_view> known = {"kind",    "n_heads", "n_kv_heads",   "head_dim",
+                                         "qk_norm", "bias",    "output_gate", "rope"};
+  if (mixer.kind == "swa") {
+    known.push_back("window");
+  }
+  if (auto st = check_keys(j, known, mixer.kind); !st.is_ok()) {
+    return st;
+  }
   if (!read_u32(j, "n_heads", p.n_heads) || !read_u32(j, "n_kv_heads", p.n_kv_heads) ||
       !read_u32(j, "head_dim", p.head_dim)) {
     return bad("n_heads, n_kv_heads and head_dim must be positive integers");

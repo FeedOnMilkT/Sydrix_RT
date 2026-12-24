@@ -9,6 +9,10 @@ namespace sydrix::blocks {
 
 Result<DenseParams> parse_dense(const core::SubBlockDesc& ffn) {
   DenseParams p;
+  if (auto st = check_keys(ffn.params, {"kind", "intermediate", "activation"}, "dense");
+      !st.is_ok()) {
+    return st;
+  }
   if (!read_u32(ffn.params, "intermediate", p.intermediate)) {
     return Status(Code::kFormat, "dense: intermediate must be a positive integer");
   }

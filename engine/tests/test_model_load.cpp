@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -216,6 +217,51 @@ TEST_CASE("plan: the norm of the output of a recurrent mixer has an offset of it
     arch["layers"]["pattern"][0]["mixer"]["o_norm_offset"] = "1";
     CHECK(plan_code(arch, tensors, (file + "_text.sdx").c_str()) == Code::kFormat);
   }
+}
+
+TEST_CASE("plan: a parameter that no block knows is refused, not ignored") {
+  int n = 0;
+  // `edit` adds a key to the first layer of a model that loads; what it names must then refuse.
+  const auto refuses = [&](const TinyConfig& c, const std::function<void(json&)>& edit) {
+    const auto tensors = sydrix::test::tiny_tensors(c);
+    auto arch = sydrix::test::tiny_arch(c);
+    const std::string file = "unknown_key_" + std::to_string(n++) + ".sdx";
+    CHECK(plan_code(arch, tensors, file.c_str()) == Code::kOk);
+    edit(arch["layers"]["pattern"][0]);
+    return plan_code(arch, tensors, file.c_str()) == Code::kUnsupported;
+  };
+  const auto mixer = [](const char* key) {
+    return [key](json& layer) { layer["mixer"][key] = 1; };
+  };
+  const auto ffn = [](const char* key) { return [key](json& layer) { layer["ffn"][key] = 1; }; };
+
+  for (const char* kind : {"gqa", "kda", "gated_delta_net", "mamba2", "gated_mla"}) {
+    TinyConfig c;
+    c.mixers = {kind};
+    CHECK(refuses(c, mixer("n_head")));  // a misspelt optional key would take its default
+    CHECK(refuses(c, mixer("window")));  // only of swa
+  }
+  TinyConfig swa;
+  swa.n_layers = 2;
+  swa.window = 64;  // the first layer is "swa"
+  CHECK(refuses(swa, mixer("windows")));
+  TinyConfig kda;
+  kda.mixers = {"kda"};
+  CHECK(refuses(kda, mixer("n_qk_heads")));  // of gated_delta_net
+  TinyConfig delta;
+  delta.mixers = {"gated_delta_net"};
+  CHECK(refuses(delta, mixer("decay_floor")));  // of kda
+
+  CHECK(refuses(TinyConfig{}, ffn("activation")));  // of dense
+  TinyConfig plain;
+  plain.ffn_gate = false;
+  CHECK(refuses(plain, ffn("gate")));
+  TinyConfig moe;
+  moe.hidden = 256;
+  moe.intermediate = 256;
+  moe.n_experts = 8;
+  CHECK(refuses(moe, ffn("n_expert")));
+  CHECK(refuses(moe, [](json& layer) { layer["ffn"]["router"]["norm_topk_"] = true; }));
 }
 
 TEST_CASE("plan: matrices stored as row parts (arch-descriptor.md §5)") {

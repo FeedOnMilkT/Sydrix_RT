@@ -20,6 +20,11 @@ Result<GatedMlaParams> parse_gated_mla(const core::SubBlockDesc& mixer,
                                        const core::ArchDescriptor& arch) {
   GatedMlaParams p;
   const auto& j = mixer.params;
+  if (auto st = check_keys(
+          j, {"kind", "n_heads", "q_rank", "kv_rank", "nope_dim", "v_dim", "rope"}, "gated_mla");
+      !st.is_ok()) {
+    return st;
+  }
   if (!read_u32(j, "n_heads", p.n_heads) || !read_u32(j, "q_rank", p.q_rank) ||
       !read_u32(j, "kv_rank", p.kv_rank) || !read_u32(j, "nope_dim", p.nope_dim) ||
       !read_u32(j, "v_dim", p.v_dim)) {

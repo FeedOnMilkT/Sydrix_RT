@@ -5,9 +5,14 @@
 #include <string>
 #include <utility>
 
+#include "blocks/params.hpp"
+
 namespace sydrix::blocks {
 
 Result<DenseSwigluParams> parse_dense_swiglu(const core::SubBlockDesc& ffn) {
+  if (auto st = check_keys(ffn.params, {"kind", "intermediate"}, "dense_swiglu"); !st.is_ok()) {
+    return st;
+  }
   const auto it = ffn.params.find("intermediate");
   if (it == ffn.params.end() || !it->is_number_integer() || it->get<int64_t>() <= 0 ||
       it->get<int64_t>() > std::numeric_limits<uint32_t>::max()) {

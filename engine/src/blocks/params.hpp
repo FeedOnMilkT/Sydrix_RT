@@ -1,12 +1,35 @@
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <nlohmann/json.hpp>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "core/status.hpp"
 
 // Reading the parameters of a kind (arch-descriptor.md §4) from its JSON object.
 namespace sydrix::blocks {
+
+// Refuses a key of `obj` that is not in `known`: a misspelt optional key would silently take its
+// default. kUnsupported, because a parameter this engine does not know is one it cannot honour.
+inline Status check_keys(const nlohmann::json& obj, const std::vector<std::string_view>& known,
+                         const std::string& where) {
+  for (const auto& [key, value] : obj.items()) {
+    if (std::find(known.begin(), known.end(), key) == known.end()) {
+      std::string all;
+      for (const auto name : known) {
+        all += (all.empty() ? "" : ", ") + std::string(name);
+      }
+      return {Code::kUnsupported,
+              where + ": unknown parameter \"" + key + "\" (it has " + all + ")"};
+    }
+  }
+  return Status::ok();
+}
 
 // False unless `key` is there and a positive integer.
 inline bool read_u32(const nlohmann::json& obj, const char* key, uint32_t& out) {

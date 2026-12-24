@@ -5,6 +5,8 @@
 #include <string>
 #include <utility>
 
+#include "blocks/params.hpp"
+
 namespace sydrix::blocks {
 
 namespace {
@@ -33,6 +35,11 @@ Result<MoeParams> parse_moe(const core::SubBlockDesc& ffn) {
   };
   const auto& j = ffn.params;
   MoeParams p;
+  if (auto st = check_keys(
+          j, {"kind", "n_experts", "top_k", "n_shared", "expert_intermediate", "router"}, "moe");
+      !st.is_ok()) {
+    return st;
+  }
   if (!number(j, "n_experts", 1, p.n_experts) || !number(j, "top_k", 1, p.top_k) ||
       !number(j, "expert_intermediate", 1, p.expert_intermediate) || p.top_k == 0 ||
       p.expert_intermediate == 0 || p.top_k > p.n_experts) {
@@ -45,6 +52,11 @@ Result<MoeParams> parse_moe(const core::SubBlockDesc& ffn) {
   if (router == j.end() || !router->is_object() || !router->contains("score") ||
       !router->contains("norm_topk") || !(*router)["norm_topk"].is_boolean()) {
     return bad("\"router\" must have score and norm_topk");
+  }
+  if (auto st = check_keys(
+          *router, {"score", "norm_topk", "scale", "bias", "groups", "groups_used"}, "moe router");
+      !st.is_ok()) {
+    return st;
   }
   const auto& score = (*router)["score"];
   if (score != "softmax" && score != "sigmoid") {

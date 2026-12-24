@@ -217,6 +217,7 @@ out     = attn.o · rmsnorm( y * silu(z); o_norm )  # 每组 W/G 个元素各自
 
 1. `arch_version == 1`；所有必填字段存在且类型正确。
 2. `layers` 展开后长度等于 `n_layers`；每层至少有 `mixer`、`ffn` 之一，写了的 `kind` 在 BlockRegistry 里有实现，且该 Block 的 `validate()` 通过（如 `gqa` 要求 `n_heads % n_kv_heads == 0`）。
+   每个 Block 拒绝它不认识的参数名（`UNSUPPORTED`，信息里列出它认识的）：拼错的可选参数不会悄悄变成默认值，较新的转换器写的参数也不会被旧引擎忽略。`mixer` / `ffn` 的参数名就是 §4 登记表里列出的那些，`router` 的是 §4.4 的，另有 `rope`（见 §2）。
 3. §5 中该结构需要的每个张量都存在，形状与参数推出的形状一致；多出来的张量报 `WARN` 但不失败。
 4. `rope.rotary_dim`（含各层的覆盖项）为偶数，且在按头旋转整个 Q、K 的 mixer（`gqa`、`swa`）里 ≤ `head_dim`。
 

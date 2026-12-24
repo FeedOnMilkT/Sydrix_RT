@@ -18,6 +18,13 @@ Status unsupported(const std::string& what) { return {Code::kUnsupported, "mamba
 Result<Mamba2Params> parse_mamba2(const core::SubBlockDesc& mixer) {
   Mamba2Params p;
   const auto& j = mixer.params;
+  if (auto st = check_keys(j,
+                           {"kind", "n_heads", "head_dim", "d_state", "n_groups", "conv_kernel",
+                            "conv_bias", "o_norm_offset"},
+                           "mamba2");
+      !st.is_ok()) {
+    return st;
+  }
   if (!read_u32(j, "n_heads", p.n_heads) || !read_u32(j, "head_dim", p.head_dim) ||
       !read_u32(j, "d_state", p.d_state) || !read_u32(j, "n_groups", p.n_groups) ||
       !read_u32(j, "conv_kernel", p.conv_kernel) || p.conv_kernel < 2) {
