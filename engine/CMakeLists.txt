@@ -54,6 +54,7 @@ add_library(sydrix STATIC
   src/backends/metal/metal_impl.cpp
   src/backends/metal/op_profiler.cpp
   src/backends/metal/ops.cpp
+  src/backends/metal/residency.cpp
   src/blocks/attention/gqa.cpp
   src/blocks/ffn/dense_swiglu.cpp
   src/blocks/ffn/moe.cpp
@@ -122,6 +123,7 @@ if(SYDRIX_BUILD_TESTS)
     tests/test_pass_planner.cpp
     tests/test_model_load.cpp
     tests/test_portability.cpp
+    tests/test_residency.cpp
     tests/test_ref_ops.cpp
     tests/test_sampler.cpp
     tests/test_sampler_gpu.cpp

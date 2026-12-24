@@ -10,6 +10,7 @@
 #include <string_view>
 
 #include "backends/ane/graph_set.hpp"
+#include "backends/metal/residency.hpp"
 #include "core/status.hpp"
 #include "format/mapped_file.hpp"
 #include "resource/memory.hpp"
@@ -48,7 +49,12 @@ class Model {
   [[nodiscard]] const std::string& model_id() const { return model_id_; }
   [[nodiscard]] uint64_t weight_bytes() const { return weight_bytes_; }
   // The GPU has run over the weights: from now on they are out of the system's hands.
-  void note_weights_used() { weights_reservation_.mark_taken(); }
+  void note_weights_used() {
+    weights_reservation_.mark_taken();
+    if (keeper_ != nullptr) {
+      keeper_->used();
+    }
+  }
   [[nodiscard]] uint32_t placed_units() const {
     return kUnitGpu | (offload() != nullptr || products() != nullptr ? kUnitAne : 0U);
   }
@@ -87,6 +93,7 @@ class Model {
   std::string model_id_;
   uint64_t weight_bytes_ = 0;
   NS::SharedPtr<MTL::Buffer> weights_;
+  std::unique_ptr<backends::metal::ResidencyKeeper> keeper_;  // of weights_
   std::unique_ptr<runtime::GpuForward> forward_;
   mutable std::mutex offload_mutex_;
   std::optional<OffloadArtifact> split_;  // until all of its graphs are loaded

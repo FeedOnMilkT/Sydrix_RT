@@ -18,6 +18,7 @@ struct ResourcePolicy {
   uint32_t gpu_duty_cycle_pct = 100;   // largest share of the time on the GPU
   uint32_t l1_step_pause_ms = 0;       // pause between decode steps at watchdog L1
   uint32_t l2_step_pause_ms = 0;       // and at L2
+  uint32_t keep_weights_s = 0;         // weights stay wired so long after their last use
   // For the program around the engine, which owns models and sessions (sdx_host_policy):
   bool release_model_on_pressure = false;  // at L3 the weights go too, not only the session
   uint32_t idle_release_s = 0;             // release everything after this long idle, 0 = never

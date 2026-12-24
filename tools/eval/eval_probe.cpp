@@ -455,6 +455,7 @@ json play(const json& turns, const Words& words, Model& model, Session& session,
                        {"prefill_cb_gap_s", prefill_cb_gap},
                        {"gpu_s", stats.gpu_seconds},
                        {"cb_gap_s", stats.cb_gap_seconds},
+                       {"pressure_wait_s", stats.pressure_wait_seconds},
                        {"gpu_wait_s", stats.gpu_wait_seconds},
                        {"ane_s", stats.ane_seconds},
                        {"token_ms", token_ms}});

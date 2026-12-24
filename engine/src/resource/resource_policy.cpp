@@ -17,6 +17,7 @@ ResourcePolicy resource_policy(Profile profile, uint64_t ram_bytes,
       p.max_command_buffer_us = 50000;
       p.l1_step_pause_ms = 0;
       p.l2_step_pause_ms = 10;
+      p.keep_weights_s = 180;  // reading an answer or running a tool in between
       break;
     }
     case Profile::kCompanion:

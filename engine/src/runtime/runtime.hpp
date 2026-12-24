@@ -40,11 +40,12 @@ struct Stats {
   uint64_t decode_tokens = 0;
   double prefill_seconds = 0.0;
   double decode_seconds = 0.0;
-  double gpu_seconds = 0.0;         // GPU time of finished command buffers, without the waits
-  double gpu_wait_seconds = 0.0;    // GPU time spent waiting for the Neural Engine
-  double ane_seconds = 0.0;         // time in Neural Engine graphs
-  double max_cb_gpu_seconds = 0.0;  // peak single command buffer GPU time since last reset
-  double cb_gap_seconds = 0.0;      // sum of inter-CB gaps when split
+  double gpu_seconds = 0.0;            // GPU time of finished command buffers, without the waits
+  double gpu_wait_seconds = 0.0;       // GPU time spent waiting for the Neural Engine
+  double ane_seconds = 0.0;            // time in Neural Engine graphs
+  double pressure_wait_seconds = 0.0;  // prefill paused under memory pressure
+  double max_cb_gpu_seconds = 0.0;     // peak single command buffer GPU time since last reset
+  double cb_gap_seconds = 0.0;         // sum of inter-CB gaps when split
   uint64_t command_buffer_count = 0;
   double since = 0.0;  // monotonic seconds at the last reset
 };

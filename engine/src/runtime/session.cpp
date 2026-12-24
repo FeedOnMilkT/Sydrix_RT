@@ -265,9 +265,17 @@ Status Session::wait_out_pressure() {
   const uint32_t max_wait_ms = watchdog.config().l2_prefill_wait_ms;
   const auto released = [&] { return watchdog.level() == WatchdogLevel::kL3Release; };
   const auto pressing = [&] { return watchdog.sampled_level() == WatchdogLevel::kL2Throttle; };
-  for (uint32_t waited_ms = 0; pressing() && !released() && waited_ms < max_wait_ms;
-       waited_ms += 25) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  if (pressing()) {
+    const double start = core::monotonic_seconds();
+    const std::string why(watchdog.state().reason);
+    for (uint32_t waited_ms = 0; pressing() && !released() && waited_ms < max_wait_ms;
+         waited_ms += 25) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    const double waited = core::monotonic_seconds() - start;
+    model_.runtime().stats().pressure_wait_seconds += waited;
+    log::warn("prefill paused for " + std::to_string(static_cast<uint32_t>(waited * 1e3)) +
+              " ms: " + why);
   }
   if (released()) {
     release_state();

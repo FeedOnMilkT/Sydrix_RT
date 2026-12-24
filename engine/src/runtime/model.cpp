@@ -144,6 +144,9 @@ Result<std::unique_ptr<Model>> Model::load(Runtime& runtime, const std::filesyst
     return weights.status();
   }
   model->weights_ = std::move(weights.value());
+  model->keeper_ = backends::metal::ResidencyKeeper::create(
+      *gpu, model->weights_.get(), runtime.policy().keep_weights_s,
+      [&runtime] { return runtime.watchdog_level() >= resource::WatchdogLevel::kL2Throttle; });
   auto forward = runtime::GpuForward::create(*gpu, model->plan_, model->weights_.get(),
                                              runtime.chip_profile());
   if (!forward.is_ok()) {
