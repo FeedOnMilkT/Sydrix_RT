@@ -15,6 +15,13 @@ pub enum Verdict {
     Short {
         short: u64,
     },
+    /// Never on this Mac: what the model cannot run without, even with no context at all, is more
+    /// than a model may hold here (the profile's budget, which MemoryLedger admits against as
+    /// `profile_remaining`, whatever else is closed).
+    Never {
+        needed: u64,
+        budget: u64,
+    },
 }
 
 /// The estimate's verdict. `squeeze_mib` is the card's `squeeze_mib` for the profile.
@@ -24,8 +31,14 @@ pub fn verdict(plan: &sydrix::MemoryPlan, squeeze_mib: u32) -> Verdict {
     // what the model cannot run without.
     let essential = essential_bytes(plan);
     let short = essential.saturating_sub(plan.available_bytes);
+    let fixed = plan.weight_bytes + plan.activations_bytes;
     if plan.fits {
         Verdict::Fits
+    } else if fixed > plan.profile_budget_bytes {
+        Verdict::Never {
+            needed: fixed,
+            budget: plan.profile_budget_bytes,
+        }
     } else if short <= most && essential <= plan.profile_budget_bytes {
         Verdict::Squeeze { short, most }
     } else {
@@ -67,6 +80,12 @@ impl Verdict {
                 gib(most)
             ),
             Self::Short { short } => format!("DOES NOT FIT, short by {:.2} GiB", gib(short)),
+            Self::Never { needed, budget } => format!(
+                "CANNOT FIT on this Mac, however much is closed: the weights and activations \
+                 alone take {:.2} GiB and a model may hold {:.2} GiB here",
+                gib(needed),
+                gib(budget)
+            ),
         }
     }
 }
@@ -116,5 +135,22 @@ mod tests {
             verdict(&plan(false, 12, 0, 11), 4096),
             Verdict::Short { short: 1 << 30 }
         );
+    }
+
+    #[test]
+    fn a_model_whose_weights_exceed_the_budget_never_fits() {
+        // Weights above the budget: closing programs cannot help.
+        let mut never = plan(false, 6, 0, 2);
+        never.weight_bytes = 5 << 30;
+        never.activations_bytes = 300 << 20;
+        never.profile_budget_bytes = 4 << 30;
+        assert!(matches!(verdict(&never, 4096), Verdict::Never { .. }));
+        // The same weights with a budget that holds them are only short (the context may be to
+        // blame: the state is not part of what makes it hopeless).
+        never.profile_budget_bytes = 10 << 30;
+        assert!(matches!(
+            verdict(&never, 4096),
+            Verdict::Squeeze { .. } | Verdict::Short { .. }
+        ));
     }
 }

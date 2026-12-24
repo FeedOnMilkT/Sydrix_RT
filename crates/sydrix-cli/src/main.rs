@@ -439,7 +439,7 @@ fn main() -> anyhow::Result<()> {
                 let verdict =
                     memory::verdict(&plan, resolved.card.profiles.get(profile).squeeze_mib);
                 println!("verdict            {}", verdict.describe());
-                if let memory::Verdict::Short { .. } = verdict {
+                if let memory::Verdict::Short { .. } | memory::Verdict::Never { .. } = verdict {
                     anyhow::bail!(
                         "model {} at ctx {} does not fit (needs {:.2} GiB, available {:.2} GiB, at most {} tokens fit)",
                         resolved.name,

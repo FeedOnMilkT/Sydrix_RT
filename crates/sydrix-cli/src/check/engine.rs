@@ -114,7 +114,11 @@ fn refusal(message: &str, arch: &Value) -> Item {
 }
 
 fn memory_item(plan: &sydrix::MemoryPlan, ask: &Ask) -> Item {
-    let verdict = memory::verdict(plan, ask.squeeze_mib);
+    memory_item_of(plan, ask.squeeze_mib)
+}
+
+fn memory_item_of(plan: &sydrix::MemoryPlan, squeeze_mib: u32) -> Item {
+    let verdict = memory::verdict(plan, squeeze_mib);
     let engine = if plan.neural_engine_bytes == 0 {
         String::new()
     } else {
@@ -123,32 +127,52 @@ fn memory_item(plan: &sydrix::MemoryPlan, ask: &Ask) -> Item {
             memory::mib(plan.neural_engine_bytes)
         )
     };
-    let text = format!(
-        "weights {:.2} GiB, activations {:.1} MiB, state {:.2} GiB for {} tokens \
-         ({:.1} KiB per token){engine}\ntotal {:.2} GiB, {:.2} GiB available now: {}\n\
-         {} of the model's {} tokens fit",
-        memory::gib(plan.weight_bytes),
-        memory::mib(plan.activations_bytes),
-        memory::gib(plan.state_bytes),
-        plan.max_context,
-        plan.state_bytes_per_token as f64 / 1024.0,
-        memory::gib(plan.total_bytes),
-        memory::gib(plan.available_bytes),
-        verdict.describe(),
-        plan.fit_context,
-        plan.model_context_length,
-    );
-    if verdict == memory::Verdict::Fits {
-        return Item::ok("memory", text);
-    }
-    Item {
-        name: "memory",
-        level: Level::Todo,
-        text,
-        next: vec![
-            "free memory (close programs), lower the context with --ctx, or take a smaller quant"
-                .to_string(),
-        ],
+    let text = if plan.fit_context == 0 {
+        // No context fits, so the numbers of a context would only confuse.
+        format!(
+            "weights {:.2} GiB, activations {:.1} MiB{engine}\nwithout any context {:.2} GiB, \
+             {:.2} GiB available now: {}\nnot even one token of context fits",
+            memory::gib(plan.weight_bytes),
+            memory::mib(plan.activations_bytes),
+            memory::gib(plan.weight_bytes + plan.activations_bytes),
+            memory::gib(plan.available_bytes),
+            verdict.describe(),
+        )
+    } else {
+        format!(
+            "weights {:.2} GiB, activations {:.1} MiB, state {:.2} GiB for {} tokens \
+             ({:.1} KiB per token){engine}\ntotal {:.2} GiB, {:.2} GiB available now: {}\n\
+             {} of the model's {} tokens fit",
+            memory::gib(plan.weight_bytes),
+            memory::mib(plan.activations_bytes),
+            memory::gib(plan.state_bytes),
+            plan.max_context,
+            plan.state_bytes_per_token as f64 / 1024.0,
+            memory::gib(plan.total_bytes),
+            memory::gib(plan.available_bytes),
+            verdict.describe(),
+            plan.fit_context,
+            plan.model_context_length,
+        )
+    };
+    match verdict {
+        memory::Verdict::Fits => Item::ok("memory", text),
+        memory::Verdict::Never { .. } => Item::fail(
+            "memory",
+            text,
+            &[
+                "take a smaller model or a smaller quant: more free memory cannot help, and the \
+                 weights need not be downloaded",
+            ],
+        ),
+        _ => Item::todo(
+            "memory",
+            text,
+            &[
+                "free memory (close programs), lower the context with --ctx, or take a smaller \
+                 quant",
+            ],
+        ),
     }
 }
 
@@ -167,6 +191,49 @@ mod tests {
         // A layer without a mixer or without an FFN is allowed.
         let part = json!({"layers": [{"mixer": {"kind": "mamba2"}}, {"ffn": {"kind": "moe"}}]});
         assert_eq!(block_kinds(&part), "mixers mamba2; ffns moe");
+    }
+
+    fn plan(weights_gib: u64, budget_gib: u64, available_gib: u64, fit: u32) -> sydrix::MemoryPlan {
+        sydrix::MemoryPlan {
+            max_context: if fit == 0 { 0 } else { 16384 },
+            fit_context: fit,
+            model_context_length: 262_144,
+            weight_bytes: weights_gib << 30,
+            state_bytes: 200 << 20,
+            state_bytes_per_token: 12_288,
+            activations_bytes: 100 << 20,
+            total_bytes: (weights_gib << 30) + (300 << 20),
+            available_bytes: available_gib << 30,
+            profile_budget_bytes: budget_gib << 30,
+            system_reclaimable_bytes: 0,
+            headroom_bytes: 0,
+            fits: false,
+            pressure: sydrix::MemoryPressure::Normal,
+            neural_engine_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn a_model_that_cannot_fit_here_fails_and_one_that_does_not_fit_now_is_a_todo() {
+        // Weights above what a model may hold here: closing programs cannot help.
+        let never = memory_item_of(&plan(5, 4, 3, 0), 2048);
+        assert_eq!(never.level, Level::Fail);
+        assert!(never.text.contains("CANNOT FIT on this Mac"));
+        assert!(never.next[0].contains("smaller"));
+        // The same weights in a budget that holds them, with little free now.
+        let now = memory_item_of(&plan(5, 10, 3, 0), 2048);
+        assert_eq!(now.level, Level::Todo);
+        assert!(now.next[0].contains("close programs"));
+    }
+
+    #[test]
+    fn when_nothing_fits_it_says_so_once_and_leaves_out_the_context() {
+        let item = memory_item_of(&plan(5, 10, 3, 0), 0);
+        assert!(item.text.contains("not even one token of context fits"));
+        assert!(!item.text.contains("for 0 tokens"));
+        assert!(!item.text.contains("0 of the model's"));
+        let some = memory_item_of(&plan(5, 10, 3, 4096), 0);
+        assert!(some.text.contains("4096 of the model's 262144 tokens fit"));
     }
 
     #[test]
