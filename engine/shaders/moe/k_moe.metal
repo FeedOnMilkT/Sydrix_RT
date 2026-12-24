@@ -22,6 +22,7 @@
 #include "sdx_gemm.h"
 #include "sdx_gemv.h"
 #include "sdx_half_input.h"
+#include "sdx_math.h"
 #include "sdx_shared.h"
 #include "sdx_specialize.h"
 
@@ -36,7 +37,7 @@ static inline T silu(T g) {
 
 // logits[t, e] = x[t] . router[e], SDX_MOE_ROUTE_EXPERTS experts per threadgroup, whose simdgroups
 // (at most SDX_MOE_ROUTE_SGS) share the columns: a single token has too little work for the GPU
-// cores otherwise. Grid (E / SDX_MOE_ROUTE_EXPERTS, tokens).
+// cores otherwise. E = the experts to choose from. Grid (E / SDX_MOE_ROUTE_EXPERTS, tokens).
 kernel void k_moe_logits(device const float* x [[buffer(0)]],
                          device const float4* router [[buffer(1)]],
                          device float* logits [[buffer(2)]], constant SdxMoeParams& p [[buffer(3)]],
@@ -47,8 +48,9 @@ kernel void k_moe_logits(device const float* x [[buffer(0)]],
                          uint lane [[thread_index_in_simdgroup]]) {
   threadgroup float parts[SDX_MOE_ROUTE_SGS][SDX_MOE_ROUTE_EXPERTS];
   const uint n4 = p.hidden / 4;
+  const uint experts = p.n_experts - p.n_shared;
   const uint first = tg.x * SDX_MOE_ROUTE_EXPERTS;
-  const uint n = min(uint(SDX_MOE_ROUTE_EXPERTS), p.n_experts - first);
+  const uint n = min(uint(SDX_MOE_ROUTE_EXPERTS), experts - first);
   const ulong row = (ulong)tg.y * n4;
   device const float4* w = router + (ulong)first * n4;
   float sum[SDX_MOE_ROUTE_EXPERTS] = {0.0f};
@@ -70,57 +72,165 @@ kernel void k_moe_logits(device const float* x [[buffer(0)]],
     for (uint i = 0; i < sgs; ++i) {
       s += parts[i][tid];
     }
-    logits[(ulong)tg.y * p.n_experts + first + tid] = s;
+    logits[(ulong)tg.y * experts + first + tid] = s;
   }
 }
 
-// The top_k experts of a token with their probabilities, one simdgroup per token. Equal logits go
-// to the lower expert.
+// The same for whole tiles of SDX_MOE_TILE_TOKENS tokens and SDX_MOE_TILE_EXPERTS experts, as a
+// matrix product. A simdgroup per tile, grid (experts, tokens) in tiles; f32 inputs.
+kernel void k_moe_logits_tiles(device const float* x [[buffer(0)]],
+                               device const float* router [[buffer(1)]],
+                               device float* logits [[buffer(2)]],
+                               constant SdxMoeParams& p [[buffer(3)]],
+                               uint2 tg [[threadgroup_position_in_grid]]) {
+  constexpr ushort kE = SDX_MOE_TILE_EXPERTS / 8;
+  constexpr ushort kT = SDX_MOE_TILE_TOKENS / 8;
+  const uint experts = p.n_experts - p.n_shared;
+  device const float* w = router + (ulong)tg.x * SDX_MOE_TILE_EXPERTS * p.hidden;
+  x += (ulong)tg.y * SDX_MOE_TILE_TOKENS * p.hidden;
+  simdgroup_float8x8 sum[kT * kE];
+  SDX_UNROLL for (ushort i = 0; i < kT * kE; ++i) {
+    sum[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+  }
+  for (uint k = 0; k < p.hidden; k += 8) {
+    simdgroup_float8x8 mw[kE];
+    simdgroup_float8x8 mx[kT];
+    SDX_UNROLL for (ushort i = 0; i < kE; ++i) {
+      simdgroup_load(mw[i], w + 8 * i * p.hidden + k, p.hidden, 0, true);
+    }
+    SDX_UNROLL for (ushort i = 0; i < kT; ++i) {
+      simdgroup_load(mx[i], x + 8 * i * p.hidden + k, p.hidden, 0, false);
+    }
+    SDX_UNROLL for (ushort i = 0; i < kT * kE; ++i) {
+      simdgroup_multiply_accumulate(sum[i], mx[i / kE], mw[i % kE], sum[i]);
+    }
+  }
+  device float* y =
+      logits + (ulong)tg.y * SDX_MOE_TILE_TOKENS * experts + tg.x * SDX_MOE_TILE_EXPERTS;
+  SDX_UNROLL for (ushort i = 0; i < kT * kE; ++i) {
+    simdgroup_store(sum[i], y + 8 * (i / kE) * experts + 8 * (i % kE), experts, 0, false);
+  }
+}
+
+// best[2 * g] and the one after it: the ranks of the two best experts of group g.
+static inline bool group_is_kept(threadgroup const float* best, uint group,
+                                 constant SdxMoeParams& p) {
+  const float mine = best[2 * group] + best[2 * group + 1];
+  uint before = 0;
+  for (uint g = 0; g < p.groups; ++g) {
+    const float other = best[2 * g] + best[2 * g + 1];
+    before += other > mine || (other == mine && g < group) ? 1 : 0;
+  }
+  return before < p.groups_used;
+}
+
+// The experts of a token with their probabilities, a threadgroup of up to a thread per expert for
+// each token: alone in its dispatch, a token waits for the thread with the most to do. Everyone
+// counts who comes before it, which is its place: equal ones go to the lower expert. With
+// groups_used < groups (ranges of experts) only those of the best groups take part, scored by the
+// sum of their two best; equal ones go to the lower group. `bias` is read only if p.biased.
 kernel void k_moe_topk(device const float* logits [[buffer(0)]], device uint* experts [[buffer(1)]],
                        device float* probs [[buffer(2)]], constant SdxMoeParams& p [[buffer(3)]],
+                       device const float* bias [[buffer(4)]],
                        uint t [[threadgroup_position_in_grid]],
-                       uint lane [[thread_index_in_simdgroup]]) {
-  float own[SDX_MOE_MAX_EXPERTS / 32];  // the logits of experts lane, lane + 32, ...
-  float best = kNegLarge;
-  for (uint e = lane, i = 0; e < p.n_experts; e += 32, ++i) {
-    own[i] = logits[(ulong)t * p.n_experts + e];
-    best = max(best, own[i]);
-  }
-  best = simd_max(best);
-  float total = 0.0f;  // relative to exp(best)
-  if (p.norm_topk == 0) {
-    for (uint e = lane, i = 0; e < p.n_experts; e += 32, ++i) {
-      total += exp(own[i] - best);
+                       uint tid [[thread_index_in_threadgroup]],
+                       uint threads [[threads_per_threadgroup]],
+                       uint sgs [[simdgroups_per_threadgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float4 rank4[SDX_MOE_MAX_EXPERTS / 4];  // what the experts are chosen by
+  threadgroup float best[2 * SDX_MOE_MAX_GROUPS];
+  threadgroup float chosen[SDX_MOE_MAX_TOP_K];  // the logits or scores of the chosen
+  threadgroup float part[SDX_MOE_MAX_EXPERTS / 32];
+  threadgroup float* rank = (threadgroup float*)rank4;
+  const uint n = p.n_experts - p.n_shared;
+  const uint n4 = (n + 3) / 4;
+  const uint top_k = p.top_k - p.n_shared;
+  logits += (ulong)t * n;
+
+  for (uint e = tid; e < 4 * n4; e += threads) {
+    if (e >= n) {
+      rank[e] = 2.0f * kNegLarge;
+    } else if (p.biased != 0) {
+      rank[e] = sigmoid(logits[e]) + bias[e];
+    } else {
+      rank[e] = logits[e];  // a sigmoid would keep the order
     }
-    total = simd_sum(total);
   }
-  float chosen[SDX_MOE_MAX_TOP_K];
-  for (uint s = 0; s < p.top_k; ++s) {
-    float mine = kNegLarge;
-    uint at = 0;
-    for (uint e = lane, i = 0; e < p.n_experts; e += 32, ++i) {
-      if (own[i] > mine) {
-        mine = own[i];
-        at = i;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint size = n / p.groups;
+  const bool grouped = p.groups_used < p.groups;
+  if (grouped) {
+    for (uint e = tid; e < n; e += threads) {
+      const uint first = e / size * size;
+      uint before = 0;
+      for (uint i = first; i < first + size; ++i) {
+        before += rank[i] > rank[e] || (rank[i] == rank[e] && i < e) ? 1 : 0;
+      }
+      if (before < 2) {
+        best[2 * (e / size) + before] = p.biased != 0 ? rank[e] : sigmoid(rank[e]);
       }
     }
-    const float top = simd_max(mine);
-    const uint e = simd_min(mine == top ? at * 32 + lane : p.n_experts);
-    if (e == at * 32 + lane) {
-      own[at] = kNegLarge;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (grouped) {
+    for (uint e = tid; e < n; e += threads) {
+      if (!group_is_kept(best, e / size, p)) {
+        rank[e] = kNegLarge;
+      }
     }
-    chosen[s] = exp(top - best);
-    if (p.norm_topk != 0) {
-      total += chosen[s];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  for (uint e = tid; e < n; e += threads) {
+    const float r = rank[e];
+    if (r == kNegLarge) {
+      continue;
     }
-    if (lane == 0) {
-      experts[t * p.top_k + s] = e;
+    uint4 before = 0;
+    for (uint i = 0; i < n4; ++i) {
+      const float4 other = rank4[i];
+      before +=
+          select(uint4(0), uint4(1), other > r || (other == r && 4 * i + uint4(0, 1, 2, 3) < e));
+    }
+    const uint place = before.x + before.y + before.z + before.w;
+    if (place < top_k) {
+      experts[t * p.top_k + place] = e;
+      chosen[place] = p.sigmoid != 0 ? sigmoid(logits[e]) : logits[e];
     }
   }
-  if (lane == 0) {
-    for (uint s = 0; s < p.top_k; ++s) {
-      probs[t * p.top_k + s] = chosen[s] / total;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  float total = 1.0f;
+  if (p.sigmoid == 0 && p.norm_topk == 0) {  // a softmax over all, relative to exp(the best)
+    float sum = 0.0f;
+    for (uint e = tid; e < n; e += threads) {
+      sum += exp(logits[e] - chosen[0]);
     }
+    sum = simd_sum(sum);
+    if (tid % 32 == 0) {
+      part[sg] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    total = 0.0f;
+    for (uint i = 0; i < sgs; ++i) {
+      total += part[i];
+    }
+  }
+  if (sg != 0) {
+    return;
+  }
+  const float x = tid < top_k ? chosen[tid] : 0.0f;
+  const float score = p.sigmoid != 0 ? x : exp(x - chosen[0]);
+  if (p.norm_topk != 0) {
+    total = simd_sum(tid < top_k ? score : 0.0f);
+  }
+  if (tid < top_k) {
+    probs[t * p.top_k + tid] = score * p.scale / total;
+  } else if (tid < p.top_k) {
+    experts[t * p.top_k + tid] = n + tid - top_k;
+    probs[t * p.top_k + tid] = 1.0f;
   }
 }
 

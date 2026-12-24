@@ -237,9 +237,11 @@ sdx_status sdx_session_generate(sdx_session* session, const sdx_generate_options
                                 uint32_t* out_n_tokens, sdx_finish_reason* out_reason);
 
 /* Prefix KV reuse: keep the first keep_tokens tokens, drop the rest (keep_tokens <= n_tokens).
- * *out_kept is the number of tokens the session has now: keep_tokens, or 0 when the model reads
- * windows of the context and the session no longer has the one before that point (ADR-016). Going
- * back at most 1024 tokens from the longest the context ever was always works. */
+ * *out_kept is the number of tokens the session has now, which can be less; go on from there. When
+ * the model reads windows of the context and the session no longer has the one before that point it
+ * is 0 (ADR-016); going back at most 1024 tokens from the longest the context ever was always
+ * works. When the model has recurrent layers it is the nearest place before where the session kept
+ * their state (ADR-018), such as the end of a prompt. */
 sdx_status sdx_session_truncate(sdx_session* session, size_t keep_tokens, size_t* out_kept);
 size_t sdx_session_n_tokens(const sdx_session* session);
 size_t sdx_session_max_context(const sdx_session* session);
@@ -250,7 +252,9 @@ size_t sdx_session_max_context(const sdx_session* session);
  * meaningful together with the same model file. */
 /* *out_window: layers of the model that read a window of the context may have lost the state of
  * older tokens. To go on after n tokens, the state of the last *out_window of them must be whole;
- * 0: it always is. */
+ * 0: it always is.
+ * SDX_ERR_UNSUPPORTED for a model with recurrent layers: their state is not made of tokens. Export
+ * and import answer the same. */
 sdx_status sdx_session_state_info(const sdx_session* session, uint64_t* out_bytes_per_token,
                                   uint64_t* out_layout_id, uint32_t* out_window);
 /* Copies the state of tokens [first, first + n) to dst; dst_bytes == n * bytes_per_token.

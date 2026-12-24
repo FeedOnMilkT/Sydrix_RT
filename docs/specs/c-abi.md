@@ -173,8 +173,8 @@ size_t sdx_session_max_context(const sdx_session* session);
 
 - 每次 `decode` 只出一个 token：约束解码的 mask 每一步都变（mask 也只能走 `decode`）。要一次生成多个 token 用 §4.3.1 的 `sdx_session_generate`。
 - `decode` 路径上的停止条件（EOS、停止串、最大长度）完全由前端判断；取消就是不再调用。`generate` 路径见 §4.3.1。
-- 前缀复用：前端比较新请求与 session 里已有的 token 序列，求最长公共前缀后 `truncate`，再从 `*out_kept` 开始 `prefill` 剩余部分。
-- `*out_kept` 是实际保留的 token 数：`keep_tokens`，或者 0。模型有滑动窗口层时，引擎只保留这些层最近的一段状态（[ADR-016](../kb/decisions/adr-016-memory-for-both-units.md)），退得太远就只能从头开始。从曾经的最大长度往回 1024 个 token 以内总能保留。`out_kept` 不能为 `NULL`。
+- 前缀复用：前端比较新请求与 session 里已有的 token 序列，求最长公共前缀后 `truncate`，再从 `*out_kept` 开始 `prefill` 剩余部分。`*out_kept` 可能小于要求的长度，不能假定两者相等。
+- `*out_kept` 是实际保留的 token 数。有循环层的模型退到这之前最近的保留点，例如上一个提示词的末尾（[ADR-018](../kb/decisions/adr-018-recurrent-state.md)）；其他模型是 `keep_tokens`，或者 0。模型有滑动窗口层时，引擎只保留这些层最近的一段状态（[ADR-016](../kb/decisions/adr-016-memory-for-both-units.md)），退得太远就只能从头开始。从曾经的最大长度往回 1024 个 token 以内总能保留。`out_kept` 不能为 `NULL`。
 
 ### 4.3.0 状态的导出与导入（ADR-009；v4 加了 `out_window`、`out_whole`、`whole`）
 
@@ -189,6 +189,7 @@ sdx_status sdx_session_state_import(sdx_session* session, const int32_t* tokens,
 
 - 把 token 区间 `[first, first + n)` 的状态复制成一段连续字节，或把这样一段接到上下文末尾。引擎只复制，不知道文件、配额和闲置；策略在 `sydrix-session-store` 和服务端。
 - 缓冲大小必须等于 `n * bytes_per_token`。一段只能按导出时的 `n` 整段导入，前面的上下文也必须相同；换了模型文件或 `layout_id` 不同都不能导入（由调用方检查）。
+- 有循环层的模型不支持：三个函数都返回 `SDX_ERR_UNSUPPORTED`，因为那种状态不能按 token 拆开（[ADR-018](../kb/decisions/adr-018-recurrent-state.md)）。调用方用 `state_info` 问一次即可。
 - 导入不跑前向，之后没有待用 logits：下一次 `decode` 重算最后一个 token，和 `truncate` 之后一样。上下文放不下时返回 `SDX_ERR_CONTEXT_FULL`，session 不变。
 - 滑动窗口层可能已经丢掉较早的状态：`*out_whole` 为 0 表示这一段不完整，缺的部分填 0；导入时把它原样交给 `whole`。要在 n 个 token 之后继续，最后 `*out_window` 个 token 的状态必须完整（0 表示总是完整），否则 `prefill` 和 `decode` 返回 `INVALID_ARGUMENT`，只能继续导入或 `truncate`。
 - 只能在两次调用之间使用（session 本来就不能并发），生成循环里没有与它有关的代码。

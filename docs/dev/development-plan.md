@@ -323,8 +323,8 @@ const char* sdx_last_error(void);
 
 ### P6 线性注意力：Ling-3.0-tiny
 
-- Ling-3.0-tiny：KDA、Gated MLA、细粒度 MoE + 共享专家（sigmoid 路由）。
-- 固定大小的循环状态第一次在这里出现。它不能按位置截断，多轮对话的回退要靠快照。
+- Ling-3.0-tiny：KDA、Gated MLA、细粒度 MoE + 共享专家（sigmoid 路由，先选 8 组里的 4 组，再在组内选 8 个专家）。目标和试验见 [P6 OKR](p6-okr.md)，接入步骤见[扩展指南 §2.1](extending.md)。
+- 固定大小的循环状态第一次在这里出现。它不能按位置截断，多轮对话的回退靠保留在几个槽里的旧状态（[ADR-018](../kb/decisions/adr-018-recurrent-state.md)）。
 - 循环状态在各单元之间的放置纳入 Planner（参考 Empowering Hybrid Attention on NPUs，arXiv:2609.32114）。
 - **退出标准**：对拍通过（新 Block 用小模型或截断层数的模型，按 ADR-003）。
 

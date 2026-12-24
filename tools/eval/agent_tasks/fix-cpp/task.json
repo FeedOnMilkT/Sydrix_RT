@@ -1,0 +1,10 @@
+{
+  "group": "fix",
+  "level": 2,
+  "trap": "first it does not compile, then it is wrong",
+  "protect": [
+    "test_tokens.cpp",
+    "Makefile"
+  ],
+  "prompt": "`make test` fails in this folder. Fix the code until it passes. Do not change `test_tokens.cpp` or the `Makefile`."
+}

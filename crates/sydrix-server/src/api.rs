@@ -71,7 +71,8 @@ fn error(status: StatusCode, message: impl Into<String>) -> Response {
 }
 
 /// How a failed request is reported, in OpenAI's error shape: an oversized prompt is the
-/// client's mistake (400, `context_length_exceeded`), anything else is ours (500).
+/// client's mistake (400, `context_length_exceeded`), a lack of memory passes (503), anything else
+/// is ours (500).
 fn gen_error_parts(e: &GenError) -> (StatusCode, Value) {
     match e.kind {
         GenErrorKind::ContextOverflow => (
@@ -83,12 +84,27 @@ fn gen_error_parts(e: &GenError) -> (StatusCode, Value) {
                 "code": "context_length_exceeded",
             }}),
         ),
+        GenErrorKind::OutOfMemory => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": {"message": e.message, "type": "server_error"}}),
+        ),
         GenErrorKind::Internal => (
             StatusCode::INTERNAL_SERVER_ERROR,
             json!({"error": {"message": e.message, "type": "server_error"}}),
         ),
     }
 }
+
+fn gen_error_response(e: &GenError) -> Response {
+    let (status, body) = gen_error_parts(e);
+    match e.kind {
+        GenErrorKind::OutOfMemory => (status, RETRY_LATER, Json(body)).into_response(),
+        _ => (status, Json(body)).into_response(),
+    }
+}
+
+/// Goes with a 503: memory that other programs hold may be free again by then.
+const RETRY_LATER: [(header::HeaderName, &str); 1] = [(header::RETRY_AFTER, "5")];
 
 fn memory_pressure_503(level: WatchdogLevel) -> Response {
     let body = json!({
@@ -97,12 +113,7 @@ fn memory_pressure_503(level: WatchdogLevel) -> Response {
             "type": "server_error"
         }
     });
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        [(header::RETRY_AFTER, "5")],
-        Json(body),
-    )
-        .into_response()
+    (StatusCode::SERVICE_UNAVAILABLE, RETRY_LATER, Json(body)).into_response()
 }
 
 async fn models(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -488,8 +499,7 @@ async fn full_response(mut rx: UnboundedReceiver<GenEvent>, id: String, model: S
             }
             GenEvent::Error(e) => {
                 eprintln!("{id}: error: {e}");
-                let (status, body) = gen_error_parts(&e);
-                return (status, Json(body)).into_response();
+                return gen_error_response(&e);
             }
         }
     }
@@ -561,6 +571,15 @@ mod tests {
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(body["error"]["type"], "server_error");
         assert!(body["error"].get("code").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_lack_of_memory_is_a_503_with_retry_after() {
+        let (tx, rx) = unbounded_channel();
+        let _ = tx.send(GenEvent::Error(gen_error(GenErrorKind::OutOfMemory)));
+        let resp = full_response(rx, "chatcmpl-1".into(), "m".into()).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(resp.headers().contains_key(header::RETRY_AFTER));
     }
 
     #[tokio::test]

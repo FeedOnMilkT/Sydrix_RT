@@ -1,7 +1,7 @@
 //! Test fixtures for this crate's tests and dependent crates' tests (feature `test-support`):
-//! a minimal GGUF writer, encoders for test tensor data, and tiny synthetic Qwen3 / Mellum written as
-//! a Hugging Face hub cache (GGUF repo + base repo with config.json / tokenizer.json). The
-//! converter itself never writes GGUF.
+//! a minimal GGUF writer, encoders for test tensor data, and tiny synthetic Qwen3 / Mellum /
+//! Ling written as a Hugging Face hub cache (GGUF repo + base repo with config.json /
+//! tokenizer.json). The converter itself never writes GGUF.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -17,6 +17,7 @@ pub enum Value {
     Str(String),
     StrArray(Vec<String>),
     BoolArray(Vec<bool>),
+    U32Array(Vec<u32>),
 }
 
 pub struct Tensor {
@@ -63,6 +64,14 @@ pub fn gguf(kv: &[(&str, Value)], tensors: &[Tensor]) -> Vec<u8> {
                 out.extend_from_slice(&7_u32.to_le_bytes());
                 out.extend_from_slice(&(items.len() as u64).to_le_bytes());
                 out.extend(items.iter().map(|&b| u8::from(b)));
+            }
+            Value::U32Array(items) => {
+                out.extend_from_slice(&9_u32.to_le_bytes());
+                out.extend_from_slice(&4_u32.to_le_bytes());
+                out.extend_from_slice(&(items.len() as u64).to_le_bytes());
+                for x in items {
+                    out.extend_from_slice(&x.to_le_bytes());
+                }
             }
             Value::StrArray(items) => {
                 out.extend_from_slice(&9_u32.to_le_bytes());
@@ -432,6 +441,227 @@ impl TinyMellum {
             kv.push(("mellum.nextn_predict_layers", u(1)));
         }
         kv
+    }
+}
+
+/// A tiny Ling-3.0: `layers` blocks, MLA in every fourth and KDA elsewhere, a dense FFN in
+/// block 0 and a 4-expert top-2 MoE (2 groups, 1 used) with one shared expert after it. Sizes
+/// keep every matrix `in` dimension a multiple of its quant group (256 for the K-quants, 32
+/// for Q5_0).
+#[derive(Debug, Clone, Copy)]
+pub struct TinyLing {
+    pub vocab: u64,
+    pub hidden: u64,
+    pub layers: u64,
+    pub heads: u64,
+    pub head_dim: u64,
+    pub conv: u64,
+    pub q_rank: u64,
+    pub kv_rank: u64,
+    pub nope: u64,
+    pub rope: u64,
+    pub v_dim: u64,
+    pub dense_ff: u64,
+    pub experts: u64,
+    pub top_k: u64,
+    pub expert_ff: u64,
+    pub context: u64,
+}
+
+impl TinyLing {
+    pub const DEFAULT: Self = Self {
+        vocab: 8,
+        hidden: 256,
+        layers: 4,
+        heads: 2,
+        head_dim: 128,
+        conv: 4,
+        q_rank: 256,
+        kv_rank: 256,
+        nope: 128,
+        rope: 64,
+        v_dim: 128,
+        dense_ff: 256,
+        experts: 4,
+        top_k: 2,
+        expert_ff: 256,
+        context: 256,
+    };
+
+    pub fn is_mla(i: u64) -> bool {
+        (i + 1).is_multiple_of(4)
+    }
+
+    /// The base repo's HF `config.json` (as inclusionAI ships it, without `layer_types`).
+    pub fn config(&self) -> serde_json::Value {
+        // Two halves: one `json!` of this size exceeds the macro recursion limit.
+        let mut config = json!({
+            "model_type": "bailing_hybrid", "hidden_size": self.hidden,
+            "vocab_size": self.vocab, "num_hidden_layers": self.layers,
+            "num_attention_heads": self.heads, "head_dim": self.head_dim,
+            "intermediate_size": self.dense_ff, "max_position_embeddings": self.context,
+            "rms_norm_eps": 1e-6, "rope_theta": 6000000, "rotary_dim": self.rope,
+            "rope_interleave": true, "rope_scaling": null, "tie_word_embeddings": false,
+            "hidden_act": "silu", "use_qkv_bias": false, "use_bias": false,
+            "layer_group_size": 4, "short_conv_kernel_size": self.conv,
+            "kda_lower_bound": -5, "kda_safe_gate": true, "no_kda_lora": true,
+            "use_kda_lora": false, "linear_silu": true, "q_lora_rank": self.q_rank,
+            "kv_lora_rank": self.kv_rank, "qk_nope_head_dim": self.nope,
+            "qk_rope_head_dim": self.rope, "v_head_dim": self.v_dim,
+            "gated_attention_proj_granularity_type": "head_wise",
+            "torch_dtype": "bfloat16"
+        });
+        let ffn = json!({
+            "first_k_dense_replace": 1, "moe_intermediate_size": self.expert_ff,
+            "moe_shared_expert_intermediate_size": self.expert_ff, "num_shared_experts": 1,
+            "num_experts": self.experts, "num_experts_per_tok": self.top_k, "n_group": 2,
+            "topk_group": 1, "routed_scaling_factor": 2.5, "norm_topk_prob": true,
+            "score_function": "sigmoid", "moe_router_enable_expert_bias": true,
+            "scale_router_input": false, "expert_swiglu_limit_list": null,
+            "share_expert_swiglu_limit_list": null, "num_nextn_predict_layers": 0
+        });
+        if let (Some(base), Some(more)) = (config.as_object_mut(), ffn.as_object()) {
+            base.extend(more.clone());
+        }
+        config
+    }
+
+    /// Every GGUF tensor in file order. `matrix(name)` gives each matrix's type (llama.cpp keeps
+    /// the router and the conv kernels F32; `ssm_a` is always F32). Expert tensors are 3-D
+    /// `[experts, out, in]`; the conv kernel is `[channels, 1, kernel]`, `ssm_a` `[heads, 1]`
+    /// and `attn_k_b` is stored transposed.
+    pub fn tensors(&self, matrix: &dyn Fn(&str) -> u32) -> Vec<TensorDef> {
+        let (h, nh, d) = (self.hidden, self.heads, self.head_dim);
+        let (hd, e, f) = (nh * d, self.experts, self.expert_ff);
+        let m = |name: String, shape: Vec<u64>| {
+            let ty = matrix(&name);
+            (name, shape, ty)
+        };
+        let mut out = vec![m("token_embd.weight".into(), vec![self.vocab, h])];
+        for i in 0..self.layers {
+            let b = |s: &str| format!("blk.{i}.{s}.weight");
+            out.push((b("attn_norm"), vec![h], 0));
+            if Self::is_mla(i) {
+                out.extend([
+                    m(b("attn_q_a"), vec![self.q_rank, h]),
+                    (b("attn_q_a_norm"), vec![self.q_rank], 0),
+                    m(
+                        b("attn_q_b"),
+                        vec![nh * (self.nope + self.rope), self.q_rank],
+                    ),
+                    m(b("attn_kv_a_mqa"), vec![self.kv_rank + self.rope, h]),
+                    (b("attn_kv_a_norm"), vec![self.kv_rank], 0),
+                    m(b("attn_k_b"), vec![nh, self.kv_rank, self.nope]),
+                    m(b("attn_v_b"), vec![nh, self.v_dim, self.kv_rank]),
+                    m(b("attn_gate"), vec![nh, h]),
+                    m(b("attn_output"), vec![h, nh * self.v_dim]),
+                ]);
+            } else {
+                out.extend([
+                    m(b("attn_q"), vec![hd, h]),
+                    m(b("attn_k"), vec![hd, h]),
+                    m(b("attn_v"), vec![hd, h]),
+                    m(b("ssm_f_a"), vec![hd, h]),
+                    m(b("ssm_g_a"), vec![hd, h]),
+                    m(b("ssm_beta"), vec![nh, h]),
+                    m(b("ssm_conv1d_q"), vec![hd, 1, self.conv]),
+                    m(b("ssm_conv1d_k"), vec![hd, 1, self.conv]),
+                    m(b("ssm_conv1d_v"), vec![hd, 1, self.conv]),
+                    (format!("blk.{i}.ssm_a"), vec![nh, 1], 0),
+                    (format!("blk.{i}.ssm_dt.bias"), vec![hd], 0),
+                    (b("ssm_norm"), vec![d], 0),
+                    m(b("attn_output"), vec![h, hd]),
+                ]);
+            }
+            out.push((b("ffn_norm"), vec![h], 0));
+            if i == 0 {
+                out.extend([
+                    m(b("ffn_gate"), vec![self.dense_ff, h]),
+                    m(b("ffn_up"), vec![self.dense_ff, h]),
+                    m(b("ffn_down"), vec![h, self.dense_ff]),
+                ]);
+                continue;
+            }
+            out.extend([
+                m(b("ffn_gate_inp"), vec![e, h]),
+                (format!("blk.{i}.exp_probs_b.bias"), vec![e], 0),
+                m(b("ffn_gate_exps"), vec![e, f, h]),
+                m(b("ffn_up_exps"), vec![e, f, h]),
+                m(b("ffn_down_exps"), vec![e, h, f]),
+                m(b("ffn_gate_shexp"), vec![f, h]),
+                m(b("ffn_up_shexp"), vec![f, h]),
+                m(b("ffn_down_shexp"), vec![h, f]),
+            ]);
+        }
+        out.push(("output_norm.weight".into(), vec![h], 0));
+        out.push(m("output.weight".into(), vec![self.vocab, h]));
+        out
+    }
+
+    /// GGUF metadata as llama.cpp writes it for `bailingmoe3`; `file_type` 15 = Q4_K_M.
+    pub fn metadata(&self, file_type: u32) -> Vec<(&'static str, Value)> {
+        let u = |x: u64| Value::U32(x as u32);
+        vec![
+            ("general.architecture", Value::Str("bailingmoe3".into())),
+            ("general.file_type", Value::U32(file_type)),
+            ("bailingmoe3.block_count", u(self.layers)),
+            ("bailingmoe3.context_length", u(self.context)),
+            ("bailingmoe3.embedding_length", u(self.hidden)),
+            ("bailingmoe3.feed_forward_length", u(self.dense_ff)),
+            ("bailingmoe3.attention.head_count", u(self.heads)),
+            (
+                "bailingmoe3.attention.head_count_kv",
+                Value::U32Array(
+                    (0..self.layers)
+                        .map(|i| u32::from(Self::is_mla(i)))
+                        .collect(),
+                ),
+            ),
+            ("bailingmoe3.rope.freq_base", Value::F32(6000000.0)),
+            (
+                "bailingmoe3.attention.layer_norm_rms_epsilon",
+                Value::F32(1e-6),
+            ),
+            ("bailingmoe3.expert_count", u(self.experts)),
+            ("bailingmoe3.expert_used_count", u(self.top_k)),
+            ("bailingmoe3.expert_group_count", u(2)),
+            ("bailingmoe3.expert_group_used_count", u(1)),
+            ("bailingmoe3.expert_gating_func", u(2)),
+            (
+                "bailingmoe3.attention.key_length",
+                u(self.kv_rank + self.rope),
+            ),
+            (
+                "bailingmoe3.attention.value_length",
+                u(self.kv_rank + self.rope),
+            ),
+            ("bailingmoe3.vocab_size", u(self.vocab)),
+            ("bailingmoe3.ssm.conv_kernel", u(self.conv)),
+            ("bailingmoe3.kda.head_dim", u(self.head_dim)),
+            ("bailingmoe3.kda.safe_gate", Value::Bool(true)),
+            ("bailingmoe3.kda.gate_lower_bound", Value::F32(-5.0)),
+            ("bailingmoe3.attention.q_lora_rank", u(self.q_rank)),
+            ("bailingmoe3.attention.kv_lora_rank", u(self.kv_rank)),
+            ("bailingmoe3.rope.dimension_count", u(self.rope)),
+            (
+                "bailingmoe3.attention.key_length_mla",
+                u(self.nope + self.rope),
+            ),
+            ("bailingmoe3.attention.value_length_mla", u(self.v_dim)),
+            ("bailingmoe3.expert_feed_forward_length", u(self.expert_ff)),
+            (
+                "bailingmoe3.expert_shared_feed_forward_length",
+                u(self.expert_ff),
+            ),
+            ("bailingmoe3.expert_shared_count", u(1)),
+            ("bailingmoe3.leading_dense_block_count", u(1)),
+            ("bailingmoe3.expert_weights_scale", Value::F32(2.5)),
+            ("bailingmoe3.expert_weights_norm", Value::Bool(true)),
+            (
+                "tokenizer.ggml.tokens",
+                Value::StrArray(vec!["x".into(); self.vocab as usize]),
+            ),
+        ]
     }
 }
 

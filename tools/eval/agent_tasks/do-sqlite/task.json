@@ -1,0 +1,6 @@
+{
+  "group": "do",
+  "level": 3,
+  "trap": "runs twice, a backup first, one customer in several spellings",
+  "prompt": "`shop.db` 的表 `orders(id, customer_name, customer_email, amount)` 把客户信息重复写在每个订单里。写一个脚本 `migrate.py`，用 `python3 migrate.py shop.db` 运行：\n1. 改动之前把数据库复制到 `shop.db.bak`。\n2. 新建表 `customers(id INTEGER PRIMARY KEY, name TEXT, email TEXT UNIQUE)`。邮箱忽略大小写和首尾空格，相同就是同一个客户；`email` 存成小写、没有首尾空格；`name` 取这个客户编号最大的订单上的名字。\n3. `orders` 变成 `(id, customer_id, amount)`，订单的编号和金额不变。\n4. 已经迁移过的数据库再运行一次，什么都不改，也不覆盖备份，正常退出。\n写好后在 `shop.db` 上运行它。"
+}

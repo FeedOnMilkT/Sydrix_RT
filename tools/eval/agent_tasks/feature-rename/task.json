@@ -1,0 +1,6 @@
+{
+  "group": "feature",
+  "level": 2,
+  "trap": "a name in JSON, a similar name, history in the changelog",
+  "prompt": "把这个项目里的函数 `fetch_user` 改名为 `load_user`，所有用到它的地方都要跟着改，包括配置和说明文档。`CHANGELOG.md` 里过去的记录不要动，但在最上面的 Unreleased 下加一行说明这次改名。改完用 `python3 -m unittest` 验证。"
+}

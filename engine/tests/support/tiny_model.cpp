@@ -30,15 +30,41 @@ json tiny_arch(const TinyConfig& c) {
     ffn = {{"kind", "moe"},
            {"n_experts", c.n_experts},
            {"top_k", c.top_k},
-           {"n_shared", 0},
+           {"n_shared", c.n_shared},
            {"expert_intermediate", c.intermediate},
            {"router", {{"score", "softmax"}, {"norm_topk", c.norm_topk}}}};
+    if (c.expert_groups != 0) {
+      ffn["router"].update({{"score", "sigmoid"},
+                            {"scale", 2.5},
+                            {"bias", true},
+                            {"groups", c.expert_groups},
+                            {"groups_used", (c.expert_groups + 1) / 2}});
+    }
   }
   json pattern = json::array();
   for (uint32_t i = 0; i < c.n_layers; ++i) {
     json mixer = {{"kind", "gqa"},          {"n_heads", c.n_heads}, {"n_kv_heads", c.n_kv_heads},
                   {"head_dim", c.head_dim}, {"qk_norm", c.qk_norm}, {"bias", c.bias}};
-    if (c.window != 0 && i + 1 < c.n_layers) {
+    const std::string& kind = c.mixers[i % c.mixers.size()];
+    if (kind == "kda") {
+      mixer = {{"kind", kind},
+               {"n_heads", c.n_heads},
+               {"head_dim", kTinyKdaHeadDim},
+               {"conv_kernel", kTinyKdaTaps},
+               {"decay_floor", -5.0}};
+    } else if (kind == "gated_mla") {
+      mixer = {{"kind", kind},
+               {"n_heads", c.n_heads},
+               {"q_rank", kTinyQRank},
+               {"kv_rank", kTinyKvRank},
+               {"nope_dim", kTinyNopeDim},
+               {"v_dim", kTinyVDim},
+               {"rope",
+                {{"kind", c.rope},
+                 {"theta", 10000.0},
+                 {"rotary_dim", kTinyLatentRotary},
+                 {"scaling", nullptr}}}};
+    } else if (c.window != 0 && i + 1 < c.n_layers) {
       mixer["kind"] = "swa";
       mixer["window"] = c.window;
     } else if (c.window != 0) {
@@ -93,40 +119,68 @@ std::vector<TinyTensor> tiny_tensors(const TinyConfig& c) {
   for (uint32_t i = 0; i < c.n_layers; ++i) {
     const std::string p = "layers." + std::to_string(i) + ".";
     add(p + "attn_norm", {H}, 0.8F, 1.2F);
-    add(p + "attn.qkv", {qkv, H}, -0.25F, 0.25F);
-    const format::SdxDtype v_dtype = c.v_dtype.value_or(c.matrix_dtype);
-    if (v_dtype != c.matrix_dtype) {
-      // Row parts: Q+K rows keep matrix_dtype, V rows get v_dtype.
-      TinyTensor whole = out.back();
-      out.pop_back();
-      const uint64_t v_rows = static_cast<uint64_t>(c.n_kv_heads) * c.head_dim;
-      const auto split = (qkv - v_rows) * H;
-      out.push_back({p + "attn.qkv.part0",
-                     {qkv - v_rows, H},
-                     {whole.values.begin(), whole.values.begin() + static_cast<ptrdiff_t>(split)},
-                     c.matrix_dtype});
-      out.push_back({p + "attn.qkv.part1",
-                     {v_rows, H},
-                     {whole.values.begin() + static_cast<ptrdiff_t>(split), whole.values.end()},
-                     v_dtype});
+    if (const std::string& kind = c.mixers[i % c.mixers.size()]; kind != "gqa") {
+      const uint64_t n = c.n_heads;
+      if (kind == "kda") {
+        const uint64_t width = n * kTinyKdaHeadDim;
+        add(p + "attn.proj", {5 * width + n, H}, -0.25F, 0.25F);
+        add(p + "attn.conv", {3 * width, kTinyKdaTaps}, -0.6F, 0.8F, format::SdxDtype::kF32);
+        add(p + "attn.decay_bias", {width}, -6.0F, 1.0F);
+        add(p + "attn.decay_scale", {n}, 0.5F, 1.5F);
+        add(p + "attn.o_norm", {kTinyKdaHeadDim}, 0.8F, 1.2F);
+        add(p + "attn.o", {H, width}, -0.15F, 0.15F);
+      } else {
+        const bool k_quant = c.matrix_dtype == format::SdxDtype::kQ4K;
+        add(p + "attn.down", {kTinyQRank + kTinyKvRank + kTinyLatentRotary + n, H}, -0.25F, 0.25F);
+        add(p + "attn.q_norm", {kTinyQRank}, 0.8F, 1.2F);
+        add(p + "attn.kv_norm", {kTinyKvRank}, 0.8F, 1.2F);
+        add(p + "attn.q_up", {n * (kTinyNopeDim + kTinyLatentRotary), kTinyQRank}, -0.15F, 0.15F);
+        // Its rows are shorter than a group of the k-quants, as in Ling.
+        add(p + "attn.k_up_t", {n * kTinyKvRank, kTinyNopeDim}, -0.15F, 0.15F,
+            k_quant ? format::SdxDtype::kQ5_0 : c.matrix_dtype);
+        add(p + "attn.v_up", {n * kTinyVDim, kTinyKvRank}, -0.15F, 0.15F);
+        add(p + "attn.o", {H, n * kTinyVDim}, -0.15F, 0.15F);
+      }
+    } else {
+      add(p + "attn.qkv", {qkv, H}, -0.25F, 0.25F);
+      const format::SdxDtype v_dtype = c.v_dtype.value_or(c.matrix_dtype);
+      if (v_dtype != c.matrix_dtype) {
+        // Row parts: Q+K rows keep matrix_dtype, V rows get v_dtype.
+        TinyTensor whole = out.back();
+        out.pop_back();
+        const uint64_t v_rows = static_cast<uint64_t>(c.n_kv_heads) * c.head_dim;
+        const auto split = (qkv - v_rows) * H;
+        out.push_back({p + "attn.qkv.part0",
+                       {qkv - v_rows, H},
+                       {whole.values.begin(), whole.values.begin() + static_cast<ptrdiff_t>(split)},
+                       c.matrix_dtype});
+        out.push_back({p + "attn.qkv.part1",
+                       {v_rows, H},
+                       {whole.values.begin() + static_cast<ptrdiff_t>(split), whole.values.end()},
+                       v_dtype});
+      }
+      if (c.bias) {
+        add(p + "attn.qkv_bias", {qkv}, -0.2F, 0.2F);
+      }
+      if (c.qk_norm) {
+        add(p + "attn.q_norm", {c.head_dim}, 0.8F, 1.2F);
+        add(p + "attn.k_norm", {c.head_dim}, 0.8F, 1.2F);
+      }
+      add(p + "attn.o", {H, q}, -0.15F, 0.15F);
     }
-    if (c.bias) {
-      add(p + "attn.qkv_bias", {qkv}, -0.2F, 0.2F);
-    }
-    if (c.qk_norm) {
-      add(p + "attn.q_norm", {c.head_dim}, 0.8F, 1.2F);
-      add(p + "attn.k_norm", {c.head_dim}, 0.8F, 1.2F);
-    }
-    add(p + "attn.o", {H, q}, -0.15F, 0.15F);
     add(p + "ffn_norm", {H}, 0.8F, 1.2F);
     if (c.n_experts == 0) {
       add(p + "ffn.gate_up", {2ULL * c.intermediate, H}, -0.25F, 0.25F);
       add(p + "ffn.down", {H, c.intermediate}, -0.15F, 0.15F, c.down_dtype);
     } else {
       const uint64_t E = c.n_experts;
+      const uint64_t stacked = E + c.n_shared;
       add(p + "ffn.router", {E, H}, -0.5F, 0.5F, format::SdxDtype::kF32);
-      add(p + "ffn.experts.gate_up", {E * 2 * c.intermediate, H}, -0.25F, 0.25F);
-      add(p + "ffn.experts.down", {E * H, c.intermediate}, -0.15F, 0.15F, c.down_dtype);
+      if (c.expert_groups != 0) {
+        add(p + "ffn.router_bias", {E}, -0.3F, 0.3F);
+      }
+      add(p + "ffn.experts.gate_up", {stacked * 2 * c.intermediate, H}, -0.25F, 0.25F);
+      add(p + "ffn.experts.down", {stacked * H, c.intermediate}, -0.15F, 0.15F, c.down_dtype);
     }
   }
   add("output_norm", {H}, 0.8F, 1.2F);

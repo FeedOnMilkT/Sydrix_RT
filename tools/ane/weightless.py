@@ -17,13 +17,22 @@ x/2 (1 + tanh(x/2)) is the same function.
 
 from __future__ import annotations
 
+import math
 import tempfile
 from pathlib import Path
 
 import numpy as np
 from graphs import quiet
 
-SHRINK = 1024  # of the experts' results, a power of two; Mellum has some of 4e6
+# From the largest result of an FFN that was seen to the largest f16 number: other texts reach
+# further, and one expert's result may be larger than the sum of all.
+MARGIN = 16
+
+
+def shrink_for(largest: float) -> int:
+    """By what the experts' results are divided, a power of two. No more than it takes: the smallest
+    ones lose digits."""
+    return max(1, 2 ** math.ceil(math.log2(max(largest, 1.0) * MARGIN / 65504)))
 
 
 def _times(q, x, scale, **name):
@@ -53,9 +62,9 @@ def product_graph(rows: int, cols: int, tokens: int):
     return inputs, build
 
 
-def experts_graph(experts: int, hidden: int, inter: int, tokens: int):
-    """y [experts, hidden, tokens] = down (silu(gate x) * up x) / SHRINK, every expert on tokens of
-    its own. The activations of a few tokens of most texts are beyond 65504, the largest f16 number.
+def experts_graph(experts: int, hidden: int, inter: int, tokens: int, shrink: int):
+    """y [experts, hidden, tokens] = down (silu(gate x) * up x) / shrink, every expert on tokens of
+    its own. Some models have results beyond 65504, the largest f16 number.
     """
     from coremltools.converters.mil import Builder as mb
     from coremltools.converters.mil.mil import types
@@ -71,7 +80,7 @@ def experts_graph(experts: int, hidden: int, inter: int, tokens: int):
     def build(x, gate_up, gate_up_scale, down, down_scale):
         gate, up = mb.split(x=_times(gate_up, x, gate_up_scale), num_splits=2, axis=2)
         half = mb.mul(x=gate, y=np.float16(0.5))
-        small = mb.mul(x=half, y=np.float16(1 / SHRINK))
+        small = mb.mul(x=half, y=np.float16(1 / shrink))
         act = mb.mul(x=mb.mul(x=small, y=up), y=mb.add(x=mb.tanh(x=half), y=np.float16(1)))
         return _times(down, act, down_scale, name="y")
 

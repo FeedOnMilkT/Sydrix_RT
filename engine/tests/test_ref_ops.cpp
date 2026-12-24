@@ -184,8 +184,39 @@ TEST_CASE("ref_ops: moe mixes the most likely experts by their probability") {
   const std::vector<float> down = {1, 1, 1};
   const std::vector<float> x = {1.0F};
   const float s = 1.0F / (1.0F + std::exp(-1.0F));
-  CHECK(near(ref::moe(x, router, gate_up, down, 1, 1, 1, 3, 2, false), {s * (3 + 8) / 8}));
-  CHECK(near(ref::moe(x, router, gate_up, down, 1, 1, 1, 3, 2, true), {s * (3 + 8) / 7}));
+  const ref::Router two{.top_k = 2};
+  const ref::Router normed{.top_k = 2, .norm_topk = true};
+  CHECK(near(ref::moe(x, router, gate_up, down, 1, 1, 1, 3, two), {s * (3 + 8) / 8}));
+  CHECK(near(ref::moe(x, router, gate_up, down, 1, 1, 1, 3, normed), {s * (3 + 8) / 7}));
+  // The third as a shared expert: p = 1/4 and 3/4 for the first two, 1 for it.
+  CHECK(near(ref::moe(x, std::span(router).first(2), gate_up, down, 1, 1, 1, 2, two, 1),
+             {s * (0.75F + 2)}));
+}
+
+TEST_CASE("ref_ops: a sigmoid router chooses by score + bias within the best groups") {
+  // Scores 0.8, 0.5, 0.75, 0.6, 0.9, 0.1 in three groups of two: sums 1.3, 1.35, 1.0.
+  std::vector<float> logits;
+  for (const float s : {0.8F, 0.5F, 0.75F, 0.6F, 0.9F, 0.1F}) {
+    logits.push_back(std::log(s / (1.0F - s)));
+  }
+  const auto chosen = [&](const ref::Router& r) {
+    std::vector<float> flat;
+    for (const auto& [e, p] : ref::route(logits, r)) {
+      flat.push_back(static_cast<float>(e));
+      flat.push_back(static_cast<float>(p));
+    }
+    return flat;
+  };
+  ref::Router r{.top_k = 2, .sigmoid = true, .scale = 2.0F};
+  CHECK(near(chosen(r), {4, 1.8F, 0, 1.6F}));
+  r.groups = 3;
+  r.groups_used = 2;  // without the group of the best expert
+  CHECK(near(chosen(r), {0, 1.6F, 2, 1.5F}));
+  r.norm_topk = true;
+  CHECK(near(chosen(r), {0, 2 * 0.8F / 1.55F, 2, 2 * 0.75F / 1.55F}));
+  const std::vector<float> bias = {0, 0, 0, 0.5F, 0, 0};
+  r.bias = bias;  // moves expert 3 to the front, but not its weight
+  CHECK(near(chosen(r), {3, 2 * 0.6F / 1.4F, 0, 2 * 0.8F / 1.4F}));
 }
 
 TEST_CASE("ref_ops: swiglu takes gate from the first half and up from the second") {

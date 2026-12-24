@@ -178,9 +178,15 @@ TEST_CASE("moe: the busiest experts' first tokens go to another unit and their r
   const ChipProfile chip;
   constexpr uint32_t kHidden = 32;
   constexpr uint32_t kStride = 48;
-  const MatrixShape shape{
-      SdxDtype::kQ8_0, 64, kHidden, 64, kHidden, sydrix::format::MatrixUse::kExpertGateUp};
-  auto kernels = Kernels::load(*gpu, chip, {&shape, 1});
+  const MatrixShape shape{.dtype = SdxDtype::kQ8_0,
+                          .rows = 64,
+                          .cols = kHidden,
+                          .out_width = 64,
+                          .stored_cols = kHidden,
+                          .in_width = kHidden,
+                          .use = sydrix::format::MatrixUse::kExpertGateUp};
+  auto kernels = Kernels::load(*gpu, chip, {&shape, 1}, {},
+                               sydrix::backends::metal::bit(sydrix::backends::metal::OpSet::kMoe));
   REQUIRE(kernels.is_ok());
   struct Case {
     uint32_t rows, n_experts, top_k, picks, pick_tokens;

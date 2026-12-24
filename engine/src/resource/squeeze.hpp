@@ -51,7 +51,7 @@ struct SqueezeHost {
   static SqueezeHost system();
 };
 
-inline constexpr uint64_t kSqueezeStep = 64ULL << 20;
+inline constexpr uint64_t kSqueezeStep = 256ULL << 20;
 // As the stress tests' balloon (tools/bench/stress/balloon.py), and half of what makes the watchdog
 // release a model.
 inline constexpr uint64_t kSqueezeMostSwapped = 512ULL << 20;

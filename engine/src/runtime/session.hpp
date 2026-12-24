@@ -14,6 +14,7 @@
 
 #include "core/status.hpp"
 #include "core/trace.hpp"
+#include "runtime/carry_book.hpp"
 #include "runtime/gpu_forward.hpp"
 #include "runtime/gpu_pacer.hpp"
 #include "runtime/model.hpp"
@@ -127,7 +128,9 @@ class Session {
 
   // Goes back to the first `keep_tokens` tokens and returns how many it kept. That is none if a
   // layer that reads a window of the context has overwritten what the next token would read
-  // (ADR-016); it never is within StatePool::kRewind tokens of the most the session held.
+  // (ADR-016); it never is within StatePool::kRewind tokens of the most the session held. A
+  // recurrent state goes back to the nearest place before where it was kept (ADR-018), such as the
+  // end of the last prompt. In both cases the caller passes the tokens in between to prefill().
   Result<size_t> truncate(size_t keep_tokens);
   // The state of tokens as bytes, so that it can outlive the session (ADR-009). A policy-free copy:
   // when, where and how much is the caller's business.
@@ -137,7 +140,8 @@ class Session {
     // The next token needs the state of this many tokens before it whole; 0: always is.
     uint32_t window = 0;
   };
-  [[nodiscard]] StateInfo state_info() const;
+  // kUnsupported for a model with recurrent state, which is not made of tokens; so do the others.
+  [[nodiscard]] Result<StateInfo> state_info() const;
   // Copies the state of tokens [first, first + n) to `dst` (n * bytes_per_token bytes). False: some
   // of it has been overwritten in layers that read a window of the context, and is zero in `dst`.
   // Tokens more than such a window later can do without.
@@ -208,6 +212,8 @@ class Session {
   [[nodiscard]] Step next_pass(size_t remaining) const;
   // One pass over all `tokens`, shared as `step` says.
   Status forward(std::span<const int32_t> tokens, Logits logits, const Step& step);
+  // The passes of prefill().
+  Status run_prompt(std::span<const int32_t> tokens);
   Status ensure_logits();
   // Applied between two steps (ADR-007 ④): pauses at L1 and L2 as long as the resource policy
   // says; true at L3, when the caller must release the state.
@@ -231,6 +237,7 @@ class Session {
   std::unique_ptr<StatePool> pool_;
   sampling::Sampler sampler_;
   std::vector<int32_t> history_;  // capacity max_ctx_, reserved up front
+  CarryBook carry_;               // holds the state after history_ unless check_state() fails
   uint32_t max_ctx_ = 0;
   const std::optional<uint32_t> exact_first_tokens_;
   size_t written_ = 0;     // one past the last position that a pass or an import wrote

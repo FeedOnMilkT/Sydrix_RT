@@ -18,12 +18,13 @@ Curve = dict[int, float]  # tokens -> ms
 @dataclass(frozen=True)
 class Variant:
     """What a set of graphs hands over: chunks of up to `tokens`, the busiest experts in `calls`
-    calls, and `head` eighths of the others' first product before the GPU turns to the other
-    chunk."""
+    calls, `head` eighths of the others' first product before the GPU turns to the other chunk, and
+    the `products` largest of the mixers' matrices."""
 
     tokens: int
     calls: int
     head: int
+    products: int
 
 
 @dataclass(frozen=True)

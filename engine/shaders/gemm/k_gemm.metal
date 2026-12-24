@@ -3,8 +3,8 @@
 // .sdx matrix (planes of sdx-format.md §2.4). Buffer bindings as k_gemv_*: x 0, weight planes 1, 4,
 // 5, 6, y 2, SdxMatmulParams 3, threadgroup memory 0 (SDX_GEMM_SHMEM_BYTES).
 //
-// Launch: SDX_GEMM_THREADS per threadgroup, grid (tiles along the tokens, along n) so neighbouring
-// threadgroups share a weight tile.
+// Launch: SDX_GEMM_THREADS per threadgroup, grid (tiles along the tokens, along n, groups) so
+// neighbouring threadgroups share a weight tile.
 #include <metal_stdlib>
 
 #include "sdx_gemm.h"
@@ -21,20 +21,24 @@ struct DenseRows {
 
 template <typename Loader, bool k_tail>
 static inline void dense_gemm(Loader w, device const float* x, device float* y,
-                              thread const SdxMatmulParams& p, threadgroup char* shmem, uint2 tg,
+                              thread const SdxMatmulParams& p, threadgroup char* shmem, uint3 tg,
                               ushort tid, ushort sg) {
   const uint tokens = SDX_GEMM_TOKENS(kGemmShape);
   const uint columns = SDX_GEMM_ROWS(kGemmShape);
   const uint r0 = tg.y * columns;  // first n of the tile
   const uint r1 = tg.x * tokens;   // first token of the tile
-  const GemmTile tile{0, r0, ushort(min(columns, p.n - r0)), ushort(min(tokens, p.rows - r1))};
+  const uint g = sdx_group(p, tg.z);
+  x += g * p.x_group;
+  y += g * p.n;
+  const GemmTile tile{g * p.n, r0, ushort(min(columns, p.n - r0)),
+                      ushort(min(tokens, p.rows - r1))};
   sdx_gemm<k_tail>(w, DenseRows{x + (ulong)r1 * p.x_stride, p.x_stride}, y + (ulong)r1 * p.y_stride,
                    tile, p, shmem, tid, sg);
 }
 
 #define SDX_GEMM_ARGS                                                                        \
   constant SdxMatmulParams &args [[buffer(3)]], threadgroup char *shmem [[threadgroup(0)]],  \
-      uint2 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]], \
+      uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]], \
       ushort sg [[simdgroup_index_in_threadgroup]]
 
 kernel void k_gemm_f16(device const float* x [[buffer(0)]], device const half* w [[buffer(1)]],

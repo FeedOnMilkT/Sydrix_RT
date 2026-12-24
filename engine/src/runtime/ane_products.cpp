@@ -135,6 +135,19 @@ std::vector<std::vector<uint32_t>> best_choices(const format::AneProducts& m) {
   return sets;
 }
 
+uint32_t most_tokens(const format::AneProducts& m) {
+  uint32_t most = 0;
+  for (const auto& set : m.sets) {
+    most = std::max(most, set.tokens);
+  }
+  return most;
+}
+
+// Of xn, and of mix_out.
+uint64_t residual_bytes(const ExecutionPlan& plan, uint32_t rows) {
+  return uint64_t{rows} * plan.arch.hidden * sizeof(float);
+}
+
 bool quantized(const format::WeightRef& w) { return format::planes_of(w.dtype).count != 0; }
 
 }  // namespace
@@ -159,8 +172,12 @@ std::optional<ProductsArtifact> find_products(
   return std::nullopt;
 }
 
-uint64_t AneProducts::bytes_of(const ProductsArtifact& artifact) {
-  uint64_t bytes = 0;
+uint64_t AneProducts::side_bytes(const ExecutionPlan& plan, uint32_t rows) {
+  return 2 * residual_bytes(plan, rows) + plan.scratch_bytes(rows);
+}
+
+uint64_t AneProducts::bytes_of(const ProductsArtifact& artifact, const ExecutionPlan& plan) {
+  uint64_t bytes = side_bytes(plan, most_tokens(artifact.manifest));
   const auto all = loading_order(artifact.manifest);
   for (auto g = all.begin(); g != all.end(); ++g) {
     const std::span<const AneProduct> before(all.begin(), g);
@@ -176,9 +193,11 @@ uint64_t AneProducts::bytes_of(const ProductsArtifact& artifact) {
 
 Result<std::unique_ptr<AneProducts>> AneProducts::create(backends::metal::MetalDevice& gpu,
                                                          resource::MemoryLedger& ledger,
+                                                         const ExecutionPlan& plan,
                                                          const ProductsArtifact& artifact) {
   constexpr const char* kWhat = "the Neural Engine's surfaces";
-  auto reserved = ledger.reserve(resource::MemCategory::kNeuralEngine, bytes_of(artifact), kWhat);
+  constexpr auto kCategory = resource::MemCategory::kNeuralEngine;
+  auto reserved = ledger.reserve(kCategory, bytes_of(artifact, plan), kWhat);
   ProductsArtifact fits = artifact;
   if (reserved.status().code() == Code::kOutOfMemory) {
     for (const auto& sets : best_choices(artifact.manifest)) {
@@ -186,7 +205,7 @@ Result<std::unique_ptr<AneProducts>> AneProducts::create(backends::metal::MetalD
       for (const uint32_t i : sets) {
         fits.manifest.sets.push_back(artifact.manifest.sets[i]);
       }
-      auto fewer = ledger.reserve(resource::MemCategory::kNeuralEngine, bytes_of(fits), kWhat);
+      auto fewer = ledger.reserve(kCategory, bytes_of(fits, plan), kWhat);
       if (fewer.is_ok()) {
         reserved = std::move(fewer);
         break;
@@ -198,14 +217,25 @@ Result<std::unique_ptr<AneProducts>> AneProducts::create(backends::metal::MetalD
   }
   std::unique_ptr<AneProducts> o(new AneProducts(fits.manifest));
   o->reservation_ = std::move(reserved.value());
-  if (auto st = o->load(gpu, fits); !st.is_ok()) {
+  if (auto st = o->load(gpu, plan, fits); !st.is_ok()) {
     return st;
   }
   o->reservation_.mark_taken();
   return o;
 }
 
-Status AneProducts::load(backends::metal::MetalDevice& gpu, const ProductsArtifact& artifact) {
+Status AneProducts::load(backends::metal::MetalDevice& gpu, const ExecutionPlan& plan,
+                         const ProductsArtifact& artifact) {
+  const uint32_t rows = most_tokens(artifact.manifest);
+  for (const auto& [buffer, bytes] : {std::pair{&side_.xn, residual_bytes(plan, rows)},
+                                      {&side_.mix_out, residual_bytes(plan, rows)},
+                                      {&side_.scratch, plan.scratch_bytes(rows)}}) {
+    auto allocated = gpu.new_buffer(bytes);
+    if (!allocated.is_ok()) {
+      return allocated.status();
+    }
+    *buffer = std::move(allocated.value());
+  }
   const auto all = loading_order(artifact.manifest);
   auto first = static_cast<uint32_t>(all.size());
   for (const auto& set : artifact.manifest.sets) {

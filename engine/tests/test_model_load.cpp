@@ -1,12 +1,20 @@
 // P1.3: ArchDescriptor parsing, ExecutionPlan validation, xxh64 and model loading via the C ABI.
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include "core/arch_descriptor.hpp"
 #include "core/xxh64.hpp"
 #include "format/mapped_file.hpp"
+#include "format/read_ahead.hpp"
 #include "format/sdx_file.hpp"
 #include "runtime/execution_plan.hpp"
 #include "runtime/model.hpp"
@@ -196,6 +204,54 @@ TEST_CASE("capi: model load, info and checksum verification") {
 
   CHECK(sdx_model_load(rt, "/nonexistent.sdx", nullptr, &model) == SDX_ERR_IO);
   sdx_runtime_destroy(rt);
+}
+
+TEST_CASE("read ahead: the first bytes of a file are in the page cache afterwards") {
+  using sydrix::format::ReadAhead;
+  const auto path = sydrix::test::test_tmp_dir() / "read_ahead.bin";
+  constexpr uint64_t kBytes = 80ULL << 20;  // more than one step
+  {
+    const std::vector<char> chunk(1U << 20, 'x');
+    std::ofstream f(path, std::ios::binary);
+    for (uint64_t at = 0; at < kBytes; at += chunk.size()) {
+      f.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+    }
+  }
+  const auto wait = [](const ReadAhead& r) {
+    for (int i = 0; i < 1000 && !r.finished(); ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return r.finished();
+  };
+  // Shared, unlike the engine's own mapping: only then does msync() reach the cache.
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  REQUIRE(fd >= 0);
+  void* mapped = ::mmap(nullptr, kBytes, PROT_READ, MAP_SHARED, fd, 0);
+  ::close(fd);
+  REQUIRE(mapped != MAP_FAILED);
+  const auto cached = [&] {  // share of the pages
+    std::vector<char> pages(kBytes / static_cast<uint64_t>(::getpagesize()));
+    CHECK(::mincore(mapped, kBytes, pages.data()) == 0);
+    const auto in = std::count_if(pages.begin(), pages.end(), [](char c) { return (c & 1) != 0; });
+    return static_cast<double>(in) / static_cast<double>(pages.size());
+  };
+  REQUIRE(::msync(mapped, kBytes, MS_SYNC | MS_INVALIDATE) == 0);
+  CHECK(cached() < 0.1);
+  {
+    ReadAhead all(path, kBytes, nullptr);
+    REQUIRE(wait(all));
+    CHECK(all.bytes() == kBytes);
+  }
+  CHECK(cached() > 0.9);
+  ::munmap(mapped, kBytes);
+  {
+    ReadAhead stopped(path, kBytes, [] { return true; });
+    REQUIRE(wait(stopped));
+    CHECK(stopped.bytes() == 0);
+  }
+  ReadAhead missing(path / "nothing", kBytes, nullptr);
+  CHECK(missing.finished());
+  std::filesystem::remove(path);
 }
 
 TEST_CASE("model: weights that the plan does not need are neither mapped nor counted") {

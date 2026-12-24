@@ -38,7 +38,8 @@ PassPlanner::PassPlanner(const format::AneProducts& measured)
   }
 }
 
-void PassPlanner::share_only(std::span<const uint32_t> sets) {
+void PassPlanner::share_only(std::span<const uint32_t> sets, bool always) {
+  always_ = always;
   for (uint32_t i = 0; i < sets_.size(); ++i) {
     sets_[i].allowed = std::ranges::find(sets, i) != sets.end();
   }
@@ -91,6 +92,9 @@ PassPlanner::Pass PassPlanner::next(size_t remaining, size_t context, bool aslee
       least = each;
     }
     most = std::max<size_t>(most, s.allowed ? s.most : 0);
+  }
+  if (always_ && steady) {
+    return {static_cast<uint32_t>(std::min<size_t>(remaining, sets_[*steady].most)), steady};
   }
   if (steady && remaining > kDepth * most &&
       least * sets_[*steady].most < alone_.of(sets_[*steady].most, context)) {

@@ -35,7 +35,7 @@ std::vector<int32_t> generate(Session& s, uint32_t n) {
 
 // Copies the first `n` tokens of `from` to the end of `to`, `segment` at a time.
 void move_state(const Session& from, Session& to, size_t n, size_t segment) {
-  const auto info = from.state_info();
+  const auto info = from.state_info().value();
   for (size_t at = 0; at < n; at += segment) {
     const size_t count = std::min(segment, n - at);
     std::vector<std::byte> bytes(count * info.bytes_per_token);
@@ -134,7 +134,7 @@ TEST_CASE("session state: the layout id tells models apart, errors change nothin
   }
   auto s = make_session(*fx->model, 40);
   REQUIRE(s != nullptr);
-  const auto info = s->state_info();
+  const auto info = s->state_info().value();
   CHECK(info.bytes_per_token == fx->model->plan().state_bytes_per_position);
   const auto tokens = token_seq(33, 96, 9);
   REQUIRE(s->prefill(tokens).is_ok());
@@ -163,8 +163,8 @@ TEST_CASE("session state: the layout id tells models apart, errors change nothin
   REQUIRE(fx2 != nullptr);
   auto s2 = make_session(*fx2->model, 40);
   REQUIRE(s2 != nullptr);
-  CHECK(s2->state_info().bytes_per_token == info.bytes_per_token);
-  CHECK(s2->state_info().layout_id != info.layout_id);
+  CHECK(s2->state_info().value().bytes_per_token == info.bytes_per_token);
+  CHECK(s2->state_info().value().layout_id != info.layout_id);
 }
 
 TEST_CASE("session state: a ring of the window computes what the whole context does") {
@@ -179,8 +179,8 @@ TEST_CASE("session state: a ring of the window computes what the whole context d
     auto whole = ring_session(*fx->model, kWhole);
     CHECK(ring->state_pool().windows()[0].capacity == 192);
     CHECK(whole->state_pool().windows()[0].capacity == 1000);
-    CHECK(ring->state_info().window == 45);
-    CHECK(ring->state_info().layout_id == whole->state_info().layout_id);
+    CHECK(ring->state_info().value().window == 45);
+    CHECK(ring->state_info().value().layout_id == whole->state_info().value().layout_id);
     const auto tokens = token_seq(700, c.vocab, 5);
     const std::span<const int32_t> all(tokens);
     constexpr size_t kRows[] = {64, 9, 33, 1, 64, 2, 31, 8, 64, 63, 5, 12};
@@ -234,7 +234,7 @@ TEST_CASE("session state: what a ring has lost is marked, and refused where it i
   const auto tokens = token_seq(500, c.vocab, 5);
   auto from = ring_session(*fx->model, 0);
   REQUIRE(from->prefill(tokens).is_ok());
-  std::vector<std::byte> bytes(32 * from->state_info().bytes_per_token);
+  std::vector<std::byte> bytes(32 * from->state_info().value().bytes_per_token);
   CHECK(!from->export_state(288, 32, bytes).value());  // positions from 308 on are left
   CHECK(from->export_state(320, 32, bytes).value());
 

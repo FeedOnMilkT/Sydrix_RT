@@ -34,8 +34,11 @@
 //          prefilling so many tokens takes, with each set of graphs in turn, over and over in one
 //          process: that is what makes small differences visible. [] = the GPU alone.
 //          With --deep also "ops": the time of every GPU op, in one more run.
-// routes:  {"layer": [share of the tokens that the router sends to expert e, ...]} over the texts,
-//          and with --states what the FFNs read, before its norm, at the start of every text:
+// routes:  over the texts, "share": {"layer": [part of the tokens that go to expert e, ...]},
+//          "busiest": {"tokens of a chunk": [the same of the busiest expert of a chunk, of the
+//          next one, ...]}, a mean over layers and chunks, and "largest", the largest value of any
+//          FFN's result; "side_bytes": [[tokens, what AneProducts takes for a second chunk]].
+//          With --states also what the FFNs read, before its norm, at the start of every text:
 //          f32 [text][layer][128 tokens][hidden].
 // --inject-*: faults the evaluation must find (its acceptance test): graph N (default: every one)
 //          takes MS longer, or returns values off by a relative error E.
@@ -347,10 +350,22 @@ json ane_json(const Model& model) {
   return {{"route", "none"}, {"graphs", 0}};
 }
 
+// What the ledger says the model and its session take, in bytes.
+json memory_json(const Model& model) {
+  using sydrix::resource::MemCategory;
+  const auto usage = model.runtime().memory().usage();
+  return {{"weights", usage.of(MemCategory::kWeights)},
+          {"state", usage.of(MemCategory::kState)},
+          {"activations", usage.of(MemCategory::kActivations)},
+          {"neural_engine", usage.of(MemCategory::kNeuralEngine)},
+          {"total", usage.total}};
+}
+
 // Only these graphs, or sets of them, from now on; none = the GPU alone.
-void share_only(Model& model, const std::vector<uint32_t>& which) {
+// `always`: also where the GPU alone would be faster.
+void share_only(Model& model, const std::vector<uint32_t>& which, bool always = false) {
   if (const auto products = model.products(); products != nullptr) {
-    products->share_only(which);
+    products->share_only(which, always);
   } else if (const auto offload = model.offload(); offload != nullptr) {
     offload->share_only(which);
   } else if (!which.empty()) {
@@ -416,12 +431,15 @@ json play(const json& turns, const Words& words, Model& model, Session& session,
       rig.pipeline->clear();
     }
     std::vector<double> at;
+    std::vector<int32_t> reply;
     at.reserve(options.max_tokens);
+    reply.reserve(options.max_tokens);
     sydrix::runtime::GenerateResult result;
     check(session.generate(
         options,
-        [&](int32_t) {
+        [&](int32_t token) {
           at.push_back(monotonic_seconds());
+          reply.push_back(token);
           return true;
         },
         result));
@@ -448,6 +466,7 @@ json play(const json& turns, const Words& words, Model& model, Session& session,
                        {"context", context},
                        {"prompt", tokens.size()},
                        {"generated", result.n_tokens},
+                       {"reply", reply},
                        {"prefill_s", t1 - t0},
                        {"ttft_s", at.front() - t0},
                        {"wall_s", t2 - t0},
@@ -483,7 +502,8 @@ json probe_scenarios(const Args& a, Model& model, const HwCounters* hw, OpProfil
       continue;
     }
     const auto session = take(std::move(created));
-    const json ane = ane_json(model);     // loaded with the session
+    const json ane = ane_json(model);  // loaded with the session
+    const json memory = memory_json(model);
     play(turns, words, model, *session);  // the pacer finds its chunk size
     const json sets = a.sets.empty() ? json::array({nullptr}) : read_json(a.sets);
     json rounds = json::array();
@@ -523,7 +543,7 @@ json probe_scenarios(const Args& a, Model& model, const HwCounters* hw, OpProfil
     if (ane_json(model) != ane) {
       die("the Neural Engine's part changed during the measurement of " + name);
     }
-    out[name] = {{"rounds", rounds}, {"deep", deep}, {"ane", ane}};
+    out[name] = {{"rounds", rounds}, {"deep", deep}, {"ane", ane}, {"memory", memory}};
   }
   return out;
 }
@@ -713,7 +733,7 @@ void probe_quality(const Args& a, Model& model, json& out) {
   for (const auto& [name, ids] : texts.items()) {  // one at a time: the layers take much memory
     const auto tokens = ids.get<std::vector<int32_t>>();
     const auto run = [&](const std::vector<uint32_t>& graphs, const Outputs* reference) {
-      share_only(model, graphs);
+      share_only(model, graphs, /*always=*/true);
       const double before = model.runtime().stats().ane_seconds;
       Outputs o = evaluate(*session, vocab, tokens, chunk, reference);
       if ((model.runtime().stats().ane_seconds > before) == graphs.empty()) {
@@ -795,23 +815,30 @@ json probe_prompts(const Args& a, Model& model, json& about) {
 }
 
 constexpr uint32_t kStateTokens = 128;  // of every text, for --states
+constexpr uint32_t kRouteChunks[] = {128, 256, 512, 768, 1024};
 
-// Looks at what every FFN reads, x + mixer(x). Adds up where the routers of mixtures send the
-// tokens, with the routers' own weights, and writes the first tokens' states to a file.
+// Collects which experts the mixtures send the tokens to, and writes what every FFN reads for the
+// first tokens, x + mixer(x), to a file.
 class FfnTap final : public sydrix::runtime::ForwardTap {
  public:
-  FfnTap(const std::string& path, const std::string& states, const Model& model)
-      : header_(take(sydrix::format::read_sdx_header(path))),
-        file_(take(sydrix::format::MappedFile::open(path))),
-        arch_(model.plan().arch),
-        first_(states.empty() ? 0 : arch_.layers.size()) {
+  FfnTap(const std::string& states, const Model& model)
+      : arch_(model.plan().arch), first_(states.empty() ? 0 : arch_.layers.size()) {
     if (!states.empty()) {
       states_.open(states, std::ios::binary);
     }
   }
-  std::map<size_t, std::vector<double>> counts;  // by layer
+  struct Layer {
+    uint32_t per_token = 0;
+    uint32_t experts = 0;
+    std::vector<uint32_t> chosen;  // of the text at hand
+  };
+  std::map<size_t, Layer> routes;  // by layer
+  float largest = 0.0F;            // value of any FFN's result
 
   void end_text() {
+    for (auto& [index, layer] : routes) {
+      layer.chosen.clear();
+    }
     for (auto& layer : first_) {
       if (layer.size() != size_t{kStateTokens} * arch_.hidden) {
         die("--states needs longer texts");
@@ -828,77 +855,45 @@ class FfnTap final : public sydrix::runtime::ForwardTap {
       layer_ = name == "embd" ? 0 : layer_ + 1;
       return;
     }
-    if (!name.ends_with(".attn_out")) {
+    if (name.ends_with(".ffn_out")) {
+      for (size_t i = 0; i < size_t{rows} * width; ++i) {
+        largest = std::max(largest, std::abs(data[i]));
+      }
+    }
+    if (!name.ends_with(".attn_out") || first_.empty()) {
       return;
     }
-    for (size_t i = 0; i < x_.size(); ++i) {
-      x_[i] += data[i];
+    auto& first = first_[layer_];
+    const size_t missing = size_t{kStateTokens} * width - first.size();
+    for (size_t i = 0; i < std::min(missing, x_.size()); ++i) {
+      first.push_back(x_[i] + data[i]);
     }
-    if (!first_.empty()) {
-      auto& first = first_[layer_];
-      const size_t missing = size_t{kStateTokens} * width - first.size();
-      first.insert(first.end(), x_.begin(), x_.begin() + std::min(missing, x_.size()));
-    }
-    if (arch_.layers[layer_].ffn.kind == "moe") {
-      count_routes(rows, width);
-    }
+  }
+
+  void on_routes(std::span<const uint32_t> chosen, uint32_t per_token, uint32_t experts) override {
+    auto& layer = routes[layer_];
+    layer.per_token = per_token;
+    layer.experts = experts;
+    layer.chosen.insert(layer.chosen.end(), chosen.begin(), chosen.end());
   }
 
  private:
-  void count_routes(uint32_t rows, uint32_t width) {
-    const std::string prefix = "layers." + std::to_string(layer_) + ".";
-    const auto [norm, norm_size] = tensor(prefix + "ffn_norm");
-    const auto [router, router_size] = tensor(prefix + "ffn.router");
-    const size_t experts = router_size / width;
-    auto& count = counts[layer_];
-    count.resize(experts);
-    // By input, and with the norm's weights in it: every expert's sum grows in the same loop.
-    std::vector<float> weights(router_size);
-    for (size_t e = 0; e < experts; ++e) {
-      for (uint32_t i = 0; i < width; ++i) {
-        weights[i * experts + e] = router[e * width + i] * norm[i];
-      }
-    }
-    std::vector<float> scores(experts);
-    std::vector<uint32_t> order(experts);
-    const auto top = order.begin() + arch_.layers[layer_].ffn.params.at("top_k").get<uint32_t>();
-    for (uint32_t r = 0; r < rows; ++r) {
-      // Without the division by the length of the hidden state, which keeps the experts' order.
-      std::ranges::fill(scores, 0.0F);
-      for (uint32_t i = 0; i < width; ++i) {
-        const float h = x_[size_t{r} * width + i];
-        const float* w = weights.data() + i * experts;
-        for (size_t e = 0; e < experts; ++e) {
-          scores[e] += h * w[e];
-        }
-      }
-      std::iota(order.begin(), order.end(), 0U);
-      std::partial_sort(order.begin(), top, order.end(),
-                        [&](uint32_t x, uint32_t y) { return scores[x] > scores[y]; });
-      for (auto it = order.begin(); it != top; ++it) {
-        count[*it] += 1.0;
-      }
-    }
-  }
-
-  [[nodiscard]] std::pair<const float*, size_t> tensor(const std::string& name) const {
-    for (const auto& t : header_.tensors) {
-      if (t.name == name) {
-        return {reinterpret_cast<const float*>(file_->data() + header_.file.data_offset + t.offset),
-                t.bytes / sizeof(float)};
-      }
-    }
-    die("no tensor " + name);
-  }
-
-  sydrix::format::SdxHeader header_;
-  std::unique_ptr<sydrix::format::MappedFile> file_;
   const sydrix::core::ArchDescriptor& arch_;
   std::ofstream states_;
   std::vector<std::vector<float>> first_;  // by layer, of the text at hand
   std::vector<float> x_;
   size_t layer_ = 0;
 };
+
+// The tokens that each of the experts gets out of some, the busiest first.
+std::vector<double> loads(std::span<const uint32_t> chosen, uint32_t experts) {
+  std::vector<double> count(experts);
+  for (const uint32_t e : chosen) {
+    count[e] += 1.0;
+  }
+  std::ranges::sort(count, std::greater<>());
+  return count;
+}
 
 json probe_routes(const Args& a, Model& model) {
   const json texts = read_json(a.routes);
@@ -908,21 +903,57 @@ json probe_routes(const Args& a, Model& model) {
   }
   const auto session = take(Session::create(model, options));
   share_only(model, {});
-  FfnTap tap(a.model, a.states, model);
+  FfnTap tap(a.states, model);
   session->set_tap(&tap);
   double tokens = 0.0;
+  std::map<size_t, std::vector<double>> share;      // by layer: of the tokens, by expert
+  std::map<uint32_t, std::vector<double>> busiest;  // by tokens of a chunk
+  std::map<uint32_t, double> chunks;
   for (const auto& [name, ids] : texts.items()) {
     check(session->truncate(0).status());
     check(session->prefill(ids.get<std::vector<int32_t>>()));
-    tap.end_text();
     tokens += static_cast<double>(ids.size());
+    for (const auto& [index, layer] : tap.routes) {
+      const std::span<const uint32_t> all(layer.chosen);
+      auto& s = share[index];
+      s.resize(layer.experts);
+      for (const uint32_t e : all) {
+        s[e] += 1.0;
+      }
+      for (const uint32_t rows : kRouteChunks) {
+        const size_t entries = size_t{rows} * layer.per_token;
+        for (size_t at = 0; at + entries <= all.size(); at += entries) {
+          const auto load = loads(all.subspan(at, entries), layer.experts);
+          auto& sum = busiest[rows];
+          sum.resize(std::max(sum.size(), load.size()));
+          for (size_t r = 0; r < load.size(); ++r) {
+            sum[r] += load[r] / rows;
+          }
+          chunks[rows] += 1.0;
+        }
+      }
+    }
+    tap.end_text();
   }
-  json out = json::object();
-  for (auto& [layer, count] : tap.counts) {
-    for (auto& c : count) {
+  json out = {{"share", json::object()},
+              {"busiest", json::object()},
+              {"largest", tap.largest},
+              {"side_bytes", json::array()}};
+  for (uint32_t rows = 64; rows <= kRouteChunks[std::size(kRouteChunks) - 1]; rows += 64) {
+    out["side_bytes"].push_back(
+        {rows, sydrix::runtime::AneProducts::side_bytes(model.plan(), rows)});
+  }
+  for (auto& [layer, s] : share) {
+    for (auto& c : s) {
       c /= tokens;
     }
-    out[std::to_string(layer)] = count;
+    out["share"][std::to_string(layer)] = s;
+  }
+  for (auto& [rows, sum] : busiest) {
+    for (auto& c : sum) {
+      c /= chunks[rows];
+    }
+    out["busiest"][std::to_string(rows)] = sum;
   }
   return out;
 }

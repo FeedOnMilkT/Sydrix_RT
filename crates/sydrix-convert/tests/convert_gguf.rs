@@ -1,7 +1,8 @@
 //! GGUF input (ADR-002): tiny Qwen3 GGUFs are converted bit-exactly into `.sdx` planes — Q8_0
 //! matrices, and a Q4_K_M-like mix (Q4_K, Q6_K V / down / embedding) whose fused QKV becomes
 //! row parts; a tiny Mellum (MoE experts interleaved per expert, Q5_0, f32 router, MTP block,
-//! GGUF file in a repo subdirectory); header provenance, ArchDescriptor cross-check against the base repo, determinism,
+//! GGUF file in a repo subdirectory); a tiny Ling (KDA and gated-MLA layers, shared experts
+//! appended to the routed ones, f32 conv kernels); header provenance, ArchDescriptor cross-check against the base repo, determinism,
 //! and the error paths (float or unsupported matrices, unmapped tensor, missing tokenizer).
 
 use std::path::{Path, PathBuf};
@@ -10,7 +11,7 @@ use serde_json::{Value, json};
 use sydrix_convert::dtype::split_blocks;
 use sydrix_convert::sdx::Dtype;
 use sydrix_convert::source::{HfSnapshot, resolve};
-use sydrix_convert::testing::{Hub, TensorDef, TinyMellum, TinyQwen3};
+use sydrix_convert::testing::{Hub, TensorDef, TinyLing, TinyMellum, TinyQwen3};
 use sydrix_convert::{ConvertError, ConvertOptions, convert};
 
 type BoxError = Box<dyn std::error::Error>;
@@ -555,5 +556,296 @@ fn mellum_error_paths() -> TestResult {
     let report = convert(&mellum_opts(&root, &out, None)?)?;
     assert_eq!(report.tensors, 3 + 4 * 10);
     assert_eq!(read_sdx(&out)?.header["arch"]["heads"]["mtp"], Value::Null);
+    Ok(())
+}
+
+// ---- Ling: KDA + gated MLA, dense then MoE with a shared expert, f32 conv kernels ----
+
+const Q5_0_ID: u32 = 6;
+const F16: u32 = 1;
+const LING_FILE: &str = "Tiny-Ling-Q4_K_M.gguf";
+
+/// What llama.cpp's Q4_K_M mix does to Ling, in miniature: Q4_K, except attn_v (Q6_K in block
+/// 0), ffn_down and its shared expert (Q6_K except in block 2), the output (Q6_K) and the
+/// transposed `attn_k_b` (Q5_0).
+fn ling_q4_k_m(name: &str) -> u32 {
+    let block: u32 = name
+        .strip_prefix("blk.")
+        .and_then(|r| r.split('.').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
+    if name.contains("ffn_gate_inp") || name.contains("ssm_conv1d") {
+        0 // the router and the conv kernels stay F32
+    } else if name.contains("attn_k_b") {
+        Q5_0_ID
+    } else if name.contains("attn_v.weight") {
+        if block == 0 { Q6_K } else { Q4_K }
+    } else if name.contains("ffn_down") {
+        if block == 2 { Q4_K } else { Q6_K }
+    } else if name == "output.weight" {
+        Q6_K
+    } else {
+        Q4_K
+    }
+}
+
+fn write_ling_repos(
+    root: &Path,
+    d: TinyLing,
+    matrix: &dyn Fn(&str) -> u32,
+) -> Result<std::collections::HashMap<String, Vec<u8>>, BoxError> {
+    let _ = std::fs::remove_dir_all(root);
+    let hub = Hub { root };
+    hub.write_base_repo("Test/TinyLing", SHA_BASE, &d.config())?;
+    Ok(hub.write_gguf_repo(
+        "Test/TinyLing-GGUF",
+        SHA_GGUF,
+        LING_FILE,
+        &d.metadata(15),
+        &d.tensors(matrix),
+    )?)
+}
+
+fn ling_opts(root: &Path, out: &Path, max_layers: Option<u64>) -> Result<ConvertOptions, BoxError> {
+    Ok(ConvertOptions {
+        snapshot: resolve("Test/TinyLing-GGUF", None, root)?,
+        gguf_file: LING_FILE.into(),
+        tokenizer_from: Some(resolve("Test/TinyLing", None, root)?),
+        model_id: "tiny-ling".into(),
+        out_path: out.to_path_buf(),
+        max_layers,
+    })
+}
+
+/// Planes of `groups` interleaved stacks (one run per group from each of `stacks`) followed by
+/// the whole `tail` matrices.
+fn interleaved_planes(
+    raw: &std::collections::HashMap<String, Vec<u8>>,
+    dtype: Dtype,
+    groups: usize,
+    stacks: &[&str],
+    tail: &[&str],
+) -> Result<Vec<u8>, BoxError> {
+    let mut planes = vec![Vec::new(); dtype.planes().ok_or("not quantized")?.bytes.len()];
+    for g in 0..groups {
+        for s in stacks {
+            let run = raw[*s].len() / groups;
+            split_blocks(dtype, &raw[*s][g * run..(g + 1) * run], &mut planes)?;
+        }
+    }
+    for s in tail {
+        split_blocks(dtype, &raw[*s], &mut planes)?;
+    }
+    let mut out = Vec::new();
+    for p in planes {
+        out.resize(out.len().div_ceil(256) * 256, 0);
+        out.extend(p);
+    }
+    Ok(out)
+}
+
+#[test]
+fn ling_gguf_converts_bit_exactly() -> TestResult {
+    let d = TinyLing::DEFAULT;
+    let (e, f, h) = (d.experts as usize, d.expert_ff as usize, d.hidden);
+    let hd = d.heads * d.head_dim;
+    let root = tmp("gguf-ling");
+    let raw = write_ling_repos(&root, d, &ling_q4_k_m)?;
+    let out = root.join("out").join("q4_k_m.sdx");
+    let report = convert(&ling_opts(&root, &out, None)?)?;
+    assert_eq!(report.quant, "Q4_K_M");
+    // tok_embd, output_norm, lm_head; block 0 (KDA, dense, attn.proj in two parts) 11; blocks 1
+    // and 2 (KDA, MoE) 12 each; block 3 (MLA, MoE) 13.
+    assert_eq!(report.tensors, 3 + 11 + 12 + 12 + 13);
+
+    let sdx = read_sdx(&out)?;
+    let arch = &sdx.header["arch"];
+    assert_eq!(arch["layers"][0]["mixer"]["kind"], "kda");
+    assert_eq!(arch["layers"][0]["ffn"]["kind"], "dense_swiglu");
+    assert_eq!(arch["layers"][1]["ffn"]["router"]["groups_used"], 1);
+    assert_eq!(arch["layers"][3]["mixer"]["kind"], "gated_mla");
+    // Same descriptor from the HF config.json (also enforced by convert).
+    assert_eq!(*arch, sydrix_convert::arch::plan(&d.config())?.arch);
+
+    // Shared expert: after the routed experts' (gate, up) pairs come its gate rows, then its up
+    // rows. One Q4_K row is one super-block; its qs plane is 128 bytes at 16..144.
+    let b = |l: u32, s: &str| format!("blk.{l}.{s}.weight");
+    let (dtype, shape, bytes) = sdx.tensor("layers.1.ffn.experts.gate_up")?;
+    assert_eq!(
+        (dtype.as_str(), shape),
+        ("q4_k", vec![((e + 1) * 2 * f) as u64, h])
+    );
+    let first_shared_row = e * 2 * f;
+    let qs = |row: usize| &bytes[row * 128..(row + 1) * 128];
+    for (row, src) in [
+        (first_shared_row, "ffn_gate_shexp"),
+        (first_shared_row + f, "ffn_up_shexp"),
+    ] {
+        let raw = &raw[&b(1, src)];
+        assert_eq!(qs(row), &raw[16..144], "{src} first row");
+        assert_eq!(
+            qs(row + f - 1),
+            &raw[(f - 1) * 144 + 16..][..128],
+            "{src} last row"
+        );
+    }
+    assert_eq!(
+        qs(2 * f),
+        &raw[&b(1, "ffn_gate_exps")][f * 144 + 16..][..128],
+        "expert 1, gate row 0"
+    );
+    assert_eq!(
+        bytes,
+        interleaved_planes(
+            &raw,
+            Dtype::Q4K,
+            e,
+            &[&b(1, "ffn_gate_exps"), &b(1, "ffn_up_exps")],
+            &[&b(1, "ffn_gate_shexp"), &b(1, "ffn_up_shexp")]
+        )?
+    );
+    let (dtype, shape, bytes) = sdx.tensor("layers.1.ffn.experts.down")?;
+    assert_eq!(
+        (dtype.as_str(), shape),
+        ("q6_k", vec![((e + 1) * h as usize) as u64, f as u64])
+    );
+    assert_eq!(
+        bytes,
+        interleaved_planes(
+            &raw,
+            Dtype::Q6K,
+            e,
+            &[&b(1, "ffn_down_exps")],
+            &[&b(1, "ffn_down_shexp")]
+        )?
+    );
+    // Router and its bias are f32 and copied as they are.
+    let (dtype, shape, bytes) = sdx.tensor("layers.2.ffn.router")?;
+    assert_eq!((dtype.as_str(), shape), ("f32", vec![e as u64, h]));
+    assert_eq!(bytes, raw[&b(2, "ffn_gate_inp")].as_slice());
+    let (dtype, shape, bytes) = sdx.tensor("layers.2.ffn.router_bias")?;
+    assert_eq!((dtype.as_str(), shape), ("f32", vec![e as u64]));
+    assert_eq!(bytes, raw["blk.2.exp_probs_b.bias"].as_slice());
+
+    // KDA block 0: v is Q6_K, so attn.proj = [q, k, f, g, b] (Q4_K) + [v] (Q6_K).
+    let rows_a = 4 * hd + d.heads;
+    let (dtype, shape, bytes) = sdx.tensor("layers.0.attn.proj.part0")?;
+    assert_eq!((dtype.as_str(), shape), ("q4_k", vec![rows_a, h]));
+    let a_parts = ["attn_q", "attn_k", "ssm_f_a", "ssm_g_a", "ssm_beta"].map(|s| b(0, s));
+    let a_refs: Vec<&str> = a_parts.iter().map(String::as_str).collect();
+    assert_eq!(bytes, planes(&raw, Dtype::Q4K, &a_refs)?);
+    let (dtype, shape, bytes) = sdx.tensor("layers.0.attn.proj.part1")?;
+    assert_eq!((dtype.as_str(), shape), ("q6_k", vec![hd, h]));
+    assert_eq!(bytes, planes(&raw, Dtype::Q6K, &[&b(0, "attn_v")])?);
+    assert!(sdx.tensor("layers.0.attn.proj").is_err());
+    // Block 1 has a Q4_K v: one tensor with the six sources in one run.
+    let (dtype, shape, bytes) = sdx.tensor("layers.1.attn.proj")?;
+    assert_eq!((dtype.as_str(), shape), ("q4_k", vec![rows_a + hd, h]));
+    let all: Vec<String> = [
+        "attn_q", "attn_k", "ssm_f_a", "ssm_g_a", "ssm_beta", "attn_v",
+    ]
+    .iter()
+    .map(|s| b(1, s))
+    .collect();
+    let all: Vec<&str> = all.iter().map(String::as_str).collect();
+    assert_eq!(bytes, planes(&raw, Dtype::Q4K, &all)?);
+
+    // Conv kernels: q, k, v channel rows one after the other, kernel index 0 first, f32.
+    let (dtype, shape, bytes) = sdx.tensor("layers.0.attn.conv")?;
+    assert_eq!((dtype.as_str(), shape), ("f32", vec![3 * hd, d.conv]));
+    let conv: Vec<u8> = ["ssm_conv1d_q", "ssm_conv1d_k", "ssm_conv1d_v"]
+        .iter()
+        .flat_map(|s| raw[&b(0, s)].clone())
+        .collect();
+    assert_eq!(bytes, conv.as_slice());
+    let (dtype, shape, bytes) = sdx.tensor("layers.0.attn.decay_scale")?;
+    assert_eq!((dtype.as_str(), shape), ("f32", vec![d.heads]));
+    assert_eq!(bytes, raw["blk.0.ssm_a"].as_slice());
+    assert_eq!(
+        sdx.tensor("layers.0.attn.decay_bias")?.2,
+        raw["blk.0.ssm_dt.bias"]
+    );
+    assert_eq!(
+        sdx.tensor("layers.0.attn.o_norm")?.2,
+        raw[&b(0, "ssm_norm")]
+    );
+
+    // Gated MLA block 3.
+    let (dtype, shape, bytes) = sdx.tensor("layers.3.attn.down")?;
+    let down_rows = d.q_rank + d.kv_rank + d.rope + d.heads;
+    assert_eq!((dtype.as_str(), shape), ("q4_k", vec![down_rows, h]));
+    assert_eq!(
+        bytes,
+        planes(
+            &raw,
+            Dtype::Q4K,
+            &[
+                &b(3, "attn_q_a"),
+                &b(3, "attn_kv_a_mqa"),
+                &b(3, "attn_gate")
+            ]
+        )?
+    );
+    let (dtype, shape, bytes) = sdx.tensor("layers.3.attn.k_up_t")?;
+    assert_eq!(
+        (dtype.as_str(), shape),
+        ("q5_0", vec![d.heads * d.kv_rank, d.nope])
+    );
+    assert_eq!(bytes, planes(&raw, Dtype::Q5_0, &[&b(3, "attn_k_b")])?);
+    let (dtype, shape, bytes) = sdx.tensor("layers.3.attn.v_up")?;
+    assert_eq!(
+        (dtype.as_str(), shape),
+        ("q4_k", vec![d.heads * d.v_dim, d.kv_rank])
+    );
+    assert_eq!(bytes, planes(&raw, Dtype::Q4K, &[&b(3, "attn_v_b")])?);
+    assert_eq!(
+        sdx.tensor("layers.3.attn.q_norm")?.2,
+        raw[&b(3, "attn_q_a_norm")]
+    );
+    assert!(sdx.tensor("layers.3.attn.proj").is_err());
+
+    // Truncation keeps the kinds: with 2 layers HF's own rule would call both of them MLA.
+    let small = root.join("out").join("small.sdx");
+    let report = convert(&ling_opts(&root, &small, Some(2))?)?;
+    assert_eq!(report.tensors, 3 + 11 + 12);
+    let sdx = read_sdx(&small)?;
+    assert_eq!(sdx.header["arch"]["n_layers"], 2);
+    assert_eq!(sdx.header["arch"]["layers"][1]["mixer"]["kind"], "kda");
+    assert_eq!(sdx.header["metadata"]["max_layers"], 2);
+    assert!(sdx.tensor("layers.2.attn_norm").is_err());
+    Ok(())
+}
+
+#[test]
+fn ling_error_paths() -> TestResult {
+    let d = TinyLing::DEFAULT;
+    let root = tmp("gguf-ling-errors");
+    let out = root.join("bad.sdx");
+    // A shared expert stored in another type than the routed ones cannot be appended.
+    let mixed = |name: &str| {
+        if name == "blk.1.ffn_up_shexp.weight" {
+            Q8_0
+        } else {
+            ling_q4_k_m(name)
+        }
+    };
+    write_ling_repos(&root, d, &mixed)?;
+    match convert(&ling_opts(&root, &out, None)?) {
+        Err(ConvertError::Check(m)) if m.contains("interleaved") => {}
+        other => return Err(format!("expected the dtype error, got {other:?}").into()),
+    }
+    // A conv kernel that is not f32 is not copied as f32.
+    let half_conv = |name: &str| {
+        if name == "blk.0.ssm_conv1d_k.weight" {
+            F16
+        } else {
+            ling_q4_k_m(name)
+        }
+    };
+    write_ling_repos(&root, d, &half_conv)?;
+    match convert(&ling_opts(&root, &out, None)?) {
+        Err(ConvertError::Check(m)) if m.contains("expected F32") => {}
+        other => return Err(format!("expected the f32 error, got {other:?}").into()),
+    }
     Ok(())
 }

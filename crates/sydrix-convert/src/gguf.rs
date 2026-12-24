@@ -2,13 +2,17 @@
 //! Tensor data is not copied; callers slice the memory map with [`GgufTensor::range`].
 //!
 //! Format reference: ggml `docs/gguf.md`. Array values (tokenizer vocab, merges) are skipped
-//! and only their length is kept: the converter takes tokenizer files from the HF repo.
+//! and only their length is kept: the converter takes tokenizer files from the HF repo. Bool
+//! arrays and short integer arrays (per-layer flags and counts) are kept.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
 
 pub const MAGIC: [u8; 4] = *b"GGUF";
 pub const DEFAULT_ALIGNMENT: u64 = 32;
+/// Integer arrays up to this length are kept (one entry per layer); longer ones, such as
+/// tokenizer token types, are skipped.
+const MAX_KEPT_INTS: u64 = 4096;
 
 /// ggml tensor types the converter knows by name and size (`ggml.h` `enum ggml_type`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +130,8 @@ pub enum GgufValue {
     Str(String),
     /// An array of bools, kept whole (per-layer flags such as the sliding-window pattern).
     Bools(Vec<bool>),
+    /// A short array of integers, kept whole (per-layer counts such as `head_count_kv`).
+    Ints(Vec<i64>),
     /// Any other array: contents skipped; element type id and length kept.
     Array {
         elem_type: u32,
@@ -154,6 +160,13 @@ impl GgufValue {
     pub fn as_bools(&self) -> Option<&[bool]> {
         match self {
             Self::Bools(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn as_ints(&self) -> Option<&[i64]> {
+        match self {
+            Self::Ints(v) => Some(v),
             _ => None,
         }
     }
@@ -270,6 +283,17 @@ impl<'a> Cursor<'a> {
                 if elem_type == 7 {
                     let n = usize::try_from(len).or_else(|_| err("array too long"))?;
                     GgufValue::Bools(self.take(n)?.iter().map(|&b| b != 0).collect())
+                } else if matches!(elem_type, 0..=5 | 10 | 11) && len <= MAX_KEPT_INTS {
+                    let mut ints = Vec::new();
+                    for _ in 0..len {
+                        ints.push(match self.value(elem_type)? {
+                            GgufValue::U64(v) => i64::try_from(v)
+                                .or_else(|_| err("integer array element too large"))?,
+                            GgufValue::I64(v) => v,
+                            _ => return err("integer array holds a non-integer"),
+                        });
+                    }
+                    GgufValue::Ints(ints)
                 } else {
                     self.skip_array(elem_type, len)?;
                     GgufValue::Array { elem_type, len }
@@ -445,6 +469,7 @@ mod tests {
                     Value::StrArray(vec!["a".into(), "bc".into()]),
                 ),
                 ("qwen3.block_count", Value::U32(2)),
+                ("qwen3.counts", Value::U32Array(vec![0, 1, 0])),
             ],
             &[
                 Tensor {
@@ -484,6 +509,10 @@ mod tests {
                 elem_type: 8,
                 len: 2
             })
+        );
+        assert_eq!(
+            f.get("qwen3.counts").and_then(GgufValue::as_ints),
+            Some([0, 1, 0].as_slice())
         );
         assert_eq!(f.tensors.len(), 2);
         let w = &f.tensors[1];

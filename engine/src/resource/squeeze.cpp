@@ -16,9 +16,11 @@ namespace sydrix::resource {
 
 namespace {
 
-constexpr double kStepPause = 0.02;  // between steps: time for the system to compress
-// Half steps below this, where compression starts (measured: 3.1 to 3.8 GB, ADR-007 ②).
-constexpr uint64_t kGentleBelow = 4ULL << 30;
+// Between steps: time for the system to compress, and no more questions than it answers. Asked more
+// than some ten times a second, host_statistics64() repeats an old answer for up to a second, and
+// what was taken meanwhile looks as if it had been won.
+constexpr double kStepPause = 0.25;
+constexpr double kOldestAnswer = 1.0;   // others in this process ask too, just before
 constexpr double kMostSeconds = 30.0;   // for all of it
 constexpr double kStallSeconds = 3.0;   // without winning a step while no more can be taken
 constexpr double kSettleSeconds = 2.0;  // until memory given back shows up as free
@@ -73,6 +75,7 @@ Pressed press(const SqueezePlan& plan, const SqueezeHost& host, const SystemMemo
   uint64_t held = 0;
   uint64_t best = 0;
   double progress = started;
+  bool checked = false;  // the last answer is certainly a new one
   for (;;) {
     const SystemMemorySnapshot snap = host.probe();
     const uint64_t reach = snap.reclaimable_bytes + held;
@@ -82,23 +85,28 @@ Pressed press(const SqueezePlan& plan, const SqueezeHost& host, const SystemMemo
     if (snap.swapouts_bytes > start.swapouts_bytes + kSqueezeMostSwapped) {
       return {SqueezeEnd::kSwap, reach};
     }
-    if (reach >= goal) {
+    if (reach >= goal && checked) {
       return {SqueezeEnd::kReached, reach};
     }
     const double now = host.now();
     if (now - started > kMostSeconds) {
       return {SqueezeEnd::kTime, reach};
     }
+    if (reach >= goal) {  // holding still wins nothing more, so this only finds out
+      host.pause(kOldestAnswer);
+      checked = true;
+      continue;
+    }
+    checked = false;
     if (reach >= best + kSqueezeStep) {
       best = reach;
       progress = now;
     }
-    const uint64_t step = snap.reclaimable_bytes < kGentleBelow ? kSqueezeStep / 2 : kSqueezeStep;
-    if (snap.reclaimable_bytes >= plan.keep_bytes + step) {
-      if (!host.hold(step)) {
+    if (snap.reclaimable_bytes >= plan.keep_bytes + kSqueezeStep) {
+      if (!host.hold(kSqueezeStep)) {
         return {SqueezeEnd::kStalled, reach};
       }
-      held += step;
+      held += kSqueezeStep;
       progress = now;
     } else if (now - progress > kStallSeconds) {
       return {SqueezeEnd::kStalled, reach};

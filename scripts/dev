@@ -32,6 +32,9 @@ usage: scripts/dev <command> [args]
                counters, ranked losses that add up to the time, quality (tools/eval, ADR-011, 013)
                  --quick (about 90 s per model)   --against last   --record (append to the history)
                  --history [MODEL]                --ab <git-ref | probe:"ARGS">  (A/B, 99% interval)
+  agent ..     what a model can do on its own with the tools of pi: 22 tasks, six abilities, judged
+               by what it leaves behind (tools/eval/agent_eval.py)
+                 --models a,b   --runs 3   --tasks fix,do-csv   --thinking on|off   --greedy
   hw-check     do the hardware counters count right on this Mac? (known loads, no root)
   profile-ops ..  GPU time and bandwidth per kernel of one .sdx (tools/bench/kernels)
   tune-gpu ..  measure the ChipProfile row of this Mac's GPU (tools/bench/kernels/tune_gpu.py)
@@ -104,6 +107,9 @@ case "$cmd" in
     ;;
   eval)
     uv run --project tools python tools/eval/run_eval.py "$@"
+    ;;
+  agent)
+    uv run --project tools python tools/eval/agent_eval.py "$@"
     ;;
   hw-check)
     cmake --preset release >/dev/null

@@ -4,7 +4,7 @@
 //                         [--text <file>] [--rows R] [--chunk C]
 //                         [--gemv <dtype>=<rows_per_sg>x<sgs_per_tg>]...
 //                         [--gemm-min-rows <dtype>=<rows>]... [--attn-sgs S] [--attn-keys-per-sg K]
-//                         [--attn-prefill-min-rows R]
+//                         [--attn-prefill-min-rows R] [--moe-sort-min-rows R]
 //
 // --text: int32 token ids to run instead of made-up ones. Which experts a token uses, and so what a
 // MoE model costs, depends on the text. --rows feeds the N tokens after the first D in passes of R
@@ -12,8 +12,9 @@
 // prefill chunk.
 //
 // Every phase runs twice: without the profiler for the true speed, then with it for the split.
-// --gemv, --gemm-min-rows and --attn-* override entries of this chip's ChipProfile, to tune launch
-// shapes and kernel thresholds without rebuilding (tune_gpu.py drives them).
+// --gemv, --gemm-min-rows, --moe-sort-min-rows and --attn-* override entries of this chip's
+// ChipProfile, to tune launch shapes and kernel thresholds without rebuilding (tune_gpu.py drives
+// them).
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -45,7 +46,7 @@ struct Args {
   uint32_t prefill = 0;
   uint32_t reps = 3;
   uint32_t rows = 0;
-  uint32_t chunk = sydrix::runtime::ExecutionPlan{}.prefill_rows;
+  uint32_t chunk = 0;  // what suits the model
   std::vector<int32_t> text;
   std::string chip_id = sydrix::backends::metal::current_chip_id();
   sydrix::backends::metal::ChipProfileMatch tuned =
@@ -120,6 +121,8 @@ Args parse(int argc, char** argv) {
       a.chip.attention_prefill_min_rows = number;
     } else if (arg == "--attn-keys-per-sg") {
       a.chip.attention_decode_keys_per_sg = std::max(1U, number);
+    } else if (arg == "--moe-sort-min-rows") {
+      a.chip.moe_sort_min_rows = number;
     } else if (arg == "--gemm-min-rows") {
       const auto eq = value.find('=');
       const auto dtype = sydrix::format::parse_dtype(value.substr(0, eq));

@@ -47,6 +47,10 @@ struct ChipProfile {
   // cost hardly depends on the row count up to 32; below, one GEMV per row is faster. Indexed like
   // `gemv`.
   std::array<uint32_t, format::kDtypeCount> gemm_min_rows = {3, 3, 4, 7, 7, 4};
+  // From this many tokens on, a mixture's experts run as matrix products over their sorted tokens
+  // (k_moe_gemm_*); below, one GEMV per token and expert. Measured on real text: even at 8 of 64
+  // experts and at 9 of 129, which differ fourfold in size.
+  uint32_t moe_sort_min_rows = 16;
 };
 
 // Ranges the kernels are written for.

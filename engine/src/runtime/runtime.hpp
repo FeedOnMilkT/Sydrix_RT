@@ -114,11 +114,12 @@ class Runtime {
   [[nodiscard]] Stats& stats() { return stats_; }
   void reset_stats();
 
-  // Before reserving memory that a model cannot run without, or the little that lets the Neural
-  // Engine share prefill without a copy of weights: gives up as much of the headroom as that takes
-  // (MemoryLedger::make_room), and moves the watchdog's lines along with it. 0 when nothing needs
-  // it any more.
-  void make_room(uint64_t essential_bytes);
+  // Before reserving memory that a model cannot run without, or (kUseful) the little that lets the
+  // Neural Engine share prefill without a copy of weights: gives up as much of the headroom as that
+  // takes (MemoryLedger::make_room), and moves the watchdog's lines along with it. Only for the
+  // former below the profile's own minimum, if RuntimeConfig::min_headroom_mib lowers it. 0 when
+  // nothing needs it any more.
+  void make_room(uint64_t bytes, resource::Need need = resource::Need::kEssential);
 
   // Before loading a model that cannot run without `essential_bytes` and can use `more_bytes`: if
   // the system cannot give both and keep the profile's least headroom, has it compress what idle

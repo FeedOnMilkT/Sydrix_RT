@@ -59,7 +59,7 @@ class AneOffload {
   // Whether sharing pays at the time `now` (core::monotonic_seconds) when `remaining` tokens of a
   // prompt are left. Waking the Neural Engine up costs as much as sharing a short prompt saves.
   [[nodiscard]] bool pays(size_t remaining, double now) const {
-    const bool asleep = now - last_used_ > kAsleepAfterSeconds;
+    const bool asleep = now - last_used_ > backends::ane::kAsleepAfterSeconds;
     return remaining >= (asleep ? std::max(min_tokens_, min_tokens_asleep_) : min_tokens_);
   }
   // How many graphs are loaded, and in how many layers.
@@ -151,8 +151,6 @@ class AneOffload {
   Status run_graph(const Call& call);
 
   std::mutex mutex_;
-  // The system lets the Neural Engine sleep 10 s after its last work (macOS 27.3.1, measured).
-  static constexpr double kAsleepAfterSeconds = 9.0;
 
   resource::Reservation reservation_;  // released after the graphs
   std::vector<Share> shares_;

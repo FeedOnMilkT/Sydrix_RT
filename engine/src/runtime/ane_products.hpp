@@ -19,6 +19,7 @@
 #include "core/trace.hpp"
 #include "format/ane_products.hpp"
 #include "resource/memory.hpp"
+#include "runtime/execution_plan.hpp"
 #include "runtime/pass_planner.hpp"
 
 namespace sydrix::runtime {
@@ -38,6 +39,14 @@ std::optional<ProductsArtifact> find_products(const std::filesystem::path& root,
                                               uint32_t weight_bits,
                                               std::span<const backends::ane::Framework> frameworks);
 
+// What the second chunk of a pass works in, next to the first one in the buffers of the session
+// (GpuState): xn and mix_out [rows, hidden], and Block scratch.
+struct SideBuffers {
+  NS::SharedPtr<MTL::Buffer> xn;
+  NS::SharedPtr<MTL::Buffer> mix_out;
+  NS::SharedPtr<MTL::Buffer> scratch;
+};
+
 // Matrix products of a prefill on the Neural Engine, with weights that the GPU unpacks right before
 // each call (ADR-015): no copy of the weights beyond the calls being prepared. Which experts it
 // gets is decided by the GPU for every chunk.
@@ -47,12 +56,16 @@ class AneProducts {
   // time by the calibration. kOutOfMemory if there is none for any.
   static Result<std::unique_ptr<AneProducts>> create(backends::metal::MetalDevice& gpu,
                                                      resource::MemoryLedger& ledger,
+                                                     const ExecutionPlan& plan,
                                                      const ProductsArtifact& artifact);
-  // What all sets take.
-  static uint64_t bytes_of(const ProductsArtifact& artifact);
+  // What all sets take, with the buffers for a second chunk: without graphs there is none.
+  static uint64_t bytes_of(const ProductsArtifact& artifact, const ExecutionPlan& plan);
+  // The part of it for a second chunk of up to `rows` tokens.
+  static uint64_t side_bytes(const ExecutionPlan& plan, uint32_t rows);
 
   // Of a context, which are not for the Neural Engine.
   [[nodiscard]] uint32_t exact_first_tokens() const { return exact_first_tokens_; }
+  [[nodiscard]] const SideBuffers& side() const { return side_; }
   // The most tokens of a chunk.
   [[nodiscard]] uint32_t tokens() const { return sets_.back().tokens; }
   [[nodiscard]] uint32_t tokens(uint32_t set) const { return sets_[set].tokens; }
@@ -65,10 +78,12 @@ class AneProducts {
   // The fastest first pass when `remaining` tokens are left behind `context` others at the time
   // `now` (core::monotonic_seconds).
   [[nodiscard]] PassPlanner::Pass next_pass(size_t remaining, size_t context, double now) const {
-    return planner_.next(remaining, context, now - last_used_ > kAsleepAfterSeconds);
+    return planner_.next(remaining, context, now - last_used_ > backends::ane::kAsleepAfterSeconds);
   }
-  // From now on plans only with these sets, by index; none = the GPU alone. For tools.
-  void share_only(std::span<const uint32_t> sets) { planner_.share_only(sets); }
+  // See PassPlanner. For tools.
+  void share_only(std::span<const uint32_t> sets, bool always = false) {
+    planner_.share_only(sets, always);
+  }
   [[nodiscard]] uint32_t sets() const { return static_cast<uint32_t>(sets_.size()); }
   [[nodiscard]] uint32_t graphs() const { return static_cast<uint32_t>(graphs_.size()); }
   [[nodiscard]] uint64_t bytes() const { return reservation_.bytes(); }
@@ -153,18 +168,18 @@ class AneProducts {
 
   explicit AneProducts(const format::AneProducts& manifest)
       : exact_first_tokens_(manifest.exact_first_tokens), planner_(manifest) {}
-  Status load(backends::metal::MetalDevice& gpu, const ProductsArtifact& artifact);
+  Status load(backends::metal::MetalDevice& gpu, const ExecutionPlan& plan,
+              const ProductsArtifact& artifact);
   [[nodiscard]] static uint64_t used_flops(const Call& call);
   Status run_call(const Call& call, core::Trace* trace);
 
   std::mutex mutex_;
-  // The system lets the Neural Engine sleep 10 s after its last work (macOS 27.3.1, measured).
-  static constexpr double kAsleepAfterSeconds = 9.0;
 
   const uint32_t exact_first_tokens_;
   resource::Reservation reservation_;  // released after the graphs
   std::vector<Graph> graphs_;          // of all sets
   std::vector<Set> sets_;              // by tokens
+  SideBuffers side_;
   PassPlanner planner_;
   // Per lane, counting its calls over all passes: `ready_` those whose inputs are there (the GPU
   // signals), `done_` those whose output is.

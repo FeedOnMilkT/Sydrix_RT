@@ -13,6 +13,7 @@
 #include "backends/metal/residency.hpp"
 #include "core/status.hpp"
 #include "format/mapped_file.hpp"
+#include "format/read_ahead.hpp"
 #include "resource/memory.hpp"
 #include "runtime/ane_offload.hpp"
 #include "runtime/ane_products.hpp"
@@ -92,6 +93,7 @@ class Model {
   resource::GpuSlotLease gpu_slot_;  // declared first: released last, after mapping is gone
   resource::Reservation weights_reservation_;  // released after file_ is unmapped
   std::unique_ptr<format::MappedFile> file_;
+  std::unique_ptr<format::ReadAhead> read_ahead_;  // of the weights
   ExecutionPlan plan_;
   std::string model_id_;
   uint64_t weight_bytes_ = 0;

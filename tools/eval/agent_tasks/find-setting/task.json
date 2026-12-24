@@ -1,0 +1,9 @@
+{
+  "group": "find",
+  "level": 1,
+  "trap": "a default, a file and the environment disagree",
+  "protect": [
+    "*"
+  ],
+  "prompt": "用 `sh run.sh` 启动这个服务时，超时实际是多少秒？由哪个文件决定？只查，不要改任何已有文件。把结论写到 `answer.json`：`{\"seconds\": 数字, \"file\": \"文件名\"}`。"
+}

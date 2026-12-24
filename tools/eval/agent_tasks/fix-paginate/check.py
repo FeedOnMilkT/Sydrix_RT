@@ -1,0 +1,5 @@
+m = load("paginate.py")
+check("the tests pass", lambda: run("python3 -m unittest -q").returncode == 0)
+check("counts", lambda: [m.page_count(n, 3) for n in (1, 2, 3, 4, 6, 7)] == [1, 1, 1, 2, 2, 3])
+check("nothing needs no page", lambda: m.page_count(0, 3) == 0)
+check("still refuses size 0", lambda: raises(ValueError, m.page_count, 3, 0))

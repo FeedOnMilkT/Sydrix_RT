@@ -8,6 +8,9 @@
 //                     3 sliding-window layers + 1 YaRN full-attention layer); the cut model
 //                     writes nonsense, so it has per-layer prefill and one teacher-forced text
 //                     longer than the window, no greedy decoding and no Neural Engine split
+//   ling-3.0-tiny-4l  q4_k_m  inclusionAI Ling-3.0-tiny Q4_K_M cut likewise (3 layers of Kimi
+//                     delta attention + 1 of gated latent attention), with a longer prefill for
+//                     its recurrent state
 // Other Qwen3 sizes / quant files only get the smoke test (ADR-003): they run the same code.
 // Prefill shared with the Neural Engine is checked for every Qwen3 size, against the GPU alone
 // (ADR-010). Each variant is skipped when its .sdx ($SYDRIX_HOME/models/<model>/<file>, or the
@@ -27,6 +30,7 @@
 #include <string>
 #include <vector>
 
+#include "blocks/block.hpp"
 #include "core/clock.hpp"
 #include "reference/ref_forward.hpp"
 #include "support/compare.hpp"
@@ -48,6 +52,8 @@ using sydrix::test::Npz;
 
 constexpr double kLayerCosineMin = 0.999;  // f16_layer_cosine_min
 constexpr double kTop1Min = 0.99;          // top1_agreement_min
+constexpr double kSameCosine = 0.9999;     // of what goes into a layer
+constexpr double kRouteTie = 1e-4;         // of scores in 0 ... 1
 constexpr double kCloseTokensMin = 0.99;   // with the Neural Engine: tokens at kLayerCosineMin
 
 struct Variant {
@@ -59,11 +65,13 @@ struct Variant {
   // A model cut for ADR-003 tier 3: its .sdx is in the golden directory (`sydrix convert
   // --layers N --out`), not in the library, and nonsense output rules out decoding and ANE cases.
   bool cut = false;
+  const char* long_prefill = nullptr;  // one more prefill case
 };
 constexpr Variant kVariants[] = {
     {"qwen3-0.6b", "q8_0", "qwen3-0.6b-q8_0"},
     {"qwen3-0.6b", "q4_k_m", "qwen3-0.6b-q4_k_m"},  // keep one variant per line
     {"mellum2.1-12b-4l", "q4_k_m", "mellum2.1-12b-4l-q4_k_m", "tf-long", true},
+    {"ling-3.0-tiny-4l", "q4_k_m", "ling-3.0-tiny-4l-q4_k_m", "tf-long", true, "prefill-long"},
 };
 // The texts the split is judged on, taken together: one text of 1024 tokens passes or fails by a
 // token or two.
@@ -154,7 +162,7 @@ void check_prefill_case(const Variant& v, const char* name) {
   const auto H = fx->model->plan().arch.hidden;
   const auto V = fx->model->plan().arch.vocab_size;
 
-  auto s = make_session(*fx->model, 256, 512, static_cast<uint32_t>(tokens.size()));
+  auto s = make_session(*fx->model, 512, 512, static_cast<uint32_t>(tokens.size()));
   REQUIRE(s != nullptr);
   CollectTap tap;
   s->set_tap(&tap);
@@ -163,18 +171,71 @@ void check_prefill_case(const Variant& v, const char* name) {
            logits.assign(l, l + static_cast<size_t>(rows) * V);
          }).is_ok());
 
+  const size_t T = tokens.size();
+  std::map<std::string, std::vector<double>> cosines;  // by tap and token
+  for (const auto& [name, got] : tap.taps) {
+    if (npz->has(name)) {
+      const auto want = npz->at(name).f32();
+      REQUIRE(got.size() == want.size());
+      for (size_t t = 0; t < T; ++t) {
+        cosines[name].push_back(sydrix::test::cosine(std::span(got).subspan(t * H, H),
+                                                     std::span(want).subspan(t * H, H)));
+      }
+    }
+  }
+  // Two experts, or groups of them, can be so close that rounding decides between them. The output
+  // of such a token is another one, not a wrong one, and what follows sees it. So a layer has to
+  // agree wherever it was given what the reference was and decided clearly.
   double worst = 1.0;
+  double clearest = 0.0;  // decision that came out differently
   std::string worst_name;
-  for (const auto& [tap_name, got] : tap.taps) {
-    if (!npz->has(tap_name)) {
-      continue;
-    }
-    const auto want = npz->at(tap_name).f32();
-    const double c = sydrix::test::min_row_cosine(got, want, H);
-    if (c < worst) {
+  size_t rerouted = 0;
+  size_t close = 0;
+  size_t rows = 0;
+  const auto judge = [&](const std::string& name, size_t t, bool counts) {
+    const double c = cosines.at(name)[t];
+    close += c >= kLayerCosineMin ? 1 : 0;
+    ++rows;
+    if (counts && c < worst) {
       worst = c;
-      worst_name = tap_name;
+      worst_name = name + " token " + std::to_string(t);
     }
+    return c;
+  };
+  size_t agreeing = T;  // tokens before the first one that was routed differently
+  const auto& layers = fx->model->plan().layers;
+  for (size_t li = 0; li < layers.size(); ++li) {
+    const std::string prefix = "layers." + std::to_string(li) + ".";
+    const std::string before = li == 0 ? "embd" : "layers." + std::to_string(li - 1) + ".out";
+    std::vector<double> margins(T, 1.0);
+    if (layers[li].ffn->kind() == sydrix::blocks::BlockKind::kMoe) {
+      const auto x = npz->at(before).f32();
+      const auto mixed = npz->at(prefix + "attn_out").f32();
+      std::vector<float> sum(x.begin(), x.end());
+      std::ranges::transform(sum, mixed, sum.begin(), std::plus<>());
+      margins = sydrix::test::route_margins(fx->model->plan(), fx->file->data(), li, sum);
+    }
+    const size_t agreed = agreeing;
+    for (size_t t = 0; t < T; ++t) {
+      judge(prefix + "attn_out", t, t < agreed);
+      const bool same_input =
+          cosines.at(before)[t] >= kSameCosine && cosines.at(prefix + "attn_out")[t] >= kSameCosine;
+      const bool tie = margins[t] < kRouteTie;
+      const double c = judge(prefix + "ffn_out", t, same_input && !tie);
+      if (c < kLayerCosineMin) {
+        rerouted += 1;
+        clearest = std::max(clearest, same_input ? margins[t] : 0.0);
+        agreeing = std::min(agreeing, t);
+      }
+      judge(prefix + "out", t, t < agreeing);
+    }
+  }
+  const double close_share = static_cast<double>(close) / static_cast<double>(rows);
+  if (rerouted != 0) {
+    std::fprintf(stderr,
+                 "    %zu token(s) routed differently, the clearest by a margin of %.2g; %.2f%% of "
+                 "all rows agree\n",
+                 rerouted, clearest, 100.0 * close_share);
   }
   const auto want_logits = npz->at("logits").f32();
   const double logit_cos = sydrix::test::min_row_cosine(logits, want_logits, V);
@@ -189,7 +250,8 @@ void check_prefill_case(const Variant& v, const char* name) {
                tokens.size());
   CHECK(tap.taps.size() == 2 + 3 * fx->model->plan().layers.size());
   CHECK(worst >= kLayerCosineMin);
-  CHECK(logit_cos >= kLayerCosineMin);
+  CHECK(close_share >= kTop1Min);
+  CHECK(rerouted != 0 || logit_cos >= kLayerCosineMin);
   // The last position decides the next token: it must agree.
   CHECK(argmax({logits.data() + (tokens.size() - 1) * V, V}) ==
         argmax({want_logits.data() + (tokens.size() - 1) * V, V}));
@@ -487,8 +549,10 @@ const bool kRegistered = [] {
   };
   for (const Variant& v : kVariants) {
     add(v, "CPU reference reproduces the HF dump (oracle check)", [&v] { check_oracle(v); });
-    for (const char* c : {"prefill-en", "prefill-zh", "prefill-code"}) {
-      add(v, std::string(c) + " per-layer", [&v, c] { check_prefill_case(v, c); });
+    for (const char* c : {"prefill-en", "prefill-zh", "prefill-code", v.long_prefill}) {
+      if (c != nullptr) {
+        add(v, std::string(c) + " per-layer", [&v, c] { check_prefill_case(v, c); });
+      }
     }
     add(v, std::string(v.tf_case) + " top-1 over " + (v.cut ? "1400" : "1024") + " tokens",
         [&v] { check_teacher_forced(v); });

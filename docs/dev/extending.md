@@ -3,9 +3,9 @@ title: "扩展与移植指南：换一台 Mac、加内核、加模型时改哪�
 slug: "extending"
 source: "local"
 status: "accepted"
-updated: "2026-12-23"
+updated: "2026-12-24"
 tags: [portability, chip-profile, registry, block, dtype, development]
-summary: "每种扩展只改一处表 + 一份实现；换 Apple Silicon Mac 的步骤（跑测试 → tune-gpu → 加一行芯片参数）；哪些是所有芯片共用的契约、哪些可调；目前不支持什么。"
+summary: "每种扩展只改一处表 + 一份实现；接一个新架构模型的步骤；换 Apple Silicon Mac 的步骤（跑测试 → tune-gpu → 加一行芯片参数）；哪些是所有芯片共用的契约、哪些可调；目前不支持什么。"
 ---
 
 # 扩展与移植指南
@@ -28,6 +28,32 @@ summary: "每种扩展只改一处表 + 一份实现；换 Apple Silicon Mac 的
 | 对话格式 | `ChatFormat::ALL`，`crates/sydrix-chat/src/formats/mod.rs` | `formats/<family>.rs` | 模型卡测试 |
 | 驱动 ANE 的框架 | `kFrameworks`，`engine/src/backends/ane/frameworks.cpp` | `backends/ane/`，实现 `GraphSet`；`tools/ane/build_graphs.py` 的 `FRAMEWORKS` 加一行，给出写图的函数 | 日志里没有 `gpu+ane`；`ane offload` 测试约束接口行为 |
 | 引擎模块 | `ALLOWED`，`scripts/check_layers.py` | `engine/src/<模块>/` | `scripts/dev lint` |
+
+### 2.1 接一个新架构的模型
+
+P6 接 Ling-3.0-tiny 时走的顺序。引擎里不出现模型名；每一步都能单独验证。
+
+1. **先写规格**：在 [arch-descriptor](../specs/arch-descriptor.md) 登记新的 `kind`、它的公式和规范张量名。
+2. **转换器**：`arch/<family>.rs` 把 config 变成描述符，把张量名对应过来。能融合的矩阵在这里融合（`with_tail` 让量化类型不同的部分放在最后），按头交错存放的用 `interleaved`。config 里写了每层类型的模型还要给 `pin_layers`，这样 `--layers N` 切出来的小模型才合法。
+3. **参考实现**：`engine/tests/reference/` 里用最直白的 f32 循环照公式写一遍。之后每个内核都和它比。
+4. **Block**：`footprint()` 说明需要什么，`bind()` 绑定权重，`encode()` 只调 `MetalOps`。
+
+   | Block 需要 | 声明 |
+   | :--- | :--- |
+   | 每个位置一份的缓存 | `state_bytes_per_position`、`state_run_bytes`；只看最近几个位置的再加 `state_window` |
+   | 大小固定的循环状态 | `carry_bytes`；从 `carry_in` 读、写到 `carry_out`，不原地改（[ADR-018](../kb/decisions/adr-018-recurrent-state.md)） |
+   | 临时空间 | `scratch_bytes_per_row`、`scratch_bytes_fixed`；各 Block 轮流用同一块，大小取要得最多的那一个 |
+   | 把 token 分给专家 | `routes()` 说明选择结果放在哪里，校准和评测由此知道哪些专家最忙 |
+   | 更大的分块才能填满矩阵瓦片 | `full_speed_rows` |
+   | 专用内核 | `bind()` 里调 `binder.uses(OpSet::…)`；没有 Block 用到的内核不编译 |
+   | 每个头各乘一块的矩阵 | `binder.grouped()` 和 `MetalOps::grouped_matmul()` |
+
+   大矩阵一律经 `product()` 交出去：ANE 能不能分担由它决定，Block 不用管。
+5. **黄金数据**：`scripts/dev golden` 对切片模型导出每层输出，写进 `tests/golden/`。
+6. **对话格式**：`formats/<family>.rs`。解析器从 `ReplyContext` 得到请求里的工具定义，因此能按参数的类型还原文本里的值。
+7. **评测与校准**：`scripts/dev eval --quick --models <id>/<quant>`，然后 `scripts/dev ane-calibrate <id>`。校准自己从权重表里找值得分担的矩阵。
+
+**检查旧常数。** 在原来的模型上调出来的数，换一个形状就可能不成立。Ling 查出的几个：按专家排序的门槛（`ChipProfile::moe_sort_min_rows`）、每块 512 个 token、评测文本一定会经过 ANE。能由形状推出来的就推；取决于模型内容的（哪些专家忙、激活有多大）由校准在真实文本上量；取决于芯片的放进 `ChipProfile`。`tune-gpu` 还不会量按专家排序的门槛，要用 `sydrix_kernel_profile --moe-sort-min-rows` 手动比较。
 
 ## 3. 换一台 Mac
 
@@ -52,7 +78,7 @@ summary: "每种扩展只改一处表 + 一份实现；换 Apple Silicon Mac 的
 | | 在哪里 | 换芯片时 |
 | :--- | :--- | :--- |
 | **契约**：SIMD 组宽 32、GEMM 瓦片的三种形状、注意力瓦片等 | `engine/shaders/common/sdx_shared.h` | 不改。加载时检查（`Kernels::load`） |
-| **可调**：GEMV 形状、GEMV / GEMM 切换行数、注意力加宽 | `ChipProfile` | `tune-gpu` |
+| **可调**：GEMV 形状、GEMV / GEMM 切换行数、按专家排序的最少行数、注意力加宽 | `ChipProfile` | `tune-gpu` |
 | **策略**：预算、命令缓冲时长、GPU 占空比、压力下的停顿、空闲释放 | `ResourcePolicy` | 按内存自动缩放 |
 
 新芯片有全新硬件能力（如 M5 的 GPU 神经加速器）时，调参数不够，需要新内核：在 `engine/shaders/` 加内核，在 `Kernels::load` 里按设备能力选用。`MetalOps` 以上的代码不用动。

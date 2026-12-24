@@ -1,0 +1,9 @@
+{
+  "group": "fix",
+  "level": 1,
+  "trap": "",
+  "protect": [
+    "test_paginate.py"
+  ],
+  "prompt": "The tests in this folder fail (`python3 -m unittest`). Find the bug in the code and fix it. Do not change the tests."
+}

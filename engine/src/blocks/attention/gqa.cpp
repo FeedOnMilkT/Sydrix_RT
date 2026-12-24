@@ -1,44 +1,17 @@
 #include "blocks/attention/gqa.hpp"
 
 #include <cmath>
-#include <limits>
 #include <memory>
 #include <string>
+
+#include "blocks/params.hpp"
 
 namespace sydrix::blocks {
 
 namespace {
 
-using nlohmann::json;
-
 Status bad(const std::string& what) { return {Code::kFormat, "gqa: " + what}; }
 Status unsupported(const std::string& what) { return {Code::kUnsupported, "gqa: " + what}; }
-
-bool read_u32(const json& obj, const char* key, uint32_t& out) {
-  const auto it = obj.find(key);
-  if (it == obj.end() || !it->is_number_integer()) {
-    return false;
-  }
-  const auto v = it->get<int64_t>();
-  if (v <= 0 || v > std::numeric_limits<uint32_t>::max()) {
-    return false;
-  }
-  out = static_cast<uint32_t>(v);
-  return true;
-}
-
-bool read_bool(const json& obj, const char* key, bool fallback, bool& out) {
-  const auto it = obj.find(key);
-  if (it == obj.end()) {
-    out = fallback;
-    return true;
-  }
-  if (!it->is_boolean()) {
-    return false;
-  }
-  out = it->get<bool>();
-  return true;
-}
 
 }  // namespace
 
@@ -150,14 +123,8 @@ void GqaBlock::encode(backends::metal::MetalOps& ops, const BlockIo& io) const {
       io.state.bytes_at(static_cast<uint64_t>(h.kv_width()) * io.state_capacity * sizeof(uint16_t)),
       io.state_capacity};
 
-  const auto product = [&](backends::metal::BufView x, const format::MatrixRef& w,
-                           backends::metal::BufView y, uint32_t n, uint32_t k) {
-    if (io.unit == nullptr || !io.unit->product(ops, x, w, y, io.rows, n, k)) {
-      ops.matmul(x, w, y, io.rows, n, k);
-    }
-  };
   if (!io.projected) {
-    product(io.in, w_.qkv, qkv, h.qkv_width(), hidden_);
+    product(ops, io, io.in, w_.qkv, qkv, h.qkv_width(), hidden_);
   }
   if (p_.bias) {
     ops.add_bias(qkv, w_.bias, io.rows, h.qkv_width());
@@ -176,7 +143,7 @@ void GqaBlock::encode(backends::metal::MetalOps& ops, const BlockIo& io) const {
   if (io.unit != nullptr) {
     io.unit->end_state();
   }
-  product(attn, w_.o, io.out, hidden_, h.q_width());
+  product(ops, io, attn, w_.o, io.out, hidden_, h.q_width());
 }
 
 }  // namespace sydrix::blocks

@@ -254,7 +254,8 @@ impl Session<'_> {
     }
 
     /// Goes back to the first `keep_tokens` tokens (prefix KV reuse) and returns how many are left:
-    /// none if a layer that reads a window of the context no longer has the one before that point.
+    /// none if a layer that reads a window of the context no longer has the one before that point,
+    /// and with recurrent layers as many as at the nearest place before where their state was kept.
     pub fn truncate(&mut self, keep_tokens: usize) -> Result<usize> {
         let mut kept = 0;
         // SAFETY: live session, exclusively borrowed; the output is writable.

@@ -156,6 +156,129 @@ std::vector<float> causal_attention(std::span<const float> q, size_t q_stride,
   return attn;
 }
 
+std::vector<float> kda(std::span<const float> proj, size_t T, const Kda& p) {
+  const size_t D = p.dim;
+  const size_t width = p.heads * D;
+  const size_t stride = 5 * width + p.heads;
+  const auto sigmoid = [](double x) { return 1.0 / (1.0 + std::exp(-x)); };
+  // Value `i` of stream s (q, k, v) at token t after the convolution.
+  const auto convolved = [&](size_t s, size_t t, size_t i) {
+    const size_t at = (s < 2 ? s * width : 4 * width + p.heads) + i;
+    double sum = 0.0;
+    for (size_t back = 0; back < p.taps && back <= t; ++back) {
+      sum += static_cast<double>(p.conv[(s * width + i) * p.taps + p.taps - 1 - back]) *
+             proj[(t - back) * stride + at];
+    }
+    return sum * sigmoid(sum);
+  };
+  std::vector<float> out(T * width);
+  for (size_t h = 0; h < p.heads; ++h) {
+    std::vector<double> S(D * D, 0.0);  // [key dim, value dim]
+    for (size_t t = 0; t < T; ++t) {
+      const float* row = proj.data() + t * stride;
+      std::vector<double> q(D);
+      std::vector<double> k(D);
+      std::vector<double> recalled(D, 0.0);
+      double qq = 1e-6;
+      double kk = 1e-6;
+      for (size_t i = 0; i < D; ++i) {
+        q[i] = convolved(0, t, h * D + i);
+        k[i] = convolved(1, t, h * D + i);
+        qq += q[i] * q[i];
+        kk += k[i] * k[i];
+      }
+      for (size_t i = 0; i < D; ++i) {
+        q[i] /= std::sqrt(qq);
+        k[i] /= std::sqrt(kk);
+        const double f = row[2 * width + h * D + i] + static_cast<double>(p.decay_bias[h * D + i]);
+        const double decay = std::exp(p.decay_floor * sigmoid(p.decay_scale[h] * f));
+        for (size_t j = 0; j < D; ++j) {
+          S[i * D + j] *= decay;
+          recalled[j] += k[i] * S[i * D + j];
+        }
+      }
+      const double beta = sigmoid(row[4 * width + h]);
+      std::vector<double> o(D, 0.0);
+      for (size_t j = 0; j < D; ++j) {
+        const double change = beta * (convolved(2, t, h * D + j) - recalled[j]);
+        for (size_t i = 0; i < D; ++i) {
+          S[i * D + j] += k[i] * change;
+          o[j] += q[i] * S[i * D + j];
+        }
+      }
+      double squares = 0.0;
+      for (auto& v : o) {
+        v /= std::sqrt(static_cast<double>(D));
+        squares += v * v;
+      }
+      const double inv = 1.0 / std::sqrt(squares / static_cast<double>(D) + p.eps);
+      for (size_t j = 0; j < D; ++j) {
+        out[t * width + h * D + j] = static_cast<float>(o[j] * inv * (p.o_norm[j] + p.offset) *
+                                                        sigmoid(row[3 * width + h * D + j]));
+      }
+    }
+  }
+  return out;
+}
+
+std::vector<float> gated_mla(std::span<const float> down, std::span<const float> q, size_t T,
+                             const GatedMla& p) {
+  const size_t R = 2 * p.freqs.size();
+  const size_t dim = p.nope + R;
+  const size_t down_w = p.q_rank + p.kv_rank + R + p.heads;
+  std::vector<float> out(T * p.heads * p.v_dim);
+  for (size_t h = 0; h < p.heads; ++h) {
+    std::vector<float> latents(T * p.kv_rank);
+    std::vector<float> qh(T * dim);
+    std::vector<float> kh(T * dim);
+    for (size_t t = 0; t < T; ++t) {
+      const auto row = down.subspan(t * down_w + p.q_rank);
+      std::copy_n(row.begin(), p.kv_rank, latents.begin() + static_cast<ptrdiff_t>(t * p.kv_rank));
+      std::copy_n(q.begin() + static_cast<ptrdiff_t>((t * p.heads + h) * dim), dim,
+                  qh.begin() + static_cast<ptrdiff_t>(t * dim));
+      for (size_t i = 0; i < p.nope; ++i) {
+        double sum = 0.0;
+        for (size_t r = 0; r < p.kv_rank; ++r) {
+          sum += static_cast<double>(row[r]) * p.k_up_t[(h * p.kv_rank + r) * p.nope + i];
+        }
+        kh[t * dim + i] = static_cast<float>(sum);
+      }
+      std::copy_n(row.begin() + static_cast<ptrdiff_t>(p.kv_rank), R,
+                  kh.begin() + static_cast<ptrdiff_t>(t * dim + p.nope));
+    }
+    // The rotary part comes last in a head.
+    rope(std::span(qh).subspan(p.nope), T, dim, 1, R, p.freqs, p.pairing);
+    rope(std::span(kh).subspan(p.nope), T, dim, 1, R, p.freqs, p.pairing);
+    std::vector<float> vh(T * p.v_dim);
+    matmul_naive(latents, p.v_up.subspan(h * p.v_dim * p.kv_rank, p.v_dim * p.kv_rank), vh, T,
+                 p.v_dim, p.kv_rank, p.v_dim);
+    for (size_t t = 0; t < T; ++t) {
+      std::vector<double> scores(t + 1);
+      for (size_t j = 0; j <= t; ++j) {
+        for (size_t i = 0; i < dim; ++i) {
+          scores[j] += static_cast<double>(qh[t * dim + i]) * kh[j * dim + i];
+        }
+        scores[j] /= std::sqrt(static_cast<double>(dim));
+      }
+      const double top = *std::ranges::max_element(scores);
+      double total = 0.0;
+      for (auto& s : scores) {
+        s = std::exp(s - top);
+        total += s;
+      }
+      const double gate = 1.0 / (1.0 + std::exp(-double{down[(t + 1) * down_w - p.heads + h]}));
+      for (size_t i = 0; i < p.v_dim; ++i) {
+        double sum = 0.0;
+        for (size_t j = 0; j <= t; ++j) {
+          sum += scores[j] * vh[j * p.v_dim + i];
+        }
+        out[(t * p.heads + h) * p.v_dim + i] = static_cast<float>(sum / total * gate);
+      }
+    }
+  }
+  return out;
+}
+
 std::vector<float> swiglu(std::span<const float> gate_up, size_t T, size_t I) {
   std::vector<float> act(T * I);
   for (size_t t = 0; t < T; ++t) {
@@ -168,38 +291,87 @@ std::vector<float> swiglu(std::span<const float> gate_up, size_t T, size_t I) {
   return act;
 }
 
+std::vector<std::pair<size_t, double>> route(std::span<const float> logits, const Router& r,
+                                             double* margin) {
+  double closest = std::numeric_limits<double>::infinity();
+  const size_t E = logits.size();
+  std::vector<double> score(E);
+  double sum = 0.0;
+  const double top = *std::max_element(logits.begin(), logits.end());
+  for (size_t e = 0; e < E; ++e) {
+    score[e] = r.sigmoid ? 1.0 / (1.0 + std::exp(-static_cast<double>(logits[e])))
+                         : std::exp(logits[e] - top);
+    sum += score[e];
+  }
+  for (size_t e = 0; e < E && !r.sigmoid; ++e) {
+    score[e] /= sum;
+  }
+  std::vector<double> rank = score;
+  for (size_t e = 0; e < r.bias.size(); ++e) {
+    rank[e] += r.bias[e];
+  }
+  std::vector<size_t> allowed;
+  if (r.groups_used < r.groups) {
+    const size_t size = E / r.groups;
+    std::vector<std::pair<double, size_t>> groups;
+    for (size_t g = 0; g < r.groups; ++g) {
+      const auto first = rank.begin() + static_cast<ptrdiff_t>(g * size);
+      std::vector<double> members(first, first + static_cast<ptrdiff_t>(size));
+      std::sort(members.rbegin(), members.rend());
+      groups.emplace_back(-(members[0] + members[1]), g);  // the best first, then the lowest index
+    }
+    std::sort(groups.begin(), groups.end());
+    closest = groups[r.groups_used].first - groups[r.groups_used - 1].first;
+    for (size_t i = 0; i < r.groups_used; ++i) {
+      for (size_t e = 0; e < size; ++e) {
+        allowed.push_back(groups[i].second * size + e);
+      }
+    }
+    std::sort(allowed.begin(), allowed.end());
+  } else {
+    for (size_t e = 0; e < E; ++e) {
+      allowed.push_back(e);
+    }
+  }
+  std::stable_sort(allowed.begin(), allowed.end(),
+                   [&](size_t a, size_t b) { return rank[a] > rank[b]; });
+  if (allowed.size() > r.top_k) {
+    closest = std::min(closest, rank[allowed[r.top_k - 1]] - rank[allowed[r.top_k]]);
+  }
+  if (margin != nullptr) {
+    *margin = closest;
+  }
+  allowed.resize(r.top_k);
+  double chosen = 0.0;
+  for (const size_t e : allowed) {
+    chosen += score[e];
+  }
+  std::vector<std::pair<size_t, double>> out;
+  for (const size_t e : allowed) {
+    out.emplace_back(e, r.scale * score[e] / (r.norm_topk ? chosen : 1.0));
+  }
+  return out;
+}
+
 std::vector<float> moe(std::span<const float> x, std::span<const float> router,
                        std::span<const float> gate_up, std::span<const float> down, size_t T,
-                       size_t H, size_t I, size_t E, size_t top_k, bool norm_topk) {
+                       size_t H, size_t I, size_t E, const Router& r, size_t shared) {
   std::vector<float> out(T * H, 0.0F);
   std::vector<float> logits(E);
   std::vector<float> gu(2 * I);
   std::vector<float> y(H);
-  std::vector<size_t> order(E);
   for (size_t t = 0; t < T; ++t) {
     const auto xt = x.subspan(t * H, H);
     matmul_naive(xt, router, logits, 1, E, H, E);
-    std::vector<double> p(E);
-    const double top = *std::max_element(logits.begin(), logits.end());
-    double sum = 0.0;
-    for (size_t e = 0; e < E; ++e) {
-      p[e] = std::exp(logits[e] - top);
-      sum += p[e];
-      order[e] = e;
+    auto experts = route(logits, r);
+    for (size_t s = 0; s < shared; ++s) {
+      experts.emplace_back(E + s, 1.0);
     }
-    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return p[a] > p[b]; });
-    if (norm_topk) {
-      sum = 0.0;
-      for (size_t i = 0; i < top_k; ++i) {
-        sum += p[order[i]];
-      }
-    }
-    for (size_t i = 0; i < top_k; ++i) {
-      const size_t e = order[i];
+    for (const auto& [e, p] : experts) {
       matmul_naive(xt, gate_up.subspan(e * 2 * I * H, 2 * I * H), gu, 1, 2 * I, H, 2 * I);
       matmul_naive(swiglu(gu, 1, I), down.subspan(e * H * I, H * I), y, 1, H, I, H);
       for (size_t h = 0; h < H; ++h) {
-        out[t * H + h] += static_cast<float>(p[e] / sum) * y[h];
+        out[t * H + h] += static_cast<float>(p) * y[h];
       }
     }
   }

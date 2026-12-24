@@ -46,6 +46,9 @@ Status validate(const ChipProfile& p) {
       return invalid("gemm_min_rows is 0 for " + std::string(t.name));
     }
   }
+  if (p.moe_sort_min_rows == 0) {
+    return invalid("moe_sort_min_rows is 0");
+  }
   if (p.elementwise_threads == 0) {
     return invalid("elementwise_threads is 0");
   }

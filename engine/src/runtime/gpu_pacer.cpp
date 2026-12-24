@@ -103,7 +103,9 @@ bool GpuPacer::observe(const Pass& pass, const backends::metal::GpuTiming& timin
       if (budget_s > 0.0) {
         const auto safe_rows = static_cast<uint32_t>(
             std::max(1.0, kTargetFraction * budget_s / prefill_cost(prefill_chunk_)));
-        prefill_chunk_ = std::max(1U, std::min({max_rows_, safe_rows, prefill_chunk_ * 2U}));
+        // A small chunk overrates the cost of large ones, so what it allows is safe at once.
+        const uint32_t step = overran_ ? prefill_chunk_ * 2U : max_rows_;
+        prefill_chunk_ = std::max(1U, std::min({max_rows_, safe_rows, step}));
       }
     }
   }
@@ -113,6 +115,7 @@ bool GpuPacer::observe(const Pass& pass, const backends::metal::GpuTiming& timin
       pause_sharing();
     } else {
       prefill_chunk_ = std::max(1U, prefill_chunk_ / 2U);
+      overran_ = true;
     }
     return true;
   }

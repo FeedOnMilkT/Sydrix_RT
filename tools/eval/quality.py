@@ -80,7 +80,9 @@ def judge(
         "nll_change": nll_change,
         "kl": mean(texts, "kl") if "kl" in texts[0] else None,
         "kl_decode": mean(decode, "kl") if decode else None,
-        "top1_decode": sum(t["same_top1"] for t in decode) / tokens if decode else None,
+        "top1_decode": sum(t["same_top1"] for t in decode) / sum(t["tokens"] for t in decode)
+        if decode
+        else None,
         "ok": nll_change < BROKEN_NLL,
         "limits": {"nll_change": BROKEN_NLL},
         "texts": [{k: v for k, v in t.items() if k != "split_top1"} for t in texts],

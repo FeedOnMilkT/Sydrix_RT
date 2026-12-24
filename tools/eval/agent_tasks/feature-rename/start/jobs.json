@@ -1,0 +1,4 @@
+{
+  "owner": {"call": "users.fetch_user", "args": [1]},
+  "warm-up": {"call": "users.prefetch_user_ids", "args": [2]}
+}

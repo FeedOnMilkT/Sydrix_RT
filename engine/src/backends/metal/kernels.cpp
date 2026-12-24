@@ -58,7 +58,9 @@ Result<MatmulKernels> load_matmul(MetalDevice& gpu, const backends::metal::ChipP
     constants = {{SDX_FC_MATMUL_N, shape->rows},
                  {SDX_FC_MATMUL_K, shape->cols},
                  {SDX_FC_MATMUL_Y_STRIDE, shape->out_width},
-                 {SDX_FC_MATMUL_W_STRIDE, shape->stored_cols}};
+                 {SDX_FC_MATMUL_W_STRIDE, shape->stored_cols},
+                 {SDX_FC_MATMUL_X_STRIDE, shape->in_width},
+                 {SDX_FC_MATMUL_GROUPS, shape->groups}};
   }
   auto gemv_constants = constants;
   gemv_constants.push_back({SDX_FC_GEMV_ROWS, g.rows_per_sg});
@@ -99,7 +101,7 @@ Result<MatmulKernels> load_matmul(MetalDevice& gpu, const backends::metal::ChipP
 
 Result<Kernels> Kernels::load(MetalDevice& gpu, const backends::metal::ChipProfile& profile,
                               std::span<const format::MatrixShape> shapes,
-                              std::span<const format::HeadShape> head_shapes) {
+                              std::span<const format::HeadShape> head_shapes, OpSets op_sets) {
   if (auto s = validate(profile); !s.is_ok()) {
     return s;
   }
@@ -133,9 +135,32 @@ Result<Kernels> Kernels::load(MetalDevice& gpu, const backends::metal::ChipProfi
           {"k_unpack_" + std::string(t.name), &k.unpack[format::index_of(t.id)], kSimdWidth});
     }
   }
-  if (std::ranges::any_of(shapes,
-                          [](const auto& s) { return s.use != format::MatrixUse::kDense; })) {
+  const auto has = [op_sets](OpSet set) { return (op_sets & bit(set)) != 0; };
+  if (has(OpSet::kKda)) {
+    wanted.push_back({"k_kda_blocks", &k.kda_blocks, SDX_KDA_BLOCK * kSimdWidth});
+    wanted.push_back({"k_kda_recur", &k.kda_recur, kSimdWidth});
+    wanted.push_back({"k_kda_out", &k.kda_out, kSimdWidth});
+  }
+  if (has(OpSet::kLatentAttention)) {
+    wanted.push_back({"k_latent_queries", &k.latent_queries, line});
+    constexpr uint32_t kThreads = SDX_LATENT_SGS * kSimdWidth;
+    wanted.push_back({"k_latent_attention_16", &k.latent_attention[0], kThreads});
+    wanted.push_back({"k_latent_attention_32", &k.latent_attention[1], kThreads});
+    wanted.push_back({"k_latent_attention_few_16", &k.latent_attention_few[0], kThreads});
+    wanted.push_back({"k_latent_attention_few_32", &k.latent_attention_few[1], kThreads});
+    wanted.push_back({"k_latent_unfolded_queries", &k.latent_unfolded_queries, line});
+    wanted.push_back({"k_latent_unfold", &k.latent_unfold, kSimdWidth});
+    wanted.push_back({"k_latent_unfolded_attention", &k.latent_unfolded_attention, kThreads});
+    for (const auto& t : format::kDtypes) {
+      if (t.matrix_kernels) {
+        wanted.push_back({"k_latent_weights_" + std::string(t.name),
+                          &k.latent_weights[format::index_of(t.id)], kSimdWidth});
+      }
+    }
+  }
+  if (has(OpSet::kMoe)) {
     wanted.push_back({"k_moe_topk", &k.moe_topk, line});
+    wanted.push_back({"k_moe_logits_tiles", &k.moe_logits_tiles, kSimdWidth});
     wanted.push_back({"k_moe_sort", &k.moe_sort, SDX_MOE_MAX_EXPERTS});
     wanted.push_back({"k_moe_sum", &k.moe_sum, line});
     wanted.push_back({"k_moe_channel_rows", &k.moe_channel_rows, line});
@@ -173,8 +198,15 @@ Result<Kernels> Kernels::load(MetalDevice& gpu, const backends::metal::ChipProfi
   std::vector<WantedInput> inputs = {{"k_rmsnorm", &k.rmsnorm, SDX_NORM_THREADS},
                                      {"k_add_rmsnorm", &k.add_rmsnorm, SDX_NORM_THREADS},
                                      {"k_swiglu_f32", &k.swiglu, line}};
-  if (k.moe_topk != nullptr) {
+  if (has(OpSet::kMoe)) {
     inputs.push_back({"k_moe_logits", &k.moe_logits, line});
+  }
+  if (has(OpSet::kKda)) {
+    inputs.push_back({"k_kda", &k.kda, SDX_KDA_HEAD_DIM / SDX_KDA_COLUMNS * kSimdWidth});
+  }
+  if (has(OpSet::kLatentAttention)) {
+    inputs.push_back({"k_latent_prep", &k.latent_prep, kSimdWidth});
+    inputs.push_back({"k_latent_merge", &k.latent_merge, line});
   }
   for (const auto& [name, slot, threads] : inputs) {
     if (auto s = get_input_kernel(name, {}, threads, *slot); !s.is_ok()) {

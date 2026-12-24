@@ -3,12 +3,11 @@
 //
 // Grid = (n_heads, ceil(rows / 32)); a threadgroup (4 simdgroups) owns 32 query tokens of one head
 // and walks the keys in steps of 128. Per step: every simdgroup computes the scores of 32 keys
-// (Q K^T), the rows are normalized with an online softmax in threadgroup memory, and every
-// simdgroup accumulates 32 of the 128 output dims (P V). Blocked online softmax as in
-// FlashAttention-2 / metal-flash-attention.
+// (Q K^T), the rows are normalized with an online softmax (sdx_softmax.h), and every
+// simdgroup accumulates 32 of the 128 output dims (P V).
 //
 // Almost every step has all of its keys in reach of all rows, so that case has a path without
-// tests: deep in a context the scores and the softmax took two thirds of the time before.
+// tests, here and in the softmax: deep in a context those two took two thirds of the time before.
 //
 // Keys are read in groups of 8, so the host must guarantee that the group holding the last key
 // lies inside the cache, and that a cache which has wrapped around holds whole blocks of 32; slots
@@ -16,12 +15,12 @@
 #include <metal_stdlib>
 
 #include "sdx_shared.h"
+#include "sdx_softmax.h"
 
 using namespace metal;
 
 #define SDX_UNROLL _Pragma("clang loop unroll(full)")
 
-constant constexpr float kNegLarge = -1.0e30f;  // finite "-inf": fast-math leaves inf undefined
 constant constexpr uint kDim = SDX_ATTN_MMA_HEAD_DIM;
 constant constexpr uint kRows = SDX_ATTN_MMA_ROWS;
 constant constexpr uint kKeys = 128;  // per step, a block per simdgroup
@@ -60,13 +59,10 @@ kernel void k_attention_prefill(
     uint lane [[thread_index_in_simdgroup]]) {
   threadgroup half q[kDim * kRows];        // [dim][row], so that the keys are read as they lie
   threadgroup float score[kRows * kKeys];  // S, then P in place; the output rows at the end
-  threadgroup float4 part_max4[kRows];
-  threadgroup float4 part_sum4[kRows];
-  threadgroup float row_max[2 * kRows];  // running maximum before / after the current step
-  threadgroup float rescale[4 * 64];     // diag(exp(old max - new max)) of each 8-row block
-
-  threadgroup float* part_max = (threadgroup float*)part_max4;  // [row][simdgroup]
-  threadgroup float* part_sum = (threadgroup float*)part_sum4;
+  threadgroup float4 part_max[kRows];
+  threadgroup float4 part_sum[kRows];
+  threadgroup float row_max[2 * kRows];
+  threadgroup float rescale[8 * kRows];
 
   const uint h = tg.x;
   const uint r0 = tg.y * kRows;
@@ -82,13 +78,8 @@ kernel void k_attention_prefill(
   for (uint r = 0; r < kRows; ++r) {
     q[tid * kRows + r] = r < nr ? half(qr[(ulong)r * p.q_stride] * p.scale) : 0.0h;
   }
-  for (uint i = tid; i < 4 * 64; i += 128) {
-    rescale[i] = 0.0f;
-  }
-  if (tid < kRows) {
-    row_max[tid] = kNegLarge;
-  }
-  part_sum[tid] = 0.0f;
+  OnlineSoftmax<kRows, kKeys> softmax = {score, part_max, part_sum, row_max, rescale, 0};
+  softmax.start(tid, sg, lane);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   device const half* kh = k_cache + (ulong)g * p.capacity * kDim;
@@ -96,7 +87,6 @@ kernel void k_attention_prefill(
   simdgroup_float8x8 acc[16];  // [4 row blocks][4 dim blocks]
   SDX_UNROLL for (ushort i = 0; i < 16; ++i) { acc[i] = make_filled_simdgroup_matrix<float, 8>(0); }
 
-  uint old_max = 0;  // which half of row_max holds the current maximum
   for (uint j0 = begin; j0 < end; j0 += kKeys) {
     const uint slot0 = j0 % p.capacity;
     // Scores of keys [first, first + 32).
@@ -118,49 +108,11 @@ kernel void k_attention_prefill(
       simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // The softmax, one row per lane. Row r attends the last `window` keys up to pos0 + r0 + r, here
-    // [below, in_reach) of this simdgroup's 32; the rows past nr are never read.
-    threadgroup float4* row = (threadgroup float4*)(mine + lane * kKeys);
+    // Row r attends the last `window` keys up to pos0 + r0 + r.
     const uint reach = p.pos0 + r0 + min(lane, nr - 1) + 1;
     const uint in_reach = first < reach ? min(32u, reach - first) : 0;
     const uint row_begin = reach - min(reach, p.window);
-    const uint below = first < row_begin ? min(32u, row_begin - first) : 0;
-    const bool whole = in_reach == 32 && below == 0;
-    float4 mx = kNegLarge;
-    if (whole) {
-      SDX_UNROLL for (uint k = 0; k < 8; ++k) { mx = max(mx, row[k]); }
-    } else {
-      SDX_UNROLL for (uint k = 0; k < 8; ++k) {
-        const uint4 at = 4 * k + uint4(0, 1, 2, 3);
-        row[k] = select(float4(kNegLarge), row[k], at >= below && at < in_reach);
-        mx = max(mx, row[k]);
-      }
-    }
-    part_max[4 * lane + sg] = max(max(mx.x, mx.y), max(mx.z, mx.w));
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // Weights relative to the new maximum.
-    const float4 pm = part_max4[lane];
-    const float m_old = row_max[old_max + lane];
-    const float m_new = max(m_old, max(max(pm.x, pm.y), max(pm.z, pm.w)));
-    const float corr = exp(m_old - m_new);
-    float4 sum = 0.0f;
-    SDX_UNROLL for (uint k = 0; k < 8; ++k) {
-      float4 pj = exp(row[k] - m_new);
-      if (!whole) {
-        const uint4 at = 4 * k + uint4(0, 1, 2, 3);
-        pj = select(float4(0.0f), pj, at >= below && at < in_reach);
-      }
-      row[k] = pj;
-      sum += pj;
-    }
-    part_sum[4 * lane + sg] = part_sum[4 * lane + sg] * corr + sum.x + sum.y + sum.z + sum.w;
-    if (sg == 0) {
-      row_max[(old_max ^ kRows) + lane] = m_new;
-      rescale[64 * (lane / 8) + 9 * (lane % 8)] = corr;
-    }
-    old_max ^= kRows;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    softmax.step(sg, lane, first < row_begin ? min(32u, row_begin - first) : 0, in_reach);
 
     // acc = diag(corr) acc + P V for dims [32 sg, 32 sg + 32).
     if (j0 != begin) {
@@ -196,7 +148,6 @@ kernel void k_attention_prefill(
   threadgroup_barrier(mem_flags::mem_threadgroup);
   device float* o = out + (ulong)r0 * p.out_stride + (ulong)h * kDim + tid;
   for (uint r = 0; r < nr; ++r) {
-    const float4 ps = part_sum4[r];
-    o[(ulong)r * p.out_stride] = score[r * kDim + tid] / (ps.x + ps.y + ps.z + ps.w);
+    o[(ulong)r * p.out_stride] = score[r * kDim + tid] / softmax.total(r);
   }
 }

@@ -96,6 +96,8 @@ def words_option(sdx: Path, out: Path) -> list[str]:
     """The probe's option for real prompts, for a model whose time depends on them."""
     with sdx.open("rb") as f:
         header = json.loads(f.read(int.from_bytes(f.read(16)[8:], "little")))
-    if all(layer["ffn"]["kind"] != "moe" for layer in header["arch"]["layers"]["pattern"]):
+    layers = header["arch"]["layers"]  # all of them, or a pattern that repeats
+    pattern = layers["pattern"] if isinstance(layers, dict) else layers
+    if all(layer["ffn"]["kind"] != "moe" for layer in pattern):
         return []
     return ["--words", str(write(out / f"{sdx.parent.name}-words.json", spoken(sdx)))]

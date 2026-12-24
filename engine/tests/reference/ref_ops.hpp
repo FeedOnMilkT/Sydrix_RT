@@ -5,6 +5,7 @@
 // ref_forward.cpp composes these into a whole forward pass.
 #include <cstddef>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace sydrix::test::ref {
@@ -61,15 +62,58 @@ std::vector<float> causal_attention(std::span<const float> q, size_t q_stride,
                                     size_t kv_stride, size_t T, size_t n_heads, size_t n_kv_heads,
                                     size_t head_dim, float scale, size_t window = 0);
 
+// Kimi delta attention of a whole sequence (arch-descriptor.md §4.2), in double, with S as a
+// [D, D] matrix per head. proj [T, 5 H D + H]: q, k, f, g, b, v; conv [3 H D, taps], whose last
+// weight is that of the current token. Returns [T, H * D], the input of the output matrix.
+struct Kda {
+  size_t heads = 0, dim = 0, taps = 0;
+  double decay_floor = 0.0;
+  std::span<const float> conv, decay_bias, decay_scale, o_norm;
+  float eps = 0.0F, offset = 0.0F;
+};
+std::vector<float> kda(std::span<const float> proj, size_t T, const Kda& p);
+
+// Gated multi-head latent attention (§4.3) with the keys and values of every head written out.
+// down [T, q_rank + kv_rank + R + H] with normalized latents, q [T, H, nope + R], k_up_t [H,
+// kv_rank, nope], v_up [H, v_dim, kv_rank]. Returns [T, H * v_dim].
+struct GatedMla {
+  size_t heads = 0, q_rank = 0, kv_rank = 0, nope = 0, v_dim = 0;
+  std::span<const float> freqs;  // R / 2
+  RopePairing pairing = RopePairing::kGptj;
+  std::span<const float> k_up_t, v_up;
+};
+std::vector<float> gated_mla(std::span<const float> down, std::span<const float> q, size_t T,
+                             const GatedMla& p);
+
 // gate_up [T, 2 * I] holds gate in columns [0, I) and up in [I, 2I) of every row; returns
 // silu(gate) * up as [T, I].
 std::vector<float> swiglu(std::span<const float> gate_up, size_t T, size_t I);
 
-// Mixture of experts, one token and one expert at a time: p = softmax(router x), the top_k largest
-// (scaled to sum up to 1 with `norm_topk`), out = sum of p_e * down_e(silu(gate_e x) * up_e x).
-// router [E, H], gate_up [E, 2 I, H] (gate rows, then up rows), down [E, H, I]; returns [T, H].
+// How the experts of a token are chosen and weighted (arch-descriptor.md §4.4): scores = softmax of
+// the logits, or the sigmoid of each; the top_k largest of score + bias, with groups_used < groups
+// among the groups (ranges of experts) with the largest sums of their two best; weights = scale *
+// score, with `norm_topk` over the sum of the chosen scores.
+struct Router {
+  size_t top_k = 1;
+  bool norm_topk = false;
+  bool sigmoid = false;
+  float scale = 1.0F;
+  std::span<const float> bias = {};
+  size_t groups = 1;
+  size_t groups_used = 1;
+};
+
+// (expert, weight) of one token, from the logits of its experts. *margin: by how much the closest
+// decision was made, between two experts or two groups.
+std::vector<std::pair<size_t, double>> route(std::span<const float> logits, const Router& r,
+                                             double* margin = nullptr);
+
+// Mixture of experts, one token and one expert at a time: out = sum of p_e * down_e(silu(gate_e x)
+// * up_e x) over the chosen experts, plus the `shared` last ones of the stacked weights with p = 1.
+// router [E, H], gate_up [E + shared, 2 I, H] (gate rows, then up rows), down [E + shared, H, I];
+// returns [T, H].
 std::vector<float> moe(std::span<const float> x, std::span<const float> router,
                        std::span<const float> gate_up, std::span<const float> down, size_t T,
-                       size_t H, size_t I, size_t E, size_t top_k, bool norm_topk);
+                       size_t H, size_t I, size_t E, const Router& r, size_t shared = 0);
 
 }  // namespace sydrix::test::ref

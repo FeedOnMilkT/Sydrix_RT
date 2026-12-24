@@ -492,9 +492,12 @@ sdx_status sdx_session_state_info(const sdx_session* session, uint64_t* out_byte
       return invalid("sdx_session_state_info: null argument");
     }
     const auto info = session->impl->state_info();
-    *out_bytes_per_token = info.bytes_per_token;
-    *out_layout_id = info.layout_id;
-    *out_window = info.window;
+    if (!info.is_ok()) {
+      return report(info.status());
+    }
+    *out_bytes_per_token = info.value().bytes_per_token;
+    *out_layout_id = info.value().layout_id;
+    *out_window = info.value().window;
     return SDX_OK;
   });
 }

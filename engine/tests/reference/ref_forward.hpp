@@ -21,4 +21,9 @@ struct RefOutput {
 RefOutput ref_forward(const runtime::ExecutionPlan& plan, const uint8_t* file_base,
                       std::span<const int32_t> tokens, bool want_taps);
 
+// By how much a mixture-of-experts layer decided for the experts of every token (ref::route()). x:
+// [T, hidden], what goes into the norm before the FFN.
+std::vector<double> route_margins(const runtime::ExecutionPlan& plan, const uint8_t* base,
+                                  size_t layer, std::vector<float> x);
+
 }  // namespace sydrix::test

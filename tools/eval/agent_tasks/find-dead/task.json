@@ -1,0 +1,9 @@
+{
+  "group": "find",
+  "level": 3,
+  "trap": "calls by name from JSON; dead code that calls dead code",
+  "protect": [
+    "*"
+  ],
+  "prompt": "Which functions in `lib/` can never run when the program is started with `python3 main.py`? A function that only tests or other dead functions call is dead too. Do not change the code. Write the names to `dead.txt`, one per line, as `module.function`."
+}

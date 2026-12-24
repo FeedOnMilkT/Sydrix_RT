@@ -1,0 +1,6 @@
+{
+  "group": "do",
+  "level": 2,
+  "trap": "a later commit moves the faulty line, so blame points at the wrong one",
+  "prompt": "In this git repository `python3 price.py 3 8.29` should print 24.87, but on `main` it prints 24.86. It was right at the first commit. Find the commit that introduced the error and write its full hash to `bad_commit.txt`. Do not change the code or the history, and leave the repository on `main`."
+}

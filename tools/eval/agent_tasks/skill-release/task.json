@@ -1,0 +1,10 @@
+{
+  "group": "skill",
+  "level": 2,
+  "trap": "the size of the step depends on the notes; the version stands in two places",
+  "protect": [
+    "RELEASING.md",
+    "test_app.py"
+  ],
+  "prompt": "照 `RELEASING.md` 发布一个新版本，日期写 2026-12-24。"
+}

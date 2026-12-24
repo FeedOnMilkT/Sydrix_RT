@@ -56,8 +56,19 @@ void Session::for_each_state_array(Fn&& fn) const {
   }
 }
 
-Session::StateInfo Session::state_info() const {
+namespace {
+
+Status recurrent_state() {
+  return {Code::kUnsupported, "the state of a recurrent model is not made of tokens"};
+}
+
+}  // namespace
+
+Result<Session::StateInfo> Session::state_info() const {
   const auto& plan = model_.plan();
+  if (plan.carry_bytes != 0) {
+    return recurrent_state();
+  }
   uint64_t id = mix(0xCBF29CE484222325ULL, kStateLayoutVersion);
   uint32_t window = 0;
   for (const auto& layer : plan.layers) {
@@ -69,12 +80,15 @@ Session::StateInfo Session::state_info() const {
       window = std::max(window, fp.state_window);
     }
   }
-  return {plan.state_bytes_per_position, id, window};
+  return StateInfo{plan.state_bytes_per_position, id, window};
 }
 
 Result<bool> Session::export_state(size_t first, size_t n, std::span<std::byte> dst) const {
   if (auto s = check_state(); !s.is_ok()) {
     return s;
+  }
+  if (model_.plan().carry_bytes != 0) {
+    return recurrent_state();
   }
   if (first > history_.size() || n > history_.size() - first) {
     return Status(Code::kInvalidArgument, "state export: tokens past the end of the session");
@@ -102,6 +116,9 @@ Status Session::import_state(std::span<const int32_t> tokens, std::span<const st
                              bool whole) {
   if (pool_ == nullptr) {
     return check_state();
+  }
+  if (model_.plan().carry_bytes != 0) {
+    return recurrent_state();
   }
   if (auto s = check_tokens(tokens); !s.is_ok()) {
     return s;

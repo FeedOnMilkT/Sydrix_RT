@@ -143,21 +143,39 @@ pub fn json_to_value(json: &str) -> Result<Value> {
     serde_json::from_str::<Value>(json).map_err(|e| ChatError::Invalid(format!("bad JSON: {e}")))
 }
 
-/// Python `json.dumps(value, ensure_ascii=False)` (transformers' `tojson`; `indent` honoured).
+/// Python `json.dumps(value, ensure_ascii=False)` (transformers' `tojson`; `indent` honoured, and
+/// `ensure_ascii`, which some templates spell out although `False` is the default).
 fn tojson(value: &Value, kwargs: Kwargs) -> std::result::Result<Value, Error> {
     let indent: Option<usize> = kwargs.get("indent")?;
+    let ascii: Option<bool> = kwargs.get("ensure_ascii")?;
     kwargs.assert_all_used()?;
     let mut out = String::new();
-    write_json(value, indent, 0, &mut out)?;
+    write_json(
+        value,
+        Style {
+            indent,
+            ascii: ascii.unwrap_or(false),
+        },
+        0,
+        &mut out,
+    )?;
     Ok(Value::from_safe_string(out))
+}
+
+#[derive(Clone, Copy)]
+struct Style {
+    indent: Option<usize>,
+    /// Escape everything outside ASCII as `\uXXXX`.
+    ascii: bool,
 }
 
 fn write_json(
     v: &Value,
-    indent: Option<usize>,
+    style: Style,
     depth: usize,
     out: &mut String,
 ) -> std::result::Result<(), Error> {
+    let indent = style.indent;
     let newline = |out: &mut String, depth: usize| {
         if let Some(n) = indent {
             out.push('\n');
@@ -176,7 +194,7 @@ fn write_json(
                 out.push_str(&python_float(f));
             }
         }
-        ValueKind::String => write_json_str(v.as_str().unwrap_or_default(), out),
+        ValueKind::String => write_json_str(v.as_str().unwrap_or_default(), style.ascii, out),
         ValueKind::Seq | ValueKind::Iterable => {
             let items: Vec<Value> = v.try_iter()?.collect();
             out.push('[');
@@ -185,7 +203,7 @@ fn write_json(
                     out.push_str(item_sep);
                 }
                 newline(out, depth + 1);
-                write_json(item, indent, depth + 1, out)?;
+                write_json(item, style, depth + 1, out)?;
             }
             if !items.is_empty() {
                 newline(out, depth);
@@ -200,9 +218,9 @@ fn write_json(
                     out.push_str(item_sep);
                 }
                 newline(out, depth + 1);
-                write_json_str(&key.to_string(), out);
+                write_json_str(&key.to_string(), style.ascii, out);
                 out.push_str(": ");
-                write_json(&v.get_item(key)?, indent, depth + 1, out)?;
+                write_json(&v.get_item(key)?, style, depth + 1, out)?;
             }
             if !keys.is_empty() {
                 newline(out, depth);
@@ -244,7 +262,7 @@ fn python_float(f: f64) -> String {
     s
 }
 
-fn write_json_str(s: &str, out: &mut String) {
+fn write_json_str(s: &str, ascii: bool, out: &mut String) {
     out.push('"');
     for c in s.chars() {
         match c {
@@ -256,6 +274,12 @@ fn write_json_str(s: &str, out: &mut String) {
             '\u{08}' => out.push_str("\\b"),
             '\u{0c}' => out.push_str("\\f"),
             c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if ascii && !c.is_ascii() => {
+                // UTF-16, so outside the BMP a surrogate pair, as Python writes it.
+                for unit in c.encode_utf16(&mut [0; 2]) {
+                    out.push_str(&format!("\\u{unit:04x}"));
+                }
+            }
             c => out.push(c),
         }
     }
@@ -267,9 +291,17 @@ mod tests {
     use super::*;
 
     fn dumps(json: &str) -> Result<String> {
+        dumps_with(json, false)
+    }
+
+    fn dumps_with(json: &str, ascii: bool) -> Result<String> {
         let v = json_to_value(json)?;
+        let style = Style {
+            indent: None,
+            ascii,
+        };
         let mut out = String::new();
-        write_json(&v, None, 0, &mut out).map_err(|e| ChatError::Template(e.to_string()))?;
+        write_json(&v, style, 0, &mut out).map_err(|e| ChatError::Template(e.to_string()))?;
         Ok(out)
     }
 
@@ -283,6 +315,11 @@ mod tests {
         assert_eq!(dumps("[]")?, "[]");
         assert_eq!(dumps("{}")?, "{}");
         assert_eq!(dumps(r#""\u0001""#)?, r#""\u0001""#);
+        // ensure_ascii=True
+        assert_eq!(
+            dumps_with(r#"{"中": "é🦀"}"#, true)?,
+            r#"{"\u4e2d": "\u00e9\ud83e\udd80"}"#
+        );
         assert_eq!(python_float(1e-7), "1e-07");
         assert_eq!(python_float(1.5e20), "1.5e+20");
         assert_eq!(python_float(123.25), "123.25");
@@ -292,12 +329,15 @@ mod tests {
     #[test]
     fn python_string_methods_and_namespace() -> Result<()> {
         let t = ChatTemplate::new(
-            "{%- set ns = namespace(n=0) %}{% for m in messages[::-1] %}{% if m.content.startswith('a') %}{% set ns.n = ns.n + 1 %}{% endif %}{% endfor %}{{ ns.n }}|{{ 'x</think>\\ny'.split('</think>')[-1].lstrip('\\n') }}|{{ '\\nz\\n'.strip('\\n') }}".into(),
+            "{{ [1, 'é'] | tojson(ensure_ascii=False) }}{%- set ns = namespace(n=0) %}{% for m in messages[::-1] %}{% if m.content.startswith('a') %}{% set ns.n = ns.n + 1 %}{% endif %}{% endfor %}{{ ns.n }}|{{ 'x</think>\\ny'.split('</think>')[-1].lstrip('\\n') }}|{{ '\\nz\\n'.strip('\\n') }}".into(),
             String::new(),
             String::new(),
         )?;
         let messages = json_to_value(r#"[{"content":"ab"},{"content":"b"},{"content":"ac"}]"#)?;
-        assert_eq!(t.render(&messages, &RenderOptions::default())?, "2|y|z");
+        assert_eq!(
+            t.render(&messages, &RenderOptions::default())?,
+            "[1, \"é\"]2|y|z"
+        );
         Ok(())
     }
 }

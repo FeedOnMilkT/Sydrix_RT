@@ -1,0 +1,58 @@
+# Golden cases for Ling-3.0-tiny (inclusionAI, BailingMoeV3: ADR-003 tier 3, P6): 24 layers, three
+# Kimi Delta Attention (KDA, recurrent) layers then one gated MLA layer, repeated; layer 0 has a
+# dense FFN, the rest MoE (128 experts, 8 per token in 4 of 8 groups, one shared expert). The
+# model has no small size, so both sides are cut to 4 layers (0 = KDA + dense FFN, 1 and 2 = KDA +
+# MoE, 3 = MLA + MoE, the first period of layer_types): the reference is tools/golden/
+# bailing_hybrid.py (plain PyTorch; the original code needs fla's CUDA kernels) with the Q4_K_M
+# GGUF's dequantized weights of those layers; the engine runs the same cut converted by
+# `sydrix convert --layers 4` into the golden directory (see test_golden.cpp). A truncated model
+# writes nonsense, so there are no greedy or chat cases. Exported by
+# `scripts/dev golden tests/golden/ling-3.0-tiny-4l-q4_k_m.toml`.
+
+[model]
+id = "ling-3.0-tiny-4l-q4_k_m"
+hf = "inclusionAI/Ling-3.0-tiny"     # config + tokenizer
+revision = "9a98e35fe1c9ee255f78dd64771c7ae15a799481"
+dtype = "float32"
+
+[model.gguf]
+hf = "inclusionAI/Ling-3.0-tiny-GGUF"
+revision = "01b850e29ed5b44e2b810160ff980a9bb353296f"
+file = "Ling-3.0-tiny-Q4_K_M.gguf"
+layers = 4
+
+# Thresholds (cosine >= 0.999, top-1 >= 99%) live in engine/tests/test_golden.cpp.
+
+[[case]]
+name = "prefill-en"
+kind = "prefill"
+text = "The capital of France is"
+
+[[case]]
+name = "prefill-zh"
+kind = "prefill"
+text = "统一内存架构让 CPU、GPU 和神经网络引擎共享同一块物理内存，"
+
+[[case]]
+name = "prefill-code"
+kind = "prefill"
+text = "fn align_up(value: u64, alignment: u64) -> u64 {\n"
+
+# The three prompts above are 5 to 23 tokens: too short for a recurrent state to show drift. This
+# one is 256 tokens (the start of the text tf-long reads), with all the per-layer dumps; KDA
+# prefill beyond 64 tokens takes a different (chunked) kernel path in the original.
+[[case]]
+name = "prefill-long"
+kind = "prefill"
+git_commit = "815396e"
+path = "docs/dev/development-plan.md"
+max_tokens = 256
+
+# Long enough to run the KDA state through 1400 steps; per-position argmax / top-k only.
+[[case]]
+name = "tf-long"
+kind = "teacher_forced"
+git_commit = "815396e"
+path = "docs/dev/development-plan.md"  # mixed Chinese / English / Markdown, 9k+ tokens
+max_tokens = 1400
+topk = 32

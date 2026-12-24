@@ -1,0 +1,9 @@
+{
+  "group": "do",
+  "level": 2,
+  "trap": "two date formats, amounts as text, corrected orders",
+  "protect": [
+    "orders.csv"
+  ],
+  "prompt": "把 `orders.csv` 按月汇总，写到 `report.json`。规则：\n- 同一个 `id` 出现多次时，以最后一行为准。\n- 日期有两种写法：`2026-03-01`，或 `01/03/2026`（日/月/年）。\n- 金额可能带 `¥`、千位逗号和空格；金额为空的行忽略。\n- `status` 为 `paid` 的加上金额，`refunded` 的减去金额，`cancelled` 的忽略。\n结果格式：`{\"2026-01\": {\"orders\": 3, \"total\": 123.45}, ...}`，按月份排序；`orders` 只数 `paid` 的行，`total` 保留两位小数。不要改 `orders.csv`。"
+}

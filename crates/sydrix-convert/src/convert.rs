@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
-use crate::arch::{self, ArchError, ArchPlan};
+use crate::arch::{self, ArchError, ArchPlan, OutTensor};
 use crate::dtype::{self, DtypeError};
 use crate::sdx::{self, Dtype, TENSOR_ALIGNMENT, TensorSpec, WriteError, align_up};
-use crate::source::{HfSnapshot, SourceError, SrcType, WeightSet};
+use crate::source::{HfSnapshot, SourceError, SourceTensor, SrcType, WeightSet};
 
 /// Tokenizer files copied next to the `.sdx` (sdx-format.md §2.2 `tokenizer`), if present.
 const TOKENIZER_FILES: &[&str] = &[
@@ -77,6 +77,18 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> ConvertError + '_ {
     }
 }
 
+/// The shape of a source tensor as compared with the planned output. A plain tensor may come
+/// from a source with extra singleton dims (GGUF stores a conv kernel as `[c, 1, k]` and a
+/// per-head scalar as `[h, 1]`); they are dropped.
+fn source_shape(out: &OutTensor, shape: &[usize]) -> Vec<u64> {
+    let keep_all = out.groups > 1 || shape.len() <= out.shape.len();
+    shape
+        .iter()
+        .filter(|&&d| keep_all || d != 1)
+        .map(|&d| d as u64)
+        .collect()
+}
+
 /// Checks the plan against the actual weights before anything is written: every planned source
 /// exists with a matching shape, every source tensor is used exactly once (an unmapped tensor
 /// means the family module misunderstands this checkpoint), and dropped duplicates really are
@@ -85,16 +97,17 @@ fn check_plan(plan: &ArchPlan, weights: &WeightSet, truncated: bool) -> Result<(
     let mut used = BTreeSet::new();
     for out in &plan.tensors {
         let mut rows = 0_u64;
-        for name in &out.sources {
+        for (idx, name) in out.sources.iter().enumerate() {
             if !used.insert(name.as_str()) {
                 return Err(ConvertError::Check(format!("source '{name}' used twice")));
             }
             let src = weights.get(name).ok_or_else(|| {
                 ConvertError::Check(format!("'{}' needs missing source '{name}'", out.name))
             })?;
-            let shape: Vec<u64> = src.shape.iter().map(|&d| d as u64).collect();
+            let shape = source_shape(out, src.shape);
+            let grouped = out.is_grouped(idx);
             // Grouped sources are `[groups, r, in]` stacks that contribute `groups * r` rows.
-            let fits = if out.groups == 1 {
+            let fits = if !grouped {
                 shape.len() == out.shape.len() && shape[1..] == out.shape[1..]
             } else {
                 out.shape.len() == 2
@@ -109,10 +122,10 @@ fn check_plan(plan: &ArchPlan, weights: &WeightSet, truncated: bool) -> Result<(
                     out.name, out.shape, out.groups
                 )));
             }
-            rows += if out.groups == 1 {
-                shape[0]
-            } else {
+            rows += if grouped {
                 shape[0] * shape[1]
+            } else {
+                shape[0]
             };
         }
         if rows != out.shape[0] {
@@ -173,13 +186,16 @@ struct Segment {
     sources: Vec<String>,
     /// See [`OutTensor::groups`].
     groups: u64,
+    /// See [`OutTensor::tail`].
+    tail: usize,
 }
 
 /// Splits the planned tensors into what is written. 1-D tensors are f32. A matrix whose sources
 /// all store as the same dtype is one tensor; otherwise (e.g. Q4_K_M: Q/K in Q4_K, V in Q6_K)
 /// each run of consecutive same-dtype sources becomes a row part `<name>.part<k>`
 /// (arch-descriptor.md §5) — no source is ever re-quantized to make the types match. Interleaved
-/// (expert) tensors are never split: their sources must share one dtype.
+/// (expert) tensors are never split: their sources, shared experts included, must share one
+/// dtype.
 fn segments(plan: &ArchPlan, weights: &WeightSet) -> Result<Vec<Segment>, ConvertError> {
     let mut out = Vec::new();
     for t in &plan.tensors {
@@ -190,6 +206,7 @@ fn segments(plan: &ArchPlan, weights: &WeightSet) -> Result<Vec<Segment>, Conver
                 shape: t.shape.clone(),
                 sources: t.sources.clone(),
                 groups: 1,
+                tail: 0,
             });
             continue;
         }
@@ -198,9 +215,9 @@ fn segments(plan: &ArchPlan, weights: &WeightSet) -> Result<Vec<Segment>, Conver
             // conversion this converter does not do.
             let all_f32 = t.groups == 1
                 && t.sources.iter().all(|n| {
-                    weights
-                        .get(n)
-                        .is_some_and(|w| w.dtype == SrcType::F32 && w.shape.len() == 2)
+                    weights.get(n).is_some_and(|w| {
+                        w.dtype == SrcType::F32 && source_shape(t, w.shape).len() == 2
+                    })
                 });
             if !all_f32 {
                 return Err(ConvertError::Check(format!(
@@ -214,20 +231,21 @@ fn segments(plan: &ArchPlan, weights: &WeightSet) -> Result<Vec<Segment>, Conver
                 shape: t.shape.clone(),
                 sources: t.sources.clone(),
                 groups: 1,
+                tail: 0,
             });
             continue;
         }
         // (dtype, rows, sources) per run of consecutive sources with the same stored dtype.
         let mut runs: Vec<(Dtype, u64, Vec<String>)> = Vec::new();
-        for name in &t.sources {
+        for (idx, name) in t.sources.iter().enumerate() {
             let src = weights
                 .get(name)
                 .ok_or_else(|| ConvertError::Check(format!("missing source '{name}'")))?;
             let dtype = matrix_dtype(name, src.dtype)?;
-            let rows = if t.groups == 1 {
-                src.shape[0] as u64
-            } else {
+            let rows = if t.is_grouped(idx) {
                 (src.shape[0] * src.shape[1]) as u64
+            } else {
+                src.shape[0] as u64
             };
             match runs.last_mut() {
                 Some((d, r, names)) if *d == dtype => {
@@ -261,15 +279,16 @@ fn segments(plan: &ArchPlan, weights: &WeightSet) -> Result<Vec<Segment>, Conver
                 shape: vec![rows, t.shape[1]],
                 sources,
                 groups: t.groups,
+                tail: t.tail,
             });
         }
     }
     Ok(out)
 }
 
-/// The bytes of one segment. Sources are cut into `groups` equal runs of whole rows and
-/// emitted group by group (source 0's run, source 1's run, ...), so for one group per source
-/// this is plain row concatenation.
+/// The bytes of one segment. The interleaved sources are cut into `groups` equal runs of whole
+/// rows and emitted group by group (source 0's run, source 1's run, ...), so for one group per
+/// source this is plain row concatenation; the `tail` sources follow whole.
 fn produce(seg: &Segment, weights: &WeightSet) -> Result<Vec<u8>, ConvertError> {
     let tag = |source| ConvertError::Dtype {
         tensor: seg.name.clone(),
@@ -291,27 +310,34 @@ fn produce(seg: &Segment, weights: &WeightSet) -> Result<Vec<u8>, ConvertError> 
         .dtype
         .planes()
         .map_or_else(Vec::new, |p| vec![Vec::new(); p.bytes.len()]);
+    let mut append = |src: &SourceTensor, data: &[u8]| -> Result<(), ConvertError> {
+        if seg.dtype == Dtype::F32 {
+            return dtype::append_f32(src.dtype, data, &mut bytes).map_err(tag);
+        }
+        // A matrix must come from the GGUF type this dtype stores losslessly (dtype table).
+        if dtype::gguf_source(seg.dtype) != Some(src.dtype) {
+            return Err(tag(DtypeError::Unsupported(src.dtype)));
+        }
+        if seg.dtype.planes().is_some() {
+            dtype::split_blocks(seg.dtype, data, &mut planes).map_err(tag)
+        } else {
+            bytes.extend_from_slice(data); // f16: bit-exact copy, no planes
+            Ok(())
+        }
+    };
+    let (stacks, tail) = sources.split_at(sources.len() - seg.tail);
     for group in 0..groups {
-        for (src, name) in sources.iter().zip(&seg.sources) {
+        for (src, name) in stacks.iter().zip(&seg.sources) {
             let run = src.data.len() / groups;
             let data = src
                 .data
                 .get(group * run..(group + 1) * run)
                 .ok_or_else(|| ConvertError::Check(format!("'{name}': bad group size")))?;
-            if seg.dtype == Dtype::F32 {
-                dtype::append_f32(src.dtype, data, &mut bytes).map_err(tag)?;
-                continue;
-            }
-            // A matrix must come from the GGUF type this dtype stores losslessly (dtype table).
-            if dtype::gguf_source(seg.dtype) != Some(src.dtype) {
-                return Err(tag(DtypeError::Unsupported(src.dtype)));
-            }
-            if seg.dtype.planes().is_some() {
-                dtype::split_blocks(seg.dtype, data, &mut planes).map_err(tag)?;
-            } else {
-                bytes.extend_from_slice(data); // f16: bit-exact copy, no planes
-            }
+            append(src, data)?;
         }
+    }
+    for src in tail {
+        append(src, src.data)?;
     }
     for plane in planes {
         bytes.resize(align_up(bytes.len() as u64, TENSOR_ALIGNMENT) as usize, 0);

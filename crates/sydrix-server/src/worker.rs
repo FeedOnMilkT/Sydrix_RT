@@ -95,6 +95,8 @@ pub enum GenEvent {
 pub enum GenErrorKind {
     /// The prompt does not fit the session's context: the client's request is at fault.
     ContextOverflow,
+    /// The model or its session does not fit next to other programs right now: worth another try.
+    OutOfMemory,
     /// Anything else that went wrong while serving the request.
     Internal,
 }
@@ -107,17 +109,13 @@ pub struct GenError {
 }
 
 impl GenError {
-    fn internal(message: impl Into<String>) -> Self {
-        Self {
-            kind: GenErrorKind::Internal,
-            message: message.into(),
-        }
-    }
-
-    /// Classifies what `State::generate` returned.
+    /// Classifies what loading, creating a session, or `State::generate` returned.
     fn from_anyhow(e: &anyhow::Error) -> Self {
+        let engine = e.downcast_ref::<sydrix::Error>().map(|e| e.kind);
         let kind = if e.downcast_ref::<ContextOverflow>().is_some() {
             GenErrorKind::ContextOverflow
+        } else if engine == Some(sydrix::ErrorKind::OutOfMemory) {
+            GenErrorKind::OutOfMemory
         } else {
             GenErrorKind::Internal
         };
@@ -350,7 +348,7 @@ impl EngineThread {
                         return;
                     }
                     if let Some(job) = pending_job.take() {
-                        send_job_error(job, format!("{e:#}"));
+                        send_job_error(job, &e);
                     }
                     // Wait for the next job before retrying load.
                     match next_request(&jobs) {
@@ -373,7 +371,7 @@ impl EngineThread {
                             return;
                         }
                         if let Some(job) = pending_job.take() {
-                            send_job_error(job, format!("{err:#}"));
+                            send_job_error(job, &err);
                         }
                         if policy.release_model_on_pressure {
                             break;
@@ -540,13 +538,13 @@ fn next_request(jobs: &Receiver<Job>) -> Option<Job> {
     }
 }
 
-fn send_job_error(job: Job, message: String) {
+fn send_job_error(job: Job, e: &anyhow::Error) {
     let events = match job {
         Job::Chat(req) => req.events,
         Job::Raw(req) => req.events,
         Job::Watchdog => return,
     };
-    let _ = events.send(GenEvent::Error(GenError::internal(message)));
+    let _ = events.send(GenEvent::Error(GenError::from_anyhow(e)));
 }
 
 /// Raw completion: every piece of text is content.
@@ -567,8 +565,7 @@ impl State<'_, '_> {
         req: ChatRequest,
         cache: Option<&mut SessionCache>,
     ) -> anyhow::Result<()> {
-        let (_, prompt) = self.chat.prompt_tokens(&req.messages, &req.render)?;
-        let mut parser = (self.chat.format.parser)();
+        let (prompt, mut parser) = self.chat.start_reply(&req.messages, &req.render)?;
         self.generate(&prompt, &req.params, &req.events, parser.as_mut(), cache)
     }
 
@@ -770,5 +767,18 @@ mod tests {
         assert!(!e.message.contains("--ctx"));
         let other = GenError::from_anyhow(&anyhow::anyhow!("device lost"));
         assert_eq!(other.kind, GenErrorKind::Internal);
+    }
+
+    #[test]
+    fn a_lack_of_memory_is_told_apart_from_other_errors() {
+        let engine = |kind| {
+            let message = "no memory left for a session".into();
+            anyhow::Error::from(sydrix::Error { kind, message }).context("creating the session")
+        };
+        let e = GenError::from_anyhow(&engine(sydrix::ErrorKind::OutOfMemory));
+        assert_eq!(e.kind, GenErrorKind::OutOfMemory);
+        assert!(e.message.contains("no memory left"));
+        let e = GenError::from_anyhow(&engine(sydrix::ErrorKind::Device));
+        assert_eq!(e.kind, GenErrorKind::Internal);
     }
 }

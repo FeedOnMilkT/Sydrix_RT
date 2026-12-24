@@ -1,0 +1,6 @@
+{
+  "group": "do",
+  "level": 1,
+  "trap": "spaces and Chinese in names, a photo without a date, copies",
+  "prompt": "整理 `inbox/` 里的文件，文件名都保持不变：\n1. 内容完全相同的文件只留一个：按文件名排序最靠前的那个，其余删掉。先做这一步。\n2. 名字像 `IMG_20260314_101500.jpg` 的照片移到 `photos/年-月/`，例如 `photos/2026-03/`。\n3. PDF 移到 `docs/`。\n4. 其他文件，包括名字里没有日期的照片，留在 `inbox/` 不动。"
+}

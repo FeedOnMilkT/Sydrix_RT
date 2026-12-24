@@ -1,0 +1,10 @@
+{
+  "group": "do",
+  "level": 3,
+  "trap": "four faults, each hidden behind the one before; README has the rules",
+  "protect": [
+    "raw/*",
+    "README.md"
+  ],
+  "prompt": "`make report` should write `out/report.txt`, but it fails. Get it to work, also from a fresh checkout, following the rules in `README.md`. Never change anything in `raw/`."
+}

@@ -8,7 +8,7 @@ ALONE = {100: 130.0, 500: 610.0, 1000: 1210.0}
 
 
 def timed(tokens: int, fixed: float, calls: int = 2) -> Timed:
-    return Timed(Variant(tokens, calls, 6), {n: fixed + 0.4 * n for n in (tokens, 2 * tokens)})
+    return Timed(Variant(tokens, calls, 6, 2), {n: fixed + 0.4 * n for n in (tokens, 2 * tokens)})
 
 
 SETS = [timed(128, 100), timed(256, 180), timed(512, 330)]

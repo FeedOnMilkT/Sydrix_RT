@@ -26,8 +26,9 @@ class PassPlanner {
   // How long that plan takes.
   [[nodiscard]] double milliseconds(size_t remaining, size_t context, bool asleep) const;
 
-  // From now on plans only with these sets, by index; none = the GPU alone. For tools.
-  void share_only(std::span<const uint32_t> sets);
+  // From now on plans only with these sets, by index; none = the GPU alone. `always`: shares every
+  // pass that they can take, however long that takes. For tools.
+  void share_only(std::span<const uint32_t> sets, bool always = false);
 
   // Tokens of a shared pass are a multiple of this unless it is the last one: two chunks of whole
   // tiles of the GPU's matrix products.
@@ -53,6 +54,7 @@ class PassPlanner {
   Times alone_;
   double wake_ms_ = 0.0;
   std::vector<Set> sets_;
+  bool always_ = false;
 };
 
 }  // namespace sydrix::runtime

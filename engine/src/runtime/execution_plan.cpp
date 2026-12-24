@@ -46,7 +46,10 @@ struct TensorRequirement {
 class Binder final : public blocks::WeightBinder {
  public:
   Binder(const format::SdxHeader& header, ExecutionPlan& plan)
-      : header_(header), shapes_(plan.matrix_shapes), head_shapes_(plan.head_shapes) {
+      : header_(header),
+        shapes_(plan.matrix_shapes),
+        head_shapes_(plan.head_shapes),
+        op_sets_(plan.op_sets) {
     for (const auto& t : header.tensors) {
       by_name_.emplace(t.name, &t);
     }
@@ -76,13 +79,16 @@ class Binder final : public blocks::WeightBinder {
   // Files the part under its shape, so that the backend selects its kernels once, at load.
   void assign_shape(format::MatrixPart& part, uint64_t cols, uint64_t out_width,
                     format::MatrixUse use = format::MatrixUse::kDense) {
-    const format::MatrixShape shape{
-        part.w.dtype,
-        part.rows,
-        static_cast<uint32_t>(cols),
-        static_cast<uint32_t>(out_width),
-        part.stored_rows != 0 ? part.stored_cols : static_cast<uint32_t>(cols),
-        use};
+    file_shape(part, {.dtype = part.w.dtype,
+                      .rows = part.rows,
+                      .cols = static_cast<uint32_t>(cols),
+                      .out_width = static_cast<uint32_t>(out_width),
+                      .stored_cols =
+                          part.stored_rows != 0 ? part.stored_cols : static_cast<uint32_t>(cols),
+                      .in_width = static_cast<uint32_t>(cols),
+                      .use = use});
+  }
+  void file_shape(format::MatrixPart& part, const format::MatrixShape& shape) {
     const auto it = std::find(shapes_.begin(), shapes_.end(), shape);
     part.shape = static_cast<uint32_t>(it - shapes_.begin());
     if (it == shapes_.end()) {
@@ -156,6 +162,26 @@ class Binder final : public blocks::WeightBinder {
     assign_shape(out, cols, rows, use);
     return Status::ok();
   }
+  Status grouped(const std::string& name, const format::GroupedShape& g,
+                 format::MatrixPart& out) override {
+    out = {.w = {},
+           .row0 = 0,
+           .rows = g.rows,
+           .stored_rows = g.groups * g.rows,
+           .stored_cols = g.cols};
+    if (auto st = bind({name, {out.stored_rows, g.cols}}, out.w); !st.is_ok()) {
+      return st;
+    }
+    file_shape(out, {.dtype = out.w.dtype,
+                     .rows = g.rows,
+                     .cols = g.cols,
+                     .out_width = g.groups * g.rows,
+                     .stored_cols = g.cols,
+                     .in_width = g.groups * g.in_part,
+                     .groups = g.groups});
+    return Status::ok();
+  }
+  void uses(backends::metal::OpSet set) override { op_sets_ |= backends::metal::bit(set); }
   void window(uint64_t rows, uint64_t cols, format::MatrixRef& m) override {
     for (auto& part : m.parts) {
       assign_shape(part, cols, rows);
@@ -195,6 +221,7 @@ class Binder final : public blocks::WeightBinder {
   const format::SdxHeader& header_;
   std::vector<format::MatrixShape>& shapes_;
   std::vector<format::HeadShape>& head_shapes_;
+  backends::metal::OpSets& op_sets_;
   std::unordered_map<std::string, const format::SdxTensor*> by_name_;
   std::unordered_set<std::string> used_;
   uint64_t end_ = 0;
@@ -239,8 +266,8 @@ void account(LayerPlan& L, ExecutionPlan& plan) {
   plan.state_bytes_per_position += L.state_bytes_per_position;
   for (const auto* b : {L.mixer.get(), L.ffn.get()}) {
     const auto fp = b->footprint();
-    plan.scratch_bytes_per_row = std::max(plan.scratch_bytes_per_row, fp.scratch_bytes_per_row);
-    plan.scratch_bytes_fixed = std::max(plan.scratch_bytes_fixed, fp.scratch_bytes_fixed);
+    plan.carry_bytes += fp.carry_bytes;
+    plan.prefill_rows = std::max(plan.prefill_rows, std::min(fp.full_speed_rows, kMaxPrefillRows));
   }
   const auto rope = L.mixer->footprint().rope;
   if (rope.rotary_dim == 0) {
@@ -367,6 +394,17 @@ std::vector<float> rope_inv_freq(const ExecutionPlan& plan) {
     }
   }
   return table;
+}
+
+uint64_t ExecutionPlan::scratch_bytes(uint32_t rows) const {
+  uint64_t most = 0;
+  for (const auto& layer : layers) {
+    for (const auto* block : {layer.mixer.get(), layer.ffn.get()}) {
+      const auto fp = block->footprint();
+      most = std::max(most, rows * fp.scratch_bytes_per_row + fp.scratch_bytes_fixed);
+    }
+  }
+  return most;
 }
 
 }  // namespace sydrix::runtime

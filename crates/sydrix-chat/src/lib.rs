@@ -12,7 +12,7 @@ pub mod formats;
 pub mod template;
 pub mod tokenizer;
 
-pub use formats::{ChatFormat, OutputEvent, OutputParser, ToolCall};
+pub use formats::{ChatFormat, OutputEvent, OutputParser, ReplyContext, ToolCall, ToolSchemas};
 pub use template::{ChatTemplate, RenderOptions};
 pub use tokenizer::{Detokenizer, Tokenizer};
 
@@ -77,5 +77,17 @@ impl ChatModel {
         let text = self.template.render(messages, options)?;
         let ids = self.tokenizer.encode(&text)?;
         Ok((text, ids))
+    }
+
+    /// The prompt tokens and the parser for the reply to them. The parser is told what only the
+    /// request knows: the tools, and whether the prompt has opened the reasoning itself.
+    pub fn start_reply(
+        &self,
+        messages: &minijinja::Value,
+        options: &RenderOptions,
+    ) -> Result<(Vec<i32>, Box<dyn OutputParser>)> {
+        let (text, ids) = self.prompt_tokens(messages, options)?;
+        let context = ReplyContext::new(&text, options.tools.as_ref());
+        Ok((ids, (self.format.parser)(&context)))
     }
 }

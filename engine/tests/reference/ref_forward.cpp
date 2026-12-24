@@ -1,12 +1,15 @@
 #include "reference/ref_forward.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 
+#include "blocks/attention/gated_mla.hpp"
 #include "blocks/attention/gqa.hpp"
 #include "blocks/ffn/dense_swiglu.hpp"
 #include "blocks/ffn/moe.hpp"
+#include "blocks/linear_attn/kda.hpp"
 #include "reference/dtype_codec.hpp"
 #include "reference/ref_ops.hpp"
 
@@ -44,6 +47,120 @@ std::vector<float> matmul(const std::vector<float>& x, size_t T, size_t K, const
   return y;
 }
 
+ref::RopePairing pairing(const core::RopeDesc& r) {
+  return r.kind == core::RopeKind::kNeox ? ref::RopePairing::kNeox : ref::RopePairing::kGptj;
+}
+
+std::vector<float> gqa_forward(const blocks::GqaBlock& gqa, const std::vector<float>& x, size_t T,
+                               const core::ArchDescriptor& a, const uint8_t* base) {
+  const auto& g = gqa.params();
+  const auto& w = gqa.weights();
+  const size_t H = a.hidden;
+  const size_t hd = g.head_dim;
+  const size_t qkv_w = g.heads().qkv_width();
+  const size_t q_w = g.heads().q_width();
+  const size_t kv_w = g.heads().kv_width();
+  auto qkv = matmul(x, T, H, base, w.qkv, qkv_w);
+  if (g.bias) {
+    ref::add_bias(qkv, T, qkv_w, load(base, w.bias));
+  }
+  if (g.qk_norm) {
+    ref::qk_norm(qkv, T, qkv_w, g.n_heads, g.n_kv_heads, hd, load(base, w.q_norm),
+                 load(base, w.k_norm), a.norm.eps, a.norm.offset);
+  }
+  double scale = 1.0 / std::sqrt(static_cast<double>(hd));
+  if (const auto& r = g.rope; r.rotary_dim != 0) {
+    const auto freqs =
+        r.yarn ? ref::yarn_freqs(r.rotary_dim, r.theta, r.yarn->factor, r.yarn->original_context,
+                                 r.yarn->beta_fast, r.yarn->beta_slow)
+               : ref::rope_freqs(r.rotary_dim, static_cast<float>(r.theta));
+    ref::rope(qkv, T, qkv_w, g.n_heads + g.n_kv_heads, hd, freqs, pairing(r));
+    if (r.yarn) {  // cos and sin are multiplied by it, so Q and K both are
+      scale *= r.yarn->attention_factor * r.yarn->attention_factor;
+    }
+  }
+  const std::span<const float> qkv_view(qkv);
+  const auto attn = ref::causal_attention(
+      qkv_view, qkv_w, qkv_view.subspan(q_w), qkv_view.subspan(q_w + kv_w), qkv_w, T, g.n_heads,
+      g.n_kv_heads, hd, static_cast<float>(scale), g.window == SDX_ATTN_NO_WINDOW ? 0 : g.window);
+  return matmul(attn, T, q_w, base, w.o, H);
+}
+
+std::vector<float> kda_forward(const blocks::KdaBlock& kda, const std::vector<float>& x, size_t T,
+                               const core::ArchDescriptor& a, const uint8_t* base) {
+  const auto& p = kda.params();
+  const auto& w = kda.weights();
+  const auto conv = load(base, w.state.conv);
+  const auto decay_bias = load(base, w.state.decay_bias);
+  const auto decay_scale = load(base, w.state.decay_scale);
+  const auto o_norm = load(base, w.state.o_norm);
+  const auto y = ref::kda(matmul(x, T, a.hidden, base, w.proj, p.proj_width()), T,
+                          {.heads = p.n_heads,
+                           .dim = p.head_dim,
+                           .taps = p.conv_kernel,
+                           .decay_floor = p.decay_floor,
+                           .conv = conv,
+                           .decay_bias = decay_bias,
+                           .decay_scale = decay_scale,
+                           .o_norm = o_norm,
+                           .eps = a.norm.eps,
+                           .offset = a.norm.offset});
+  return matmul(y, T, p.width(), base, w.o, a.hidden);
+}
+
+std::vector<float> gated_mla_forward(const blocks::GatedMlaBlock& mla, const std::vector<float>& x,
+                                     size_t T, const core::ArchDescriptor& a, const uint8_t* base) {
+  const auto& p = mla.params();
+  const auto& w = mla.weights();
+  const size_t down_w = p.down_width();
+  auto down = matmul(x, T, a.hidden, base, w.down, down_w);
+  ref::rmsnorm_rows(down, T, p.q_rank, down_w, load(base, w.q_norm), a.norm.eps, a.norm.offset);
+  ref::rmsnorm_rows(std::span(down).subspan(p.q_rank), T, p.kv_rank, down_w, load(base, w.kv_norm),
+                    a.norm.eps, a.norm.offset);
+  std::vector<float> q_latent(T * p.q_rank);
+  for (size_t t = 0; t < T; ++t) {
+    std::copy_n(down.begin() + static_cast<ptrdiff_t>(t * down_w), p.q_rank,
+                q_latent.begin() + static_cast<ptrdiff_t>(t * p.q_rank));
+  }
+  const auto q = matmul(q_latent, T, p.q_rank, base, w.q_up, p.q_width());
+  const auto freqs = ref::rope_freqs(p.rope.rotary_dim, static_cast<float>(p.rope.theta));
+  const auto k_up_t = load(base, w.k_up_t.w, size_t{p.n_heads} * p.kv_rank * p.nope_dim);
+  const auto v_up = load(base, w.v_up.w, size_t{p.v_width()} * p.kv_rank);
+  const auto v = ref::gated_mla(down, q, T,
+                                {.heads = p.n_heads,
+                                 .q_rank = p.q_rank,
+                                 .kv_rank = p.kv_rank,
+                                 .nope = p.nope_dim,
+                                 .v_dim = p.v_dim,
+                                 .freqs = freqs,
+                                 .pairing = pairing(p.rope),
+                                 .k_up_t = k_up_t,
+                                 .v_up = v_up});
+  return matmul(v, T, p.v_width(), base, w.o, a.hidden);
+}
+
+std::vector<float> mixer_forward(const blocks::Block& block, const std::vector<float>& x, size_t T,
+                                 const core::ArchDescriptor& a, const uint8_t* base) {
+  switch (block.kind()) {
+    case blocks::BlockKind::kKda:
+      return kda_forward(block_as<blocks::KdaBlock>(block), x, T, a, base);
+    case blocks::BlockKind::kGatedMla:
+      return gated_mla_forward(block_as<blocks::GatedMlaBlock>(block), x, T, a, base);
+    default:
+      return gqa_forward(block_as<blocks::GqaBlock>(block), x, T, a, base);
+  }
+}
+
+ref::Router router_of(const blocks::MoeParams& p, std::span<const float> bias) {
+  return {.top_k = p.top_k,
+          .norm_topk = p.norm_topk,
+          .sigmoid = p.sigmoid,
+          .scale = p.scale,
+          .bias = bias,
+          .groups = p.groups,
+          .groups_used = p.groups_used};
+}
+
 std::vector<float> ffn_forward(const blocks::Block& block, const std::vector<float>& x, size_t T,
                                size_t H, const uint8_t* base) {
   if (block.kind() == blocks::BlockKind::kMoe) {
@@ -51,9 +168,11 @@ std::vector<float> ffn_forward(const blocks::Block& block, const std::vector<flo
     const auto& p = moe.params();
     const auto& w = moe.weights();
     const size_t I = p.expert_intermediate;
-    const size_t n = static_cast<size_t>(p.n_experts) * H * I;
+    const size_t n = static_cast<size_t>(p.stacked()) * H * I;
+    const auto bias = p.bias ? load(base, w.router_bias) : std::vector<float>{};
+    const auto router = router_of(p, bias);
     return ref::moe(x, load(base, w.router), load(base, w.gate_up.w, 2 * n),
-                    load(base, w.down.w, n), T, H, I, p.n_experts, p.top_k, p.norm_topk);
+                    load(base, w.down.w, n), T, H, I, p.n_experts, router, p.n_shared);
   }
   const auto& dense = block_as<blocks::DenseSwigluBlock>(block);
   const size_t I = dense.params().intermediate;
@@ -85,42 +204,9 @@ RefOutput ref_forward(const runtime::ExecutionPlan& plan, const uint8_t* base,
 
   for (size_t li = 0; li < plan.layers.size(); ++li) {
     const auto& L = plan.layers[li];
-    const auto& gqa = block_as<blocks::GqaBlock>(*L.mixer);
-    const auto& g = gqa.params();
-    const auto& gw = gqa.weights();
-    const size_t hd = g.head_dim;
-    const size_t qkv_w = g.heads().qkv_width();
-    const size_t q_w = g.heads().q_width();
-    const size_t kv_w = g.heads().kv_width();
-
     std::vector<float> xn = x;
     ref::rmsnorm_rows(xn, T, H, H, load(base, L.attn_norm), a.norm.eps, a.norm.offset);
-    auto qkv = matmul(xn, T, H, base, gw.qkv, qkv_w);
-    if (g.bias) {
-      ref::add_bias(qkv, T, qkv_w, load(base, gw.bias));
-    }
-    if (g.qk_norm) {
-      ref::qk_norm(qkv, T, qkv_w, g.n_heads, g.n_kv_heads, hd, load(base, gw.q_norm),
-                   load(base, gw.k_norm), a.norm.eps, a.norm.offset);
-    }
-    double scale = 1.0 / std::sqrt(static_cast<double>(hd));
-    if (const auto& r = g.rope; r.rotary_dim != 0) {
-      const auto freqs =
-          r.yarn ? ref::yarn_freqs(r.rotary_dim, r.theta, r.yarn->factor, r.yarn->original_context,
-                                   r.yarn->beta_fast, r.yarn->beta_slow)
-                 : ref::rope_freqs(r.rotary_dim, static_cast<float>(r.theta));
-      ref::rope(
-          qkv, T, qkv_w, g.n_heads + g.n_kv_heads, hd, freqs,
-          r.kind == core::RopeKind::kNeox ? ref::RopePairing::kNeox : ref::RopePairing::kGptj);
-      if (r.yarn) {  // cos and sin are multiplied by it, so Q and K both are
-        scale *= r.yarn->attention_factor * r.yarn->attention_factor;
-      }
-    }
-    const std::span<const float> qkv_view(qkv);
-    const auto attn = ref::causal_attention(
-        qkv_view, qkv_w, qkv_view.subspan(q_w), qkv_view.subspan(q_w + kv_w), qkv_w, T, g.n_heads,
-        g.n_kv_heads, hd, static_cast<float>(scale), g.window == SDX_ATTN_NO_WINDOW ? 0 : g.window);
-    const auto mix = matmul(attn, T, q_w, base, gw.o, H);
+    const auto mix = mixer_forward(*L.mixer, xn, T, a, base);
     for (size_t i = 0; i < x.size(); ++i) {
       x[i] += mix[i];
     }
@@ -147,6 +233,25 @@ RefOutput ref_forward(const runtime::ExecutionPlan& plan, const uint8_t* base,
   }
   out.logits = matmul(x, T, H, base, plan.lm_head, a.vocab_size);
   return out;
+}
+
+std::vector<double> route_margins(const runtime::ExecutionPlan& plan, const uint8_t* base,
+                                  size_t layer, std::vector<float> x) {
+  const auto& L = plan.layers[layer];
+  const auto& moe = block_as<blocks::MoeBlock>(*L.ffn);
+  const auto& p = moe.params();
+  const size_t H = plan.arch.hidden;
+  const size_t T = x.size() / H;
+  ref::rmsnorm_rows(x, T, H, H, load(base, L.ffn_norm), plan.arch.norm.eps, plan.arch.norm.offset);
+  std::vector<float> logits(T * p.n_experts);
+  ref::matmul(x, load(base, moe.weights().router), logits, T, p.n_experts, H, p.n_experts);
+  const auto bias = p.bias ? load(base, moe.weights().router_bias) : std::vector<float>{};
+  std::vector<double> margins(T);
+  for (size_t t = 0; t < T; ++t) {
+    ref::route(std::span(logits).subspan(t * p.n_experts, p.n_experts), router_of(p, bias),
+               &margins[t]);
+  }
+  return margins;
 }
 
 }  // namespace sydrix::test

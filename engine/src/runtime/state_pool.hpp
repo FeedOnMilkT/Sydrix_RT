@@ -25,11 +25,17 @@ class StatePool {
     uint32_t max_logit_rows = 1;  // rows of logits kept (1 = last token only)
     // How far a session can always go back (Session::truncate()) in layers that read a window.
     uint32_t rewind = kRewind;
+    // Copies of the recurrent state, for models that have one: two for the passes, the others to go
+    // back to (CarryBook).
+    uint32_t carry_slots = kCarrySlots;
   };
   // The next prompt of a conversation differs from what the session holds in the last reply at
   // most, usually in a few dozen tokens: chat templates render tool calls anew. A pass may write
   // that many positions anyway, so this costs nothing.
   static constexpr uint32_t kRewind = 1024;
+  // In a conversation of five turns with tool calls, 3 and 4 slots kept as much as 8; with 2, one
+  // prompt had to be computed from the start. The fourth is for going back further than usual.
+  static constexpr uint32_t kCarrySlots = 4;
 
   // Bytes of everything but the per-position state: activations, Block scratch, logits, RoPE
   // table (independent of max_ctx).
@@ -40,7 +46,7 @@ class StatePool {
   // The same for the state of one Block: no more than a ring of its window, the positions that a
   // pass writes before it reads, and those to go back (ADR-016).
   static uint32_t capacity(const blocks::BlockFootprint& block, const Shape& shape);
-  // Per-position state of every layer.
+  // State of every layer: per position, and the slots of the recurrent one.
   static uint64_t state_bytes(const ExecutionPlan& plan, const Shape& shape);
   // A Block that reads the latest `window` positions and keeps `capacity` of them.
   struct Window {

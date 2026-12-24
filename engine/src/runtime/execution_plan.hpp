@@ -27,6 +27,11 @@ struct LayerPlan {
   uint32_t rope_offset = 0;               // where the mixer's table starts in rope_inv_freq()
 };
 
+// Chunks of 512 tokens fill the tiles of any dense matrix. Longer ones only cost memory unless a
+// Block asks for them, and the GpuPacer shortens those that keep the GPU from other programs.
+inline constexpr uint32_t kMinPrefillRows = 512;
+inline constexpr uint32_t kMaxPrefillRows = 1024;
+
 // Fixed at load time (development-plan.md §4): Blocks created from the ArchDescriptor, every
 // weight bound to its place in the file, and the sizes StatePool needs (summed / maxed over the
 // Blocks' footprints). The GPU runs all of
@@ -41,16 +46,20 @@ struct ExecutionPlan {
   std::vector<format::MatrixShape> matrix_shapes;
   // Distinct attention head geometries of the mixers, likewise.
   std::vector<format::HeadShape> head_shapes;
+  backends::metal::OpSets op_sets = 0;  // that the Blocks use
 
   // Where in the file the last tensor of the plan ends. What follows, such as the weights of an MTP
   // head (arch-descriptor.md §4.1), is neither mapped nor counted.
   uint64_t weights_end = 0;
   uint64_t state_bytes_per_position = 0;  // every layer
-  uint64_t scratch_bytes_per_row = 0;     // largest Block scratch
-  uint64_t scratch_bytes_fixed = 0;
-  std::vector<core::RopeDesc> ropes;  // distinct rotary tables
-  bool side_lane = false;             // two chunks of a prefill run at the same time (ADR-015)
-  uint32_t prefill_rows = 512;        // most tokens of a chunk, unless a session asks for others
+  uint64_t carry_bytes = 0;               // recurrent state of every layer
+  std::vector<core::RopeDesc> ropes;      // distinct rotary tables
+  // Most tokens of a chunk, unless a session asks for others. Blocks can raise it.
+  uint32_t prefill_rows = kMinPrefillRows;
+
+  // Of a chunk of `rows` tokens: the Blocks run one after another in the same buffer, so it is as
+  // large as the neediest one asks for, which can be another one for few rows than for many.
+  [[nodiscard]] uint64_t scratch_bytes(uint32_t rows) const;
 };
 
 // arch-descriptor.md §6 rules 2–4 plus the limits of the current kernels. kUnsupported for

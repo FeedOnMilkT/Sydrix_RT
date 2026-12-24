@@ -152,6 +152,14 @@ TEST_CASE("pass planner: tools can leave sets out") {
     CHECK(p.next(n, 0, false).set == 0U);
     CHECK(p.next(n, 0, false).tokens == 256);
   }
+  // Few tokens are not worth sharing, but how exact that would be can be looked at.
+  CHECK(!p.next(10, 0, true).set);
+  p.share_only(first, /*always=*/true);
+  CHECK(p.next(10, 0, true).set == 0U);
+  CHECK(p.next(10, 0, true).tokens == 10);
+  CHECK(p.next(9000, 0, false).tokens == 256);
+  p.share_only({}, /*always=*/true);
+  CHECK(!p.next(9000, 0, false).set);
   p.share_only({});
   CHECK(!p.next(9000, 0, false).set);
 }

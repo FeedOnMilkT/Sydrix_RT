@@ -85,6 +85,7 @@ Session::Session(Model& model, std::unique_ptr<StatePool> pool, const StatePool:
     : model_(model),
       pool_(std::move(pool)),
       sampler_(model.plan().arch.vocab_size),
+      carry_(model.plan().carry_bytes != 0 ? shape.carry_slots : 0),
       max_ctx_(shape.max_ctx),
       exact_first_tokens_(options.exact_first_tokens),
       pacer_(static_cast<uint32_t>(model.plan().layers.size()), shape.max_rows) {
@@ -176,7 +177,8 @@ Status Session::check_state() const {
     return {Code::kMemoryPressure, "session state was released under memory pressure"};
   }
   // Passes and truncate() keep what is needed, an import may not have had it.
-  if (whole_from_ != 0 && !holds(history_.size())) {
+  if ((whole_from_ != 0 && !holds(history_.size())) ||
+      carry_.held(history_.size()) != history_.size()) {
     return {Code::kInvalidArgument, "the imported state lacks what the next token reads"};
   }
   return Status::ok();
@@ -205,7 +207,10 @@ Status Session::forward(std::span<const int32_t> tokens, Logits logits, const St
   logits_valid_ = false;
   const auto pos0 = static_cast<uint32_t>(history_.size());
   written_ = std::max(written_, size_t{pos0} + rows);  // also if the pass fails
-  RunOptions options{.logits = logits, .tap = tap_, .profiler = profiler_};
+  RunOptions options{.logits = logits,
+                     .carry = carry_.advance(pos0, size_t{pos0} + rows),
+                     .tap = tap_,
+                     .profiler = profiler_};
   const GpuPacer::Pass alone{.kind = rows == 1 ? GpuPacer::Kind::kDecode : GpuPacer::Kind::kPrefill,
                              .rows = rows,
                              .chunk = rows};
@@ -231,7 +236,8 @@ Status Session::forward(std::span<const int32_t> tokens, Logits logits, const St
   Status s = model_.forward().run(st, rows, pos0, options, timing);
   if (!s.is_ok() && ((options.offload != nullptr && offload->failed()) ||
                      (options.products != nullptr && products->failed()))) {
-    // Nothing of the failed pass is kept: the same tokens overwrite the same positions.
+    // Nothing of the failed pass is kept: the same tokens overwrite the same positions, and what
+    // they started from is still in its slot.
     model_.drop_offload(s.message());
     pass = alone;
     options.offload = nullptr;
@@ -249,6 +255,7 @@ Status Session::forward(std::span<const int32_t> tokens, Logits logits, const St
   }
   record_timing(pass, timing);
   if (!s.is_ok()) {
+    carry_.drop_after(pos0);
     return s;
   }
   model_.note_weights_used();
@@ -318,8 +325,18 @@ Status Session::prefill(std::span<const int32_t> tokens) {
   if (auto s = check_tokens(tokens); !s.is_ok()) {
     return s;
   }
-  auto& rt = model_.runtime();
   const double t0 = core::monotonic_seconds();
+  if (auto s = run_prompt(tokens); !s.is_ok()) {
+    return s;
+  }
+  carry_.mark(history_.size());
+  auto& stats = model_.runtime().stats();
+  stats.prefill_tokens += tokens.size();
+  stats.prefill_seconds += core::monotonic_seconds() - t0;
+  return Status::ok();
+}
+
+Status Session::run_prompt(std::span<const int32_t> tokens) {
   for (size_t i = 0; i < tokens.size();) {
     if (auto s = wait_out_pressure(); !s.is_ok()) {
       return s;
@@ -331,9 +348,6 @@ Status Session::prefill(std::span<const int32_t> tokens) {
     }
     i += step.tokens;
   }
-  auto& stats = rt.stats();
-  stats.prefill_tokens += tokens.size();
-  stats.prefill_seconds += core::monotonic_seconds() - t0;
   return Status::ok();
 }
 
@@ -370,10 +384,16 @@ Status Session::ensure_logits() {
     return {Code::kInvalidArgument, "decode needs a prefilled context"};
   }
   // After truncate the logits of the last kept token are gone: recompute them (its KV entry is
-  // rewritten with identical values).
-  const int32_t last = history_.back();
-  history_.pop_back();
-  return forward(std::span<const int32_t>(&last, 1), Logits::kLast, {});
+  // rewritten with identical values). A recurrent state may have to start further back.
+  const size_t from = carry_.held(history_.size() - 1);
+  if (from + 1 == history_.size()) {
+    const int32_t last = history_.back();
+    history_.pop_back();
+    return forward(std::span<const int32_t>(&last, 1), Logits::kLast, {});
+  }
+  const std::vector<int32_t> again(history_.begin() + static_cast<ptrdiff_t>(from), history_.end());
+  history_.resize(from);
+  return run_prompt(again);
 }
 
 float* Session::logits_row() const {
@@ -471,11 +491,13 @@ Result<size_t> Session::truncate(size_t keep_tokens) {
     return Status(Code::kInvalidArgument, "truncate: keep_tokens > n_tokens");
   }
   // Without its window a layer would have to start over, and so would every layer before it.
-  const size_t kept = pool_ != nullptr && holds(keep_tokens) ? keep_tokens : 0;
+  const size_t back_to = carry_.held(keep_tokens);
+  const size_t kept = pool_ != nullptr && holds(back_to) ? back_to : 0;
   if (kept < history_.size()) {
     history_.resize(kept);
     logits_valid_ = false;
   }
+  carry_.drop_after(kept);
   if (kept == 0) {
     written_ = 0;
     whole_from_ = 0;
@@ -486,6 +508,7 @@ Result<size_t> Session::truncate(size_t keep_tokens) {
 void Session::release_state() {
   pool_.reset();
   history_.clear();
+  carry_.drop_after(0);
   written_ = 0;
   whole_from_ = 0;
   logits_valid_ = false;

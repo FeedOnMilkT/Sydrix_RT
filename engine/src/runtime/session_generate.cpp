@@ -160,7 +160,8 @@ Status Session::generate_pipelined(const GenerateOptions& options, const TokenCa
           .logits_in = i == 0 ? logits_view() : logits_of(i - 1),
           .token_slot = {st.gen_tokens, (i % kGenSlots) * kGenSlotWords * sizeof(int32_t)},
           .logits_out = logits_of(i),
-          .sample = sample};
+          .sample = sample,
+          .carry = carry_.advance(position, position + 1)};
       error = model_.forward().submit_sampled(st, step, static_cast<uint32_t>(position),
                                               layers_per_cb({}), pending_[i % kGenSlots]);
       if (!error.is_ok()) {
@@ -188,8 +189,9 @@ Status Session::generate_pipelined(const GenerateOptions& options, const TokenCa
     done = accept_token(token, options, on_token, result);
   }
 
-  // Steps still in flight ran past the end. They are discarded: the history does not grow, and
-  // the KV rows they wrote lie beyond it and are overwritten by position.
+  // Steps still in flight ran past the end. They are discarded: the history does not grow, the KV
+  // rows they wrote lie beyond it and are overwritten by position, and the recurrent state that
+  // they started from is still in its slot.
   for (; retired < submitted; ++retired) {
     AutoreleaseScope scope;
     GpuTiming timing;
@@ -200,6 +202,7 @@ Status Session::generate_pipelined(const GenerateOptions& options, const TokenCa
       error = waited;
     }
   }
+  carry_.drop_after(history_.size());
   if (release) {
     release_state();
     result.reason = FinishReason::kMemoryPressure;

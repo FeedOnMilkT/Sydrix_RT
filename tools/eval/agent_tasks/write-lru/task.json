@@ -1,0 +1,6 @@
+{
+  "group": "write",
+  "level": 1,
+  "trap": "looking is not using; capacity 0",
+  "prompt": "在 `lru.py` 里实现类 `LRU(capacity)`，最近最少使用缓存：\n- `put(key, value)`：写入或更新，算一次使用；超出容量时丢掉最久没用的。\n- `get(key, default=None)`：取值，算一次使用。\n- `key in cache` 和 `len(cache)` 可用；用 `in` 查看不算使用。\n- `capacity` 为 0 时什么都不存；为负数时抛 `ValueError`。\n没有给测试，请自己验证。"
+}

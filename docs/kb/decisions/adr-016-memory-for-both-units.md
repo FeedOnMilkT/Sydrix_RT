@@ -3,7 +3,7 @@ title: "ADR-016: 给 GPU 和 ANE 腾出内存——窗口层用环形 KV，prefi
 slug: "adr-016-memory-for-both-units"
 source: "local"
 status: "draft"
-updated: "2026-12-23"
+updated: "2026-12-24"
 tags: [adr, p5, memory, kv-cache, sliding-window, metal, ane, session]
 summary: "Mellum2.1-12B 在 16 GB 上与 ANE 图共存的内存问题。多锁定的约 1 GiB 来自 GPU 驱动合并编码器，不是 ANE：分开提交并打时间戳后，ANE 只多约 0.2 GiB，纯 GPU 的 prefill 也少 0.15 GiB。窗口层的 KV 只留一个环（窗口 + 可回退的 1024），8K 上下文从 448 降到 196 MiB。不含权重的 ANE 图可以动用留给其他程序的余量，至少留 1 GiB。记录每一层的职责、回退与存盘的规则和实测。"
 ---
@@ -72,6 +72,8 @@ ANE 自己多出来的部分省不掉：它有自己的地址翻译和内存布�
 - **为什么只限这一类图：** 它们只有几百 MiB，不随模型变大。含权重副本的图可能有几 GiB，仍然只能用余量之外的部分。
 - **做法：** `Model::load_offload()` 先等系统回收，再调用 `Runtime::make_room()`；看门狗的警戒线随之移动。放不下所有集合时从最大的开始去掉（已改为选计划时间最短的组合，见 [ADR-017](adr-017-less-waiting.md) ⑦），一个都放不下就只用 GPU。会话要的上下文始终优先于 ANE。
 - **代价：** 内存紧时，其他程序能用的空间最多再少约 1 GiB。
+- **修正（2026-12-24）：** 模型卡片后来可以把最低线调到 256 MiB，图也跟着用到了那里，「至少留 1 GiB」不知不觉失效。现在图的最低线固定是档位原来的 1 GiB，不受卡片影响。两个 Mellum 也受影响：内存紧时可能只用 GPU。
+- **第二条 lane 的缓冲归图所有（2026-12-24）：** 它自己的 `xn`、`mix_out` 和临时区原来算在会话里，没有图时也照样分配。现在随图加载、随图释放，也计入图的内存。Ling 每块 1024 token 时是 94 MiB。
 - 校准按同样的规则计算可用内存（`with_headroom_bytes`）。
 
 ## 实测

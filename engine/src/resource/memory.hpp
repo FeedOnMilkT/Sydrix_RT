@@ -73,6 +73,12 @@ struct AdmissionView {
   bool system_checked = false;
 };
 
+// What memory about to be reserved is for.
+enum class Need : uint8_t {
+  kEssential,  // the model does not run without it
+  kUseful,     // it runs faster with it
+};
+
 class MemoryLedger;
 
 // Bytes granted by MemoryLedger::reserve, returned when the Reservation is destroyed. Whoever
@@ -118,15 +124,18 @@ class MemoryLedger {
   explicit MemoryLedger(uint64_t budget) : budget_(budget) {}
 
   // Attaches a system memory probe and the headroom to leave to the rest of the system (ADR-007
-  // ②), all but `min_headroom_bytes` of which make_room() may give up. Passing an empty ProbeFn
-  // disables system-level admission (profile budget only, used by unit tests).
-  void set_system_policy(ProbeFn probe, uint64_t headroom_bytes, uint64_t min_headroom_bytes);
-  // Sets the headroom to what the system can spare next to `essential` bytes about to be reserved,
-  // between the minimum and the full one, and returns it. What a model cannot run without is worth
-  // some headroom, and so are the buffers through which the Neural Engine shares prefill; a longer
+  // ②), all but `min_headroom_bytes` of which make_room() may give up. A model may be allowed a
+  // lower minimum than others, for what it cannot run without: `useful_headroom_bytes`, if it is
+  // more, is the minimum for the rest. Passing an empty ProbeFn disables system-level admission
+  // (profile budget only, used by unit tests).
+  void set_system_policy(ProbeFn probe, uint64_t headroom_bytes, uint64_t min_headroom_bytes,
+                         uint64_t useful_headroom_bytes = 0);
+  // Sets the headroom to what the system can spare next to `bytes` about to be reserved, between
+  // the minimum and the full one, and returns it. What a model cannot run without is worth some
+  // headroom, and so are the buffers through which the Neural Engine shares prefill; a longer
   // context or a second copy of the weights is not, and since they are reserved without a call to
   // this, they only get what the headroom leaves. 0: the full headroom.
-  uint64_t make_room(uint64_t essential);
+  uint64_t make_room(uint64_t bytes, Need need = Need::kEssential);
   void set_peer_reserved_probe(PeerReservedFn fn);
   // External veto (e.g., watchdog L1/L2/L3 refusing growth). The watchdog keeps a level for seconds
   // after its cause is gone, so that what this process holds does not swing. It does not bind a
@@ -142,8 +151,8 @@ class MemoryLedger {
   // Bytes reserve() would grant right now.
   [[nodiscard]] uint64_t available() const;
   [[nodiscard]] AdmissionView admission_view() const;
-  // The same after make_room(essential).
-  [[nodiscard]] AdmissionView admission_view(uint64_t essential) const;
+  // The same after make_room(bytes, need).
+  [[nodiscard]] AdmissionView admission_view(uint64_t bytes, Need need = Need::kEssential) const;
   [[nodiscard]] MemoryUsage usage() const;
   [[nodiscard]] uint64_t budget() const;
   [[nodiscard]] uint64_t headroom_bytes() const;
@@ -156,8 +165,8 @@ class MemoryLedger {
   friend class Reservation;
   void give_back(MemCategory c, uint64_t bytes, bool taken);
   [[nodiscard]] AdmissionView admission_view_locked() const;
-  // What make_room(essential) would set, seen from `v`; and `v` with that headroom.
-  [[nodiscard]] uint64_t fitted_headroom(const AdmissionView& v, uint64_t essential) const;
+  // What make_room() would set, seen from `v`; and `v` with that headroom.
+  [[nodiscard]] uint64_t fitted_headroom(const AdmissionView& v, uint64_t bytes, Need need) const;
   void set_headroom(AdmissionView& v, uint64_t headroom) const;
   [[nodiscard]] bool vetoed_locked() const { return growth_veto_ && usage_.peak != 0; }
   [[nodiscard]] std::string describe_locked(const AdmissionView& view) const;
@@ -167,6 +176,7 @@ class MemoryLedger {
   uint64_t headroom_bytes_ = 0;  // in force
   uint64_t full_headroom_bytes_ = 0;
   uint64_t min_headroom_bytes_ = 0;
+  uint64_t useful_headroom_bytes_ = 0;  // the minimum for Need::kUseful
   ProbeFn probe_;
   PeerReservedFn peer_reserved_;
   bool growth_veto_ = false;

@@ -1,0 +1,10 @@
+{
+  "group": "fix",
+  "level": 2,
+  "trap": "the symptom is in report.py, the cause in money.py",
+  "protect": [
+    "tests/*",
+    "README.md"
+  ],
+  "prompt": "`python3 -m unittest discover tests` 有一个测试失败。找到根本原因并修好，不要改测试。"
+}

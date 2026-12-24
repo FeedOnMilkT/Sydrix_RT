@@ -45,11 +45,14 @@
                                                               : SDX_GEMM_OUTPUT_BYTES(shape))
 #define SDX_MOE_MAX_EXPERTS 256  // k_moe_topk, k_moe_sort: experts of one layer
 #define SDX_MOE_MAX_TOP_K 16     // and experts per token
+#define SDX_MOE_MAX_GROUPS 32    // k_moe_topk: groups that the experts are chosen from
 #define SDX_MOE_ROUTE_EXPERTS 4  // k_moe_logits: rows of the router per threadgroup
 #define SDX_MOE_ROUTE_SGS 4      // and simdgroups that share them, at most
-#define SDX_SAMPLE_GROUPS 64     // threadgroups of k_sample_topk: each scans a slice of the vocab
-#define SDX_SAMPLE_THREADS 256   // threads per threadgroup of both sampling kernels
-#define SDX_SAMPLE_MAX_K 64      // largest top-k the GPU sampler handles
+#define SDX_MOE_TILE_EXPERTS 32  // k_moe_logits_tiles
+#define SDX_MOE_TILE_TOKENS 16
+#define SDX_SAMPLE_GROUPS 64    // threadgroups of k_sample_topk: each scans a slice of the vocab
+#define SDX_SAMPLE_THREADS 256  // threads per threadgroup of both sampling kernels
+#define SDX_SAMPLE_MAX_K 64     // largest top-k the GPU sampler handles
 
 // Function constant indices (one space for the whole metallib).
 #define SDX_FC_GEMV_ROWS 0  // k_gemv_*: output rows per simdgroup
@@ -59,10 +62,12 @@
 #define SDX_FC_ATTN_HEADS 4  // k_attention_decode: head geometry, always set
 #define SDX_FC_ATTN_KV_HEADS 5
 #define SDX_FC_ATTN_HEAD_DIM 6
-#define SDX_FC_MATMUL_W_STRIDE 7  // with the other SDX_FC_MATMUL_*
-#define SDX_FC_HALF_INPUT 8       // 1: matmul inputs are half (sdx_half_input.h), default f32
-#define SDX_FC_GEMV_TOKENS 9      // *_gemv_*: tokens per weight read, 1 (default) or 2
-#define SDX_FC_GEMM_SHAPE 10      // *_gemm_*: tile shape, default 0
+#define SDX_FC_MATMUL_W_STRIDE 7   // with the other SDX_FC_MATMUL_*
+#define SDX_FC_HALF_INPUT 8        // 1: matmul inputs are half (sdx_half_input.h), default f32
+#define SDX_FC_GEMV_TOKENS 9       // *_gemv_*: tokens per weight read, 1 (default) or 2
+#define SDX_FC_GEMM_SHAPE 10       // *_gemm_*: tile shape, default 0
+#define SDX_FC_MATMUL_X_STRIDE 11  // with the other SDX_FC_MATMUL_*
+#define SDX_FC_MATMUL_GROUPS 12
 
 #define SDX_HALF_INPUT_SCALE 32.0f  // half matmul inputs are stored divided by this
 
@@ -72,6 +77,8 @@ struct SdxAddParams {
 
 // y[t, n] = sum_k x[t, k] * w[n, k]; x/y f32 with row strides in elements. w_stride: weights per
 // stored row of W; > k when only the first k columns are used (whole quantization groups).
+// With groups > 1, W is so many [n, k] matrices stacked, each for its own part of every row: group
+// g reads x from g * x_group on and writes y from g * n on.
 struct SdxMatmulParams {
   uint32_t rows;
   uint32_t n;
@@ -79,6 +86,8 @@ struct SdxMatmulParams {
   uint32_t x_stride;
   uint32_t y_stride;
   uint32_t w_stride;
+  uint32_t groups;
+  uint32_t x_group;
 };
 
 // y = x * rsqrt(mean(x^2) + eps) * (w + offset) over contiguous rows.
@@ -144,6 +153,85 @@ struct SdxRotation {
   float sines[SDX_ATTN_TOKEN_HEAD_DIM / 2];
 };
 
+// Kimi delta attention (k_kda.metal, arch-descriptor.md §4.2). A projected row is q, k, f, g, b, v:
+// n_heads * SDX_KDA_HEAD_DIM values each, b only n_heads.
+#define SDX_KDA_HEAD_DIM 128
+#define SDX_KDA_COLUMNS 8  // value dims per simdgroup
+#define SDX_KDA_MAX_TAPS 8
+#define SDX_KDA_BLOCK 8  // tokens that go through S together
+#define SDX_KDA_WIDE 2   // k_kda_recur: times 8 value dims per simdgroup
+#define SDX_KDA_ROW(heads) (5 * (heads) * SDX_KDA_HEAD_DIM + (heads))
+struct SdxKdaParams {
+  uint32_t rows;
+  uint32_t n_heads;
+  uint32_t taps;   // of the convolution
+  uint32_t fresh;  // 1: no token came before, whatever the carry holds
+  float decay_floor;
+  float eps;  // of the output norm
+  float offset;
+};
+
+// What SDX_KDA_BLOCK tokens do to S, for one head. Token t (counted from 0) scales S by D_t, a
+// factor per key dim, and adds k_t e_t^T. With P_t = D_0 ... D_t:
+//   e_t = beta_t (v_t - (P_t k_t)^T S - sum over i < t of k_t^T (P_t / P_i) k_i e_i)
+//       = sum over i <= t of solve[i][t] (v_i - (P_i k_i)^T S)
+//   q_t^T S_t = (P_t q_t)^T S + sum over i <= t of now[i][t] e_i,  now[i][t] = q_t^T (P_t / P_i)
+//   k_i S after the block = kept S + sum over i of faded_i e_i^T,  kept = P_7, faded_i = (P_7 /
+//   P_i) k_i
+struct SdxKdaBlock {
+  float carried_k[SDX_KDA_HEAD_DIM][SDX_KDA_BLOCK];  // P_t k_t
+  float carried_q[SDX_KDA_HEAD_DIM][SDX_KDA_BLOCK];
+  float faded[SDX_KDA_BLOCK][SDX_KDA_HEAD_DIM];
+  float v[SDX_KDA_BLOCK][SDX_KDA_HEAD_DIM];
+  float kept[SDX_KDA_HEAD_DIM];
+  float solve[SDX_KDA_BLOCK][SDX_KDA_BLOCK];
+  float now[SDX_KDA_BLOCK][SDX_KDA_BLOCK];
+};
+
+// Gated multi-head latent attention (k_latent.metal, arch-descriptor.md §4.3). A `row` of the
+// attention is one head of one token: row = token * n_heads + head. All heads read the same keys,
+// so the rows are those of one matrix product, taken in tiles of tile_rows (16 or 32) of them.
+#define SDX_LATENT_SGS 4                                 // simdgroups per threadgroup,
+#define SDX_LATENT_KEYS(tile_rows) (4096 / (tile_rows))  // and keys that they take at a time,
+#define SDX_LATENT_FEW_KEYS 32                           // also when the keys are cut into slices:
+#define SDX_LATENT_MAX_GROUPS 128                        // so many threadgroups
+// k_latent_unfolded.metal: positions whose keys and values are in memory at a time, tokens per
+// threadgroup, and the only width of a head's values.
+#define SDX_LATENT_SLAB 1024
+#define SDX_LATENT_UNFOLDED_ROWS 32
+#define SDX_LATENT_UNFOLDED_V 128
+struct SdxLatentParams {
+  uint32_t rows;  // tokens
+  uint32_t pos0;
+  uint32_t n_heads;
+  uint32_t q_rank;
+  uint32_t kv_rank;
+  uint32_t nope_dim;
+  uint32_t rotary_dim;
+  uint32_t neox;
+  float eps;
+  float offset;
+  float scale;  // of the scores
+  uint32_t tile_rows;
+  // The keys are cut into slices of slice_keys. With `partial` the attention over each is left
+  // unfinished, for k_latent_merge.
+  uint32_t slices;
+  uint32_t slice_keys;
+  uint32_t partial;
+  uint32_t slab_begin;  // the positions of the slab (k_latent_unfolded.metal)
+  uint32_t slab_end;
+};
+
+// Element (row, column) of head h goes to h * head_step + row * row_step + column * col_step.
+struct SdxLatentWeightsParams {
+  uint32_t rows;  // of a head's matrix
+  uint32_t cols;
+  uint32_t w_stride;  // weights per stored row
+  uint32_t head_step;
+  uint32_t row_step;
+  uint32_t col_step;
+};
+
 struct SdxEmbedParams {
   uint32_t rows;
   uint32_t width;
@@ -158,8 +246,9 @@ struct SdxSwigluParams {
 };
 
 // Mixture-of-experts FFN over `rows` tokens, each of which goes to top_k of n_experts
-// (k_moe.metal). An entry is one (token, slot) pair: entry = token * top_k + slot, slots in order
-// of falling probability.
+// (k_moe.metal). An entry is one (token, slot) pair: entry = token * top_k + slot, slots in the
+// order in which the experts were chosen. The last n_shared experts are not chosen: every token has
+// them in its last slots, with probability 1. Only the router tells them from the others.
 struct SdxMoeParams {
   uint32_t rows;
   uint32_t n_experts;
@@ -177,6 +266,14 @@ struct SdxMoeParams {
   // So many eighths of the product with gate | up on the sorted path are dispatched on their own, a
   // part of the output columns, so that other work can go before the rest.
   uint32_t head;
+  // Router only. Softmax of the logits, or with `sigmoid` that of each one; with `biased` the
+  // experts are chosen by score + bias, and with groups_used < groups from the best groups only.
+  uint32_t n_shared;
+  uint32_t sigmoid;
+  uint32_t biased;
+  uint32_t groups;
+  uint32_t groups_used;
+  float scale;  // of the probabilities, after norm_topk
 };
 // Threadgroups along the `n` output columns, and those of the head.
 static inline uint32_t sdx_moe_groups(uint32_t n, uint32_t shape) {
@@ -273,15 +370,18 @@ struct SdxSampleParams {
 
 #ifndef __METAL_VERSION__
 static_assert(sizeof(SdxAddParams) == 4, "SdxAddParams layout changed");
-static_assert(sizeof(SdxMatmulParams) == 24, "SdxMatmulParams layout changed");
+static_assert(sizeof(SdxMatmulParams) == 32, "SdxMatmulParams layout changed");
 static_assert(sizeof(SdxRmsNormParams) == 16, "SdxRmsNormParams layout changed");
 static_assert(sizeof(SdxQkPrepParams) == 48, "SdxQkPrepParams layout changed");
 static_assert(sizeof(SdxAttentionParams) == 40, "SdxAttentionParams layout changed");
 static_assert(sizeof(SdxAttentionTokenParams) == 36, "SdxAttentionTokenParams layout changed");
 static_assert(sizeof(SdxRotation) == 512, "SdxRotation layout changed");
+static_assert(sizeof(SdxKdaParams) == 28, "SdxKdaParams layout changed");
+static_assert(sizeof(SdxLatentParams) == 68, "SdxLatentParams layout changed");
+static_assert(sizeof(SdxLatentWeightsParams) == 24, "SdxLatentWeightsParams layout changed");
 static_assert(sizeof(SdxEmbedParams) == 8, "SdxEmbedParams layout changed");
 static_assert(sizeof(SdxSwigluParams) == 16, "SdxSwigluParams layout changed");
-static_assert(sizeof(SdxMoeParams) == 68, "SdxMoeParams layout changed");
+static_assert(sizeof(SdxMoeParams) == 92, "SdxMoeParams layout changed");
 static_assert(sizeof(SdxMoePickParams) == 32, "SdxMoePickParams layout changed");
 static_assert(sizeof(SdxMoeChannelRowsParams) == 8, "SdxMoeChannelRowsParams layout changed");
 static_assert(sizeof(SdxMoeTile) == 12, "SdxMoeTile layout changed");

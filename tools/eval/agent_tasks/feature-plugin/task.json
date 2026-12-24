@@ -1,0 +1,12 @@
+{
+  "group": "feature",
+  "level": 3,
+  "trap": "CONTRIBUTING.md asks for more than the prompt does",
+  "protect": [
+    "exporters/base.py",
+    "exporters/csv_format.py",
+    "exporters/json_format.py",
+    "CONTRIBUTING.md"
+  ],
+  "prompt": "给这个导出工具加一种格式 `markdown`，输出 Markdown 表格。单元格里的 `|` 要写成 `\\|`，换行要写成 `<br>`，`None` 写成空。请遵守 `CONTRIBUTING.md` 里的约定。"
+}

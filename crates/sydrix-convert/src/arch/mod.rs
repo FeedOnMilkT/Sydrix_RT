@@ -7,6 +7,7 @@
 //! the GGUF metadata and maps llama.cpp tensor names back to HF names, so a model converted from
 //! safetensors or from GGUF gets the same ArchDescriptor and fusion.
 
+pub mod bailing;
 pub mod mellum;
 pub mod qwen3;
 
@@ -26,14 +27,17 @@ pub struct OutTensor {
     /// `groups > 1`, interleaved instead.
     pub sources: Vec<String>,
     /// 1: every source is a 2-D matrix and the output is their plain row concatenation.
-    /// `g > 1`: every source is a 3-D `[g, r, in]` stack (MoE experts) and the output is
-    /// `[g * Σ r, in]`: group 0 of source 0, group 0 of source 1, ..., then group 1 of source 0,
-    /// and so on (arch-descriptor.md §5: expert `e` owns its gate rows, then its up rows). Only
-    /// whole rows move.
+    /// `g > 1`: every source (but the `tail`) is a 3-D `[g, r, in]` stack (MoE experts) and the
+    /// output is `[g * Σ r, in]`: group 0 of source 0, group 0 of source 1, ..., then group 1 of
+    /// source 0, and so on (arch-descriptor.md §5: expert `e` owns its gate rows, then its up
+    /// rows). Only whole rows move.
     pub groups: u64,
     /// A 2-D matrix stored as f32 from an f32 source (the MoE router): the only way a float
     /// matrix gets in, since float models are not converted (ADR-004).
     pub full_precision: bool,
+    /// With `groups > 1`: how many of the last sources are plain 2-D matrices appended whole
+    /// after the interleaved block (the shared experts follow the routed ones).
+    pub tail: usize,
 }
 
 impl OutTensor {
@@ -44,12 +48,23 @@ impl OutTensor {
             sources,
             groups: 1,
             full_precision: false,
+            tail: 0,
         }
     }
 
     pub fn interleaved(mut self, groups: u64) -> Self {
         self.groups = groups;
         self
+    }
+
+    pub fn with_tail(mut self, tail: usize) -> Self {
+        self.tail = tail;
+        self
+    }
+
+    /// Whether source `idx` is one of the interleaved `[groups, r, in]` stacks.
+    pub fn is_grouped(&self, idx: usize) -> bool {
+        self.groups > 1 && idx + self.tail < self.sources.len()
     }
 
     pub fn full_precision(mut self) -> Self {
@@ -80,6 +95,9 @@ pub enum ArchError {
     Unsupported(String),
 }
 
+/// Edits a config.json equivalent in place.
+type ConfigEdit = fn(&mut Value) -> Result<(), ArchError>;
+
 /// What a family module provides.
 struct Family {
     /// `model_type` in config.json.
@@ -90,6 +108,9 @@ struct Family {
     config_from_gguf: fn(&GgufFile) -> Result<Value, ArchError>,
     /// llama.cpp tensor name -> HF name.
     rename: fn(&str) -> String,
+    /// Writes into config.json the per-layer facts that derive from the full layer count, so
+    /// that [`truncate_layers`] keeps the kind of every layer it keeps.
+    pin_layers: Option<ConfigEdit>,
 }
 
 /// Every supported family. This is the only place a family name is looked at; the engine never
@@ -101,6 +122,7 @@ const FAMILIES: &[Family] = &[
         plan: qwen3::plan,
         config_from_gguf: qwen3::config_from_gguf,
         rename: qwen3::hf_name,
+        pin_layers: None,
     },
     Family {
         model_type: "mellum",
@@ -108,6 +130,15 @@ const FAMILIES: &[Family] = &[
         plan: mellum::plan,
         config_from_gguf: mellum::config_from_gguf,
         rename: mellum::hf_name,
+        pin_layers: None,
+    },
+    Family {
+        model_type: "bailing_hybrid",
+        gguf_arch: "bailingmoe3",
+        plan: bailing::plan,
+        config_from_gguf: bailing::config_from_gguf,
+        rename: bailing::hf_name,
+        pin_layers: Some(bailing::pin_layer_types),
     },
 ];
 
@@ -159,6 +190,13 @@ pub fn truncate_layers(config: &mut Value, n: u64) -> Result<(), ArchError> {
         return Err(ArchError::Unsupported(format!(
             "cannot keep {n} of {total} layers"
         )));
+    }
+    let pin = FAMILIES
+        .iter()
+        .find(|f| config["model_type"].as_str() == Some(f.model_type))
+        .and_then(|f| f.pin_layers);
+    if let Some(pin) = pin {
+        pin(config)?;
     }
     config["num_hidden_layers"] = n.into();
     if config.get("num_nextn_predict_layers").is_some() {
@@ -250,7 +288,8 @@ pub(crate) fn attention_tensors(
 
 /// llama.cpp tensor name -> HF name for the parts every GQA family shares: the global tensors
 /// and the attention part of a block (`gguf-py` `TensorNameMap`). `block_part` maps the rest of
-/// a block (FFN, MTP) from the llama.cpp part name to the HF one. Unknown names are returned
+/// a block (FFN, MTP) from the llama.cpp part name to the HF one; it wins over the shared
+/// names, for families whose attention is not named `self_attn`. Unknown names are returned
 /// unchanged so the converter reports them as unmapped.
 pub(crate) fn hf_name_with(gguf: &str, block_part: fn(&str) -> Option<&'static str>) -> String {
     match gguf {
@@ -269,18 +308,18 @@ pub(crate) fn hf_name_with(gguf: &str, block_part: fn(&str) -> Option<&'static s
     let Some((part, suffix)) = rest.rsplit_once('.') else {
         return gguf.to_string();
     };
-    let hf = match part {
-        "attn_norm" => "input_layernorm",
-        "attn_q" => "self_attn.q_proj",
-        "attn_k" => "self_attn.k_proj",
-        "attn_v" => "self_attn.v_proj",
-        "attn_output" => "self_attn.o_proj",
-        "attn_q_norm" => "self_attn.q_norm",
-        "attn_k_norm" => "self_attn.k_norm",
-        "ffn_norm" => "post_attention_layernorm",
-        other => match block_part(other) {
-            Some(hf) => hf,
-            None => return gguf.to_string(),
+    let hf = match block_part(part) {
+        Some(hf) => hf,
+        None => match part {
+            "attn_norm" => "input_layernorm",
+            "attn_q" => "self_attn.q_proj",
+            "attn_k" => "self_attn.k_proj",
+            "attn_v" => "self_attn.v_proj",
+            "attn_output" => "self_attn.o_proj",
+            "attn_q_norm" => "self_attn.q_norm",
+            "attn_k_norm" => "self_attn.k_norm",
+            "ffn_norm" => "post_attention_layernorm",
+            _ => return gguf.to_string(),
         },
     };
     format!("model.layers.{layer}.{hf}.{suffix}")

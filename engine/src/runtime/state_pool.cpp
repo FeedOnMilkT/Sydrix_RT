@@ -5,6 +5,8 @@
 #include <string>
 #include <utility>
 
+#include "runtime/carry_book.hpp"
+
 namespace sydrix::runtime {
 
 namespace {
@@ -16,20 +18,16 @@ using runtime::GpuState;
 std::vector<std::pair<uint64_t, MTL::Buffer**>> activation_buffers(const ExecutionPlan& plan,
                                                                    const StatePool::Shape& s,
                                                                    GpuState& st) {
-  const uint64_t rows = s.max_rows;
-  const uint64_t residual = rows * plan.arch.hidden * sizeof(float);
+  const uint32_t rows = s.max_rows;
+  const uint64_t residual = uint64_t{rows} * plan.arch.hidden * sizeof(float);
   const uint64_t pass_residual = kPassChunks * residual;
   return {
-      {kPassChunks * rows * sizeof(int32_t), &st.tokens},
+      {uint64_t{kPassChunks} * rows * sizeof(int32_t), &st.tokens},
       {pass_residual, &st.x},
       {residual, &st.xn},
       {residual, &st.mix_out},
       {pass_residual, &st.ffn_out},
-      {rows * plan.scratch_bytes_per_row + plan.scratch_bytes_fixed, &st.scratch},
-      {plan.side_lane ? residual : 0, &st.side_xn},
-      {plan.side_lane ? residual : 0, &st.side_mix_out},
-      {plan.side_lane ? rows * plan.scratch_bytes_per_row + plan.scratch_bytes_fixed : 0,
-       &st.side_scratch},
+      {plan.scratch_bytes(rows), &st.scratch},
       {static_cast<uint64_t>(s.max_logit_rows) * plan.arch.vocab_size * sizeof(float), &st.logits},
       // generate(): a second logits row, the token slots, the GPU sampler's candidate lists
       {static_cast<uint64_t>(plan.arch.vocab_size) * sizeof(float), &st.logits_alt},
@@ -45,6 +43,13 @@ uint64_t rope_table_bytes(const ExecutionPlan& plan) {
     values += rope.rotary_dim / 2;
   }
   return values * sizeof(float);
+}
+
+// Of the recurrent state of one layer in a slot.
+uint64_t carry_stride(const LayerPlan& layer) {
+  constexpr uint64_t kAlign = 256;
+  const uint64_t bytes = layer.mixer->footprint().carry_bytes + layer.ffn->footprint().carry_bytes;
+  return (bytes + kAlign - 1) / kAlign * kAlign;
 }
 
 }  // namespace
@@ -76,6 +81,7 @@ uint64_t StatePool::state_bytes(const ExecutionPlan& plan, const Shape& shape) {
       const auto fp = block->footprint();
       total += fp.state_bytes_per_position * capacity(fp, shape);
     }
+    total += carry_stride(layer) * shape.carry_slots;
   }
   return total;
 }
@@ -151,7 +157,7 @@ Result<std::unique_ptr<StatePool>> StatePool::create(backends::metal::MetalDevic
                                                      const ExecutionPlan& plan, const Shape& shape,
                                                      std::span<const float> rope_inv_freq) {
   if (shape.max_ctx == 0 || shape.max_rows == 0 || shape.max_logit_rows == 0 ||
-      shape.max_logit_rows > shape.max_rows) {
+      shape.max_logit_rows > shape.max_rows || shape.carry_slots < CarryBook::kMinSlots) {
     return Status(Code::kInvalidArgument, "StatePool: invalid shape");
   }
   std::unique_ptr<StatePool> pool(new StatePool());
@@ -178,9 +184,6 @@ Result<std::unique_ptr<StatePool>> StatePool::create(backends::metal::MetalDevic
   auto wanted = activation_buffers(plan, shape, st);
   wanted.emplace_back(rope_inv_freq.size_bytes(), &st.rope_inv_freq);
   for (const auto& [bytes, slot] : wanted) {
-    if (bytes == 0 && slot != &st.rope_inv_freq) {
-      continue;  // no side lane
-    }
     auto buf = pool->add(gpu, bytes);
     if (!buf.is_ok()) {
       return buf.status();
@@ -204,7 +207,12 @@ Result<std::unique_ptr<StatePool>> StatePool::create(backends::metal::MetalDevic
     }
     LayerState held{.mixer_capacity = capacity(mixer, shape), .ffn_capacity = capacity(ffn, shape)};
     held.ffn_offset = mixer.state_bytes_per_position * held.mixer_capacity;
-    const uint64_t bytes = held.ffn_offset + ffn.state_bytes_per_position * held.ffn_capacity;
+    const uint64_t per_position =
+        held.ffn_offset + ffn.state_bytes_per_position * held.ffn_capacity;
+    held.carry_stride = carry_stride(layer);
+    held.carry_offset = per_position;
+    held.ffn_carry_offset = mixer.carry_bytes;
+    const uint64_t bytes = per_position + held.carry_stride * shape.carry_slots;
     if (bytes != 0) {
       auto added = pool->add(gpu, bytes);
       if (!added.is_ok()) {

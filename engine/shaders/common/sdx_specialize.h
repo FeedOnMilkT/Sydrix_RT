@@ -13,15 +13,24 @@ constant uint kSpecN [[function_constant(SDX_FC_MATMUL_N)]];
 constant uint kSpecK [[function_constant(SDX_FC_MATMUL_K)]];
 constant uint kSpecYStride [[function_constant(SDX_FC_MATMUL_Y_STRIDE)]];
 constant uint kSpecWStride [[function_constant(SDX_FC_MATMUL_W_STRIDE)]];
+constant uint kSpecXStride [[function_constant(SDX_FC_MATMUL_X_STRIDE)]];
+constant uint kSpecGroups [[function_constant(SDX_FC_MATMUL_GROUPS)]];
 constant bool kSpecialized =
     is_function_constant_defined(kSpecN) && is_function_constant_defined(kSpecK) &&
-    is_function_constant_defined(kSpecYStride) && is_function_constant_defined(kSpecWStride);
+    is_function_constant_defined(kSpecYStride) && is_function_constant_defined(kSpecWStride) &&
+    is_function_constant_defined(kSpecXStride) && is_function_constant_defined(kSpecGroups);
 
 static inline SdxMatmulParams sdx_specialized(constant SdxMatmulParams& args) {
   if (kSpecialized) {
-    return SdxMatmulParams{args.rows, kSpecN, kSpecK, kSpecK, kSpecYStride, kSpecWStride};
+    return SdxMatmulParams{args.rows,    kSpecN,       kSpecK,      kSpecXStride,
+                           kSpecYStride, kSpecWStride, kSpecGroups, kSpecXStride / kSpecGroups};
   }
   return args;
+}
+
+// The group of a threadgroup, a constant where there is only one: a base that is none costs speed.
+static inline uint sdx_group(thread const SdxMatmulParams& p, uint at) {
+  return p.groups == 1 ? 0 : at;
 }
 
 #endif  // SYDRIX_SDX_SPECIALIZE_H

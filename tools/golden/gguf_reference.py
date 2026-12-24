@@ -12,7 +12,9 @@ repo's own safetensors are never needed (config + tokenizer only).
 Only architectures whose GGUF tensors map 1:1 onto HF tensors (or are plain concatenations of
 them, like Mellum's fused gate/up experts) are listed; an architecture whose llama.cpp
 conversion transforms weights (e.g. LLaMA's Q/K row permutation) needs the inverse transform
-here before it can be added.
+here before it can be added. A family without a transformers class (CUSTOM_FAMILIES) has its own
+module here in tools/golden/ and chooses its parameter layout, so it can hold such transformed
+tensors as they are (Ling's MLA k_b / v_b).
 
 `layers` truncates the model (ADR-003 tier 3, families without a small model): only the tensors
 of the first `layers` blocks are dequantized and loaded, so HF's config must be cut the same way
@@ -23,6 +25,7 @@ block of Mellum (blk.<N>.nextn.*), are never read: HF ignores them too.
 from __future__ import annotations
 
 import contextlib
+import importlib
 import json
 import re
 from collections.abc import Iterator
@@ -65,17 +68,75 @@ BLOCK_NAMES = {
         "ffn_gate_up_exps": "mlp.experts.gate_up_proj",  # built from ffn_gate_exps + ffn_up_exps
     },
 }
+# Ling-3.0-tiny (bailing_hybrid): KDA layers (ssm_*, attn_q/k/v) and MLA layers (attn_q_a ...)
+# alternate; the MoE layers have a router, bias, stacked experts and one shared expert. The names
+# are those of tools/golden/bailing_hybrid.py; see there for the GGUF-layout parameters.
+BAILING_NAMES = {
+    "attn_norm": "input_layernorm",
+    "ffn_norm": "post_attention_layernorm",
+    # KDA
+    "attn_q": "self_attn.q_proj",
+    "attn_k": "self_attn.k_proj",
+    "attn_v": "self_attn.v_proj",
+    "ssm_conv1d_q": "self_attn.q_conv",
+    "ssm_conv1d_k": "self_attn.k_conv",
+    "ssm_conv1d_v": "self_attn.v_conv",
+    "ssm_f_a": "self_attn.f_proj",
+    "ssm_beta": "self_attn.b_proj",
+    "ssm_g_a": "self_attn.g_proj",
+    "ssm_a": "self_attn.a_exp",  # exp(A_log), as the converter stored it
+    "ssm_dt": "self_attn.dt_bias",
+    "ssm_norm": "self_attn.o_norm",
+    # MLA
+    "attn_q_a": "self_attn.q_a_proj",
+    "attn_q_a_norm": "self_attn.q_a_layernorm",
+    "attn_q_b": "self_attn.q_b_proj",
+    "attn_kv_a_mqa": "self_attn.kv_a_proj_with_mqa",
+    "attn_kv_a_norm": "self_attn.kv_a_layernorm",
+    "attn_k_b": "self_attn.k_b",
+    "attn_v_b": "self_attn.v_b",
+    "attn_gate": "self_attn.g_proj",
+    # both
+    "attn_output": "self_attn.o_proj",
+    # dense FFN (layer 0), routed and shared experts
+    "ffn_gate": "mlp.gate_proj",
+    "ffn_up": "mlp.up_proj",
+    "ffn_down": "mlp.down_proj",
+    "ffn_gate_inp": "mlp.gate",
+    "exp_probs_b": "mlp.gate.expert_bias",
+    "ffn_gate_exps": "mlp.experts.gate_proj",
+    "ffn_up_exps": "mlp.experts.up_proj",
+    "ffn_down_exps": "mlp.experts.down_proj",
+    "ffn_gate_shexp": "mlp.shared_experts.gate_proj",
+    "ffn_up_shexp": "mlp.shared_experts.up_proj",
+    "ffn_down_shexp": "mlp.shared_experts.down_proj",
+}
+BLOCK_NAMES["bailingmoe3"] = BAILING_NAMES
+# Families without a transformers class: GGUF architecture -> module in this directory with
+# load_config(hf_dir) -> config and build(config) -> model (parameters on the meta device).
+CUSTOM_FAMILIES = {"bailingmoe3": "bailing_hybrid"}
 # Per arch: GGUF tensors that are concatenated (axis 1, in this order) into one HF parameter,
 # named by the first element's block name with `_exps` replaced.
 FUSED = {"mellum": {"ffn_gate_up_exps": ("ffn_gate_exps", "ffn_up_exps")}}
-BARE_PARAMS = {"ffn_down_exps", "ffn_gate_up_exps"}  # HF parameters without ".weight"
+# HF parameters without ".weight" / ".bias" (the GGUF side may still carry a suffix, ssm_dt.bias)
+BARE_PARAMS = {
+    "ffn_down_exps",
+    "ffn_gate_up_exps",
+    "ffn_gate_exps",
+    "ffn_up_exps",
+    "exp_probs_b",
+    "attn_k_b",
+    "attn_v_b",
+    "ssm_a",
+    "ssm_dt",
+}
 CHUNK_FLOATS = 1 << 24  # dequantize at most this many values at a time (64 MB of float32)
 GLOBAL_NAMES = {
     "token_embd.weight": "model.embed_tokens.weight",
     "output_norm.weight": "model.norm.weight",
     "output.weight": "lm_head.weight",
 }
-BLOCK_RE = re.compile(r"^blk\.(\d+)\.([a-z_]+)\.(weight|bias)$")
+BLOCK_RE = re.compile(r"^blk\.(\d+)\.([a-z0-9_]+?)(?:\.(weight|bias))?$")
 
 
 def hf_name(arch: str, name: str) -> str:
@@ -85,7 +146,11 @@ def hf_name(arch: str, name: str) -> str:
     if not m or m.group(2) not in BLOCK_NAMES[arch]:
         raise SystemExit(f"no HF name for GGUF tensor {name!r} ({arch})")
     base = f"model.layers.{m.group(1)}.{BLOCK_NAMES[arch][m.group(2)]}"
-    return base if m.group(2) in BARE_PARAMS else f"{base}.{m.group(3)}"
+    if m.group(2) in BARE_PARAMS:
+        return base
+    if m.group(3) is None:
+        raise SystemExit(f"GGUF tensor {name!r} has no .weight/.bias suffix")
+    return f"{base}.{m.group(3)}"
 
 
 def truncate_config(config, layers: int) -> None:
@@ -139,6 +204,11 @@ def write_dequantized(tensors: list, out: Path) -> None:
     tmp.rename(out)
 
 
+def gguf_architecture(reader: GGUFReader) -> str:
+    field = reader.fields["general.architecture"]
+    return bytes(field.parts[field.data[0]]).decode()
+
+
 def read_state_dict(
     path: Path, cache: Path, layers: int | None = None
 ) -> tuple[dict[str, torch.Tensor], dict]:
@@ -146,8 +216,7 @@ def read_state_dict(
     use, one .npy per tensor), plus a summary of the GGUF tensor types. Only the first `layers`
     blocks are read (all blocks of the HF model when None; anything past them is skipped)."""
     reader = GGUFReader(path)
-    arch_field = reader.fields["general.architecture"]
-    arch = bytes(arch_field.parts[arch_field.data[0]]).decode()
+    arch = gguf_architecture(reader)
     if arch not in BLOCK_NAMES:
         raise SystemExit(f"GGUF architecture {arch!r} has no HF name map yet")
     if layers is None:
@@ -214,11 +283,17 @@ def build_model(
     its first `layers` blocks when given (`cache` must then be specific to that cut)."""
     if dtype != torch.float32:
         raise SystemExit("GGUF references run in float32 (the .npy cache is float32)")
-    config = AutoConfig.from_pretrained(hf_dir)
+    family = CUSTOM_FAMILIES.get(gguf_architecture(GGUFReader(gguf_path)))
+    module = importlib.import_module(family) if family else None
+    config = module.load_config(hf_dir) if module else AutoConfig.from_pretrained(hf_dir)
     if layers is not None:
         truncate_config(config, layers)
     with params_on_meta():
-        model = AutoModelForCausalLM.from_config(config, dtype=dtype, attn_implementation="eager")
+        model = (
+            module.build(config)
+            if module
+            else AutoModelForCausalLM.from_config(config, dtype=dtype, attn_implementation="eager")
+        )
     state, summary = read_state_dict(gguf_path, cache, config.num_hidden_layers)
     load_into(model, state)
     return model, summary

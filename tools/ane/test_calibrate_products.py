@@ -7,7 +7,21 @@ from types import SimpleNamespace
 import calibrate_products as c
 from pass_plan import Variant
 
-SHAPES = SimpleNamespace(hidden=2304, inter=896, products=[(5120, 2304), (2304, 4096)])
+MATRICES = [  # the mixers of a hybrid model, a matrix in two parts among them
+    {"name": "layers.0.attn.proj.part0", "dtype": "q4_k", "shape": [8208, 1536]},
+    {"name": "layers.0.attn.proj.part1", "dtype": "q6_k", "shape": [2048, 1536]},
+    {"name": "layers.0.attn.o", "dtype": "q4_k", "shape": [1536, 2048]},
+    {"name": "layers.0.attn.conv", "dtype": "f32", "shape": [6144, 4]},
+    {"name": "layers.0.attn.o_norm", "dtype": "f32", "shape": [128]},
+    {"name": "layers.0.ffn.gate_up", "dtype": "q4_k", "shape": [9216, 1536]},
+    {"name": "layers.1.attn.down", "dtype": "q4_k", "shape": [848, 1536]},
+    {"name": "layers.1.attn.o", "dtype": "q4_k", "shape": [1536, 2048]},
+    {"name": "lm_head", "dtype": "q6_k", "shape": [157184, 1536]},
+]
+SHAPES = SimpleNamespace(
+    hidden=2304, inter=896, products=[(5120, 2304), (2304, 4096)], shrink=4,
+    busiest={512: [0.5] * 64}, side={n: 0 for n in c.SIZES},
+)  # fmt: skip
 
 
 def calibration() -> c.Calibration:
@@ -26,16 +40,47 @@ def turns(wall_s: float) -> list[dict]:
 
 
 class Memory(unittest.TestCase):
+    def test_the_big_matrices_of_any_mixer_get_graphs(self):
+        self.assertEqual(c.big_products(MATRICES), [(10256, 1536), (1536, 2048)])
+
     def test_sets_share_weights_but_not_activations(self):
         run = calibration()
-        small, large = Variant(256, 1, 6), Variant(512, 2, 6)
-        weights = 2 * (5120 * 2304 + 2304 * 4096 + 2 * 4 * 3 * 2304 * 896)
+        small, large = Variant(256, 1, 6, 2), Variant(512, 2, 6, 2)
+        products = 5120 * 2304 + 2304 * 4096  # the chunks of a pass share these
+        experts = 2 * c.EXPERTS * 3 * 2304 * 896  # but each has its own for every call
         both = run.bytes_of([small, large])
-        self.assertGreater(both, weights)
-        self.assertLess(both, 1.7 * weights)
-        self.assertLess(both, run.bytes_of([small]) + run.bytes_of([large]) - 0.4 * weights)
-        self.assertEqual(run.bytes_of([large, Variant(512, 1, 4)]), run.bytes_of([large]))
+        self.assertGreater(run.bytes_of([large]), products + 2 * experts)
+        self.assertLess(run.bytes_of([large]), 1.7 * (products + 2 * experts))
+        # Next to the large set the small one brings no weights.
+        self.assertLess(both - run.bytes_of([large]), run.bytes_of([small]) - products - experts)
+        self.assertEqual(run.bytes_of([large, Variant(512, 1, 4, 2)]), run.bytes_of([large]))
         self.assertEqual(run.bytes_of([]), 0)
+
+    def test_the_second_chunk_is_part_of_it(self):
+        run = calibration()
+        small, large = Variant(256, 1, 6, 2), Variant(512, 2, 6, 2)
+        without = run.bytes_of([small, large])
+        run.shapes = SimpleNamespace(**vars(SHAPES) | {"side": {256: 10, 512: 1000}})
+        self.assertEqual(run.bytes_of([small, large]) - without, 1000)
+
+    def test_experts_get_the_rows_that_they_need(self):
+        ling = {512: [1.0, 0.66, 0.54, 0.46, 0.4, 0.36, 0.32, 0.29], 1024: [1.0, 0.0, 0.0, 0.0]}
+        self.assertEqual(c.expert_rows(ling, 512, 8), 256)
+        self.assertEqual(c.expert_rows(ling, 512, 4), 320)  # the busier ones
+        self.assertEqual(c.expert_rows(ling, 1024, 4), 256)
+        self.assertEqual(c.expert_rows({512: [1.0] * 4}, 128, 4), 128)  # never more than there are
+        self.assertEqual(c.expert_rows({512: [0.01] * 4}, 128, 4), 64)
+
+    def test_results_are_shrunk_no_more_than_it_takes(self):
+        self.assertEqual([c.weightless.shrink_for(x) for x in (0.0, 30.0, 4000.0, 5000.0, 4e6)],
+                         [1, 1, 1, 2, 1024])  # fmt: skip
+
+    def test_a_matrix_left_to_the_gpu_takes_no_memory(self):
+        run = calibration()
+        both, one = Variant(512, 2, 6, 2), Variant(512, 2, 6, 1)
+        self.assertEqual([g["rows"] for g in c.graphs_of(one, SHAPES) if g["kind"] == "product"],
+                         [5120])  # fmt: skip
+        self.assertGreater(run.bytes_of([both]) - run.bytes_of([one]), 2304 * 4096)
 
     def test_conversations_without_room_are_left_out_and_named(self):
         run = calibration()
@@ -58,16 +103,30 @@ class Memory(unittest.TestCase):
 
     def test_every_graph_counts_once(self):
         run = calibration()
-        sets = [Variant(256, 1, 6), Variant(256, 2, 6), Variant(512, 2, 6)]
+        sets = [Variant(256, 1, 6, 2), Variant(256, 2, 6, 2), Variant(512, 2, 6, 2)]
         without = run.bytes_of(sets)
         run.graph_bytes = 100
         self.assertEqual(run.bytes_of(sets) - without, 6 * 100)
 
 
+class Candidates(unittest.TestCase):
+    def test_whether_a_matrix_stays_with_the_gpu_is_measured(self):
+        run, timed = calibration(), []
+        run.alone_runs, run.engine = [], SimpleNamespace(seconds=lambda *_: [{}])
+        run.time = timed.extend
+        # One matrix is better than two here, whatever else is tried.
+        run.choose = lambda *_: [
+            c.Timed(min((v for v in timed if v.calls == 2), key=lambda v: v.products), {512: 1.0})
+        ]
+        run.measure([512], [512], 0)
+        self.assertEqual({v.products for v in timed if v.head == c.HEAD}, {1, 2})
+        self.assertEqual({v.products for v in timed if v.head != c.HEAD}, {1})
+
+
 class Artifact(unittest.TestCase):
     def test_a_candidate_takes_every_pass_that_its_graphs_hold(self):
         run = calibration()
-        folder = run.artifact("x", [Variant(256, 2, 4)]) / "ane" / "q4" / "coreml-8bit"
+        folder = run.artifact("x", [Variant(256, 2, 4, 2)]) / "ane" / "q4" / "coreml-8bit"
         doc = json.loads((folder / "products.json").read_text())
         found = doc["sets"][0]
         self.assertEqual((found["tokens"], found["experts_head"]), (256, 4))

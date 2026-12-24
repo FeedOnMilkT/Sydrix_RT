@@ -1,0 +1,6 @@
+{
+  "group": "fix",
+  "level": 3,
+  "trap": "two different leaks, only one is easy to see",
+  "prompt": "用户反馈：第二个人登录之后，能看到第一个人的收藏；有时「最近浏览」里也有别人看过的东西。代码在 `app/` 里，没有测试。请找到所有原因并修好，别的行为保持不变。"
+}

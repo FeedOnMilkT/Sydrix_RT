@@ -169,10 +169,10 @@ class Calibration:
         self.sdx = Sdx(sdx_path)
         self.bits = BITS[args.weights]
         self.engine = Engine(sdx_path, self.bits, args.framework, scratch)
-        self.moe = self.sdx.layer(0)["ffn"]["kind"] == "moe"
+        self.moe = self.sdx.mixture() is not None
         parts = build_graphs.FRAMEWORKS[args.framework].parts
         self.spec = Spec(
-            TOKENS[self.sdx.layer(0)["ffn"]["kind"]],
+            TOKENS["moe" if self.moe else "dense_swiglu"],
             args.framework,
             min_tokens=dict.fromkeys(parts, ANY),
             min_tokens_asleep=ANY,
@@ -199,7 +199,7 @@ class Calibration:
         n_layers = self.sdx.arch["n_layers"]
         path = texts.write(self.scratch / "familiar.json", texts.familiar(self.sdx_path))
         options = ["--routes", str(path), "--states", str(self.states)]
-        routes = self.engine.run(options, None)["routes"]
+        routes = self.engine.run(options, None)["routes"]["share"]
         if self.moe:
             self.note("routes", routes)
             out["experts"] = self.busiest(memory)
@@ -467,7 +467,7 @@ def main() -> None:
     chip_dir = sydrix_home() / "calib" / chip_id()
     calib_dir = args.keep or chip_dir / Sdx(sdx_path).header["model_id"]
     calib_dir.mkdir(parents=True, exist_ok=True)
-    if Sdx(sdx_path).layer(0)["ffn"]["kind"] == "moe" and not args.stored_experts:
+    if Sdx(sdx_path).mixture() is not None and not args.stored_experts:
         memory = args.memory * 2**20 if args.memory else None
         calibrate_products.calibrate(sdx_path, calib_dir, memory, args.sizes)
         return

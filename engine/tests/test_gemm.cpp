@@ -120,7 +120,12 @@ KernelResult run_matmul(KernelRig& rig, const KernelCase& c, const std::vector<u
   w.parts.push_back(part);
   // The row threshold is resolved into the kernel set, so each path needs its own set.
   const auto chip = gemm_chip(gemm_min_rows);
-  const sydrix::format::MatrixShape shape{c.dtype, c.n, c.k, y_stride, stored_cols};
+  const sydrix::format::MatrixShape shape{.dtype = c.dtype,
+                                          .rows = c.n,
+                                          .cols = c.k,
+                                          .out_width = y_stride,
+                                          .stored_cols = stored_cols,
+                                          .in_width = c.k};
   auto loaded = specialized ? Kernels::load(*gpu, chip, {&shape, 1}) : Kernels::load(*gpu, chip);
   CHECK(loaded.is_ok());
   if (!loaded.is_ok()) {
@@ -293,6 +298,102 @@ TEST_CASE("gemm: generic and specialized kernels vs CPU, edge tiles, K tails, st
     std::fprintf(
         stderr, "  [%s] %u kernel cases + large-x case: worst cosine %.8f, max rel err %.3g\n",
         std::string(sydrix::format::traits(d.id).name).c_str(), cases, worst.cos, worst.rel);
+  }
+}
+
+TEST_CASE("gemm: stacked matrices, each for its part of a row, vs CPU") {
+  auto rig = make_rig();
+  if (!rig) {
+    SKIP("GPU runtime / metallib unavailable");
+  }
+  AutoreleaseScope pool;
+  auto* gpu = rig->rt->gpu();
+  std::mt19937_64 rng(2028);
+  std::uniform_real_distribution<float> dist(-0.5F, 0.5F);
+  struct Case {
+    SdxDtype dtype;
+    sydrix::format::GroupedShape g;
+  };
+  // Of a part all values are read, or only the first ones.
+  for (const auto& c :
+       {Case{SdxDtype::kQ5_0, {4, 256, 32, 48}}, Case{SdxDtype::kQ4K, {3, 65, 256, 256}},
+        Case{SdxDtype::kQ8_0, {16, 32, 64, 96}}, Case{SdxDtype::kQ6K, {2, 7, 512, 512}}}) {
+    const auto& g = c.g;
+    const uint32_t n = g.groups * g.rows;
+    const uint32_t x_width = g.groups * g.in_part;
+    std::vector<float> values(size_t{n} * g.cols);
+    std::ranges::generate(values, [&] { return dist(rng); });
+    const auto& codec = sydrix::test::codec(c.dtype);
+    const auto planes = codec.quantize_row(values);
+    const std::vector<uint64_t> shape = {n, g.cols};
+    const uint64_t bytes = sydrix::format::tensor_bytes(c.dtype, shape).value();
+    auto weights = gpu->new_buffer(bytes).value();
+    for (uint32_t i = 0; i < planes.size(); ++i) {
+      std::memcpy(static_cast<uint8_t*>(weights->contents()) +
+                      sydrix::format::plane_offset(c.dtype, values.size(), i),
+                  planes[i].data(), planes[i].size());
+    }
+    const auto stored = codec.dequant_row(
+        {c.dtype, static_cast<const uint8_t*>(weights->contents()), bytes, values.size()});
+    for (const uint32_t rows : {1U, 2U, 3U, 16U, 37U}) {
+      std::vector<float> x(size_t{rows} * x_width);
+      std::ranges::generate(x, [&] { return dist(rng); });
+      std::vector<float> want(size_t{rows} * n);
+      for (uint32_t i = 0; i < g.groups; ++i) {
+        std::vector<float> part(size_t{rows} * g.cols);
+        for (uint32_t t = 0; t < rows; ++t) {
+          std::copy_n(x.begin() + static_cast<ptrdiff_t>(size_t{t} * x_width + i * g.in_part),
+                      g.cols, part.begin() + static_cast<ptrdiff_t>(t * g.cols));
+        }
+        sydrix::test::ref::matmul_naive(
+            part, std::span(stored).subspan(size_t{i} * g.rows * g.cols, size_t{g.rows} * g.cols),
+            std::span(want).subspan(size_t{i} * g.rows), rows, g.rows, g.cols, n);
+      }
+      auto xbuf = gpu->new_buffer(x.size() * sizeof(float)).value();
+      std::memcpy(xbuf->contents(), x.data(), x.size() * sizeof(float));
+      for (const uint32_t gemm_min_rows : {2U, kNever}) {
+        for (const bool specialized : {false, true}) {
+          const auto chip = gemm_chip(gemm_min_rows);
+          const sydrix::format::MatrixShape s{.dtype = c.dtype,
+                                              .rows = g.rows,
+                                              .cols = g.cols,
+                                              .out_width = n,
+                                              .stored_cols = g.cols,
+                                              .in_width = x_width,
+                                              .groups = g.groups};
+          auto kernels =
+              specialized ? Kernels::load(*gpu, chip, {&s, 1}) : Kernels::load(*gpu, chip);
+          REQUIRE(kernels.is_ok());
+          sydrix::format::MatrixPart w{.w = {0, bytes, c.dtype, true},
+                                       .row0 = 0,
+                                       .rows = g.rows,
+                                       .stored_rows = n,
+                                       .stored_cols = g.cols};
+          if (specialized) {
+            w.shape = 0;
+          }
+          auto ybuf = gpu->new_buffer((want.size() + n) * sizeof(float)).value();
+          auto* y = static_cast<float*>(ybuf->contents());
+          std::fill_n(y, want.size() + n, kSentinel);
+          // Half inputs are for one and two rows; an f32 input stays possible next to them.
+          CommandStream stream(gpu->queue());
+          MetalOps ops(stream, kernels.value(), weights.get(), chip,
+                       rows <= MetalOps::kHalfInputRows);
+          ops.grouped_matmul({xbuf.get(), 0}, w, g, {ybuf.get(), 0}, rows,
+                             sydrix::backends::metal::Input::kF32);
+          CHECK(stream.sync().is_ok());
+          const double cos = sydrix::test::cosine(std::span<const float>(y, want.size()), want);
+          if (cos < 0.99999) {
+            std::fprintf(stderr, "  %s x%u rows=%u gemm from %u%s: cos %.7f\n",
+                         std::string(sydrix::format::traits(c.dtype).name).c_str(), g.groups, rows,
+                         gemm_min_rows, specialized ? " (specialized)" : "", cos);
+          }
+          CHECK(cos >= 0.99999);
+          CHECK(std::all_of(y + want.size(), y + want.size() + n,
+                            [](float v) { return v == kSentinel; }));
+        }
+      }
+    }
   }
 }
 

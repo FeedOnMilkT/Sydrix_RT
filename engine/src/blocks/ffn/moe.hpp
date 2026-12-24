@@ -11,19 +11,32 @@
 
 namespace sydrix::blocks {
 
-// ffn kind "moe" (arch-descriptor.md §4): a softmax router sends every token to top_k of n_experts
-// SwiGLU experts, whose outputs are summed with the router's probabilities.
+// ffn kind "moe" (arch-descriptor.md §4): a router sends every token to top_k of n_experts SwiGLU
+// experts, whose outputs are summed with the router's probabilities; n_shared others take part in
+// every token as they are.
 struct MoeParams {
   uint32_t n_experts = 0;
   uint32_t top_k = 0;
+  uint32_t n_shared = 0;
   uint32_t expert_intermediate = 0;
+  // The router (arch-descriptor.md §4.4).
+  bool sigmoid = false;    // scores: of each logit, otherwise softmax
   bool norm_topk = false;  // the probabilities of the chosen experts are scaled to sum up to 1
+  float scale = 1.0F;
+  bool bias = false;
+  uint32_t groups = 1;
+  uint32_t groups_used = 1;
+
+  // With the shared ones, which the weights and the kernels treat like the others.
+  [[nodiscard]] uint32_t stacked() const { return n_experts + n_shared; }
+  [[nodiscard]] uint32_t per_token() const { return top_k + n_shared; }
 };
 
 struct MoeWeights {
-  format::WeightRef router;    // f32 [n_experts, hidden]
-  format::MatrixPart gate_up;  // per expert [2 * expert_intermediate, hidden], rows gate | up
-  format::MatrixPart down;     // per expert [hidden, expert_intermediate]
+  format::WeightRef router;       // f32 [n_experts, hidden]
+  format::WeightRef router_bias;  // [n_experts], absent without MoeParams::bias
+  format::MatrixPart gate_up;     // per stacked expert [2 * expert_intermediate, hidden], gate | up
+  format::MatrixPart down;        // and [hidden, expert_intermediate]
 };
 
 Result<MoeParams> parse_moe(const core::SubBlockDesc& ffn);
@@ -41,6 +54,7 @@ class MoeBlock final : public Block {
   Result<std::unique_ptr<Block>> without_experts(std::span<const uint32_t> experts) const override;
   void route(backends::metal::MetalOps& ops, const BlockIo& io, backends::metal::BufView rows,
              uint32_t stride) const override;
+  [[nodiscard]] Routes routes(const BlockIo& io) const override;
 
   [[nodiscard]] const MoeParams& params() const { return p_; }
   [[nodiscard]] const MoeWeights& weights() const { return w_; }

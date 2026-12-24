@@ -1,4 +1,4 @@
-//! Chat template + tokenizer parity with transformers (tests/golden/chat-qwen3.json; reference
+//! Chat template + tokenizer parity with transformers (tests/golden/chat-<model>.json; reference
 //! from `scripts/dev chat-golden`). Skipped when the reference or the tokenizer files are absent.
 use std::path::PathBuf;
 
@@ -11,9 +11,10 @@ fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-#[test]
-fn qwen3_template_and_tokenizer_match_transformers() -> TestResult {
-    let expected_path = repo().join(".scratch/golden/chat-qwen3/expected.json");
+/// Checks the cases of `tests/golden/<stem>.json` and the reference texts against transformers'
+/// output; `stop` is an id that must be among the format's stop tokens.
+fn check(stem: &str, format: &str, stop: i32) -> TestResult {
+    let expected_path = repo().join(format!(".scratch/golden/{stem}/expected.json"));
     if !expected_path.exists() {
         eprintln!(
             "skip: {} absent (scripts/dev chat-golden)",
@@ -28,11 +29,11 @@ fn qwen3_template_and_tokenizer_match_transformers() -> TestResult {
         eprintln!("skip: no tokenizer in {}", model_dir.display());
         return Ok(());
     }
-    let format = ChatFormat::from_name("qwen3").ok_or("no qwen3 format")?;
+    let format = ChatFormat::from_name(format).ok_or("no such format")?;
     let chat = ChatModel::load(&model_dir, format)?;
     // Order-preserving parse: tool schemas render in the file's key order, like Python.
     let spec = json_to_value(&std::fs::read_to_string(
-        repo().join("tests/golden/chat-qwen3.json"),
+        repo().join(format!("tests/golden/{stem}.json")),
     )?)?;
 
     let mut checked = 0;
@@ -78,6 +79,20 @@ fn qwen3_template_and_tokenizer_match_transformers() -> TestResult {
         streamed.push_str(&d.finish(&chat.tokenizer)?);
         assert_eq!(streamed, decoded);
     }
-    assert!(chat.stop_tokens.contains(&151645), "<|im_end|>");
+    assert!(
+        chat.stop_tokens.contains(&stop),
+        "stop tokens {:?}",
+        chat.stop_tokens
+    );
     Ok(())
+}
+
+#[test]
+fn qwen3_template_and_tokenizer_match_transformers() -> TestResult {
+    check("chat-qwen3", "qwen3", 151645) // <|im_end|>
+}
+
+#[test]
+fn ling_template_and_tokenizer_match_transformers() -> TestResult {
+    check("chat-ling", "ling", 156895) // <|role_end|>
 }

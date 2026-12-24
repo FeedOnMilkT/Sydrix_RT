@@ -68,7 +68,7 @@ Sydrix_RT/
 ├── tools/                      # 离线工具（不参与运行期），一个 uv 项目：pyproject.toml + uv.lock
 │   ├── golden/                 #   HF transformers 参考输出导出
 │   ├── ane/                    #   ANE 子图（graphs、build_graphs）、切分模型（split_model）、选图（plan）与校准（calibrate）、ANE 探针
-│   ├── eval/                   #   评测框架（ADR-011、013）：对话场景、硬件计数器、按秒排序的损失、质量、历史与 A/B，`scripts/dev eval`；`hw_check` 用已知负载检查计数器
+│   ├── eval/                   #   评测框架（ADR-011、013）：对话场景、硬件计数器、按秒排序的损失、质量、历史与 A/B，`scripts/dev eval`；`hw_check` 用已知负载检查计数器；`agent_*` 是代理任务，`scripts/dev agent`
 │   └── bench/                  #   基准脚本；roofline/ 微基准；kernels/ 逐核计时与 tune_gpu；stress/ 防卡死压测；profiles/ 前台负载与档位；baselines/ 小型回归基线 JSON（持久）
 │
 ├── tests/                      # 跨语言集成 / 端到端测试
@@ -131,6 +131,7 @@ core ← resource, sampling ←────────────────�
 .scratch/
 ├── golden/<model-id>/        # 参考激活 / logits (.npz)
 ├── bench/<YYYYMMDD>-<topic>/ # 基准原始输出
+├── agent/<时间>-<topic>/     # 代理任务的结果和每次对话
 ├── logs/                     # 运行日志
 ├── profiles/                 # Instruments / Metal GPU trace 文件
 ├── experiments/<YYYYMMDD>-<topic>/  # 一次性实验代码和数据
@@ -239,6 +240,7 @@ core ← resource, sampling ←────────────────�
 | 模型 Golden 对拍 | 逐层激活和 logits 与 HF transformers 对齐；只在新架构 / 新 Block / 新量化类型第一次出现时新增用例，用最小模型或截断层数的模型（[ADR-003](../kb/decisions/adr-003-validation-tiers.md)） | `tests/golden/`（数据在 `.scratch/golden/`） | 改 kernel / Block / 转换器时，以及阶段验收时 |
 | 端到端 | 服务端 + pi 风格多轮请求回放（含工具调用、流式、前缀复用） | `crates/*/tests/`（如 `crates/sydrix/tests/engine_e2e.rs`） | 改前端或 C ABI 时，以及阶段验收时 |
 | 推理效率 | 校准后的引擎跑整段真实对话（`scenarios.json`），看总时间、损失排序和回答内容 | `tools/eval/`，`scripts/dev eval` | 性能相关改动、阶段验收时 |
+| 模型能力 | 22 道代理任务：写代码、修 bug、加功能、查问题、动手执行、按说明书做；隐藏检查只看留下的文件 | `tools/eval/agent_tasks/`，`scripts/dev agent` | 选模型、改聊天格式或工具调用之后 |
 | 性能回归 | tg128 / pp512 与 `tools/bench/baselines/` 比较，退化 > 5% 报警；只用来发现退化 | `tools/bench/` | 性能相关改动、阶段验收时 |
 
 - **推理效率只看校准后的真实推理结果**：除了算子的基础单元测试，框架快不快一律由校准后的引擎跑完整段对话来判断。单个 kernel、单个提示词长度或 tok/s 只用来解释原因，不作结论。评测摘要写着「These times do not stand for the calibrated framework」时，这次的时间不能引用（[ADR-013 ⑨](../kb/decisions/adr-013-evaluation-v2.md)）。

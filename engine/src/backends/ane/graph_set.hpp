@@ -12,6 +12,9 @@
 
 namespace sydrix::backends::ane {
 
+// The system lets the Neural Engine sleep 10 s after its last work (macOS 27.3.1, measured).
+inline constexpr double kAsleepAfterSeconds = 9.0;
+
 // Page-aligned memory that the CPU, the GPU (wrapped without a copy) and the Neural Engine all
 // reach: f16, one row of `stride` elements per channel, token t in column t.
 struct Surface {

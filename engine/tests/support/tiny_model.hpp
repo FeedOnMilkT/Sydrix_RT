@@ -40,6 +40,13 @@ struct TinyConfig {
   uint32_t n_experts = 0;
   uint32_t top_k = 2;
   bool norm_topk = true;
+  // Not 0: a router like Ling's, sigmoid with a bias and a scale, that chooses from half of so many
+  // groups, and `n_shared` experts for every token.
+  uint32_t expert_groups = 0;
+  uint32_t n_shared = 0;
+  // Mixers of the layers, repeated as needed: "gqa", "kda" or "gated_mla". The latter two take
+  // n_heads and nothing else from the attention fields above but the kind of rope.
+  std::vector<std::string> mixers = {"gqa"};
   // Positions seen by every layer but the last (0 = all). The last layer then gets a YaRN rope of
   // its own, like Mellum2.
   uint32_t window = 0;
@@ -52,6 +59,15 @@ struct TinyTensor {
   std::vector<float> values;
   format::SdxDtype dtype = format::SdxDtype::kF16;  // of 2-D tensors; 1-D tensors are always f32
 };
+
+// Sizes of the "kda" and "gated_mla" layers; cols of whole quantization groups in every matrix.
+inline constexpr uint32_t kTinyKdaTaps = 4;
+inline constexpr uint32_t kTinyKdaHeadDim = 128;
+inline constexpr uint32_t kTinyQRank = 256;
+inline constexpr uint32_t kTinyKvRank = 256;
+inline constexpr uint32_t kTinyNopeDim = 32;
+inline constexpr uint32_t kTinyLatentRotary = 32;
+inline constexpr uint32_t kTinyVDim = 128;
 
 nlohmann::json tiny_arch(const TinyConfig& c);
 std::vector<TinyTensor> tiny_tensors(const TinyConfig& c);

@@ -1,0 +1,6 @@
+{
+  "group": "write",
+  "level": 2,
+  "trap": "order, repeats, a fraction only at the end",
+  "prompt": "Create `duration.py` with two functions.\n\n`parse_duration(text)` returns the number of seconds as a float:\n- Units: `d`, `h`, `m`, `s`, `ms`. Example: `1h30m` is 5400.0, `2d 4h` is 187200.0, `250ms` is 0.25.\n- Units must go from large to small, each at most once. Spaces between the parts are allowed, not between a number and its unit.\n- Only the last part may have a fraction: `1h1.5m` is fine, `1.5h1m` is not.\n- One leading `-` makes the whole duration negative.\n- Everything else raises `ValueError`, the empty string included.\n\n`format_duration(seconds)` takes a whole number of seconds and returns the shortest text with the units `d h m s`, without spaces and without parts that are zero: 5400 is `1h30m`, 0 is `0s`, -90 is `-1m30s`.\n\nThere are no tests. Verify it yourself."
+}

@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <functional>
+#include <limits>
+#include <set>
 #include <span>
 #include <string>
 #include <vector>
@@ -23,23 +26,59 @@ using sydrix::test::make_session;
 using sydrix::test::TinyConfig;
 using sydrix::test::token_seq;
 
+// The token with the highest logit is that of the reference, or so close to it there that rounding
+// decides: random models have many near ties.
+bool same_choice(std::span<const float> got, std::span<const float> want) {
+  double squares = 0.0;
+  for (const float v : want) {
+    squares += static_cast<double>(v) * v;
+  }
+  const double rms = std::sqrt(squares / static_cast<double>(want.size()));
+  return want[static_cast<size_t>(argmax(want))] - want[static_cast<size_t>(argmax(got))] <=
+         0.02 * rms;
+}
+
+// By how much each token's experts were chosen, in the layer where that was the closest. The scores
+// are in 0 ... 1; below kRouteTie the rounding of the layers before can decide, and what is left of
+// such a token has other experts.
+constexpr double kRouteTie = 2e-3;
+std::vector<double> closest_choices(const sydrix::runtime::ExecutionPlan& plan,
+                                    std::span<const uint8_t> file,
+                                    const sydrix::test::RefOutput& ref, size_t n_tokens) {
+  std::vector<double> closest(n_tokens, std::numeric_limits<double>::infinity());
+  for (size_t li = 0; li < plan.layers.size(); ++li) {
+    if (plan.layers[li].ffn->kind() != sydrix::blocks::BlockKind::kMoe) {
+      continue;
+    }
+    auto x = ref.taps.at(li == 0 ? "embd" : "layers." + std::to_string(li - 1) + ".out");
+    std::ranges::transform(x, ref.taps.at("layers." + std::to_string(li) + ".attn_out"), x.begin(),
+                           std::plus<>());
+    std::ranges::transform(sydrix::test::route_margins(plan, file.data(), li, x), closest,
+                           closest.begin(), [](double a, double b) { return std::min(a, b); });
+  }
+  return closest;
+}
+
 // Taps (single chunk) and all-row logits (several chunks) against the CPU reference.
 void check_against_reference(const TinyConfig& c, const std::string& name,
-                             const sydrix::backends::metal::ChipProfile& chip = {}) {
+                             const sydrix::backends::metal::ChipProfile& chip = {},
+                             size_t n_tokens = 37) {
   auto fx = load_tiny(c, name, chip);
   if (!fx) {
     SKIP("GPU runtime / metallib unavailable");
   }
   const auto& plan = fx->model->plan();
-  const auto tokens = token_seq(37, c.vocab, static_cast<uint32_t>(c.seed));
+  const auto max_context = static_cast<uint32_t>(std::max<size_t>(128, n_tokens));
+  const auto tokens = token_seq(n_tokens, c.vocab, static_cast<uint32_t>(c.seed));
   const auto ref = sydrix::test::ref_forward(plan, fx->file.data(), tokens, true);
 
   // 1. One chunk with taps: every intermediate activation.
-  auto s = make_session(*fx->model, 128);
+  auto s = make_session(*fx->model, max_context);
   REQUIRE(s != nullptr);
   CollectTap tap;
   s->set_tap(&tap);
-  CHECK(s->prefill(tokens).is_ok());
+  const size_t tapped = std::min<size_t>(tokens.size(), 64);  // more would be another chunk
+  CHECK(s->prefill(std::span(tokens).first(tapped)).is_ok());
   double worst = 1.0;
   std::string worst_name;
   for (const auto& [tap_name, want] : ref.taps) {
@@ -48,7 +87,7 @@ void check_against_reference(const TinyConfig& c, const std::string& name,
       CHECK(false);
       continue;
     }
-    std::span<const float> ref_rows(want);
+    auto ref_rows = std::span<const float>(want).first(tapped * c.hidden);
     if (tap_name == "output_norm") {  // normal prefill normalises the last row only
       ref_rows = ref_rows.last(c.hidden);
     }
@@ -62,29 +101,42 @@ void check_against_reference(const TinyConfig& c, const std::string& name,
                worst_name.c_str());
   CHECK(worst >= 0.9999);
   const auto last = s->pending_logits();
-  const std::span<const float> ref_last(ref.logits.data() + (tokens.size() - 1) * c.vocab, c.vocab);
+  const std::span<const float> ref_last(ref.logits.data() + (tapped - 1) * c.vocab, c.vocab);
   CHECK(sydrix::test::cosine(last, ref_last) >= 0.9999);
-  CHECK(argmax(last) == argmax(ref_last));
+  CHECK(same_choice(last, ref_last));
 
-  // 2. Teacher-forced logits in chunks of 8, and of 2 and 1 tokens as in decode (half inputs).
+  // 2. Teacher-forced logits in chunks of 8, and of 2 and 1 tokens as in decode (half inputs), up
+  // to a token that got other experts because of a tie: the later ones read what it left behind.
+  const auto closest = closest_choices(plan, fx->file, ref, tokens.size());
   for (const uint32_t rows_per_chunk : {8U, 2U, 1U}) {
-    auto tf = make_session(*fx->model, 128, 512, rows_per_chunk);
+    auto tf = make_session(*fx->model, max_context, 512, rows_per_chunk);
     REQUIRE(tf != nullptr);
     double worst_logits = 1.0;
     size_t agree = 0;
+    size_t same = 0;
+    size_t compared = 0;
+    bool tied = false;
     CHECK(tf->prefill_all_logits(tokens, [&](size_t first, uint32_t rows, const float* logits) {
-              for (uint32_t r = 0; r < rows; ++r) {
+              for (uint32_t r = 0; r < rows && !tied; ++r) {
                 const size_t vocab = c.vocab;
                 const std::span<const float> got(logits + r * vocab, vocab);
                 const std::span<const float> want(ref.logits.data() + (first + r) * vocab, vocab);
-                worst_logits = std::min(worst_logits, sydrix::test::cosine(got, want));
+                const double cos = sydrix::test::cosine(got, want);
+                tied = cos < 0.9999 && closest[first + r] < kRouteTie;
+                if (tied) {
+                  break;
+                }
+                compared += 1;
+                worst_logits = std::min(worst_logits, cos);
                 agree += argmax(got) == argmax(want) ? 1 : 0;
+                same += same_choice(got, want) ? 1 : 0;
               }
             }).is_ok());
     std::fprintf(stderr, "  [%s] logits by %u tokens: worst cosine %.7f, top-1 %zu/%zu\n",
-                 name.c_str(), rows_per_chunk, worst_logits, agree, tokens.size());
+                 name.c_str(), rows_per_chunk, worst_logits, agree, compared);
     CHECK(worst_logits >= 0.9999);
-    CHECK(agree >= tokens.size() - 1);
+    CHECK(same == compared);
+    CHECK(compared >= tokens.size() / 2);
     CHECK(tf->n_tokens() == tokens.size());
   }
 }
@@ -181,13 +233,18 @@ TEST_CASE("forward: mixture of experts vs CPU reference, both expert paths, ever
     uint32_t n_experts, top_k;
     bool norm_topk;
     uint32_t inter = 256;  // == hidden
+    uint32_t groups = 0;
+    uint32_t n_shared = 0;
   };
   for (const auto& k : {Case{SdxDtype::kQ4K, SdxDtype::kQ5_0, 8, 2, true},
                         Case{SdxDtype::kQ4K, SdxDtype::kQ8_0, 64, 8, true, 96},
                         Case{SdxDtype::kQ8_0, SdxDtype::kQ8_0, 5, 3, false},
                         Case{SdxDtype::kQ5_0, SdxDtype::kQ4K, 16, 1, true, 512},
                         Case{SdxDtype::kQ6K, SdxDtype::kQ6K, 4, 4, true},
-                        Case{SdxDtype::kF16, SdxDtype::kF16, 8, 2, false}}) {
+                        Case{SdxDtype::kF16, SdxDtype::kF16, 8, 2, false},
+                        Case{SdxDtype::kQ4K, SdxDtype::kQ8_0, 10, 3, true, 96, 0, 2},
+                        Case{SdxDtype::kQ4K, SdxDtype::kQ6K, 128, 8, true, 256, 8, 1},
+                        Case{SdxDtype::kQ4K, SdxDtype::kQ4K, 12, 3, false, 256, 3, 1}}) {
     for (const bool sorted : {false, true}) {
       TinyConfig c = k_quant_config();
       c.intermediate = k.inter;
@@ -196,11 +253,14 @@ TEST_CASE("forward: mixture of experts vs CPU reference, both expert paths, ever
       c.n_experts = k.n_experts;
       c.top_k = k.top_k;
       c.norm_topk = k.norm_topk;
+      c.expert_groups = k.groups;
+      c.n_shared = k.n_shared;
       // A seed without near ties between the last expert chosen and the next one: rounding may pick
       // either, and in a random model that shows in the logits.
       c.seed = 30;
       sydrix::backends::metal::ChipProfile chip;
       chip.gemm_min_rows.fill(sorted ? 1 : 100000);
+      chip.moe_sort_min_rows = sorted ? 1 : 100000;
       check_against_reference(
           c, "fwd_moe_" + std::to_string(k.n_experts) + (sorted ? "_gemm" : "_gemv") + ".sdx",
           chip);
@@ -216,6 +276,138 @@ TEST_CASE("forward: sliding windows and a YaRN layer vs CPU reference") {
     c.window = window;
     c.seed = 31;
     check_against_reference(c, "fwd_window" + std::to_string(window) + ".sdx");
+  }
+}
+
+TEST_CASE("forward: Kimi delta attention vs CPU reference") {
+  // Chunks of one and two tokens are shorter than what the convolutions look back at.
+  TinyConfig c;
+  c.mixers = {"kda"};
+  c.seed = 41;
+  check_against_reference(c, "fwd_kda.sdx");
+  TinyConfig k = k_quant_config();
+  k.matrix_dtype = SdxDtype::kQ4K;
+  k.mixers = {"kda"};
+  k.norm_offset = 1.0F;
+  k.n_heads = 8;
+  k.context_length = 512;
+  k.seed = 42;
+  check_against_reference(k, "fwd_kda_q4k.sdx", {}, 300);
+}
+
+TEST_CASE("forward: gated latent attention vs CPU reference") {
+  for (const char* rope : {"gptj", "neox"}) {
+    // 4 and 16 heads: one token fills a part of a tile, or a whole one. Enough tokens for several
+    // steps through the keys, which passes of few tokens cut into slices.
+    for (const uint32_t heads : {4U, 16U}) {
+      TinyConfig c = heads == 4 ? TinyConfig{} : k_quant_config();
+      c.matrix_dtype = heads == 4 ? SdxDtype::kQ8_0 : SdxDtype::kQ4K;
+      c.mixers = {"gated_mla"};
+      c.rope = rope;
+      c.n_heads = heads;
+      c.context_length = 1024;
+      c.seed = 43 + heads;
+      const std::string name = "fwd_mla_" + std::string(rope) + std::to_string(heads);
+      check_against_reference(c, name + ".sdx");
+      check_against_reference(c, name + "_long.sdx", {}, 300);
+    }
+  }
+}
+
+TEST_CASE("forward: latent attention with unfolded keys agrees with the other way, slab by slab") {
+  const sydrix::backends::metal::LatentSpec spec{.n_heads = 16,
+                                                 .q_rank = sydrix::test::kTinyQRank,
+                                                 .kv_rank = sydrix::test::kTinyKvRank,
+                                                 .nope_dim = sydrix::test::kTinyNopeDim,
+                                                 .v_dim = sydrix::test::kTinyVDim,
+                                                 .rotary_dim = sydrix::test::kTinyLatentRotary};
+  // One slab, one and a part of the next, and more. The first way is the one that the test above
+  // compares with the CPU, for few tokens.
+  constexpr uint32_t kFew = 64;
+  const uint32_t lengths[] = {900, 1300, 2500};
+  REQUIRE(!spec.unfolds(kFew, lengths[2]));
+  TinyConfig c = k_quant_config();
+  c.matrix_dtype = SdxDtype::kQ4K;
+  c.mixers = {"gated_mla"};
+  c.n_heads = spec.n_heads;
+  c.context_length = 4096;
+  c.seed = 61;
+  auto fx = load_tiny(c, "fwd_mla_slabs.sdx");
+  if (!fx) {
+    SKIP("GPU runtime / metallib unavailable");
+  }
+  const auto tokens = token_seq(lengths[2], c.vocab, 62);
+  auto few = make_session(*fx->model, 4096, 1024, kFew);
+  auto many = make_session(*fx->model, 4096, 1024);
+  REQUIRE(few && many);
+  uint32_t at = 0;
+  for (const uint32_t end : lengths) {
+    const auto next = std::span<const int32_t>(tokens).subspan(at, end - at);
+    CHECK(spec.unfolds(end - at, at));
+    REQUIRE(few->prefill(next).is_ok());
+    REQUIRE(many->prefill(next).is_ok());
+    const double cos = sydrix::test::cosine(few->pending_logits(), many->pending_logits());
+    std::fprintf(stderr, "  %u tokens: cosine %.7f\n", end, cos);
+    CHECK(cos >= 0.99999);
+    CHECK(same_choice(many->pending_logits(), few->pending_logits()));
+    at = end;
+  }
+}
+
+TEST_CASE("forward: recurrent, latent and ordinary attention in one model vs CPU reference") {
+  TinyConfig c = k_quant_config();
+  c.matrix_dtype = SdxDtype::kQ4K;
+  c.mixers = {"kda", "gated_mla", "gqa"};
+  c.n_layers = 4;
+  c.n_experts = 16;
+  c.top_k = 4;
+  c.expert_groups = 4;
+  c.n_shared = 1;
+  c.intermediate = 256;
+  c.seed = 48;
+  check_against_reference(c, "fwd_hybrid.sdx");
+}
+
+TEST_CASE("forward: a tap sees which experts a mixture chose") {
+  struct Tap final : sydrix::runtime::ForwardTap {
+    void on_tensor(std::string_view, const float*, uint32_t, uint32_t) override {}
+    void on_routes(std::span<const uint32_t> chosen, uint32_t per_token, uint32_t n) override {
+      ++calls;
+      CHECK(per_token == 5);
+      CHECK(n == 17);
+      CHECK(chosen.size() % per_token == 0);
+      rows += chosen.size() / per_token;
+      for (size_t at = 0; at + per_token <= chosen.size(); at += per_token) {
+        const auto token = chosen.subspan(at, per_token);
+        CHECK(token[4] == 16);  // the shared one
+        std::set<uint32_t> experts(token.begin(), token.end() - 1);
+        std::set<uint32_t> groups;
+        for (const uint32_t e : experts) {
+          groups.insert(e / 4);
+        }
+        CHECK(experts.size() == 4 && *experts.rbegin() < 16);
+        CHECK(groups.size() <= 2);
+      }
+    }
+    size_t calls = 0, rows = 0;
+  };
+  TinyConfig c;
+  c.n_experts = 16;
+  c.top_k = 4;
+  c.expert_groups = 4;  // of which two may be used
+  c.n_shared = 1;
+  auto fx = load_tiny(c, "tap_routes.sdx");
+  if (!fx) {
+    SKIP("GPU runtime / metallib unavailable");
+  }
+  for (const size_t n : {3U, 60U}) {  // expert by expert, and sorted
+    auto s = make_session(*fx->model, 128);
+    REQUIRE(s != nullptr);
+    Tap tap;
+    s->set_tap(&tap);
+    CHECK(s->prefill(token_seq(n, c.vocab, 7)).is_ok());
+    CHECK(tap.calls == c.n_layers);
+    CHECK(tap.rows == n * c.n_layers);
   }
 }
 
@@ -373,6 +565,7 @@ TEST_CASE("session: incremental KV cache matches one-shot prefill") {
   // or two tokens their inputs, which would drown the cache errors this test looks for.
   sydrix::backends::metal::ChipProfile chip;
   chip.gemm_min_rows.fill(100000);
+  chip.moe_sort_min_rows = 100000;
   auto fx = load_tiny(c, "kv_tiny.sdx", chip);
   if (!fx) {
     SKIP("GPU runtime / metallib unavailable");

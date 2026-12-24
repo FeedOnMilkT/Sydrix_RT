@@ -70,7 +70,6 @@ Json = dict[str, Any]
 SCHEMA = "sydrix.eval/3"
 OUT_DIR = REPO_ROOT / ".scratch" / "eval"
 SCENARIOS, PROBE = ab.SCENARIOS, ab.PROBE
-DEFAULT_MODELS = "mellum2.1-12b-instruct"
 # Tasks a record may lose against an older one before that counts as worse.
 TASKS_LOST = 1
 FULL = {"bench": ["-p", "64,512,2048", "-n", "128", "-d", "0,1024,4096", "-r", "5"],
@@ -274,7 +273,8 @@ def server(cmd: list[str], log: Path) -> Iterator[tuple[str, float]]:
 def ask_tasks(name: str, ane: str, args: argparse.Namespace, log: Path) -> tuple[Json, float]:
     """The tasks through `sydrix serve`, and the seconds it took to load."""
     model, quant, _ = resolve(name)
-    serve = [str(SYDRIX_BIN), "serve", model, "--quant", quant, "--ctx", "8192", "--ane", ane]
+    # The context is the model card's, as for everybody else.
+    serve = [str(SYDRIX_BIN), "serve", model, "--quant", quant, "--ane", ane]
     with server(serve, log) as (url, load_seconds):
         found = run_tasks(url, args.quick)
     # The engine goes on without the graphs when memory is short, and only its log says so.
@@ -681,7 +681,7 @@ def last_record(skip: Path) -> Path:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    ap.add_argument("--models", default=None)
+    ap.add_argument("--models", help="one or more installed ones, separated by commas")
     ap.add_argument("--quick", action="store_true", help="about 90 seconds per model")
     ap.add_argument("--topic", default="")
     ap.add_argument("--against", help="'last' or the eval.json to compare with")
@@ -711,6 +711,9 @@ def main() -> int:
     if args.history is not None:
         print(history.trend(history.load(), args.history or None))
         return 0
+    if not args.models:
+        here = sorted(p.parent.name for p in (sydrix_home() / "models").glob("*/*.sdx"))
+        ap.error("--models is needed; installed are: " + ", ".join(dict.fromkeys(here)))
     if args.record and args.probe_args:
         raise SystemExit("--record with --probe-args would put a run with a fault in the history")
     created = dt.datetime.now().astimezone()
@@ -724,7 +727,7 @@ def main() -> int:
             build = ["cmake", "--build", "--preset", "release", "--target", PROBE.name]
             subprocess.run(build, cwd=REPO_ROOT, stdout=log, check=True)
     if args.ab:
-        model = (args.models or DEFAULT_MODELS).split(",")[0]
+        model = args.models.split(",")[0]
         print(f"A/B on {model}: {args.ab_pairs} pairs", flush=True)
         result = ab.run_ab(args.ab, model, args.ab_pairs, args.ab_rounds, out, args.probe_args)
         text = ab.main_report(result)
@@ -739,7 +742,7 @@ def main() -> int:
         old = json.loads(against.read_text())
 
     env = environment()
-    names = [n for n in (args.models or DEFAULT_MODELS).split(",") if n]
+    names = [n for n in args.models.split(",") if n]
     chips = list((sydrix_home() / "calib").glob("*/roofline.json"))
     if len(chips) != 1:
         raise SystemExit("run scripts/dev roofline first")

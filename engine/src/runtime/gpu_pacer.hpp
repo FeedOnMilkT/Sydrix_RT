@@ -48,6 +48,7 @@ class GpuPacer {
   uint32_t n_layers_;
   uint32_t max_rows_;
   uint32_t prefill_chunk_;     // starts conservative, adapts from GPU timing
+  bool overran_ = false;       // a command buffer did once: from then on chunks at most double
   uint32_t passes_alone_ = 0;  // prefill passes to go until sharing is tried again
   std::array<double, kSizeClasses> prefill_layer_tok_s_{};  // by size_class(chunk), 0 = unknown
   double shared_layer_tok_s_ = 0.0;

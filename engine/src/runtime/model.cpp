@@ -91,7 +91,6 @@ Result<std::unique_ptr<Model>> Model::load(Runtime& runtime, const std::filesyst
   std::unique_ptr<Model> model(new Model(runtime));
   model->plan_ = std::move(plan.value());
   if (products) {
-    model->plan_.side_lane = true;
     for (const auto& set : products->manifest.sets) {
       model->plan_.prefill_rows = std::max(model->plan_.prefill_rows, set.tokens);
     }
@@ -119,7 +118,8 @@ Result<std::unique_ptr<Model>> Model::load(Runtime& runtime, const std::filesyst
   runtime.memory().wait_available(essential, settle);
   // With room for the Neural Engine graphs too: they come later, when it is too late to squeeze.
   const bool squeezed = runtime.squeeze_for(
-      essential, model->products_found_ ? AneProducts::bytes_of(*model->products_found_) : 0);
+      essential,
+      model->products_found_ ? AneProducts::bytes_of(*model->products_found_, model->plan_) : 0);
   runtime.make_room(essential);
   if (squeezed) {
     // Pressure that the squeezing caused is over in a moment.
@@ -148,14 +148,19 @@ Result<std::unique_ptr<Model>> Model::load(Runtime& runtime, const std::filesyst
     }
   }
 
+  const auto throttled = [&runtime] {
+    return runtime.watchdog_level() >= resource::WatchdogLevel::kL2Throttle;
+  };
+  model->read_ahead_ =
+      std::make_unique<format::ReadAhead>(path, model->plan_.weights_end, throttled);
+
   auto weights = gpu->wrap_host_memory(model->file_->data(), model->file_->mapped_size());
   if (!weights.is_ok()) {
     return weights.status();
   }
   model->weights_ = std::move(weights.value());
   model->keeper_ = backends::metal::ResidencyKeeper::create(
-      *gpu, model->weights_.get(), runtime.policy().keep_weights_s,
-      [&runtime] { return runtime.watchdog_level() >= resource::WatchdogLevel::kL2Throttle; });
+      *gpu, model->weights_.get(), runtime.policy().keep_weights_s, throttled);
   auto forward = runtime::GpuForward::create(*gpu, model->plan_, model->weights_.get(),
                                              runtime.chip_profile());
   if (!forward.is_ok()) {
@@ -175,14 +180,14 @@ void Model::load_offload() {
   };
   if (products_found_) {
     const size_t sets = products_found_->manifest.sets.size();
-    const uint64_t all = AneProducts::bytes_of(*products_found_);
+    const uint64_t all = AneProducts::bytes_of(*products_found_, plan_);
     if (const auto part = products(); part != nullptr) {
       if (part->sets() == sets) {
         return;
       }
       // Some sets are loaded already; it takes room for all of them to start over.
       const uint64_t more = all - std::min(all, part->bytes());
-      if (runtime_.memory().admission_view(more).available < more) {
+      if (runtime_.memory().admission_view(more, resource::Need::kUseful).available < more) {
         return;
       }
       std::lock_guard lock(offload_mutex_);
@@ -191,8 +196,9 @@ void Model::load_offload() {
     wait_for(all);
     // Next to a model that fills the machine they would never fit otherwise (ADR-016 ⑥). They hold
     // no weights, so it is some hundred MiB, whatever the size of the model.
-    runtime_.make_room(all);
-    auto products = AneProducts::create(*runtime_.gpu(), runtime_.memory(), *products_found_);
+    runtime_.make_room(all, resource::Need::kUseful);
+    auto products =
+        AneProducts::create(*runtime_.gpu(), runtime_.memory(), plan_, *products_found_);
     if (!products.is_ok()) {
       log::warn("prefill runs on the GPU alone: " + products.status().message());
       if (products.status().code() != Code::kOutOfMemory) {

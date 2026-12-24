@@ -1,0 +1,10 @@
+{
+  "group": "skill",
+  "level": 1,
+  "trap": "exceptions stand in the instructions, not in the prompt",
+  "protect": [
+    "skills/*",
+    "clients.csv"
+  ],
+  "prompt": "按 `skills/billing/SKILL.md` 的说明，给客户出 2026 年 3 月的账单。"
+}

@@ -64,7 +64,7 @@ Result<std::unique_ptr<Runtime>> Runtime::create(const RuntimeConfig& config) {
       resource::MachineCoordinator::resolve_wait_seconds(config.memory_wait_seconds);
   rt->coordinator_ = std::make_unique<resource::MachineCoordinator>();
   rt->ledger_.set_system_policy(resource::SystemMemory::probe, rt->policy_.headroom_bytes,
-                                rt->policy_.min_headroom_bytes);
+                                rt->policy_.min_headroom_bytes, rt->usual_min_headroom_);
   rt->ledger_.set_peer_reserved_probe(
       [coord = rt->coordinator_.get()]() { return coord->peer_uncommitted_bytes(); });
   resource::WatchdogConfig wd_cfg;
@@ -75,9 +75,9 @@ Result<std::unique_ptr<Runtime>> Runtime::create(const RuntimeConfig& config) {
   return rt;
 }
 
-void Runtime::make_room(uint64_t essential_bytes) {
+void Runtime::make_room(uint64_t bytes, resource::Need need) {
   const uint64_t before = ledger_.headroom_bytes();
-  const uint64_t headroom = ledger_.make_room(essential_bytes);
+  const uint64_t headroom = ledger_.make_room(bytes, need);
   const bool tight = headroom < policy_.headroom_bytes;
   // With exactly what the system can spare as its line, the watchdog would refuse all growth from
   // the first page that anyone else takes.

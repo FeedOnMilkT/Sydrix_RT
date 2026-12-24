@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use sydrix_chat::template::json_to_value;
-use sydrix_chat::{ChatFormat, ChatModel, OutputEvent, RenderOptions};
+use sydrix_chat::{ChatFormat, ChatModel, OutputEvent, RenderOptions, ReplyContext};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -77,7 +77,7 @@ fn qwen3_format_serves_the_mellum_template() -> TestResult {
     ));
 
     // The tool call format the template teaches is the one the parser reads.
-    let mut parser = (format.parser)();
+    let mut parser = (format.parser)(&ReplyContext::default());
     let mut events = parser.push(
         "Checking.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Rome\"}}\n</tool_call>",
     );

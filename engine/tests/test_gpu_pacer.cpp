@@ -51,7 +51,7 @@ TEST_CASE("pacer: learns the layer cost and grows the chunk up to the limit") {
   GpuPacer p(10, 512);
   // 10 us per layer and token: 40 ms (80% of the limit) hold 4000 tokens of one layer.
   CHECK(!p.observe(prefill(64), pass(10 * 64 * 10e-6), 0.050));
-  CHECK(p.prefill_chunk() == 128);  // at most doubles
+  CHECK(p.prefill_chunk() == 512);  // max_rows
   CHECK(p.layers_per_cb(prefill(1000), 0.050) == 4 || p.layers_per_cb(prefill(1000), 0.050) == 3);
   CHECK(p.layers_per_cb(prefill(100), 0.050) == 0);
   for (int i = 0; i < 4; ++i) {
@@ -69,7 +69,8 @@ TEST_CASE("pacer: small chunks do not hold back large ones, and the other way ro
   const auto run = [&](uint32_t rows) {
     p.observe(prefill(rows), pass(28 * (3e-3 + rows * 50e-6)), 0.050);
   };
-  for (const uint32_t next : {128U, 256U, 512U, 512U}) {
+  // Of 64 tokens each costs 96.9 us, which allows 412; of those 57.3 us.
+  for (const uint32_t next : {412U, 512U, 512U}) {
     run(p.prefill_chunk());
     CHECK(p.prefill_chunk() == next);
   }
@@ -91,6 +92,11 @@ TEST_CASE("pacer: a command buffer far over the limit halves the chunk") {
     CHECK(p.observe(kDecode, t, 0.0));
   }
   CHECK(p.prefill_chunk() == 1);
+  // Back in small steps: what made it slow may still be there.
+  for (const uint32_t next : {2U, 4U, 8U}) {
+    CHECK(!p.observe(prefill(p.prefill_chunk()), pass(10 * p.prefill_chunk() * 10e-6), 0.050));
+    CHECK(p.prefill_chunk() == next);
+  }
 }
 
 TEST_CASE("pacer: a shared chunk is judged by its own cost, without the waits") {

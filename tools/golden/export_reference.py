@@ -6,7 +6,8 @@ Output (temporary area, development-conventions.md §3): .scratch/golden/<model-
 
 Keys per case kind (all float arrays are float32; token arrays int32):
   prefill         tokens [T]; embd [T,H]; layers.{i}.attn_out / ffn_out / out [T,H];
-                  output_norm [T,H]; logits [T,V]
+                  output_norm [T,H]; logits [T,V]; for each MoE layer also
+                  layers.{i}.moe_topk_idx [T,K] (int32: the experts the router chose per token)
   teacher_forced  tokens [T]; argmax [T]; topk_ids / topk_logits [T,K]; logsumexp [T];
                   logits_last [V]                     (position t predicts token t+1)
   greedy          prompt [P]; generated [N]; step_argmax [N]; step_topk_ids / step_topk_logits
@@ -17,7 +18,9 @@ before its residual add, `out` the residual stream after layer i (arch-descripto
 
 The reference is the HF architecture with the GGUF's dequantized weights (ADR-002 Q7, see
 gguf_reference.py): the HF repo in [model] supplies config and tokenizer only, the GGUF file in
-[model.gguf] supplies the (memory-mapped) weights. Float models are not a target (ADR-004).
+[model.gguf] supplies the (memory-mapped) weights. An architecture without a transformers class
+(Ling, CUSTOM_FAMILIES in gguf_reference.py) runs on a plain PyTorch re-implementation in
+tools/golden/ instead; its case file may sit next to it. Float models are not a target (ADR-004).
 `cases_from` names the shared case file. It runs on CPU with eager attention in the case
 file's dtype, so results are deterministic; files come from $HF_HUB_CACHE only
 (scripts/dev hf-fetch first), no network.
@@ -46,6 +49,7 @@ import transformers
 from gguf_reference import build_model  # sibling scripts in tools/golden/
 from hf_fetch import ALLOW_PATTERNS
 from huggingface_hub import snapshot_download
+from huggingface_hub.errors import StrictDataclassError
 from transformers import AutoTokenizer
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -60,7 +64,8 @@ def f32(x: torch.Tensor) -> np.ndarray:
 
 
 class LayerTaps:
-    """Forward hooks on the standard HF decoder layout (model.model.{embed_tokens,layers,norm})."""
+    """Forward hooks on the standard HF decoder layout (model.model.{embed_tokens,layers,norm}).
+    A MoE block that returns (output, expert ids) also stores its routing."""
 
     def __init__(self, model: torch.nn.Module) -> None:
         self.store: dict[str, np.ndarray] = {}
@@ -76,12 +81,29 @@ class LayerTaps:
     def _hook(self, module: torch.nn.Module, key: str) -> None:
         def fn(_module: torch.nn.Module, _inputs: Any, output: Any) -> None:
             self.store[key] = f32(first_tensor(output)[0])  # drop batch dim
+            if key.endswith(".ffn_out") and isinstance(output, tuple) and len(output) > 1:
+                routed = output[1]
+                if isinstance(routed, torch.Tensor) and not routed.is_floating_point():
+                    self.store[key.replace(".ffn_out", ".moe_topk_idx")] = (
+                        routed[0].int().cpu().numpy()
+                    )
 
         self.handles.append(module.register_forward_hook(fn))
 
     def remove(self) -> None:
         for h in self.handles:
             h.remove()
+
+
+def load_tokenizer(local: Path):
+    """AutoTokenizer also builds the model's HF config, whose validation can reject a config.json
+    that is fine for the original code (Ling: kda_lower_bound is -5, not -5.0). The tokenizer
+    files alone name their class, so fall back to that."""
+    try:
+        return AutoTokenizer.from_pretrained(local)
+    except StrictDataclassError:
+        name = json.loads((local / "tokenizer_config.json").read_text())["tokenizer_class"]
+        return getattr(transformers, name).from_pretrained(local)
 
 
 def topk_summary(logits: torch.Tensor, k: int) -> dict[str, np.ndarray]:
@@ -97,7 +119,10 @@ def topk_summary(logits: torch.Tensor, k: int) -> dict[str, np.ndarray]:
 
 
 def run_prefill(model, tokenizer, case: dict) -> tuple[dict, dict]:
-    tokens = tokenizer(case["text"], return_tensors="pt").input_ids
+    # Inline `text`, or a repo text like the teacher-forced cases (a long prompt: a recurrent
+    # state only shows its errors after many tokens), optionally cut to `max_tokens`.
+    source, text = ("inline", case["text"]) if "text" in case else case_text(case)
+    tokens = tokenizer(text, return_tensors="pt").input_ids[:, : case.get("max_tokens")]
     taps = LayerTaps(model)
     try:
         with torch.no_grad():
@@ -105,7 +130,10 @@ def run_prefill(model, tokenizer, case: dict) -> tuple[dict, dict]:
     finally:
         taps.remove()
     data = {"tokens": tokens[0].int().numpy(), **taps.store, "logits": f32(logits)}
-    return data, {"n_tokens": int(tokens.shape[1]), "top1_last": int(logits[-1].argmax())}
+    meta = {"n_tokens": int(tokens.shape[1]), "top1_last": int(logits[-1].argmax())}
+    if source != "inline":
+        meta["source"] = source
+    return data, meta
 
 
 def git_show(commit: str, path: str) -> str:
@@ -118,13 +146,16 @@ def git_show(commit: str, path: str) -> str:
     ).stdout
 
 
-def run_teacher_forced(model, tokenizer, case: dict) -> tuple[dict, dict]:
+def case_text(case: dict) -> tuple[str, str]:
+    """(source, text) of a case that names a frozen repo file or a file at a git commit."""
     if "file" in case:
         source = f"tests/golden/{case['file']}"
-        text = (REPO_ROOT / source).read_text()
-    else:
-        source = f"{case['git_commit']}:{case['path']}"
-        text = git_show(case["git_commit"], case["path"])
+        return source, (REPO_ROOT / source).read_text()
+    return f"{case['git_commit']}:{case['path']}", git_show(case["git_commit"], case["path"])
+
+
+def run_teacher_forced(model, tokenizer, case: dict) -> tuple[dict, dict]:
+    source, text = case_text(case)
     ids = tokenizer(text, return_tensors="pt").input_ids[:, : case["max_tokens"]]
     with torch.no_grad():
         logits = model(ids).logits[0]
@@ -228,7 +259,7 @@ def main() -> None:
 
     torch.manual_seed(0)
     dtype = getattr(torch, model_spec["dtype"])
-    tokenizer = AutoTokenizer.from_pretrained(local)
+    tokenizer = load_tokenizer(local)
     gguf_dir = cached(gguf_spec["hf"], gguf_spec.get("revision") or None, [gguf_spec["file"]])
     stem = Path(gguf_spec["file"]).stem
     layers = gguf_spec.get("layers", model_spec.get("layers"))  # truncated model (ADR-003 tier 3)

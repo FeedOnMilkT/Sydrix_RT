@@ -1,11 +1,13 @@
 """Analysis, comparison, history and A/B statistics on hand-made observations (no GPU, no model)."""
 
+import io
 import json
 import random
 import struct
 import tempfile
 import tomllib
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -357,6 +359,15 @@ class AB(unittest.TestCase):
 
 
 class Tasks(unittest.TestCase):
+    def test_a_refused_request_fails_its_task_only(self):
+        body = io.BytesIO(b"prompt is 8657 tokens; the context is 8192")
+        refused = urllib.error.HTTPError("url", 400, "Bad Request", None, body)
+        task = {"id": "t", "kind": "text", "prompt": "?", "any": ["x"]}
+        with mock.patch.object(tasks, "ask", side_effect=refused):
+            result = tasks.play("url", task, [])
+        self.assertFalse(result["ok"])
+        self.assertIn("8657 tokens", result["answers"][0])
+
     def test_tool_call(self):
         task = {"kind": "tool", "name": "f", "args": {"x": 40}}
         call = {"function": {"name": "f", "arguments": '{"x": 40, "y": 1}'}}
@@ -600,11 +611,12 @@ class Texts(unittest.TestCase):
 
     def test_only_mixtures_need_real_prompts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            header = {"arch": {"layers": {"pattern": [{"ffn": {"kind": "dense_swiglu"}}]}}}
-            data = json.dumps(header).encode()
-            sdx = Path(tmp) / "m.sdx"
-            sdx.write_bytes(struct.pack("<4sIQ", b"SYDX", 1, len(data)) + data)
-            self.assertEqual(texts.words_option(sdx, Path(tmp)), [])
+            dense = [{"ffn": {"kind": "dense_swiglu"}}]
+            for layers in (dense, {"pattern": dense, "repeat": 2}):  # both forms of the header
+                data = json.dumps({"arch": {"layers": layers}}).encode()
+                sdx = Path(tmp) / "m.sdx"
+                sdx.write_bytes(struct.pack("<4sIQ", b"SYDX", 1, len(data)) + data)
+                self.assertEqual(texts.words_option(sdx, Path(tmp)), [])
 
 
 if __name__ == "__main__":

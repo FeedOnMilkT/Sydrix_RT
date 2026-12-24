@@ -2,7 +2,7 @@
 // run one dispatch each; from ChipProfile::gemm_min_rows tokens on, k_gemm_* takes over. x is a
 // matmul input (sdx_half_input.h), y f32. Each simdgroup owns kRows consecutive output rows
 // (sdx_gemv.h); there is no reduction across simdgroups. Threadgroup = simdgroups_per_tg x 32
-// threads, shape from ChipProfile::gemv.
+// threads, shape from ChipProfile::gemv; grid (along n, groups).
 #include <metal_stdlib>
 
 #include "sdx_gemv.h"
@@ -13,12 +13,15 @@ using namespace metal;
 
 template <typename Loader>
 static inline void gemv(Loader w, device const float* x, device float* y,
-                        thread const SdxMatmulParams& p, uint group, uint lane) {
-  const uint first = group * kRows;
+                        thread const SdxMatmulParams& p, uint group, uint index, uint lane) {
+  const uint first = index * kRows;
   if (first >= p.n) {
     return;
   }
-  const GemvRows rows = gemv_rows(0, first, p.n);
+  const uint g = sdx_group(p, group);
+  x = input_at(x, g * p.x_group);
+  y += g * p.n;
+  const GemvRows rows = gemv_rows((ulong)g * p.n, first, p.n);
   float a[SDX_GEMV_MAX_ROWS] = {0.0f};
   float b[SDX_GEMV_MAX_ROWS] = {0.0f};
   if (kTwoTokens) {
@@ -39,35 +42,35 @@ static inline void gemv(Loader w, device const float* x, device float* y,
 }
 
 #define SDX_GEMV_ARGS                                                                      \
-  constant SdxMatmulParams &args [[buffer(3)]], uint tg [[threadgroup_position_in_grid]],  \
+  constant SdxMatmulParams &args [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], \
       uint sgs [[simdgroups_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], \
       uint lane [[thread_index_in_simdgroup]]
 
 kernel void k_gemv_f16(device const float* x [[buffer(0)]], device const half* w [[buffer(1)]],
                        device float* y [[buffer(2)]], SDX_GEMV_ARGS) {
   const SdxMatmulParams p = sdx_specialized(args);
-  gemv(GemvF16{w, p.w_stride}, x, y, p, tg * sgs + sg, lane);
+  gemv(GemvF16{w, p.w_stride}, x, y, p, tg.y, tg.x * sgs + sg, lane);
 }
 
 kernel void k_gemv_q8_0(device const float* x [[buffer(0)]], device const char* qs [[buffer(1)]],
                         device float* y [[buffer(2)]], device const half* scales [[buffer(4)]],
                         SDX_GEMV_ARGS) {
   const SdxMatmulParams p = sdx_specialized(args);
-  gemv(GemvQ8{qs, scales, p.w_stride}, x, y, p, tg * sgs + sg, lane);
+  gemv(GemvQ8{qs, scales, p.w_stride}, x, y, p, tg.y, tg.x * sgs + sg, lane);
 }
 
 kernel void k_gemv_q5_0(device const float* x [[buffer(0)]], device const uchar* qs [[buffer(1)]],
                         device float* y [[buffer(2)]], device const uchar* qh [[buffer(4)]],
                         device const half* scales [[buffer(5)]], SDX_GEMV_ARGS) {
   const SdxMatmulParams p = sdx_specialized(args);
-  gemv(GemvQ5{qs, qh, scales, p.w_stride}, x, y, p, tg * sgs + sg, lane);
+  gemv(GemvQ5{qs, qh, scales, p.w_stride}, x, y, p, tg.y, tg.x * sgs + sg, lane);
 }
 
 kernel void k_gemv_q4_k(device const float* x [[buffer(0)]], device const ushort* qs [[buffer(1)]],
                         device float* y [[buffer(2)]], device const ushort* scales [[buffer(4)]],
                         device const half* dm [[buffer(5)]], SDX_GEMV_ARGS) {
   const SdxMatmulParams p = sdx_specialized(args);
-  gemv(GemvQ4K{qs, scales, dm, p.w_stride}, x, y, p, tg * sgs + sg, lane);
+  gemv(GemvQ4K{qs, scales, dm, p.w_stride}, x, y, p, tg.y, tg.x * sgs + sg, lane);
 }
 
 kernel void k_gemv_q6_k(device const float* x [[buffer(0)]], device const uchar* ql [[buffer(1)]],
@@ -75,5 +78,5 @@ kernel void k_gemv_q6_k(device const float* x [[buffer(0)]], device const uchar*
                         device const char* scales [[buffer(5)]], device const half* d [[buffer(6)]],
                         SDX_GEMV_ARGS) {
   const SdxMatmulParams p = sdx_specialized(args);
-  gemv(GemvQ6K{ql, qh, scales, d, p.w_stride}, x, y, p, tg * sgs + sg, lane);
+  gemv(GemvQ6K{ql, qh, scales, d, p.w_stride}, x, y, p, tg.y, tg.x * sgs + sg, lane);
 }

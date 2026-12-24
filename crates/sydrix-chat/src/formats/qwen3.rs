@@ -8,14 +8,15 @@
 //! A thinking model sometimes ends its turn with a call but forgets to close `<think>` first. A
 //! call that ends the turn is meant, wherever it stands; one that more text follows is not.
 
+use super::scan::{Held, Runs, partial_tag_len};
 use super::{ChatFormat, OutputEvent, OutputParser, ToolCall};
 
-/// Qwen3 (also Qwen2.5-style tool calls). The prompt leaves the model to open `<think>` itself
-/// (`enable_thinking` true, the template default).
+/// Qwen3 (also Qwen2.5-style tool calls). The prompt usually leaves the model to open `<think>`
+/// itself (`enable_thinking` true, the template default); one that opens it starts in reasoning.
 pub const FORMAT: ChatFormat = ChatFormat {
     name: "qwen3",
     stop_strings: &["<|im_end|>", "<|endoftext|>"],
-    parser: || Box::new(Qwen3Parser::new()),
+    parser: |ctx| Box::new(Qwen3Parser::starting_in(ctx.reasoning_open)),
 };
 
 const THINK_OPEN: &str = "<think>";
@@ -36,17 +37,10 @@ pub struct Qwen3Parser {
     state: State,
     /// Undecided text (may hold a partial tag).
     buf: String,
-    /// Whitespace-only content waiting to see whether real content follows.
-    pending_ws: String,
-    /// Strip leading newlines of the next reasoning / content run.
-    trim_start: bool,
-    /// Reasoning run's trailing newlines, released only if more reasoning follows.
-    reasoning_ws: String,
+    runs: Runs,
     call: String,
-    /// Closed calls at the end of the reasoning so far, and the same as text, for when they turn
-    /// out to be reasoning.
-    held_calls: Vec<String>,
-    held_text: String,
+    /// Closed calls at the end of the reasoning so far (as raw JSON).
+    held: Held<String>,
 }
 
 impl Default for Qwen3Parser {
@@ -55,114 +49,39 @@ impl Default for Qwen3Parser {
     }
 }
 
-/// Length of the longest suffix of `s` that is a proper prefix of one of `tags`.
-fn partial_tag_len(s: &str, tags: &[&str]) -> usize {
-    let mut best = 0;
-    for tag in tags {
-        for n in (1..tag.len()).rev() {
-            if n > best
-                && s.len() >= n
-                && s.is_char_boundary(s.len() - n)
-                && tag.starts_with(&s[s.len() - n..])
-            {
-                best = n;
-                break;
-            }
-        }
-    }
-    best
-}
-
 impl Qwen3Parser {
     pub fn new() -> Self {
+        Self::starting_in(false)
+    }
+
+    /// `reasoning_open`: the prompt has opened `<think>`, so the reply starts with reasoning.
+    pub fn starting_in(reasoning_open: bool) -> Self {
         Self {
-            state: State::Content,
+            state: if reasoning_open {
+                State::Thinking
+            } else {
+                State::Content
+            },
             buf: String::new(),
-            pending_ws: String::new(),
-            trim_start: true,
-            reasoning_ws: String::new(),
+            runs: Runs::new(),
             call: String::new(),
-            held_calls: Vec::new(),
-            held_text: String::new(),
+            held: Held::new(),
         }
-    }
-
-    fn emit_content(&mut self, text: &str, out: &mut Vec<OutputEvent>) {
-        let mut text = text;
-        if self.trim_start {
-            text = text.trim_start_matches('\n');
-            if text.is_empty() {
-                return;
-            }
-            self.trim_start = false;
-        }
-        // Hold trailing whitespace; release it together with the next non-blank content.
-        let body = text.trim_end();
-        if body.is_empty() {
-            self.pending_ws.push_str(text);
-            return;
-        }
-        let mut s = std::mem::take(&mut self.pending_ws);
-        s.push_str(body);
-        self.pending_ws.push_str(&text[body.len()..]);
-        push_merged(out, OutputEvent::Content(s));
-    }
-
-    fn emit_reasoning(&mut self, text: &str, out: &mut Vec<OutputEvent>) {
-        let mut text = text;
-        if self.trim_start {
-            text = text.trim_start_matches('\n');
-            if text.is_empty() {
-                return;
-            }
-            self.trim_start = false;
-        }
-        let body = text.trim_end_matches('\n');
-        if body.is_empty() {
-            self.reasoning_ws.push_str(text);
-            return;
-        }
-        let mut s = std::mem::take(&mut self.reasoning_ws);
-        s.push_str(body);
-        self.reasoning_ws.push_str(&text[body.len()..]);
-        push_merged(out, OutputEvent::Reasoning(s));
-    }
-
-    /// Reasoning text; after held calls anything but whitespace shows that they are reasoning too.
-    fn think(&mut self, text: &str, out: &mut Vec<OutputEvent>) {
-        if !self.held_calls.is_empty() && text.trim().is_empty() {
-            self.held_text.push_str(text);
-            return;
-        }
-        self.release_held(out);
-        self.emit_reasoning(text, out);
-    }
-
-    fn release_held(&mut self, out: &mut Vec<OutputEvent>) {
-        self.held_calls.clear();
-        let text = std::mem::take(&mut self.held_text);
-        self.emit_reasoning(&text, out);
     }
 
     fn finish_call(&mut self, out: &mut Vec<OutputEvent>) {
         let raw = std::mem::take(&mut self.call);
         match parse_call(&raw).or_else(|| malformed_call(&raw)) {
             Some(call) => {
-                self.pending_ws.clear(); // whitespace before a tool call is not content
+                self.runs.content_ws.clear(); // whitespace before a tool call is not content
                 out.push(OutputEvent::ToolCall(call));
             }
             // Not even a tool's name: show it as text rather than lose it.
-            None => self.emit_content(&format!("{CALL_OPEN}{raw}{CALL_CLOSE}"), out),
+            None => self
+                .runs
+                .content(&format!("{CALL_OPEN}{raw}{CALL_CLOSE}"), out),
         }
-        self.trim_start = true;
-    }
-}
-
-fn push_merged(out: &mut Vec<OutputEvent>, ev: OutputEvent) {
-    match (out.last_mut(), ev) {
-        (Some(OutputEvent::Content(a)), OutputEvent::Content(b)) => a.push_str(&b),
-        (Some(OutputEvent::Reasoning(a)), OutputEvent::Reasoning(b)) => a.push_str(&b),
-        (_, ev) => out.push(ev),
+        self.runs.trim_start = true;
     }
 }
 
@@ -225,8 +144,8 @@ impl OutputParser for Qwen3Parser {
                 let keep = partial_tag_len(&self.buf, tags);
                 let ready: String = self.buf.drain(..self.buf.len() - keep).collect();
                 match self.state {
-                    State::Content => self.emit_content(&ready, &mut out),
-                    State::Thinking => self.think(&ready, &mut out),
+                    State::Content => self.runs.content(&ready, &mut out),
+                    State::Thinking => self.held.reasoning(&mut self.runs, &ready, &mut out),
                     State::ThinkingCall | State::ToolCall => self.call.push_str(&ready),
                 }
                 return out;
@@ -235,36 +154,35 @@ impl OutputParser for Qwen3Parser {
             self.buf.drain(..tag.len());
             match (self.state, tag) {
                 (State::Content, THINK_OPEN) => {
-                    self.emit_content(&before, &mut out);
+                    self.runs.content(&before, &mut out);
                     self.state = State::Thinking;
-                    self.trim_start = true;
+                    self.runs.trim_start = true;
                 }
                 (State::Content, _) => {
-                    self.emit_content(&before, &mut out);
+                    self.runs.content(&before, &mut out);
                     self.state = State::ToolCall;
                 }
                 (State::Thinking, CALL_OPEN) => {
-                    self.think(&before, &mut out);
+                    self.held.reasoning(&mut self.runs, &before, &mut out);
                     self.state = State::ThinkingCall;
                 }
                 (State::ThinkingCall, CALL_CLOSE) => {
                     self.call.push_str(&before);
                     let raw = std::mem::take(&mut self.call);
-                    self.held_text
-                        .push_str(&format!("{CALL_OPEN}{raw}{CALL_CLOSE}"));
-                    self.held_calls.push(raw);
+                    let text = format!("{CALL_OPEN}{raw}{CALL_CLOSE}");
+                    self.held.hold(raw, &text);
                     self.state = State::Thinking;
                 }
                 (State::Thinking | State::ThinkingCall, _) => {
                     if self.state == State::ThinkingCall {
                         let raw = std::mem::take(&mut self.call);
-                        self.held_text.push_str(&format!("{CALL_OPEN}{raw}"));
+                        self.held.text.push_str(&format!("{CALL_OPEN}{raw}"));
                     }
-                    self.release_held(&mut out);
-                    self.emit_reasoning(&before, &mut out);
-                    self.reasoning_ws.clear();
+                    self.held.release(&mut self.runs, &mut out);
+                    self.runs.reasoning(&before, &mut out);
+                    self.runs.reasoning_ws.clear();
                     self.state = State::Content;
-                    self.trim_start = true;
+                    self.runs.trim_start = true;
                 }
                 (State::ToolCall, _) => {
                     self.call.push_str(&before);
@@ -279,15 +197,15 @@ impl OutputParser for Qwen3Parser {
         let mut out = Vec::new();
         let rest = std::mem::take(&mut self.buf);
         match self.state {
-            State::Content => self.emit_content(&rest, &mut out),
+            State::Content => self.runs.content(&rest, &mut out),
             State::Thinking => {
-                self.think(&rest, &mut out);
-                let calls: Option<Vec<_>> = (self.held_calls.iter())
+                self.held.reasoning(&mut self.runs, &rest, &mut out);
+                let calls: Option<Vec<_>> = (self.held.calls.iter())
                     .map(|raw| parse_call(raw).or_else(|| malformed_call(raw)))
                     .collect();
                 match calls {
                     Some(calls) => out.extend(calls.into_iter().map(OutputEvent::ToolCall)),
-                    None => self.release_held(&mut out),
+                    None => self.held.release(&mut self.runs, &mut out),
                 }
             }
             State::ThinkingCall => {
@@ -295,8 +213,8 @@ impl OutputParser for Qwen3Parser {
                 match parse_call(&raw) {
                     Some(call) => out.push(OutputEvent::ToolCall(call)),
                     None => {
-                        self.held_text.push_str(&format!("{CALL_OPEN}{raw}"));
-                        self.release_held(&mut out);
+                        self.held.text.push_str(&format!("{CALL_OPEN}{raw}"));
+                        self.held.release(&mut self.runs, &mut out);
                     }
                 }
             }
@@ -307,10 +225,10 @@ impl OutputParser for Qwen3Parser {
                 let raw = std::mem::take(&mut self.call) + &rest;
                 match parse_call(&raw) {
                     Some(call) => {
-                        self.pending_ws.clear();
+                        self.runs.content_ws.clear();
                         out.push(OutputEvent::ToolCall(call));
                     }
-                    None => self.emit_content(&format!("{CALL_OPEN}{raw}"), &mut out),
+                    None => self.runs.content(&format!("{CALL_OPEN}{raw}"), &mut out),
                 }
             }
         }
@@ -321,6 +239,7 @@ impl OutputParser for Qwen3Parser {
 
 #[cfg(test)]
 mod tests {
+    use super::super::scan::push_merged;
     use super::*;
 
     fn run(pieces: &[&str]) -> Vec<OutputEvent> {
@@ -360,6 +279,26 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn a_prompt_that_opened_the_reasoning_starts_the_reply_in_it() {
+        let mut p = Qwen3Parser::starting_in(true);
+        let mut out = Vec::new();
+        for ev in p
+            .push("\nHmm.\n</think>\n\nDone.")
+            .into_iter()
+            .chain(p.finish())
+        {
+            push_merged(&mut out, ev);
+        }
+        assert_eq!(
+            out,
+            [
+                OutputEvent::Reasoning("Hmm.".into()),
+                OutputEvent::Content("Done.".into())
+            ]
+        );
     }
 
     #[test]

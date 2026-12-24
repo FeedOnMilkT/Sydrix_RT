@@ -1,0 +1,5 @@
+[
+  {"type": "created", "value": "first order"},
+  {"type": "paid", "value": "12.50"},
+  {"type": "unknown", "value": "?"}
+]

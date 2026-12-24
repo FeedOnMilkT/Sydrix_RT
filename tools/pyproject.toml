@@ -24,6 +24,8 @@ environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+# Small projects with faults on purpose, and scripts that run with the names of agent_check.py.
+extend-exclude = ["eval/agent_tasks"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM"]

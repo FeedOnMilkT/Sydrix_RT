@@ -14,13 +14,12 @@ namespace sydrix::blocks {
 
 // Every Block kind the engine implements; the registry (registry.cpp) maps descriptor kinds to
 // them. A test-side CPU reference may switch on this to reach a Block's parameters.
-enum class BlockKind : uint8_t { kGqa, kDenseSwiglu, kMoe };
+enum class BlockKind : uint8_t { kGqa, kDenseSwiglu, kMoe, kKda, kGatedMla };
 
 // What a Block needs from the rest of the engine, declared once at load (ADR-006 decision 7 ①).
 // StatePool allocates from the sum / max over all Blocks; the Block lays out its own regions.
 struct BlockFootprint {
-  // Persistent state per context position (a KV cache). Fixed-size recurrent state (SSM, P6)
-  // becomes another field.
+  // Persistent state per context position (a KV cache).
   uint64_t state_bytes_per_position = 0;
   // Its layout: state_bytes_per_position / state_run_bytes arrays, one after another, each
   // [BlockIo::state_capacity, state_run_bytes], with position p at p % state_capacity. Lets the
@@ -29,12 +28,22 @@ struct BlockFootprint {
   // How many of the latest positions the Block reads, the current one included; 0 = all of them.
   // The engine decides how many more it keeps (ADR-016).
   uint32_t state_window = 0;
+  // Recurrent state: of a fixed size, and that of all tokens so far. The Block reads it from
+  // BlockIo::carry_in and writes the new one to carry_out, so that the engine can keep the old one
+  // to go back to (ADR-018).
+  uint64_t carry_bytes = 0;
   // Temporaries: per token of a forward chunk, and whatever its length. One scratch region is
   // shared by every Block, since Blocks run one after another.
   uint64_t scratch_bytes_per_row = 0;
   uint64_t scratch_bytes_fixed = 0;
+  // Tokens of a forward chunk from which on more of them make the Block no faster per token; 0 = as
+  // many as suit any matrix. The engine may choose fewer.
+  uint32_t full_speed_rows = 0;
   // Rotary table the Block reads (rotary_dim 0 = none).
   core::RopeDesc rope;
+
+  // Whether later tokens depend on what the Block computes for these.
+  [[nodiscard]] bool stateful() const { return state_bytes_per_position != 0 || carry_bytes != 0; }
 };
 
 // Binds the tensors a Block needs (canonical names, arch-descriptor.md §5) to their place in the
@@ -50,10 +59,15 @@ class WeightBinder {
   // `n_experts` matrices [rows, cols] stacked in one tensor.
   virtual Status experts(const std::string& name, uint32_t n_experts, uint32_t rows, uint32_t cols,
                          format::MatrixUse use, format::MatrixPart& out) = 0;
+  // Matrices of one tensor that each multiply their part of a row (MetalOps::grouped_matmul()).
+  virtual Status grouped(const std::string& name, const format::GroupedShape& shape,
+                         format::MatrixPart& out) = 0;
   // Files the shapes of the parts of `m`, a [rows, cols] window of matrices bound before.
   virtual void window(uint64_t rows, uint64_t cols, format::MatrixRef& m) = 0;
   // Files an attention head geometry under its index, so that kernels are compiled for it.
   virtual void heads(format::HeadShape& h) = 0;
+  // The Block needs the kernels of these ops.
+  virtual void uses(backends::metal::OpSet set) = 0;
 
  protected:
   ~WeightBinder() = default;
@@ -89,10 +103,14 @@ class ProductUnit {
 
 // Buffers of one Block invocation; rows tokens at positions pos0 ...
 struct BlockIo {
-  backends::metal::BufView in;             // [rows, hidden] f32, normed by the layer loop
-  backends::metal::BufView out;            // [rows, hidden] f32, added to the residual after
-  backends::metal::BufView scratch;        // what footprint() asks for
-  backends::metal::BufView state;          // see BlockFootprint::state_run_bytes
+  backends::metal::BufView in;       // [rows, hidden] f32, normed by the layer loop
+  backends::metal::BufView out;      // [rows, hidden] f32, added to the residual after
+  backends::metal::BufView scratch;  // what footprint() asks for
+  backends::metal::BufView state;    // see BlockFootprint::state_run_bytes
+  // BlockFootprint::carry_bytes each; at pos0 = 0 carry_in holds anything and stands for zeros. The
+  // two may be the same.
+  backends::metal::BufView carry_in;
+  backends::metal::BufView carry_out;
   backends::metal::BufView rope_inv_freq;  // f32 [rotary_dim / 2]
   uint32_t rows = 0;
   uint32_t pos0 = 0;
@@ -100,6 +118,13 @@ struct BlockIo {
   // `scratch` starts with the product of `in` and the Block's input_projection() already.
   bool projected = false;
   ProductUnit* unit = nullptr;  // helps the GPU
+};
+
+// The experts that a mixture sent every token to, those that take every token last.
+struct Routes {
+  backends::metal::BufView chosen;  // u32 [rows, per_token]
+  uint32_t per_token = 0;           // 0 = the Block has no experts
+  uint32_t experts = 0;             // that there are
 };
 
 // One mixer or FFN of a layer (ADR-005 B). The layer loop owns the pre-norm and the residual add;
@@ -136,6 +161,18 @@ class Block {
   // elements per missing expert, for the unit that computes them.
   virtual void route(backends::metal::MetalOps& /*ops*/, const BlockIo& /*io*/,
                      backends::metal::BufView /*rows*/, uint32_t /*stride*/) const {}
+  // Where encode() with the same `io` leaves its choice of experts, in the scratch. For tools.
+  [[nodiscard]] virtual Routes routes(const BlockIo& /*io*/) const { return {}; }
+
+ protected:
+  // y[io.rows, n] = x[io.rows, k] . W^T, by the unit that helps the GPU if it takes it.
+  static void product(backends::metal::MetalOps& ops, const BlockIo& io, backends::metal::BufView x,
+                      const format::MatrixRef& w, backends::metal::BufView y, uint32_t n,
+                      uint32_t k, backends::metal::Input input = backends::metal::Input::kMatmul) {
+    if (io.unit == nullptr || !io.unit->product(ops, x, w, y, io.rows, n, k)) {
+      ops.matmul(x, w, y, io.rows, n, k, input);
+    }
+  }
 };
 
 }  // namespace sydrix::blocks

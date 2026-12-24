@@ -4,9 +4,11 @@
 #include <string>
 #include <string_view>
 
+#include "blocks/attention/gated_mla.hpp"
 #include "blocks/attention/gqa.hpp"
 #include "blocks/ffn/dense_swiglu.hpp"
 #include "blocks/ffn/moe.hpp"
+#include "blocks/linear_attn/kda.hpp"
 
 namespace sydrix::blocks {
 
@@ -20,7 +22,10 @@ struct Entry {
   Factory create;
 };
 
-constexpr Entry kMixers[] = {{"gqa", &GqaBlock::create}, {"swa", &GqaBlock::create}};
+constexpr Entry kMixers[] = {{"gqa", &GqaBlock::create},
+                             {"swa", &GqaBlock::create},
+                             {"gated_mla", &GatedMlaBlock::create},
+                             {"kda", &KdaBlock::create}};
 constexpr Entry kFfns[] = {{"dense_swiglu", &DenseSwigluBlock::create}, {"moe", &MoeBlock::create}};
 
 Result<std::unique_ptr<Block>> make(std::span<const Entry> table, const char* role,

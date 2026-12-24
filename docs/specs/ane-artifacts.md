@@ -3,7 +3,7 @@ title: "ANE 子图与校准结果的磁盘格式 v3"
 slug: "ane-artifacts"
 source: "local"
 status: "accepted"
-updated: "2026-12-23"
+updated: "2026-12-24"
 tags: [spec, ane, calibration, core-ml, core-ai, prefill, moe]
 summary: "prefill 时交给 ANE 的三类子图（QKV 投影、稠密 FFN 的一部分、MoE 的热专家）的离线产物：目录布局、manifest.json v3 字段、图的输入输出与数值约定、与 .sdx 的对应规则、校准记录 plan-<bits>bit.json。由 scripts/dev ane-calibrate 生成，引擎只读。另有 products.json：MoE 用的、权重在运行时传入的图。"
 ---
@@ -144,4 +144,4 @@ summary: "prefill 时交给 ANE 的三类子图（QKV 投影、稠密 FFN 的一
 
 数值约定：`w ≈ 输入 / 256 × scale`。图内必须先把每个 token 除以它的最大绝对值，最后乘回来，否则 ANE 会静默算错（ADR-015 ②）。
 
-校准记录是同级的 `plan-products.json`，引擎不读。
+校准记录是同级的 `plan-products.json`，引擎不读。其中 `seen` 是模型读真实文本时的 `busiest`（按每块的 token 数：最忙的专家、第二忙的专家……各得到多少份额，各层平均）和 `largest`（FFN 输出的最大绝对值）；图的列数和 `shrink` 由它们算出。

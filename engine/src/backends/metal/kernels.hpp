@@ -23,8 +23,8 @@ struct MatmulKernel {
   uint32_t threadgroup_bytes = 0;  // threadgroup(0) memory length, 0 = none
 };
 
-// The kernels of one matrix, by row count M (ADR-008 ②). For experts (MatrixShape::use) M counts
-// the tokens per expert, see MetalOps::moe_sorts().
+// The kernels of one matrix, by row count M (ADR-008 ②). For experts (MatrixShape::use)
+// MetalOps::moe_sorts() decides instead.
 struct MatmulKernels {
   MatmulKernel gemv;          // M < gemm_min_rows, one dispatch per input row
   MatmulKernel gemv_half[2];  // for half inputs: one token, and two with one read of the weights
@@ -40,6 +40,12 @@ struct InputKernel {
     return half_inputs ? half : f32;
   }
 };
+
+// Ops that only some models have. Their kernels are compiled for a plan that says so
+// (Block::bind(), WeightBinder::uses()).
+enum class OpSet : uint8_t { kMoe, kKda, kLatentAttention };
+using OpSets = uint32_t;  // a bit for each
+constexpr OpSets bit(OpSet set) { return 1U << static_cast<uint32_t>(set); }
 
 // Compute pipelines of every kernel the ops dispatch, resolved once per model.
 struct Kernels {
@@ -65,8 +71,25 @@ struct Kernels {
   MTL::ComputePipelineState* to_channel_rows = nullptr;
   MTL::ComputePipelineState* from_channel_rows = nullptr;
   MTL::ComputePipelineState* add_channel_rows = nullptr;
-  // Only with experts among the shapes.
+  // OpSet::kKda
+  InputKernel kda;  // for less than SDX_KDA_BLOCK tokens, the next three for more
+  MTL::ComputePipelineState* kda_blocks = nullptr;
+  MTL::ComputePipelineState* kda_recur = nullptr;
+  MTL::ComputePipelineState* kda_out = nullptr;
+  // OpSet::kLatentAttention
+  InputKernel latent_prep;
+  MTL::ComputePipelineState* latent_queries = nullptr;
+  // By 16 or 32 rows per tile; `few`: for few rows, with the keys in slices.
+  std::array<MTL::ComputePipelineState*, 2> latent_attention{};
+  std::array<MTL::ComputePipelineState*, 2> latent_attention_few{};
+  MTL::ComputePipelineState* latent_unfolded_queries = nullptr;
+  MTL::ComputePipelineState* latent_unfold = nullptr;
+  MTL::ComputePipelineState* latent_unfolded_attention = nullptr;
+  MTL::ComputePipelineState* latent_weights[format::kDtypeCount] = {};
+  InputKernel latent_merge;
+  // OpSet::kMoe
   InputKernel moe_logits;
+  MTL::ComputePipelineState* moe_logits_tiles = nullptr;
   MTL::ComputePipelineState* moe_topk = nullptr;
   MTL::ComputePipelineState* moe_sort = nullptr;
   MTL::ComputePipelineState* moe_sum = nullptr;
@@ -78,7 +101,8 @@ struct Kernels {
 
   static Result<Kernels> load(MetalDevice& gpu, const backends::metal::ChipProfile& profile,
                               std::span<const format::MatrixShape> shapes = {},
-                              std::span<const format::HeadShape> head_shapes = {});
+                              std::span<const format::HeadShape> head_shapes = {},
+                              OpSets op_sets = 0);
 };
 
 }  // namespace sydrix::backends::metal

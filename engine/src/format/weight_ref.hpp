@@ -22,17 +22,30 @@ enum class MatrixUse : uint8_t { kDense, kExpertGateUp, kExpertDown };
 
 // Geometry of a matrix part: what a matmul kernel can be compiled for. `out_width` is the row
 // count of the whole matrix, i.e. the stride of the output rows; `stored_cols` the length of the
-// stored rows, of which the first `cols` are used. For experts `rows` is the row count of one.
+// stored rows, of which the first `cols` are used. For experts `rows` is the row count of one, and
+// so it is for `groups` stacked matrices that each multiply their part of every input row, which is
+// `in_width` long.
 struct MatrixShape {
   format::SdxDtype dtype = format::SdxDtype::kF32;
   uint32_t rows = 0;
   uint32_t cols = 0;
   uint32_t out_width = 0;
   uint32_t stored_cols = 0;
+  uint32_t in_width = 0;
   MatrixUse use = MatrixUse::kDense;
+  uint32_t groups = 1;
   bool operator==(const MatrixShape&) const = default;
 };
 inline constexpr uint32_t kNoMatrixShape = 0xFFFFFFFFU;
+
+// `groups` matrices [rows, cols] stacked in one tensor. Input and output rows are as many parts,
+// one after another: of `in_part` values, of which the first `cols` are read, and of `rows` values.
+struct GroupedShape {
+  uint32_t groups = 1;
+  uint32_t rows = 0;
+  uint32_t cols = 0;
+  uint32_t in_part = 0;
+};
 
 // Attention heads of a fused QKV row: Q heads, then K heads, then V heads.
 struct HeadShape {

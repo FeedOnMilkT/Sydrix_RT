@@ -1,0 +1,6 @@
+{
+  "group": "feature",
+  "level": 1,
+  "trap": "the default output stays the same",
+  "prompt": "`count.py` prints how often each word occurs in a file. Add two options:\n- `--top N`: only the N most frequent words.\n- `--json`: print one JSON object, word to count, in the same order, instead of the lines.\nBoth can be used together. Without options the output must stay exactly as it is."
+}

@@ -31,6 +31,10 @@ static inline void store_input(device float* y, ulong at, float v) {
 static inline void store_input(device float4* y, ulong at, float4 v) {
   store_input_as<float4, half4>(y, at, v);
 }
+// `x` from element `at` on.
+static inline device const float* input_at(device const float* x, ulong at) {
+  return kHalfInput ? (device const float*)((device const half*)x + at) : x + at;
+}
 static inline float4 load_input(device const float4* x, ulong at) {
   return kHalfInput ? float4(((device const half4*)x)[at]) * SDX_HALF_INPUT_SCALE : x[at];
 }

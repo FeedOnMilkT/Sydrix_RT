@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 import zlib
 from pathlib import Path
@@ -80,6 +81,7 @@ def ask(url: str, body: Json) -> Json:
     with urllib.request.urlopen(req, timeout=300) as res:
         doc = json.load(res)
     return {"message": doc["choices"][0]["message"], "usage": doc["usage"],
+            "finish": doc["choices"][0].get("finish_reason"),
             "seconds": time.monotonic() - started}  # fmt: skip
 
 
@@ -165,7 +167,11 @@ def play(url: str, task: Json, tools: list[Json]) -> Json:
         prompt = haystack(task) if kind == "find" else attach(turn)
         messages.append({"role": "user", "content": prompt})
         for _ in range(AGENT_STEPS if kind == "agent" else 1):
-            reply = ask(url, request(kind, messages, offered))
+            try:
+                reply = ask(url, request(kind, messages, offered))
+            except urllib.error.HTTPError as e:  # e.g. the conversation outgrew the context
+                out["answers"].append(f"[refused] {e.code}: {e.read().decode(errors='replace')}")
+                return out | {"ok": False}
             message = reply["message"]
             messages.append(message)
             out["answers"].append(said(message))

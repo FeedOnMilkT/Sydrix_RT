@@ -326,6 +326,33 @@ TEST_CASE("memory: a large model takes the headroom down to its minimum, nothing
   CHECK(ledger.make_room(0) == 2 * kGiB);
 }
 
+TEST_CASE("memory: only what a model cannot run without gets below the usual minimum") {
+  using sydrix::resource::Need;
+  sydrix::resource::SystemMemorySnapshot fake;
+  fake.valid = true;
+  fake.total_bytes = 16 * kGiB;
+  fake.pressure = sydrix::resource::PressureLevel::kNormal;
+  MemoryLedger ledger(10 * kGiB);
+  ledger.set_system_policy([&]() { return fake; }, 2 * kGiB, 256 * kMiB, 1 * kGiB);
+
+  fake.reclaimable_bytes = 5 * kGiB + 512 * kMiB;
+  CHECK(ledger.make_room(5 * kGiB) == 448 * kMiB);
+  const auto model = ledger.reserve(MemCategory::kWeights, 5 * kGiB, "w");
+  CHECK(model.is_ok());
+
+  // 0.5 GiB is left, then 1.3 and 1.8: the rest is refused as long as it would leave less than 1.
+  fake.reclaimable_bytes = 5 * kGiB + 512 * kMiB;
+  CHECK(ledger.admission_view(400 * kMiB, Need::kUseful).available == 0);
+  CHECK(ledger.make_room(400 * kMiB, Need::kUseful) == 1 * kGiB);
+  CHECK(!ledger.reserve(MemCategory::kNeuralEngine, 400 * kMiB, "a").is_ok());
+  fake.reclaimable_bytes = 6 * kGiB + 300 * kMiB;
+  CHECK(ledger.make_room(400 * kMiB, Need::kUseful) == 1 * kGiB);
+  CHECK(!ledger.reserve(MemCategory::kNeuralEngine, 400 * kMiB, "a").is_ok());
+  fake.reclaimable_bytes = 6 * kGiB + 800 * kMiB;
+  CHECK(ledger.make_room(400 * kMiB, Need::kUseful) == 1 * kGiB + 336 * kMiB);
+  CHECK(ledger.reserve(MemCategory::kNeuralEngine, 400 * kMiB, "a").is_ok());
+}
+
 TEST_CASE("memory: Session::create clamps context when allow_clamp_context is set") {
   TinyConfig c;
   c.context_length = 2048;

@@ -25,6 +25,10 @@ class ForwardTap {
   virtual ~ForwardTap() = default;
   virtual void on_tensor(std::string_view name, const float* data, uint32_t rows,
                          uint32_t width) = 0;
+  // After the "ffn_out" of a mixture: the experts that every token went to, [rows, per_token] ids
+  // below `experts`.
+  virtual void on_routes(std::span<const uint32_t> /*chosen*/, uint32_t /*per_token*/,
+                         uint32_t /*experts*/) {}
 };
 
 // Token slots of a pipelined generate(): step i samples into slot i % kGenSlots and its forward
@@ -42,22 +46,30 @@ struct LayerState {
   uint32_t mixer_capacity = 0;    // positions held, see BlockIo::state_capacity
   uint32_t ffn_capacity = 0;
   uint64_t ffn_offset = 0;  // bytes
+  // Their recurrent state (BlockFootprint::carry_bytes): a number of slots, see CarrySlots.
+  uint64_t carry_offset = 0;      // of slot 0 in `buffer`
+  uint64_t carry_stride = 0;      // from one slot to the next
+  uint64_t ffn_carry_offset = 0;  // in a slot
+};
+
+// Where a pass finds the recurrent state of the tokens before it, and where it leaves its own. A
+// slot holds that of all layers after some number of tokens; as long as nothing writes to it, a
+// session can go back there. At position 0 `in` is not read.
+struct CarrySlots {
+  uint32_t in = 0;
+  uint32_t out = 0;
 };
 
 // Per-session GPU buffers, all allocated once by StatePool. What outlives the work on one chunk in
 // a layer holds the rows of a whole pass (pass_rows = kPassChunks * max_rows), the other
 // activations those of one chunk; logits hold max_logit_rows rows of vocab_size.
 struct GpuState {
-  MTL::Buffer* tokens = nullptr;   // int32 [pass_rows]
-  MTL::Buffer* x = nullptr;        // residual [pass_rows, hidden]
-  MTL::Buffer* xn = nullptr;       // normed [max_rows, hidden]
-  MTL::Buffer* mix_out = nullptr;  // mixer output [max_rows, hidden]
-  MTL::Buffer* ffn_out = nullptr;  // ffn output [pass_rows, hidden]
-  MTL::Buffer* scratch = nullptr;  // Block scratch, what the plan asks for
-  // The same three for a second chunk that runs at the same time (ExecutionPlan::side_lane).
-  MTL::Buffer* side_xn = nullptr;
-  MTL::Buffer* side_mix_out = nullptr;
-  MTL::Buffer* side_scratch = nullptr;
+  MTL::Buffer* tokens = nullptr;            // int32 [pass_rows]
+  MTL::Buffer* x = nullptr;                 // residual [pass_rows, hidden]
+  MTL::Buffer* xn = nullptr;                // normed [max_rows, hidden]
+  MTL::Buffer* mix_out = nullptr;           // mixer output [max_rows, hidden]
+  MTL::Buffer* ffn_out = nullptr;           // ffn output [pass_rows, hidden]
+  MTL::Buffer* scratch = nullptr;           // Block scratch, what the plan asks for
   MTL::Buffer* logits = nullptr;            // [max_logit_rows, vocab]
   MTL::Buffer* logits_alt = nullptr;        // [vocab]: generate() alternates with logits row 0
   MTL::Buffer* gen_tokens = nullptr;        // int32 [kGenSlots * kGenSlotWords]: sampled tokens
@@ -74,6 +86,7 @@ enum class Logits : uint8_t { kNone, kLast, kAll };
 // How one GpuForward::run() call executes; only `offload` changes the results.
 struct RunOptions {
   Logits logits = Logits::kLast;
+  CarrySlots carry;
   // Rows per chunk, 0 = all in one. The chunks of a pass take turns in every layer, which gives the
   // Neural Engine work for one of them while the GPU computes the attention of the other. A tap or
   // Logits::kAll needs a single chunk.
@@ -95,6 +108,7 @@ struct SampledStep {
   backends::metal::BufView token_slot;  // the draw is written here (word 0) and embedded from here
   backends::metal::BufView logits_out;  // receives the logits of the drawn token (row 0)
   SdxSampleParams sample;
+  CarrySlots carry;
 };
 
 // Runs the ExecutionPlan on the GPU: embedding, then per layer
@@ -127,14 +141,20 @@ class GpuForward {
   // run() with RunOptions::products: every chunk on a queue of its own.
   Status run_lanes(const GpuState& s, uint32_t rows, uint32_t pos0, const RunOptions& options,
                    backends::metal::GpuTiming& timing) const;
-  class Lane;  // the encoding of one of its chunks
+  class Lane;  // the encoding of one chunk of a pass
+  // What all chunks of a pass have in common.
+  struct PassIo {
+    uint32_t pos0 = 0;
+    CarrySlots carry;
+    backends::metal::BufView tokens;  // int32 [rows]
+    backends::metal::BufView logits;  // the wanted rows
+  };
 
-  // Encodes the whole pass reading its tokens from `tokens` and writing logits to `logits`. The
-  // caller ends the stream; only a tap syncs it in between.
+  // Encodes a whole pass whose chunks take turns on one stream. The caller ends the stream; only a
+  // tap syncs it in between.
   Status encode(backends::metal::CommandStream& stream, backends::metal::MetalOps& ops,
-                const GpuState& s, uint32_t rows, uint32_t pos0, const RunOptions& options,
-                AneOffload::Pass* split, backends::metal::BufView tokens,
-                backends::metal::BufView logits) const;
+                const GpuState& s, uint32_t rows, const PassIo& pass, const RunOptions& options,
+                AneOffload::Pass* split) const;
 
   backends::metal::MetalDevice& gpu_;
   const ExecutionPlan& plan_;

@@ -54,10 +54,14 @@ add_library(sydrix STATIC
   src/backends/metal/metal_impl.cpp
   src/backends/metal/op_profiler.cpp
   src/backends/metal/ops.cpp
+  src/backends/metal/ops_latent.cpp
+  src/backends/metal/ops_recurrent.cpp
   src/backends/metal/residency.cpp
+  src/blocks/attention/gated_mla.cpp
   src/blocks/attention/gqa.cpp
   src/blocks/ffn/dense_swiglu.cpp
   src/blocks/ffn/moe.cpp
+  src/blocks/linear_attn/kda.cpp
   src/blocks/registry.cpp
   src/capi/sydrix_capi.cpp
   src/core/arch_descriptor.cpp
@@ -66,12 +70,14 @@ add_library(sydrix STATIC
   src/format/ane_manifest.cpp
   src/format/ane_products.cpp
   src/format/mapped_file.cpp
+  src/format/read_ahead.cpp
   src/format/sdx_file.cpp
   src/resource/coordinator.cpp
   src/resource/memory.cpp
   src/resource/resource_policy.cpp
   src/resource/squeeze.cpp
   src/resource/watchdog.cpp
+  src/runtime/carry_book.cpp
   src/runtime/execution_plan.cpp
   src/runtime/ane_offload.cpp
   src/runtime/ane_products.cpp
@@ -109,6 +115,7 @@ target_link_libraries(sydrix PRIVATE sydrix_nlohmann_json)
 if(SYDRIX_BUILD_TESTS)
   add_executable(sydrix_engine_tests
     tests/test_main.cpp
+    tests/test_carry.cpp
     tests/test_capi.cpp
     tests/test_compare.cpp
     tests/test_coordinator.cpp
@@ -149,6 +156,8 @@ if(SYDRIX_BUILD_TESTS)
     tests/reference/ref_forward.cpp
     tests/reference/ref_ops.cpp
     tests/support/compare.cpp
+    tests/support/npz.cpp
+    tests/test_golden.cpp
     PROPERTIES COMPILE_OPTIONS "-O2")
   target_include_directories(sydrix_engine_tests PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/tests"

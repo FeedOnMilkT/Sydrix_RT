@@ -149,29 +149,31 @@ void Reservation::mark_taken() {
 }
 
 void MemoryLedger::set_system_policy(ProbeFn probe, uint64_t headroom_bytes,
-                                     uint64_t min_headroom_bytes) {
+                                     uint64_t min_headroom_bytes, uint64_t useful_headroom_bytes) {
   std::lock_guard lock(mu_);
   probe_ = std::move(probe);
   headroom_bytes_ = headroom_bytes;
   full_headroom_bytes_ = headroom_bytes;
   min_headroom_bytes_ = std::min(min_headroom_bytes, headroom_bytes);
+  useful_headroom_bytes_ = std::clamp(useful_headroom_bytes, min_headroom_bytes_, headroom_bytes);
 }
 
-uint64_t MemoryLedger::make_room(uint64_t essential) {
+uint64_t MemoryLedger::make_room(uint64_t bytes, Need need) {
   std::lock_guard lock(mu_);
-  headroom_bytes_ = fitted_headroom(admission_view_locked(), essential);
+  headroom_bytes_ = fitted_headroom(admission_view_locked(), bytes, need);
   return headroom_bytes_;
 }
 
-uint64_t MemoryLedger::fitted_headroom(const AdmissionView& v, uint64_t essential) const {
-  if (essential == 0 || !v.system_checked) {
+uint64_t MemoryLedger::fitted_headroom(const AdmissionView& v, uint64_t bytes, Need need) const {
+  if (bytes == 0 || !v.system_checked) {
     return full_headroom_bytes_;
   }
   // The system's free memory moves between this and the reservations.
   constexpr uint64_t kSlack = 64ULL << 20;
-  const uint64_t taken = essential + kSlack + v.peer_uncommitted + v.self_uncommitted;
+  const uint64_t taken = bytes + kSlack + v.peer_uncommitted + v.self_uncommitted;
   const uint64_t spare = v.system_reclaimable > taken ? v.system_reclaimable - taken : 0;
-  return std::clamp(spare, min_headroom_bytes_, full_headroom_bytes_);
+  const uint64_t least = need == Need::kEssential ? min_headroom_bytes_ : useful_headroom_bytes_;
+  return std::clamp(spare, least, full_headroom_bytes_);
 }
 
 void MemoryLedger::set_peer_reserved_probe(PeerReservedFn fn) {
@@ -275,10 +277,10 @@ AdmissionView MemoryLedger::admission_view() const {
   return admission_view_locked();
 }
 
-AdmissionView MemoryLedger::admission_view(uint64_t essential) const {
+AdmissionView MemoryLedger::admission_view(uint64_t bytes, Need need) const {
   std::lock_guard lock(mu_);
   AdmissionView v = admission_view_locked();
-  set_headroom(v, fitted_headroom(v, essential));
+  set_headroom(v, fitted_headroom(v, bytes, need));
   return v;
 }
 

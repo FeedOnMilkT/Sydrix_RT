@@ -5,16 +5,13 @@
 #include <cmath>
 #include <cstddef>
 
+#include "backends/metal/encode.hpp"
 #include "common/sdx_shared.h"
 #include "format/sdx_file.hpp"
 
 namespace sydrix::backends::metal {
 
 namespace {
-
-constexpr uint32_t kSimdWidth = 32;
-
-uint32_t ceil_div(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
 
 // The one tile shape for a dense product. A second dispatch for the last rows costs more than it
 // saves; a tile of 64 tokens costs 1.86 of 32 (M2 Pro), so an odd number of 32 rarely pays for it.
@@ -24,18 +21,23 @@ uint32_t dense_tile_shape(uint32_t rows) {
                                                                                              : 1;
 }
 
-void set(MTL::ComputeCommandEncoder* enc, BufView v, NS::UInteger index) {
-  enc->setBuffer(v.buf, v.offset, index);
-}
-
-template <typename P>
-void set_params(MTL::ComputeCommandEncoder* enc, const P& params, NS::UInteger index) {
-  enc->setBytes(&params, sizeof(P), index);
-}
-
 SdxMoeParams moe_params(const MoeSpec& s, uint32_t rows) {
-  SdxMoeParams p{rows, s.n_experts, s.top_k,       s.hidden, s.inter, s.norm_topk ? 1U : 0U,
-                 {},   s.picks,     s.pick_tokens, s.head};
+  SdxMoeParams p{.rows = rows,
+                 .n_experts = s.n_experts,
+                 .top_k = s.top_k,
+                 .hidden = s.hidden,
+                 .inter = s.inter,
+                 .norm_topk = s.norm_topk ? 1U : 0U,
+                 .absent = {},
+                 .picks = s.picks,
+                 .pick_tokens = s.pick_tokens,
+                 .head = s.head,
+                 .n_shared = s.n_shared,
+                 .sigmoid = s.sigmoid ? 1U : 0U,
+                 .biased = 0,
+                 .groups = s.groups,
+                 .groups_used = s.groups_used,
+                 .scale = s.scale};
   std::ranges::copy(s.absent, p.absent);
   return p;
 }
@@ -90,45 +92,56 @@ const MatmulKernel& MetalOps::few_rows(const MatmulKernels& kernels, uint32_t ro
 
 // Every row part of W writes its own output columns.
 void MetalOps::matmul(BufView x, const format::MatrixRef& w, BufView y, uint32_t rows, uint32_t n,
-                      uint32_t k) {
+                      uint32_t k, Input input) {
   for (const auto& part : w.parts) {
-    const auto& kernels = part.shape < k_.shaped.size()
-                              ? k_.shaped[part.shape]
-                              : k_.generic[format::index_of(part.w.dtype)];
-    const bool tiled = !half_inputs_ && rows != 1 && rows >= kernels.gemm_min_rows;
-    // A GEMV reads the weights once per input row, or once for two.
-    const uint32_t passes = tiled || half_inputs_ ? 1 : rows;
-    const bool sliced = part.stored_rows != 0;
-    const uint64_t stored_rows = sliced ? part.stored_rows : part.rows;
-    const uint32_t stored_cols = sliced ? part.stored_cols : k;
-    const uint64_t read_bytes =
-        part.w.bytes * part.rows * k / (stored_rows * std::max(stored_cols, 1U));
-    const auto& single = few_rows(kernels, tiled ? 1 : rows);
-    auto* e = stream_.begin(tiled ? kernels.gemm[0].name.c_str() : single.name.c_str(),
-                            passes * read_bytes, 2ULL * rows * part.rows * k);
-    bind_weight(e, part.w, stored_rows * stored_cols,
-                static_cast<uint64_t>(part.first_row) * stored_cols);
-    set_params(e, SdxMatmulParams{rows, part.rows, k, k, n, stored_cols}, 3);
-    const auto dispatch = [&](const MatmulKernel& kernel, uint64_t first, MTL::Size grid) {
-      set(e, x.f32_at(first * k), 0);
-      set(e, y.f32_at(first * n + part.row0), 2);
-      e->dispatchThreadgroups(grid, MTL::Size(kernel.threads_per_tg, 1, 1));
-    };
-    if (!tiled) {
-      e->setComputePipelineState(single.pso);
-      for (uint64_t t = 0; t < passes; ++t) {
-        dispatch(single, t, MTL::Size(ceil_div(part.rows, single.rows_per_tg), 1, 1));
-      }
-      continue;
-    }
-    const uint32_t shape = dense_tile_shape(rows);
-    const auto& kernel = kernels.gemm[shape];
-    e->setComputePipelineState(kernel.pso);
-    e->setThreadgroupMemoryLength(kernel.threadgroup_bytes, 0);
-    dispatch(kernel, 0,
-             MTL::Size(ceil_div(rows, SDX_GEMM_TOKENS(shape)),
-                       ceil_div(part.rows, kernel.rows_per_tg), 1));
+    const uint32_t stored_cols = part.stored_rows != 0 ? part.stored_cols : k;
+    product(x, part, y.f32_at(part.row0), {rows, part.rows, k, k, n, stored_cols, 1, k}, input);
   }
+}
+
+void MetalOps::grouped_matmul(BufView x, const format::MatrixPart& w, const format::GroupedShape& g,
+                              BufView y, uint32_t rows, Input input) {
+  product(
+      x, w, y,
+      {rows, g.rows, g.cols, g.groups * g.in_part, g.groups * g.rows, g.cols, g.groups, g.in_part},
+      input);
+}
+
+void MetalOps::product(BufView x, const format::MatrixPart& w, BufView y, const SdxMatmulParams& p,
+                       Input input) {
+  const auto& kernels =
+      w.shape < k_.shaped.size() ? k_.shaped[w.shape] : k_.generic[format::index_of(w.w.dtype)];
+  const bool half = half_inputs_ && input == Input::kMatmul;
+  const bool tiled = !half_inputs_ && p.rows != 1 && p.rows >= kernels.gemm_min_rows;
+  // A GEMV reads the weights once per input row, or once for two.
+  const uint32_t passes = tiled || half ? 1 : p.rows;
+  const uint64_t stored_rows = w.stored_rows != 0 ? w.stored_rows : w.rows;
+  const uint64_t used = uint64_t{p.groups} * p.n * p.k;
+  const uint64_t read_bytes = w.w.bytes * used / (stored_rows * std::max(p.w_stride, 1U));
+  const auto& single = half ? kernels.gemv_half[p.rows - 1] : kernels.gemv;
+  auto* e = stream_.begin(tiled ? kernels.gemm[0].name.c_str() : single.name.c_str(),
+                          passes * read_bytes, 2 * p.rows * used);
+  bind_weight(e, w.w, stored_rows * p.w_stride, uint64_t{w.first_row} * p.w_stride);
+  set_params(e, p, 3);
+  const auto dispatch = [&](const MatmulKernel& kernel, uint64_t first, MTL::Size grid) {
+    set(e, x.f32_at(first * p.x_stride), 0);
+    set(e, y.f32_at(first * p.y_stride), 2);
+    e->dispatchThreadgroups(grid, MTL::Size(kernel.threads_per_tg, 1, 1));
+  };
+  if (!tiled) {
+    e->setComputePipelineState(single.pso);
+    for (uint64_t t = 0; t < passes; ++t) {
+      dispatch(single, t, MTL::Size(ceil_div(p.n, single.rows_per_tg), p.groups, 1));
+    }
+    return;
+  }
+  const uint32_t shape = dense_tile_shape(p.rows);
+  const auto& kernel = kernels.gemm[shape];
+  e->setComputePipelineState(kernel.pso);
+  e->setThreadgroupMemoryLength(kernel.threadgroup_bytes, 0);
+  dispatch(kernel, 0,
+           MTL::Size(ceil_div(p.rows, SDX_GEMM_TOKENS(shape)), ceil_div(p.n, kernel.rows_per_tg),
+                     p.groups));
 }
 
 void MetalOps::rmsnorm(BufView x, BufView y, const format::WeightRef& w, NormSpec norm,
@@ -305,32 +318,47 @@ void MetalOps::swiglu(BufView gate_up, BufView out, uint32_t rows, uint32_t widt
   e->dispatchThreads(MTL::Size(width, rows, 1), line(width));
 }
 
-void MetalOps::moe_route(BufView x, const format::WeightRef& router, const MoeRouting& r,
-                         const MoeSpec& spec, uint32_t rows) {
+void MetalOps::moe_route(BufView x, const format::WeightRef& router, const format::WeightRef& bias,
+                         const MoeRouting& r, const MoeSpec& spec, uint32_t rows) {
   // Many tokens fill the GPU by themselves.
   const uint32_t sgs = half_inputs_ ? SDX_MOE_ROUTE_SGS : 1;
-  auto* e = stream_.begin("moe_logits", router.bytes, 2ULL * rows * spec.n_experts * spec.hidden);
-  set(e, x, 0);
+  const uint32_t experts = spec.n_experts - spec.n_shared;
+  auto params = moe_params(spec, rows);
+  params.biased = bias.present ? 1U : 0U;
+  auto* e = stream_.begin("moe_logits", router.bytes, 2ULL * rows * experts * spec.hidden);
   e->setBuffer(weights_, router.offset, 1);
-  set(e, r.logits, 2);
-  set_params(e, moe_params(spec, rows), 3);
-  e->setComputePipelineState(k_.moe_logits.get(half_inputs_));
-  e->dispatchThreadgroups(MTL::Size(ceil_div(spec.n_experts, SDX_MOE_ROUTE_EXPERTS), rows, 1),
-                          MTL::Size(sgs * kSimdWidth, 1, 1));
+  set_params(e, params, 3);
+  const auto bind_from = [&](uint64_t token) {
+    set(e, x.f32_at(token * spec.hidden), 0);
+    set(e, r.logits.f32_at(token * experts), 2);
+  };
+  const bool tiled = !half_inputs_ && experts % SDX_MOE_TILE_EXPERTS == 0 && spec.hidden % 8 == 0;
+  const uint32_t tiles = tiled ? rows / SDX_MOE_TILE_TOKENS : 0;
+  if (tiles != 0) {
+    bind_from(0);
+    e->setComputePipelineState(k_.moe_logits_tiles);
+    e->dispatchThreadgroups(MTL::Size(experts / SDX_MOE_TILE_EXPERTS, tiles, 1),
+                            MTL::Size(kSimdWidth, 1, 1));
+  }
+  if (const uint32_t done = tiles * SDX_MOE_TILE_TOKENS; done < rows) {
+    bind_from(done);
+    e->setComputePipelineState(k_.moe_logits.get(half_inputs_));
+    e->dispatchThreadgroups(MTL::Size(ceil_div(experts, SDX_MOE_ROUTE_EXPERTS), rows - done, 1),
+                            MTL::Size(sgs * kSimdWidth, 1, 1));
+  }
   e = stream_.begin("moe_topk");
   set(e, r.logits, 0);
   set(e, r.experts, 1);
   set(e, r.probs, 2);
-  set_params(e, moe_params(spec, rows), 3);
+  set_params(e, params, 3);
+  e->setBuffer(weights_, bias.offset, 4);  // absent: 0, bound but never read
   e->setComputePipelineState(k_.moe_topk);
-  e->dispatchThreadgroups(MTL::Size(rows, 1, 1), MTL::Size(kSimdWidth, 1, 1));
+  const uint32_t topk_sgs = half_inputs_ ? std::min(ceil_div(experts, kSimdWidth), 4U) : 1;
+  e->dispatchThreadgroups(MTL::Size(rows, 1, 1), MTL::Size(topk_sgs * kSimdWidth, 1, 1));
 }
 
-bool MetalOps::moe_sorts(const format::MatrixPart& gate_up, const MoeSpec& spec,
-                         uint32_t rows) const {
-  // A tile costs as much as gemm_min_rows single rows, and nearly every expert needs one.
-  return !half_inputs_ &&
-         rows * spec.top_k >= spec.n_experts * k_.shaped[gate_up.shape].gemm_min_rows;
+bool MetalOps::moe_sorts(uint32_t rows) const {
+  return !half_inputs_ && rows >= profile_.moe_sort_min_rows;
 }
 
 MTL::ComputeCommandEncoder* MetalOps::begin_experts(const MatmulKernel& kernel, uint32_t reads,
@@ -347,8 +375,8 @@ MTL::ComputeCommandEncoder* MetalOps::begin_experts(const MatmulKernel& kernel, 
   set(e, x, 0);
   bind_weight(e, w.w, static_cast<uint64_t>(w.stored_rows) * w.stored_cols);
   set(e, y, 2);
-  set_params(e, SdxMatmulParams{rows, w.rows, w.stored_cols, w.stored_cols, w.rows, w.stored_cols},
-             3);
+  const uint32_t k = w.stored_cols;
+  set_params(e, SdxMatmulParams{rows, w.rows, k, k, w.rows, k, 1, k}, 3);
   return e;
 }
 

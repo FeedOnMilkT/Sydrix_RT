@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <span>
 
+#include "backends/metal/buf_view.hpp"
 #include "backends/metal/chip_profile.hpp"
 #include "backends/metal/command_stream.hpp"
 #include "backends/metal/kernels.hpp"
@@ -12,18 +13,6 @@
 #include "format/weight_ref.hpp"
 
 namespace sydrix::backends::metal {
-
-// A position inside a Metal buffer. Offsets are bytes; f32_at() steps in f32 elements, so call
-// sites never mix the two.
-struct BufView {
-  MTL::Buffer* buf = nullptr;
-  uint64_t offset = 0;
-
-  [[nodiscard]] BufView f32_at(uint64_t elements) const {
-    return {buf, offset + elements * sizeof(float)};
-  }
-  [[nodiscard]] BufView bytes_at(uint64_t bytes) const { return {buf, offset + bytes}; }
-};
 
 // y = x * rsqrt(mean(x^2) + eps) * (w + offset)
 struct NormSpec {
@@ -47,13 +36,20 @@ struct KvView {
   uint32_t capacity = 0;
 };
 
-// A mixture-of-experts FFN (k_moe.metal).
+// A mixture-of-experts FFN (k_moe.metal). The last n_shared of the n_experts stacked matrices are
+// not up to the router: they take the last n_shared of a token's top_k entries.
 struct MoeSpec {
   uint32_t n_experts = 0;
   uint32_t top_k = 0;
   uint32_t hidden = 0;
   uint32_t inter = 0;  // units of one expert
+  // The router, see SdxMoeParams.
+  uint32_t n_shared = 0;
   bool norm_topk = false;
+  bool sigmoid = false;
+  uint32_t groups = 1;
+  uint32_t groups_used = 1;
+  float scale = 1.0F;
   // Bit e: expert e is left out of moe_ffn_sorted(), and another compute unit adds its share.
   std::array<uint32_t, SDX_MOE_MAX_EXPERTS / 32> absent{};
   // The busiest experts of a chunk leave their first entries to another compute unit:
@@ -63,9 +59,67 @@ struct MoeSpec {
   uint32_t head = 0;  // eighths of the product with gate | up before a CommandStream::yield()
 };
 
+// Kimi delta attention (k_kda.metal), see SdxKdaParams. The weights are f32.
+struct KdaSpec {
+  uint32_t n_heads = 0;
+  uint32_t taps = 0;  // of the convolutions
+  float decay_floor = 0.0F;
+  NormSpec norm;  // of the output
+
+  [[nodiscard]] uint64_t block_bytes() const { return n_heads * sizeof(SdxKdaBlock); }
+};
+struct KdaWeightRefs {
+  format::WeightRef conv;         // [3 heads * dim, taps]
+  format::WeightRef decay_bias;   // [heads * dim]
+  format::WeightRef decay_scale;  // [heads]
+  format::WeightRef o_norm;       // [dim]
+};
+
+// Gated multi-head latent attention (k_latent.metal), see SdxLatentParams.
+struct LatentSpec {
+  uint32_t n_heads = 0;
+  uint32_t q_rank = 0;
+  uint32_t kv_rank = 0;
+  uint32_t nope_dim = 0;
+  uint32_t v_dim = 0;
+  uint32_t rotary_dim = 0;
+  bool neox = false;  // as QkSpec::neox
+  NormSpec norm;      // of both latents
+  float scale = 0.0F;
+
+  static constexpr uint32_t kMaxTileRows = 32;
+  // Attention rows (a head of a token each) per tile, for `rows` tokens, and those of all tiles.
+  [[nodiscard]] uint32_t tile_rows(uint32_t rows) const {
+    return rows * n_heads <= 16 ? 16 : kMaxTileRows;
+  }
+  [[nodiscard]] uint32_t padded_rows(uint32_t rows) const {
+    const uint32_t tile = tile_rows(rows);
+    return (rows * n_heads + tile - 1) / tile * tile;
+  }
+  // What latent_attention() needs for unfinished results: sums, then a maximum and a total per row.
+  [[nodiscard]] uint64_t parts_bytes() const {
+    return uint64_t{SDX_LATENT_MAX_GROUPS} * kMaxTileRows * (kv_rank + 2) * sizeof(float);
+  }
+
+  // Whether latent_attention_unfolded() is less work for `rows` tokens behind pos0 others: every
+  // pair of a query and a key costs less, but every key has to be unfolded.
+  [[nodiscard]] bool unfolds(uint32_t rows, uint32_t pos0) const;
+  // The most tokens for which it may be more.
+  [[nodiscard]] uint32_t max_folded_rows() const;
+  // Of its scratch: per token, and for the matrices and a slab.
+  [[nodiscard]] uint64_t unfolded_bytes_per_row() const {
+    return uint64_t{n_heads} * ((nope_dim + rotary_dim) * sizeof(uint16_t) + 2 * sizeof(float));
+  }
+  [[nodiscard]] uint64_t unfolded_bytes_fixed() const;
+};
+
+// The format of what a product reads: that of the ops which write matmul inputs (half for few rows,
+// see MetalOps::MetalOps()), or f32 in any case, as other products write it.
+enum class Input : uint8_t { kMatmul, kF32 };
+
 // Where the tokens of a chunk go: `entries` = rows * top_k pairs of a token and a chosen expert.
 struct MoeRouting {
-  BufView logits;   // f32 [rows, n_experts]
+  BufView logits;   // f32 [rows, n_experts - n_shared]
   BufView experts;  // uint32 [entries]
   BufView probs;    // f32 [entries]
   // Filled by moe_sort() only.
@@ -120,7 +174,11 @@ class MetalOps {
              uint32_t rows, uint32_t width);
   // y[rows, n] = x[rows, k] . W^T (row strides k and n). A sliced W may store longer rows than k.
   void matmul(BufView x, const format::MatrixRef& w, BufView y, uint32_t rows, uint32_t n,
-              uint32_t k);
+              uint32_t k, Input input = Input::kMatmul);
+  // The same with a matrix of its own for every part of a row: x[rows, groups, in_part] ->
+  // y[rows, groups, g.rows].
+  void grouped_matmul(BufView x, const format::MatrixPart& w, const format::GroupedShape& g,
+                      BufView y, uint32_t rows, Input input = Input::kMatmul);
   // RMSNorm of `rows` contiguous rows of `width`; x == y is allowed.
   void rmsnorm(BufView x, BufView y, const format::WeightRef& w, NormSpec norm, uint32_t rows,
                uint32_t width);
@@ -143,15 +201,42 @@ class MetalOps {
   // cache (SDX_ATTN_NO_WINDOW = all); scores are multiplied by `scale`; out [rows, q_width].
   void attention(BufView qkv, const format::HeadShape& h, const KvView& kv, BufView out,
                  uint32_t rows, uint32_t pos0, float scale, uint32_t window);
+  // Kimi delta attention from `proj` rows (SDX_KDA_ROW) to y[rows, heads * dim], a matmul input.
+  // The carry is the state before and after these tokens, and may be the same twice. fresh: no
+  // token came before. scratch: KdaSpec::block_bytes() per started block of SDX_KDA_BLOCK tokens;
+  // y has room for whole blocks, too.
+  void kda(BufView proj, const KdaWeightRefs& w, BufView carry_in, BufView carry_out,
+           BufView scratch, BufView y, const KdaSpec& spec, uint32_t rows, bool fresh);
+  // Gated multi-head latent attention of `rows` tokens at pos0 ..., whose `down` rows are query
+  // latent, key latent, rotary key and gates. latent_prep(): normalizes the first into q_latent
+  // [rows, q_rank], a matmul input, and the second into the cache, f16 [positions, kv_rank +
+  // rotary_dim], next to the rotated third.
+  void latent_prep(BufView down, const format::WeightRef& q_norm, const format::WeightRef& kv_norm,
+                   BufView inv_freq, BufView cache, BufView q_latent, const LatentSpec& spec,
+                   uint32_t rows, uint32_t pos0);
+  // The queries as the cache is laid out, f16 [padded rows, kv_rank + rotary_dim] in tiles: from
+  // `latent` [rows * heads, kv_rank] and the rotary part of q [rows, heads, nope_dim + rotary_dim].
+  void latent_queries(BufView latent, BufView q, BufView inv_freq, BufView tiles,
+                      const LatentSpec& spec, uint32_t rows, uint32_t pos0);
+  // out[padded rows, kv_rank] = gate * softmax(scale * queries . keys) . latents, a matmul input.
+  void latent_attention(BufView tiles, BufView cache, BufView down, BufView parts, BufView out,
+                        const LatentSpec& spec, uint32_t rows, uint32_t pos0);
+  // The same up to and including the value matrix, from q and `down`, if spec.unfolds(): out[rows,
+  // heads, v_dim]. scratch: spec.unfolded_bytes_*, for `rows` rounded up to whole
+  // SDX_LATENT_UNFOLDED_ROWS.
+  void latent_attention_unfolded(BufView q, const format::MatrixPart& k_up_t,
+                                 const format::MatrixPart& v_up, BufView inv_freq, BufView cache,
+                                 BufView down, BufView scratch, BufView out, const LatentSpec& spec,
+                                 uint32_t rows, uint32_t pos0);
   // out[rows, width] = silu(gate) * up, with gate_up rows [gate | up] of 2 * width
   void swiglu(BufView gate_up, BufView out, uint32_t rows, uint32_t width);
-  // Mixture of experts. route() fills `r` for x[rows, hidden]; `router` is f32 [n_experts, hidden].
-  void moe_route(BufView x, const format::WeightRef& router, const MoeRouting& r,
-                 const MoeSpec& spec, uint32_t rows);
+  // Mixture of experts. route() fills `r` for x[rows, hidden]; `router` is f32 [n_experts -
+  // n_shared, hidden], `bias` (which may be absent) one value for each of its rows.
+  void moe_route(BufView x, const format::WeightRef& router, const format::WeightRef& bias,
+                 const MoeRouting& r, const MoeSpec& spec, uint32_t rows);
   // Whether `rows` tokens are worth sorting by expert. If not: moe_gate_up() and moe_down().
   // Otherwise: moe_sort() and moe_ffn_sorted().
-  [[nodiscard]] bool moe_sorts(const format::MatrixPart& gate_up, const MoeSpec& spec,
-                               uint32_t rows) const;
+  [[nodiscard]] bool moe_sorts(uint32_t rows) const;
   // act[entries, inter] = p * silu(gate x) * up x, then out[rows, hidden] = sum of down act.
   void moe_gate_up(BufView x, const format::MatrixPart& gate_up, const MoeRouting& r, BufView act,
                    const MoeSpec& spec, uint32_t rows);
@@ -188,6 +273,12 @@ class MetalOps {
   void sample(BufView logits, BufView scratch, BufView out_token, const SdxSampleParams& params);
 
  private:
+  // The product with one stored matrix, or stack of them: y starts at its first output column.
+  void product(BufView x, const format::MatrixPart& w, BufView y, const SdxMatmulParams& p,
+               Input input);
+  // Dequantizes the matrix of every head.
+  void latent_weights(const format::MatrixPart& w, BufView y, const SdxLatentWeightsParams& p,
+                      uint32_t heads);
   MTL::ComputeCommandEncoder* begin_unpack(const format::WeightRef& w, uint64_t bytes);
   void channel_rows(MTL::ComputePipelineState* pso, const char* name, BufView x, BufView y,
                     uint32_t tokens, uint32_t channels, uint32_t stride);
