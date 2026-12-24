@@ -626,6 +626,13 @@ SDX_MOE_KERNELS(q4_k, SDX_PLANES_Q4K,
                 (GemvQ4K{(device const ushort*)qs, (device const ushort*)scales, dm, p.w_stride}),
                 (GemmQ4K{qs, scales, dm, p.w_stride}))
 
+#define SDX_PLANES_Q5K                                                            \
+  device const uchar *qs [[buffer(1)]], device const uchar *qh [[buffer(4)]],     \
+      device const uchar *scales [[buffer(5)]], device const half *dm [[buffer(6)]]
+SDX_MOE_KERNELS(q5_k, SDX_PLANES_Q5K,
+                (GemvQ5K{(device const ushort*)qs, qh, (device const ushort*)scales, dm, p.w_stride}),
+                (GemmQ5K{qs, qh, scales, dm, p.w_stride}))
+
 #define SDX_PLANES_Q6K                                                        \
   device const uchar *ql [[buffer(1)]], device const uchar *qh [[buffer(4)]], \
       device const char *scales [[buffer(5)]], device const half *d [[buffer(6)]]

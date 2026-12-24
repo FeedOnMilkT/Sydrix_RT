@@ -51,9 +51,11 @@ pub enum Dtype {
     Q4K,
     /// GGUF `Q6_K` re-laid out as planes (bit-exact, ADR-002).
     Q6K,
-    /// GGUF `Q5_0` re-laid out as planes (bit-exact, ADR-002). Declared last: the order is the
-    /// C++ `Dtype` order.
+    /// GGUF `Q5_0` re-laid out as planes (bit-exact, ADR-002).
     Q5_0,
+    /// GGUF `Q5_K` re-laid out as planes (bit-exact, ADR-002). The newest come last: the order is
+    /// the C++ `Dtype` order.
+    Q5K,
 }
 
 /// Plane layout of a quantized dtype (§2.4): every row of a `[out, in]` tensor is cut into
@@ -129,6 +131,15 @@ pub const DTYPES: &[DtypeInfo] = &[
         layout: Layout::Planes(Planes {
             group: 32,
             bytes: &[16, 4, 2],
+        }),
+    },
+    DtypeInfo {
+        dtype: Dtype::Q5K,
+        name: "q5_k",
+        // qs (low 4 bits), qh (5th bits), scales (6-bit packed), dm (d, dmin)
+        layout: Layout::Planes(Planes {
+            group: 256,
+            bytes: &[128, 32, 12, 4],
         }),
     },
 ];

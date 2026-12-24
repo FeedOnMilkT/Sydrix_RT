@@ -106,6 +106,32 @@ static inline matrix<T, 4, 4> sdx_dequant_q4_k(device const uchar* qs_row,
   return r;
 }
 
+// q5_k: q4_k with a fifth bit. qh holds 32 bytes per super-block: bit 2 c of byte l belongs to
+// weight 64 c + l, bit 2 c + 1 to weight 64 c + 32 + l. w = (d * sc) * q - dmin * m.
+template <typename T>
+static inline matrix<T, 4, 4> sdx_dequant_q5_k(device const uchar* qs_row,
+                                               device const uchar* qh_row,
+                                               device const uchar* scales_row,
+                                               device const half* dm_row, uint k0) {
+  const uint b = k0 / 256;
+  const ushort i = ushort(k0) % 256;
+  const ushort j = i / 32;
+  const ushort l = i % 32;
+  const ushort shift = 4 * (j % 2);
+  const ushort2 sm = sdx_q4k_scale_min(j, scales_row + b * 12);
+  const float d1 = float(dm_row[2 * b]) * float(sm.x);
+  const float m1 = float(dm_row[2 * b + 1]) * float(sm.y);
+  device const uchar4* q = (device const uchar4*)(qs_row + b * 128 + 32 * (j / 2) + l);
+  device const uchar4* h = (device const uchar4*)(qh_row + b * 32 + l);
+  matrix<T, 4, 4> r;
+  for (ushort n = 0; n < 4; ++n) {
+    const ushort4 low = (ushort4(q[n]) >> shift) & 0xF;
+    const ushort4 high = ((ushort4(h[n]) >> j) & 1) << 4;
+    r[n] = vec<T, 4>(float4(low | high) * d1 - m1);
+  }
+  return r;
+}
+
 // q6_k: per super-block ql 128 bytes (low 4 bits), qh 64 bytes (high 2 bits), 16 int8 scales and
 // an f16 d. w = (d * sc) * (q - 32). In each 128-weight half h, l in 0..31 holds weights l,
 // l + 32, l + 64, l + 96 (quarters 0..3) in ql[64h + l], ql[64h + 32 + l] (low / high nibbles)

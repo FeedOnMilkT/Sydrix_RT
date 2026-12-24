@@ -68,6 +68,14 @@ kernel void k_gemm_q4_k(device const float* x [[buffer(0)]], device const uchar*
   dense_gemm<GemmQ4K, false>(GemmQ4K{qs, scales, dm, p.w_stride}, x, y, p, shmem, tg, tid, sg);
 }
 
+kernel void k_gemm_q5_k(device const float* x [[buffer(0)]], device const uchar* qs [[buffer(1)]],
+                        device float* y [[buffer(2)]], device const uchar* qh [[buffer(4)]],
+                        device const uchar* scales [[buffer(5)]],
+                        device const half* dm [[buffer(6)]], SDX_GEMM_ARGS) {
+  const SdxMatmulParams p = sdx_specialized(args);
+  dense_gemm<GemmQ5K, false>(GemmQ5K{qs, qh, scales, dm, p.w_stride}, x, y, p, shmem, tg, tid, sg);
+}
+
 kernel void k_gemm_q6_k(device const float* x [[buffer(0)]], device const uchar* ql [[buffer(1)]],
                         device float* y [[buffer(2)]], device const uchar* qh [[buffer(4)]],
                         device const char* scales [[buffer(5)]], device const half* d [[buffer(6)]],

@@ -122,12 +122,13 @@ pub fn q8_0(values: &[f32]) -> Vec<u8> {
     out
 }
 
-/// Pseudo-random `Q4_K`, `Q6_K` or `Q5_0` blocks (deterministic in `seed`) covering
+/// Pseudo-random `Q4_K`, `Q5_K`, `Q6_K` or `Q5_0` blocks (deterministic in `seed`) covering
 /// `n_weights`, with finite f16 scale fields. Not a quantization of anything: tests that only
 /// check the bit-exact re-layout need arbitrary valid blocks.
 pub fn k_blocks(t: GgmlType, n_weights: u64, seed: u64) -> Vec<u8> {
     let (weights, bytes, f16_at): (u64, usize, &[usize]) = match t {
         GgmlType::Q4K => (256, 144, &[0, 2]),
+        GgmlType::Q5K => (256, 176, &[0, 2]),
         GgmlType::Q6K => (256, 210, &[208]),
         GgmlType::Q5_0 => (32, 22, &[0]),
         _ => panic!("k_blocks: {} is not a quant handled here", t.name()),
@@ -168,7 +169,7 @@ pub fn values(n: u64, seed: u64, scale: f32, center: f32) -> Vec<f32> {
 
 /// Test bytes of `n` weights of GGML type `ggml_type`, deterministic in `seed`: real Q8_0 /
 /// F16 / BF16 / F32 encodings of [`values`] (1-D tensors are norms near 1), arbitrary valid
-/// Q4_K / Q6_K / Q5_0 blocks, zeros for any other type (error-path tests).
+/// Q4_K / Q5_K / Q6_K / Q5_0 blocks, zeros for any other type (error-path tests).
 pub fn tensor_data(ggml_type: u32, n: u64, seed: u64, is_norm: bool) -> Vec<u8> {
     let (scale, center) = if is_norm { (0.2, 1.0) } else { (0.25, 0.0) };
     let v = values(n, seed + 1, scale, center);
@@ -184,7 +185,9 @@ pub fn tensor_data(ggml_type: u32, n: u64, seed: u64, is_norm: bool) -> Vec<u8> 
             .flat_map(|x| half::bf16::from_f32(*x).to_bits().to_le_bytes())
             .collect(),
         GgmlType::Q8_0 => q8_0(&v),
-        t @ (GgmlType::Q4K | GgmlType::Q6K | GgmlType::Q5_0) => k_blocks(t, n, seed),
+        t @ (GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q5_0) => {
+            k_blocks(t, n, seed)
+        }
         _ => vec![0; n as usize],
     }
 }

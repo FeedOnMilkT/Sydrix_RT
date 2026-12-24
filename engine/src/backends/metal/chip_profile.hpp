@@ -40,13 +40,13 @@ struct ChipProfile {
   // context, but its cost per key is several times higher, so short turns on a long one lose.
   uint32_t attention_prefill_min_rows = 9;
   // Indexed by format::index_of(dtype): f32 (no matrix kernels), f16 (not tuned), q8_0, q4_k, q6_k,
-  // q5_0.
+  // q5_0, q5_k.
   std::array<GemvShape, format::kDtypeCount> gemv = {
-      {{4, 2}, {4, 2}, {4, 2}, {2, 2}, {2, 2}, {8, 2}}};
+      {{4, 2}, {4, 2}, {4, 2}, {2, 2}, {2, 2}, {8, 2}, {2, 2}}};
   // From this many token rows on, matmul uses the simdgroup_matrix GEMM (k_gemm_<dtype>), whose
   // cost hardly depends on the row count up to 32; below, one GEMV per row is faster. Indexed like
   // `gemv`.
-  std::array<uint32_t, format::kDtypeCount> gemm_min_rows = {3, 3, 4, 7, 7, 4};
+  std::array<uint32_t, format::kDtypeCount> gemm_min_rows = {3, 3, 4, 7, 7, 4, 7};
   // From this many tokens on, a mixture's experts run as matrix products over their sorted tokens
   // (k_moe_gemm_*); below, one GEMV per token and expert. Measured on real text: even at 8 of 64
   // experts and at 9 of 129, which differ fourfold in size.

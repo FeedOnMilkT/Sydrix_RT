@@ -253,7 +253,8 @@ TEST_CASE("gemm: a window of a stored matrix (inner rows, first columns) vs CPU"
   std::mt19937_64 rng(2027);
   Worst worst;
   for (const SdxDtype d :
-       {SdxDtype::kF16, SdxDtype::kQ8_0, SdxDtype::kQ5_0, SdxDtype::kQ4K, SdxDtype::kQ6K}) {
+       {SdxDtype::kF16, SdxDtype::kQ8_0, SdxDtype::kQ5_0, SdxDtype::kQ4K, SdxDtype::kQ5K,
+        SdxDtype::kQ6K}) {
     for (const uint32_t n : {63U, 64U, 130U}) {
       for (const uint32_t rows : {1U, 2U, 3U, 33U}) {
         check_kernel_case(*rig, {d, n, 256, rows, 0, 1.0F, 7, 512}, rng, worst);
@@ -278,6 +279,7 @@ TEST_CASE("gemm: generic and specialized kernels vs CPU, edge tiles, K tails, st
                                      {SdxDtype::kQ8_0, {32, 96, 256}},
                                      {SdxDtype::kQ5_0, {32, 96, 256}},
                                      {SdxDtype::kQ4K, {256, 768, 1280}},
+                                     {SdxDtype::kQ5K, {256, 768}},
                                      {SdxDtype::kQ6K, {256, 512}}};
   for (const auto& d : dtypes) {
     Worst worst;
@@ -317,7 +319,8 @@ TEST_CASE("gemm: stacked matrices, each for its part of a row, vs CPU") {
   // Of a part all values are read, or only the first ones.
   for (const auto& c :
        {Case{SdxDtype::kQ5_0, {4, 256, 32, 48}}, Case{SdxDtype::kQ4K, {3, 65, 256, 256}},
-        Case{SdxDtype::kQ8_0, {16, 32, 64, 96}}, Case{SdxDtype::kQ6K, {2, 7, 512, 512}}}) {
+        Case{SdxDtype::kQ8_0, {16, 32, 64, 96}}, Case{SdxDtype::kQ5K, {3, 33, 256, 256}},
+        Case{SdxDtype::kQ6K, {2, 7, 512, 512}}}) {
     const auto& g = c.g;
     const uint32_t n = g.groups * g.rows;
     const uint32_t x_width = g.groups * g.in_part;

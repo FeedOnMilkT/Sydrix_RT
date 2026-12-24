@@ -56,6 +56,9 @@ SDX_LATENT_WEIGHTS(q5_0, (GemmQ5{qs, qh, scales, p.w_stride}), device const ucha
 SDX_LATENT_WEIGHTS(q4_k, (GemmQ4K{qs, scales, dm, p.w_stride}),
                    device const uchar* qs [[buffer(1)]], device const uchar* scales [[buffer(4)]],
                    device const half* dm [[buffer(5)]])
+SDX_LATENT_WEIGHTS(q5_k, (GemmQ5K{qs, qh, scales, dm, p.w_stride}),
+                   device const uchar* qs [[buffer(1)]], device const uchar* qh [[buffer(4)]],
+                   device const uchar* scales [[buffer(5)]], device const half* dm [[buffer(6)]])
 SDX_LATENT_WEIGHTS(q6_k, (GemmQ6K{ql, qh, scales, d, p.w_stride}),
                    device const uchar* ql [[buffer(1)]], device const uchar* qh [[buffer(4)]],
                    device const char* scales [[buffer(5)]], device const half* d [[buffer(6)]])

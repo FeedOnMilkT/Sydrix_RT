@@ -26,15 +26,19 @@ struct UnpackQ5 {
   }
 };
 
-struct UnpackQ4K {
-  GemmQ4K w;
+// q4_k and q5_k: `kMost` is the largest stored value.
+template <typename Loader, uint kMost>
+struct UnpackSubBlocks {
+  Loader w;
   float bound(uint row, uint k0) const {
     const ulong b = (ulong)row * (w.stride / 256) + k0 / 256;
     const ushort2 sm = sdx_q4k_scale_min(ushort(k0 % 256 / 32), w.scales + b * 12);
     const float least = float(w.dm[2 * b + 1]) * float(sm.y);
-    return max(abs(15.0f * float(w.dm[2 * b]) * float(sm.x) - least), abs(least));
+    return max(abs(float(kMost) * float(w.dm[2 * b]) * float(sm.x) - least), abs(least));
   }
 };
+typedef UnpackSubBlocks<GemmQ4K, 15> UnpackQ4K;
+typedef UnpackSubBlocks<GemmQ5K, 31> UnpackQ5K;
 
 struct UnpackQ6K {
   GemmQ6K w;
@@ -96,6 +100,11 @@ SDX_UNPACK_KERNEL(q5_0, SDX_PLANES_Q5, (UnpackQ5{{qs, qh, scales, p.w_stride}}))
   device const uchar *qs [[buffer(1)]], device const uchar *scales [[buffer(4)]], \
       device const half *dm [[buffer(5)]]
 SDX_UNPACK_KERNEL(q4_k, SDX_PLANES_Q4K, (UnpackQ4K{{qs, scales, dm, p.w_stride}}))
+
+#define SDX_PLANES_Q5K                                                            \
+  device const uchar *qs [[buffer(1)]], device const uchar *qh [[buffer(4)]],     \
+      device const uchar *scales [[buffer(5)]], device const half *dm [[buffer(6)]]
+SDX_UNPACK_KERNEL(q5_k, SDX_PLANES_Q5K, (UnpackQ5K{{qs, qh, scales, dm, p.w_stride}}))
 
 #define SDX_PLANES_Q6K                                                        \
   device const uchar *ql [[buffer(1)]], device const uchar *qh [[buffer(4)]], \

@@ -272,14 +272,19 @@ struct GemvQ4K {
     p.d += row_step(rows, r, snb * 2);
   }
   // 6-bit scales and mins (get_scale_min_k4 of llama.cpp), two per ushort.
+  static float4 scales_at(device const ushort* s) {
+    const ushort lo = s[0] & 0x3F3F;
+    const ushort hi = (s[4] & 0x0F0F) | ((s[0] & 0xC0C0) >> 2);
+    return float4(sdx_u10_to_half(ushort4(lo & 0xFF, lo >> 8, hi & 0xFF, hi >> 8)));
+  }
+  static float4 mins_at(device const ushort* s) {
+    const ushort lo = s[2] & 0x3F3F;
+    const ushort hi = ((s[4] >> 4) & 0x0F0F) | ((s[2] & 0xC0C0) >> 2);
+    return float4(sdx_u10_to_half(ushort4(lo & 0xFF, lo >> 8, hi & 0xFF, hi >> 8)));
+  }
   static W load(thread const Row& p) {
     const uint2 lo = p.q[0];
     const uint2 hi = p.q[8];
-    device const ushort* s = p.s;
-    const ushort s_lo = s[0] & 0x3F3F;
-    const ushort m_lo = s[2] & 0x3F3F;
-    const ushort s_hi = (s[4] & 0x0F0F) | ((s[0] & 0xC0C0) >> 2);
-    const ushort m_hi = ((s[4] >> 4) & 0x0F0F) | ((s[2] & 0xC0C0) >> 2);
     return W{float4(sdx_halves(lo & 0x000F000Fu)),
              float4(sdx_halves((lo >> 8) & 0x000F000Fu)),
              float4(sdx_halves(lo & 0x00F000F0u)),
@@ -288,8 +293,8 @@ struct GemvQ4K {
              float4(sdx_halves((hi >> 8) & 0x000F000Fu)),
              float4(sdx_halves(hi & 0x00F000F0u)),
              float4(sdx_halves((hi >> 8) & 0x00F000F0u)),
-             float4(sdx_u10_to_half(ushort4(s_lo & 0xFF, s_lo >> 8, s_hi & 0xFF, s_hi >> 8))),
-             float4(sdx_u10_to_half(ushort4(m_lo & 0xFF, m_lo >> 8, m_hi & 0xFF, m_hi >> 8))),
+             scales_at(p.s),
+             mins_at(p.s),
              float(p.d[0]),
              float(p.d[1])};
   }
@@ -302,6 +307,59 @@ struct GemvQ4K {
                        1024.0f * x.sums;
     constexpr float k16 = 1.0f / 16.0f;
     return w.d * dot(acc * float4(1.0f, k16, 1.0f, k16), w.scales) - w.m * dot(x.sums, w.mins);
+  }
+};
+
+// q4_k with a fifth bit, which joins the other four of a weight: at bit 4, or at bit 8 of those
+// that are read as 16 times their value.
+struct GemvQ5K {
+  static constexpr constant uint kLanes = GemvQ4K::kLanes;
+  static constexpr constant uint kGroup = GemvQ4K::kGroup;
+  device const ushort* qs;
+  device const uchar* qh;
+  device const ushort* scales;
+  device const half* dm;
+  uint stride;
+
+  template <typename T>
+  using X = GemvQ4K::X<T>;
+  typedef GemvQ4K::W W;
+  struct Row {
+    GemvQ4K::Row low;
+    device const uint2* h;
+    uint chunk;  // 0 or 1: the fifth bits of this lane's sub-blocks start at bit 2 chunk of a byte
+  };
+  Row row(ulong first, uint g, uint lane) const {
+    return Row{GemvQ4K{qs, scales, dm, stride}.row(first, g, lane),
+               (device const uint2*)(qh + first * (stride / 8) + 32 * g + 8 * (lane % 4)),
+               (lane % 8) / 4};
+  }
+  void next(thread Row& p, thread const GemvRows& rows, uint r) const {
+    GemvQ4K{qs, scales, dm, stride}.next(p.low, rows, r);
+    p.h += row_step(rows, r, stride / 64);
+  }
+  static W load(thread const Row& p) {
+    constexpr uint kLow = 0x000F000Fu, kHigh = 0x00F000F0u;      // of bytes 0 and 2 of a word
+    constexpr uint kFifth = 0x00100010u, kFifth16 = 0x01000100u;
+    const uint2 lo = p.low.q[0];
+    const uint2 hi = p.low.q[8];
+    const uint2 h = *p.h >> (2 * p.chunk);  // sub-blocks a, b, c, e at bits 0, 1, 4, 5
+    return W{float4(sdx_halves((lo & kLow) | ((h << 4) & kFifth))),
+             float4(sdx_halves(((lo >> 8) & kLow) | ((h >> 4) & kFifth))),
+             float4(sdx_halves((lo & kHigh) | ((h << 7) & kFifth16))),
+             float4(sdx_halves(((lo >> 8) & kHigh) | ((h >> 1) & kFifth16))),
+             float4(sdx_halves((hi & kLow) | (h & kFifth))),
+             float4(sdx_halves(((hi >> 8) & kLow) | ((h >> 8) & kFifth))),
+             float4(sdx_halves((hi & kHigh) | ((h << 3) & kFifth16))),
+             float4(sdx_halves(((hi >> 8) & kHigh) | ((h >> 5) & kFifth16))),
+             GemvQ4K::scales_at(p.low.s),
+             GemvQ4K::mins_at(p.low.s),
+             float(p.low.d[0]),
+             float(p.low.d[1])};
+  }
+  template <typename T>
+  static float term(thread const X<T>& x, thread const W& w) {
+    return GemvQ4K::term(x, w);
   }
 };
 

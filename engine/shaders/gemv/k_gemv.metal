@@ -73,6 +73,14 @@ kernel void k_gemv_q4_k(device const float* x [[buffer(0)]], device const ushort
   gemv(GemvQ4K{qs, scales, dm, p.w_stride}, x, y, p, tg.y, tg.x * sgs + sg, lane);
 }
 
+kernel void k_gemv_q5_k(device const float* x [[buffer(0)]], device const ushort* qs [[buffer(1)]],
+                        device float* y [[buffer(2)]], device const uchar* qh [[buffer(4)]],
+                        device const ushort* scales [[buffer(5)]],
+                        device const half* dm [[buffer(6)]], SDX_GEMV_ARGS) {
+  const SdxMatmulParams p = sdx_specialized(args);
+  gemv(GemvQ5K{qs, qh, scales, dm, p.w_stride}, x, y, p, tg.y, tg.x * sgs + sg, lane);
+}
+
 kernel void k_gemv_q6_k(device const float* x [[buffer(0)]], device const uchar* ql [[buffer(1)]],
                         device float* y [[buffer(2)]], device const uchar* qh [[buffer(4)]],
                         device const char* scales [[buffer(5)]], device const half* d [[buffer(6)]],

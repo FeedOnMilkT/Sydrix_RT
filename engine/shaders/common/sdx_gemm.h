@@ -62,8 +62,29 @@ struct GemmQ8 {
   Row row(uint r) const { return Row{qs + (ulong)r * stride, scales + (ulong)r * (stride / 32)}; }
 };
 
-// The scales of 256 weights are packed into 12 bytes. Taking them apart anew for every step of 32
-// cost a tenth of the product.
+// The packed scales of q4_k and q5_k: 12 bytes for 256 weights. Taking them apart anew for every
+// step of 32 cost a tenth of the product.
+struct SubBlockScales {
+  uint2 scale;  // 6 bits per byte: those of the 32 weights from 32 j on in byte j
+  uint2 lowest;
+  float d;
+  float dmin;
+  void start(device const packed_uint3* scales, device const half* dm, uint b) thread {
+    const uint3 v = scales[b];
+    const uint2 top = (v.xy & 0xC0C0C0C0u) >> 2;
+    scale = uint2(v.x & 0x3F3F3F3Fu, (v.z & 0x0F0F0F0Fu) | top.x);
+    lowest = uint2(v.y & 0x3F3F3F3Fu, ((v.z >> 4) & 0x0F0F0F0Fu) | top.y);
+    d = dm[2 * b];
+    dmin = dm[2 * b + 1];
+  }
+  float unit(ushort j) const thread {
+    return d * float(((j < 4 ? scale.x : scale.y) >> (8 * (j % 4))) & 0xFF);
+  }
+  float low(ushort j) const thread {
+    return dmin * float(((j < 4 ? lowest.x : lowest.y) >> (8 * (j % 4))) & 0xFF);
+  }
+};
+
 struct GemmQ4K {
   device const uchar* qs;
   device const uchar* scales;
@@ -73,26 +94,13 @@ struct GemmQ4K {
     device const uchar* qs;
     device const packed_uint3* scales;
     device const half* dm;
-    uint2 scale;  // 6 bits per byte: those of the 32 weights from 32 j on in byte j
-    uint2 lowest;
-    float d;
-    float dmin;
-    void start(uint k0) thread {
-      const uint b = k0 / 256;
-      const uint3 v = scales[b];
-      const uint2 top = (v.xy & 0xC0C0C0C0u) >> 2;
-      scale = uint2(v.x & 0x3F3F3F3Fu, (v.z & 0x0F0F0F0Fu) | top.x);
-      lowest = uint2(v.y & 0x3F3F3F3Fu, ((v.z >> 4) & 0x0F0F0F0Fu) | top.y);
-      d = dm[2 * b];
-      dmin = dm[2 * b + 1];
-    }
+    SubBlockScales s;
+    void start(uint k0) thread { s.start(scales, dm, k0 / 256); }
     Weight4x4 load(uint k0) const thread {
       const ushort j = ushort(k0 / 32) % 8;
       const bool high = j % 2 != 0;  // the high nibbles, read in place as 16 x value
-      const ushort shift = 8 * (j % 4);
-      const float unit =
-          d * float(((j < 4 ? scale.x : scale.y) >> shift) & 0xFF) * (high ? 1.0f / 16.0f : 1.0f);
-      const float low = dmin * float(((j < 4 ? lowest.x : lowest.y) >> shift) & 0xFF);
+      const float unit = s.unit(j) * (high ? 1.0f / 16.0f : 1.0f);
+      const float low = s.low(j);
       const ushort mask = high ? 0xF0 : 0x0F;
       device const uchar4* q =
           (device const uchar4*)(qs + k0 / 256 * 128 + 32 * (j / 2) + ushort(k0) % 32);
@@ -105,7 +113,44 @@ struct GemmQ4K {
   };
   Row row(uint r) const {
     const ulong b = (ulong)r * (stride / 256);
-    return Row{qs + b * 128, (device const packed_uint3*)(scales + b * 12), dm + b * 2, 0, 0, 0, 0};
+    return Row{qs + b * 128, (device const packed_uint3*)(scales + b * 12), dm + b * 2, {}};
+  }
+};
+
+struct GemmQ5K {
+  device const uchar* qs;
+  device const uchar* qh;
+  device const uchar* scales;
+  device const half* dm;
+  uint stride;
+  struct Row {
+    device const uchar* qs;
+    device const uchar* qh;
+    device const packed_uint3* scales;
+    device const half* dm;
+    SubBlockScales s;
+    void start(uint k0) thread { s.start(scales, dm, k0 / 256); }
+    Weight4x4 load(uint k0) const thread {
+      const ushort j = ushort(k0 / 32) % 8;
+      const ushort l = ushort(k0) % 32;
+      const ushort shift = 4 * (j % 2);
+      const float unit = s.unit(j);
+      const float low = s.low(j);
+      device const uchar4* q = (device const uchar4*)(qs + k0 / 256 * 128 + 32 * (j / 2) + l);
+      device const uchar4* h = (device const uchar4*)(qh + k0 / 256 * 32 + l);
+      Weight4x4 r;
+      for (ushort i = 0; i < 4; ++i) {
+        const ushort4 value =
+            ((ushort4(q[i]) >> shift) & 0xF) | (((ushort4(h[i]) >> j) & 1) << 4);
+        r[i] = vec<WeightT, 4>(float4(value) * unit - low);
+      }
+      return r;
+    }
+  };
+  Row row(uint r) const {
+    const ulong b = (ulong)r * (stride / 256);
+    return Row{qs + b * 128, qh + b * 32, (device const packed_uint3*)(scales + b * 12),
+               dm + b * 2, {}};
   }
 };
 

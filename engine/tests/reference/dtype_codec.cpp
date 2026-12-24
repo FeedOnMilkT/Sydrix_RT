@@ -31,7 +31,7 @@ void put_f16(std::vector<uint8_t>& out, float v) {
 float round_f16(float v) { return static_cast<float>(static_cast<__fp16>(v)); }
 
 // Dequantizers: written straight from the GGML reference (dequantize_row_q8_0 / q5_0 / q4_K /
-// q6_K), so the engine's kernels are checked against a second implementation, not against
+// q5_K / q6_K), so the engine's kernels are checked against a second implementation, not against
 // themselves.
 
 std::vector<float> dequant_f32(const StoredTensor& t) {
@@ -77,10 +77,10 @@ std::vector<float> dequant_q5_0(const StoredTensor& t) {
   return v;
 }
 
-std::vector<float> dequant_q4_k(const StoredTensor& t) {
+// q4_k and q5_k, which has a fifth bit in the plane qh: bit j of byte l for weight l of sub-block j.
+std::vector<float> dequant_sub_blocks(const StoredTensor& t, const uint8_t* qh,
+                                      const uint8_t* scales, const uint8_t* dm) {
   const uint8_t* qs = t.data;
-  const uint8_t* scales = plane(t, 1);
-  const uint8_t* dm = plane(t, 2);
   std::vector<float> v(t.n);
   for (size_t b = 0; b < t.n / 256; ++b) {
     const uint8_t* q = qs + b * 128;
@@ -104,14 +104,23 @@ std::vector<float> dequant_q4_k(const StoredTensor& t) {
       const float d1 = d * static_cast<float>(s1), mn1 = dmin * static_cast<float>(m1);
       const float d2 = d * static_cast<float>(s2), mn2 = dmin * static_cast<float>(m2);
       for (int l = 0; l < 32; ++l) {
-        y[l] = d1 * static_cast<float>(q[l] & 0xF) - mn1;
-        y[l + 32] = d2 * static_cast<float>(q[l] >> 4) - mn2;
+        const int fifths = qh != nullptr ? qh[b * 32 + static_cast<size_t>(l)] >> j : 0;
+        y[l] = d1 * static_cast<float>((q[l] & 0xF) + (fifths & 1) * 16) - mn1;
+        y[l + 32] = d2 * static_cast<float>((q[l] >> 4) + ((fifths >> 1) & 1) * 16) - mn2;
       }
       q += 32;
       y += 64;
     }
   }
   return v;
+}
+
+std::vector<float> dequant_q4_k(const StoredTensor& t) {
+  return dequant_sub_blocks(t, nullptr, plane(t, 1), plane(t, 2));
+}
+
+std::vector<float> dequant_q5_k(const StoredTensor& t) {
+  return dequant_sub_blocks(t, plane(t, 1), plane(t, 2), plane(t, 3));
 }
 
 std::vector<float> dequant_q6_k(const StoredTensor& t) {
@@ -208,8 +217,10 @@ std::vector<std::vector<uint8_t>> quantize_q5_0(std::span<const float> values) {
   return planes;
 }
 
-std::vector<std::vector<uint8_t>> quantize_q4_k(std::span<const float> values) {
-  std::vector<std::vector<uint8_t>> planes(3);  // qs, scales, dm
+// `bits`: 4 or 5. Planes qs, [qh,] scales, dm.
+std::vector<std::vector<uint8_t>> quantize_sub_blocks(std::span<const float> values, int bits) {
+  std::vector<uint8_t> qs, qh, scales, dm;
+  const int most = (1 << bits) - 1;
   for (size_t g = 0; g < values.size(); g += 256) {
     const float* x = values.data() + g;
     float scale[8], min[8], max_scale = 0.0F, max_min = 0.0F;
@@ -219,7 +230,7 @@ std::vector<std::vector<uint8_t>> quantize_q4_k(std::span<const float> values) {
         lo = std::min(lo, x[32 * s + l]);
         hi = std::max(hi, x[32 * s + l]);
       }
-      scale[s] = (hi - lo) / 15.0F;
+      scale[s] = (hi - lo) / static_cast<float>(most);
       min[s] = -lo;
       max_scale = std::max(max_scale, scale[s]);
       max_min = std::max(max_min, min[s]);
@@ -235,13 +246,20 @@ std::vector<std::vector<uint8_t>> quantize_q4_k(std::span<const float> values) {
       const float m1 = dmin * static_cast<float>(lm[s]);
       for (int l = 0; l < 32; ++l) {
         const float v = d1 > 0.0F ? (x[32 * s + l] + m1) / d1 : 0.0F;
-        q[32 * s + l] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(v)), 0, 15));
+        q[32 * s + l] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(v)), 0, most));
       }
     }
     for (int c = 0; c < 4; ++c) {  // byte 32c + l: q[64c + l] low, q[64c + 32 + l] high
       for (int l = 0; l < 32; ++l) {
-        planes[0].push_back(static_cast<uint8_t>(q[64 * c + l] | (q[64 * c + 32 + l] << 4)));
+        qs.push_back(static_cast<uint8_t>((q[64 * c + l] & 0xF) | (q[64 * c + 32 + l] << 4)));
       }
+    }
+    for (int l = 0; l < 32; ++l) {
+      uint32_t fifths = 0;
+      for (int s = 0; s < 8; ++s) {
+        fifths |= static_cast<uint32_t>(q[32 * s + l] >> 4) << s;
+      }
+      qh.push_back(static_cast<uint8_t>(fifths));
     }
     uint8_t sc[12] = {};
     for (int j = 0; j < 8; ++j) {  // quantize_row_q4_K_ref's packing
@@ -254,11 +272,22 @@ std::vector<std::vector<uint8_t>> quantize_q4_k(std::span<const float> values) {
         sc[j] |= static_cast<uint8_t>((lm[j] >> 4) << 6);
       }
     }
-    planes[1].insert(planes[1].end(), sc, sc + 12);
-    put_f16(planes[2], d);
-    put_f16(planes[2], dmin);
+    scales.insert(scales.end(), sc, sc + 12);
+    put_f16(dm, d);
+    put_f16(dm, dmin);
   }
-  return planes;
+  if (bits == 4) {
+    return {qs, scales, dm};
+  }
+  return {qs, qh, scales, dm};
+}
+
+std::vector<std::vector<uint8_t>> quantize_q4_k(std::span<const float> values) {
+  return quantize_sub_blocks(values, 4);
+}
+
+std::vector<std::vector<uint8_t>> quantize_q5_k(std::span<const float> values) {
+  return quantize_sub_blocks(values, 5);
 }
 
 std::vector<std::vector<uint8_t>> quantize_q6_k(std::span<const float> values) {
@@ -317,6 +346,7 @@ constexpr std::array<DtypeCodec, format::kDtypeCount> kCodecs = {{
     {SdxDtype::kQ4K, dequant_q4_k, quantize_q4_k},
     {SdxDtype::kQ6K, dequant_q6_k, quantize_q6_k},
     {SdxDtype::kQ5_0, dequant_q5_0, quantize_q5_0},
+    {SdxDtype::kQ5K, dequant_q5_k, quantize_q5_k},
 }};
 
 constexpr bool codecs_match_table() {

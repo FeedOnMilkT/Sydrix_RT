@@ -31,7 +31,7 @@ using sydrix::format::MatrixShape;
 using sydrix::format::SdxDtype;
 
 constexpr SdxDtype kQuantized[] = {SdxDtype::kQ8_0, SdxDtype::kQ5_0, SdxDtype::kQ4K,
-                                   SdxDtype::kQ6K};
+                                   SdxDtype::kQ5K, SdxDtype::kQ6K};
 
 struct Weights {
   std::vector<uint8_t> stored;
