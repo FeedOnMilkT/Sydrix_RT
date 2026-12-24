@@ -37,6 +37,11 @@ impl ToolSchemas {
         parameters.get("properties")?.get(parameter)
     }
 
+    /// Whether the schema of `tool` names this parameter.
+    pub fn has_parameter(&self, tool: &str, parameter: &str) -> bool {
+        self.parameter(tool, parameter).is_some()
+    }
+
     /// The value of `tool`'s `parameter` as JSON text, typed by the schema (see [`typed`]).
     pub fn argument(&self, tool: &str, parameter: &str, text: &str) -> String {
         typed(text, self.parameter(tool, parameter), false)

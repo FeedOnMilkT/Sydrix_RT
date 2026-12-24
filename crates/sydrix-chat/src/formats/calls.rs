@@ -8,6 +8,9 @@
 //! that the token limit cut off is not, and neither is one that more text follows. A call that
 //! was closed but is malformed reaches the client with the arguments as the model wrote them, so
 //! that an agent can tell the model what is wrong.
+//!
+//! With thinking off some models still end what they write before a call with `</think>`, on a line
+//! of its own. Nothing opened it, so it is dropped if no answer text follows.
 
 use super::scan::{Held, Runs, partial_tag_len};
 use super::{OutputEvent, OutputParser, ReplyContext, ToolCall, ToolSchemas};
@@ -97,7 +100,7 @@ impl<C: CallBody> CallParser<C> {
                 }
                 tags
             }
-            (None, Mode::Content) => vec![CALL_OPEN],
+            (None, Mode::Content) => vec![CALL_OPEN, THINK_CLOSE],
             (None, Mode::Thinking) => vec![THINK_CLOSE, CALL_OPEN],
         }
     }
@@ -138,6 +141,15 @@ impl<C: CallBody> CallParser<C> {
     fn on_tag(&mut self, before: &str, tag: &'static str, out: &mut Vec<OutputEvent>) {
         let Some(mut call) = self.call.take() else {
             match (self.mode, tag) {
+                (Mode::Content, THINK_CLOSE) => {
+                    self.runs.content(before, out);
+                    if self.runs.content_ws.ends_with('\n') {
+                        // Goes the way of the whitespace between the blocks.
+                        self.runs.content_ws.push_str(THINK_CLOSE);
+                    } else {
+                        self.runs.content(THINK_CLOSE, out);
+                    }
+                }
                 (Mode::Content, _) => {
                     self.runs.content(before, out);
                     self.call = Some(C::new(false));
