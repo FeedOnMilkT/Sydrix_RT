@@ -117,22 +117,43 @@ pub fn golden_item(
         })
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
-    let chat = chat_format.filter(|f| dir.join(format!("chat-{f}.json")).is_file());
+    // Template parity cases are per model; each file says which chat format it is for.
+    let chat_cases: Vec<String> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("chat-") && name.ends_with(".json")
+        })
+        .filter(|e| {
+            std::fs::read_to_string(e.path())
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .and_then(|v| v["chat_format"].as_str().map(str::to_string))
+                .zip(chat_format)
+                .is_some_and(|(has, wanted)| has == wanted)
+        })
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    let chat = chat_format.filter(|_| !chat_cases.is_empty());
     match (model_cases.is_empty(), chat) {
         (false, Some(f)) => Item::ok(
             "golden case",
             format!(
-                "{} and chat-{f}.json in tests/golden",
-                model_cases.join(", ")
+                "{} and {} (chat format {f}) in tests/golden",
+                model_cases.join(", "),
+                chat_cases.join(", ")
             ),
         ),
         (false, None) => Item::todo(
             "golden case",
             format!(
-                "{} in tests/golden, but no template parity cases for the chat format",
+                "{} in tests/golden, but no chat-*.json that says this chat_format",
                 { model_cases.join(", ") }
             ),
-            &["scripts/dev chat-golden tests/golden/chat-<format>.json (extending.md 2.1, step 6)"],
+            &["scripts/dev chat-golden tests/golden/chat-<model>.json (extending.md 2.1, step 6)"],
         ),
         (true, _) => Item::todo(
             "golden case",
@@ -140,9 +161,7 @@ pub fn golden_item(
                 Some(repo) => format!("no file in tests/golden is made from {repo}"),
                 None => "the model does not say which repo it comes from".to_string(),
             },
-            &[
-                "scripts/dev golden tests/golden/<model>.toml (extending.md 2.1, step 5)",
-            ],
+            &["scripts/dev golden tests/golden/<model>.toml (extending.md 2.1, step 5)"],
         ),
     }
 }
@@ -215,7 +234,13 @@ mod tests {
         )?;
         let item = |repo, format| golden_item(Some(&root), repo, format);
         assert_eq!(item(Some("Org/A-GGUF"), Some("qwen3")).level, Level::Todo);
-        std::fs::write(golden.join("chat-qwen3.json"), "{}")?;
+        // Cases are found by the format they say, not by their name.
+        std::fs::write(
+            golden.join("chat-other.json"),
+            "{\"chat_format\": \"ling\"}",
+        )?;
+        assert_eq!(item(Some("Org/A-GGUF"), Some("qwen3")).level, Level::Todo);
+        std::fs::write(golden.join("chat-a.json"), "{\"chat_format\": \"qwen3\"}")?;
         assert_eq!(item(Some("Org/A-GGUF"), Some("qwen3")).level, Level::Ok);
         assert_eq!(item(Some("Org/B-GGUF"), Some("qwen3")).level, Level::Todo);
         assert_eq!(item(None, None).level, Level::Todo);
