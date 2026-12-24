@@ -1,6 +1,6 @@
-//! Mellum2.1's own chat template, tokenizer and stop tokens through the existing `qwen3`
+//! Mellum2.1's own chat templates, tokenizer and stop tokens through the existing `qwen3`
 //! format (ChatML with Qwen-style `<tool_call>` blocks). Skipped when the HF snapshot of
-//! JetBrains/Mellum2.1-12B-A2.5B-Instruct-MTP is not in `$SYDRIX_HOME/hf-cache`.
+//! JetBrains/Mellum2.1-12B-A2.5B-{Instruct,Thinking}-MTP is not in `$SYDRIX_HOME/hf-cache`.
 use std::path::PathBuf;
 
 use sydrix_chat::template::json_to_value;
@@ -8,13 +8,15 @@ use sydrix_chat::{ChatFormat, ChatModel, OutputEvent, RenderOptions};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-/// The first snapshot directory of the repo that has a tokenizer.json, if cached.
-fn snapshot() -> Option<PathBuf> {
+/// The first snapshot directory of the variant's repo that has a tokenizer.json, if cached.
+fn snapshot(variant: &str) -> Option<PathBuf> {
     let home = std::env::var_os("SYDRIX_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".sydrix")))?;
     let snapshots = home
-        .join("hf-cache/models--JetBrains--Mellum2.1-12B-A2.5B-Instruct-MTP")
+        .join(format!(
+            "hf-cache/models--JetBrains--Mellum2.1-12B-A2.5B-{variant}-MTP"
+        ))
         .join("snapshots");
     std::fs::read_dir(snapshots)
         .ok()?
@@ -24,7 +26,7 @@ fn snapshot() -> Option<PathBuf> {
 
 #[test]
 fn qwen3_format_serves_the_mellum_template() -> TestResult {
-    let Some(dir) = snapshot() else {
+    let Some(dir) = snapshot("Instruct") else {
         eprintln!("skip: Mellum2.1 Instruct snapshot not cached");
         return Ok(());
     };
@@ -90,5 +92,45 @@ fn qwen3_format_serves_the_mellum_template() -> TestResult {
             }),
         ]
     );
+    Ok(())
+}
+
+#[test]
+fn the_thinking_template_keeps_the_reasoning_of_the_current_turn() -> TestResult {
+    let Some(dir) = snapshot("Thinking") else {
+        eprintln!("skip: Mellum2.1 Thinking snapshot not cached");
+        return Ok(());
+    };
+    let format = ChatFormat::from_name("qwen3").ok_or("no qwen3 format")?;
+    let chat = ChatModel::load(&dir, format)?;
+    assert_eq!(chat.stop_tokens, vec![28, 0]);
+    let render = |messages: &str, thinking: bool| -> Result<String, Box<dyn std::error::Error>> {
+        let options = RenderOptions {
+            tools: None,
+            add_generation_prompt: true,
+            extra: vec![("enable_thinking".into(), thinking.into())],
+        };
+        Ok(chat.prompt_tokens(&json_to_value(messages)?, &options)?.0)
+    };
+
+    // The model opens <think> itself; without thinking the prompt holds an empty block.
+    let question = r#"[{"role": "user", "content": "Hi"}]"#;
+    let start = "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n";
+    assert_eq!(render(question, true)?, start);
+    assert_eq!(
+        render(question, false)?,
+        format!("{start}<think>\n\n</think>\n\n")
+    );
+
+    // Between the tool calls of one turn it sees its own reasoning, in later turns it does not.
+    let call = r#"{"role": "user", "content": "Weather?"},
+        {"role": "assistant", "content": "", "reasoning_content": "I need the tool.",
+         "tool_calls": [{"type": "function", "function": {"name": "w", "arguments": {}}}]},
+        {"role": "tool", "content": "18 C"}"#;
+    assert!(render(&format!("[{call}]"), true)?.contains("<think>\nI need the tool.\n</think>"));
+    let later = format!(
+        r#"[{call}, {{"role": "assistant", "content": "18 C."}}, {{"role": "user", "content": "Thanks"}}]"#
+    );
+    assert!(!render(&later, true)?.contains("I need the tool."));
     Ok(())
 }

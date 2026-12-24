@@ -1,0 +1,14 @@
+{
+  "compaction": {
+    "modelOverrides": {
+      "sydrix/mellum2.1-12b-instruct": {
+        "reserveTokens": 4608,
+        "keepRecentTokens": 4000
+      },
+      "sydrix/mellum2.1-12b-thinking": {
+        "reserveTokens": 8704,
+        "keepRecentTokens": 8000
+      }
+    }
+  }
+}
