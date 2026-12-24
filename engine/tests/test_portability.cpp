@@ -57,11 +57,22 @@ TEST_CASE("chip: profiles outside the kernels' range are refused at load") {
   p.gemv[2].rows_per_sg = 9;
   CHECK(validate(p).code() == Code::kInvalidArgument);
   p = {};
+  p.gemv[2].narrow_rows_per_sg = 9;
+  CHECK(validate(p).code() == Code::kInvalidArgument);
+  p = {};
   p.attention_decode_min_sgs = p.attention_decode_max_sgs + 1;
   CHECK(validate(p).code() == Code::kInvalidArgument);
   p = {};
   p.gemm_min_rows[3] = 0;
   CHECK(validate(p).code() == Code::kInvalidArgument);
+}
+
+TEST_CASE("chip: narrow matrices may have a launch shape of their own") {
+  using sydrix::backends::metal::GemvShape;
+  const GemvShape one{2, 1};
+  CHECK(one.rows_for(1) == 2 && one.rows_for(SDX_GEMV_NARROW + 1) == 2);
+  const GemvShape two{2, 1, 8};
+  CHECK(two.rows_for(SDX_GEMV_NARROW) == 8 && two.rows_for(SDX_GEMV_NARROW + 1) == 2);
 }
 
 TEST_CASE("chip: a very different profile changes speed, not the tokens") {

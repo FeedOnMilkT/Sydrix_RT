@@ -6,6 +6,7 @@
 #include <string>
 #include <string_view>
 
+#include "common/sdx_shared.h"
 #include "core/status.hpp"
 #include "format/dtype.hpp"
 
@@ -17,6 +18,14 @@ namespace sydrix::backends::metal {
 struct GemvShape {
   uint32_t rows_per_sg = 4;
   uint32_t sgs_per_tg = 2;
+  // In matrices of up to SDX_GEMV_NARROW columns; 0: as many. A kernel whose lanes take 32 weights
+  // each has less than one round of work per row there, which only more rows make up for.
+  uint32_t narrow_rows_per_sg = 0;
+
+  // The rows that a simdgroup computes of a matrix with `cols` columns.
+  [[nodiscard]] uint32_t rows_for(uint32_t cols) const {
+    return cols <= SDX_GEMV_NARROW && narrow_rows_per_sg != 0 ? narrow_rows_per_sg : rows_per_sg;
+  }
 };
 
 // Per-chip launch parameters that are free to tune (development-conventions.md §5.2). Kernel
@@ -42,7 +51,7 @@ struct ChipProfile {
   // Indexed by format::index_of(dtype): f32 (no matrix kernels), f16 (not tuned), q8_0, q4_k, q6_k,
   // q5_0, q5_k.
   std::array<GemvShape, format::kDtypeCount> gemv = {
-      {{4, 2}, {4, 2}, {4, 2}, {2, 2}, {2, 2}, {8, 2}, {2, 2}}};
+      {{4, 2}, {4, 2}, {4, 2}, {2, 2}, {2, 2}, {2, 2, 8}, {2, 2}}};
   // From this many token rows on, matmul uses the simdgroup_matrix GEMM (k_gemm_<dtype>), whose
   // cost hardly depends on the row count up to 32; below, one GEMV per row is faster. Indexed like
   // `gemv`.

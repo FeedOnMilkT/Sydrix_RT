@@ -113,7 +113,7 @@ Args parse(int argc, char** argv) {
           std::sscanf(value.c_str() + eq + 1, "%ux%u", &rows, &sgs) != 2) {
         die("--gemv expects <dtype>=<rows_per_sg>x<sgs_per_tg>");
       }
-      a.chip.gemv[sydrix::format::index_of(*dtype)] = {rows, sgs};
+      a.chip.gemv[sydrix::format::index_of(*dtype)] = {rows, sgs, rows};
     } else if (arg == "--attn-sgs") {
       a.chip.attention_decode_min_sgs = number;
       a.chip.attention_decode_max_sgs = number;

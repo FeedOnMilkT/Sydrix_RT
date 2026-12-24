@@ -35,8 +35,10 @@ PREFILL_RE = re.compile(r"^prefill (\d+) tokens: ([\d.]+) tok/s", re.MULTILINE)
 MIN_SHARE = 0.08  # of the bytes of all matrices
 GEMV_SHAPES = ["2x1", "2x2", "2x4", "4x1", "4x2", "4x4", "8x1", "8x2"]
 KEYS_PER_SG = [8, 16, 32]
+NARROW = 1024  # SDX_GEMV_NARROW
 MAX_GEMM_ROWS = 8
 MIN_GAIN = 0.01
+SHORT = 64  # tokens of context, which the profiler needs; the attention takes no time yet
 
 
 def profile(model: Path, *options: str) -> str:
@@ -73,15 +75,20 @@ def sweep(title: str, model: Path, depth: int, flag: str, values: list[str]) -> 
     return best if times[best] < current * (1 - MIN_GAIN) else None
 
 
-def matrix_dtypes(model: Path) -> list[str]:
-    """The dtypes worth tuning on this file, the one with the most bytes first."""
+def matrix_dtypes(model: Path) -> dict[str, bool]:
+    """The dtypes worth tuning on this file, the one with the most bytes first, and whether most of
+    these bytes are in narrow matrices, which have a row count of their own (GemvShape)."""
     total = dict.fromkeys(PLANES, 0)
+    narrow = dict.fromkeys(PLANES, 0)
     for t in Sdx(model).header["tensors"]:
         if t["dtype"] in total and t["name"].startswith("layers."):
             group, planes, _, _ = PLANES[t["dtype"]]
-            total[t["dtype"]] += t["shape"][0] * t["shape"][1] // group * sum(planes)
+            n_bytes = t["shape"][0] * t["shape"][1] // group * sum(planes)
+            total[t["dtype"]] += n_bytes
+            narrow[t["dtype"]] += n_bytes if t["shape"][1] <= NARROW else 0
     least = MIN_SHARE * sum(total.values())
-    return sorted((d for d, n in total.items() if n > least), key=lambda d: -total[d])
+    found = sorted((d for d, n in total.items() if n > least), key=lambda d: -total[d])
+    return {d: 2 * narrow[d] > total[d] for d in found}
 
 
 def gemm_threshold(model: Path, dtype: str) -> int:
@@ -111,11 +118,15 @@ def main() -> int:
     for model in args.models:
         dtypes = matrix_dtypes(model)
         print(f"{model}: {', '.join(dtypes)}", flush=True)
-        for dtype in dtypes:
-            best = sweep(f"gemv {dtype}", model, 0, "--gemv", [f"{dtype}={s}" for s in GEMV_SHAPES])
+        for dtype, narrow in dtypes.items():
+            shapes = [f"{dtype}={s}" for s in GEMV_SHAPES]
+            best = sweep(f"gemv {dtype}", model, SHORT, "--gemv", shapes)
             if best is not None:
                 rows, sgs = best.split("=")[1].split("x")
-                changes.append(f"gemv[{dtype}] = {{{rows}, {sgs}}}")
+                if narrow:
+                    changes.append(f"gemv[{dtype}].narrow_rows_per_sg = {rows}  ({sgs} sgs)")
+                else:
+                    changes.append(f"gemv[{dtype}] = {{{rows}, {sgs}}}")
         keys = sweep(
             "attention keys/sg", model, 1024, "--attn-keys-per-sg", [str(k) for k in KEYS_PER_SG]
         )

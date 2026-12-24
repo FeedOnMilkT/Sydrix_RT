@@ -39,7 +39,8 @@ Status validate(const ChipProfile& p) {
   };
   for (const auto& t : format::kDtypes) {
     const auto& g = p.gemv[format::index_of(t.id)];
-    if (g.rows_per_sg == 0 || g.rows_per_sg > SDX_GEMV_MAX_ROWS || g.sgs_per_tg == 0) {
+    if (g.rows_per_sg == 0 || g.rows_per_sg > SDX_GEMV_MAX_ROWS || g.sgs_per_tg == 0 ||
+        g.narrow_rows_per_sg > SDX_GEMV_MAX_ROWS) {
       return invalid("gemv shape out of range for " + std::string(t.name));
     }
     if (p.gemm_min_rows[format::index_of(t.id)] == 0) {

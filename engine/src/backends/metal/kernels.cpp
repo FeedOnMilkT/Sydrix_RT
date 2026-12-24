@@ -36,7 +36,8 @@ Result<MatmulKernels> load_matmul(MetalDevice& gpu, const backends::metal::ChipP
                                   format::SdxDtype dtype, const format::MatrixShape* shape) {
   const auto i = format::index_of(dtype);
   const std::string name(format::kDtypes[i].name);
-  auto g = profile.gemv[i];
+  const auto& g = profile.gemv[i];
+  uint32_t gemv_rows = shape != nullptr ? g.rows_for(shape->cols) : g.rows_per_sg;
   std::string gemv = "k_gemv_";
   std::string gemm = "k_gemm_";
   if (shape != nullptr && shape->use != format::MatrixUse::kDense) {
@@ -44,12 +45,12 @@ Result<MatmulKernels> load_matmul(MetalDevice& gpu, const backends::metal::ChipP
     gemv = up ? "k_moe_gemv_up_" : "k_moe_gemv_down_";
     gemm = up ? "k_moe_gemm_up_" : "k_moe_gemm_down_";
     if (up) {
-      g.rows_per_sg += g.rows_per_sg % 2;  // the gate and the up row of each unit
+      gemv_rows += gemv_rows % 2;  // the gate and the up row of each unit
     }
   }
   MatmulKernels k;
   k.gemm_min_rows = profile.gemm_min_rows[i];
-  k.gemv = {nullptr, gemv + name, g.rows_per_sg * g.sgs_per_tg, g.sgs_per_tg * kSimdWidth};
+  k.gemv = {nullptr, gemv + name, gemv_rows * g.sgs_per_tg, g.sgs_per_tg * kSimdWidth};
   k.gemv_half[0] = k.gemv;
   k.gemv_half[1] = k.gemv;
   k.gemv_half[1].name += "_x2";
@@ -63,7 +64,7 @@ Result<MatmulKernels> load_matmul(MetalDevice& gpu, const backends::metal::ChipP
                  {SDX_FC_MATMUL_GROUPS, shape->groups}};
   }
   auto gemv_constants = constants;
-  gemv_constants.push_back({SDX_FC_GEMV_ROWS, g.rows_per_sg});
+  gemv_constants.push_back({SDX_FC_GEMV_ROWS, gemv_rows});
   auto half_constants = gemv_constants;
   half_constants.push_back({SDX_FC_HALF_INPUT, 1});
   auto two_constants = half_constants;

@@ -11,6 +11,7 @@
 
 // Launch geometry constants (host dispatch code and kernels must agree).
 #define SDX_GEMV_MAX_ROWS 8         // upper bound of ChipProfile::gemv rows_per_sg
+#define SDX_GEMV_NARROW 1024        // columns up to which GemvShape::narrow_rows_per_sg applies
 #define SDX_NORM_THREADS 256        // upper bound of threads per row in k_rmsnorm
 #define SDX_ATTN_MERGE_FLOATS 4096  // threadgroup floats k_attention_decode merges through
 // k_attention_token: heads of 128 or 256 dims, of which the first SDX_ATTN_TOKEN_ROTARY at most
