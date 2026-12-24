@@ -29,6 +29,7 @@
 - 一次一起用的矩阵（QKV、门和上投影）在这里融合成一张，解码时少几次派发，ANE 也更容易接手。
 - llama.cpp 改写过的权重，要么在这里改回去，要么在规格里写明 .sdx 存的就是改写后的值。二者选一，写下来。
 - 量化不变：.sdx 里的量化数据必须和 GGUF 逐位相同。
+- 引擎拒绝加载带有不认识的参数的描述符，不会取缺省值。检查点的排列或偏置和规格不同时，在描述符里写明（例如 `qk_layout`、`o_norm_offset`），不要指望别处默认对。
 - `sydrix convert … --dry-run` 会一次列出所有没有位置的张量和对不上的形状。没有位置的张量不能随手忽略，先弄清它是什么。
 
 验证：转换测试（`crates/sydrix-convert/tests/`）里造一个很小的 GGUF，把转换结果的描述符和张量名逐项比对。
@@ -52,7 +53,7 @@
 1. 抄一份 `tests/golden/*.toml`，改仓库、版本号、`layers`。
 2. `sydrix convert … --layers N --out .scratch/golden/<golden-id>/<quant>.sdx`
 3. `scripts/dev golden tests/golden/<golden-id>.toml`
-4. 在 `engine/tests/test_golden.cpp` 的 `kVariants` 加一行，运行 `build/dev/engine/sydrix_engine_tests <id 的一部分>`。
+4. 运行 `build/dev/engine/sydrix_engine_tests <id 的一部分>`。测试自己找出 `tests/golden/*.toml`，不用改 C++；`<golden-id>` 的最后一段必须是量化名（命名规则见 [`extending.md`](../../../dev/extending.md) 2.1 第 5 步）。没有导出参考的模型显示为跳过，并写出该运行的命令。
 
 第一项是参考实现对 transformers：它不过，说明公式或权重理解错了，先不要看内核。它过了而后面不过，才是内核的问题。
 

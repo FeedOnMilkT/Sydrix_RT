@@ -21,6 +21,7 @@ scripts/dev profile-ops ~/.sydrix/models/<id>/<quant>.sdx --prefill 512 --tokens
 | 看到 | 说明 | 做法 |
 | :--- | :--- | :--- |
 | `k_gemv_*` 的 GB/s 离读带宽很远 | 这种数据类型的派发形状没为这块 GPU 调过 | `scripts/dev tune-gpu <.sdx>`，把结果填进 `chip_profile.cpp` |
+| 只有窄矩阵（不超过 1024 列）上的 `k_gemv_*` 慢 | 一行的活太少，每个 simdgroup 要多算几行 | 同一条命令会单独量窄矩阵，结果是 `narrow_rows_per_sg` |
 | `k_gemm_*` 占预填充 90% 以上 | 正常，这是算力瓶颈 | `scripts/dev ane-calibrate <id>` |
 | 新写的内核占比超过一成 | 值得优化 | 减少读内存的次数，合并派发 |
 | 归一化、门这类小算子合计超过一成 | 派发次数太多 | 融合到相邻的算子里 |
