@@ -3,7 +3,7 @@ title: "ArchDescriptor 模型结构描述符"
 slug: "arch-descriptor"
 source: "local"
 status: "accepted"
-updated: "2026-12-24"
+updated: "2026-12-25"
 tags: [spec, arch-descriptor, model-decoupling]
 summary: "写入 .sdx 头部 arch 字段的规范化模型结构描述 v1：字段定义与默认值、逐层 mixer/ffn kind 登记表、规范张量名（含按行分段存储）、校验规则和 Qwen3-0.6B 完整示例。引擎据此组装 Block 与执行计划，从不按模型名分支。"
 ---
@@ -54,7 +54,7 @@ summary: "写入 .sdx 头部 arch 字段的规范化模型结构描述 v1：字�
 {"mixer": {"kind": "<mixer-kind>", ...参数}, "ffn": {"kind": "<ffn-kind>", ...参数}}
 ```
 
-每层固定结构为 pre-norm 残差：`x = x + mixer(attn_norm(x))`，`x = x + ffn(ffn_norm(x))`。两个子块可以缺一个（写成 `null` 或不写），但不能都缺：Nemotron-H 的每一层只有一个 mixer 或只有一个 ffn，缺的那一半连同它的 norm 都不存在（P7 起）。需要额外 norm 的结构（Gemma 的 post-norm、sandwich norm）用层级字段 `"post_mixer_norm": true` / `"post_ffn_norm": true` 表达，默认 `false`。
+每层固定结构为 pre-norm 残差：`x = x + mixer(attn_norm(x))`，`x = x + ffn(ffn_norm(x))`。两个子块可以缺一个（写成 `null` 或不写），但不能都缺：Nemotron-H 的每一层只有一个 mixer 或只有一个 ffn，缺的那一半连同它的 norm 都不存在（P7 起）。需要额外 norm 的结构（Gemma 的 post-norm、sandwich norm）用层级字段 `"post_mixer_norm": true` / `"post_ffn_norm": true` 表达，默认 `false`。对应的子块不存在时写这两个字段为 `true` 是格式错误。引擎里一层是若干「`x += 上一步的输出`、norm、子块」的步骤，上一步的输出留在同一块缓冲里，直到下一步的 norm 把它加进 `x`；所以两个 mixer 或两个 ffn 可以相邻。
 
 ## 4. kind 登记表
 
