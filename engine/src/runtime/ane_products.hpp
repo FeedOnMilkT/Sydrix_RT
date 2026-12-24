@@ -7,7 +7,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <semaphore>
 #include <span>
 #include <vector>
 
@@ -168,9 +167,6 @@ class AneProducts {
   NS::SharedPtr<MTL::SharedEvent> ready_[kLanes], done_[kLanes];
   uint64_t calls_before_[kLanes] = {};
   std::vector<Call> calls_[kLanes];  // of the current pass
-  NS::SharedPtr<MTL::SharedEventListener> listener_;
-  // Released at every signal of `ready_`; shared with callbacks that may come late.
-  std::shared_ptr<std::counting_semaphore<>> wake_ = std::make_shared<std::counting_semaphore<>>(0);
   NS::SharedPtr<MTL::CounterSampleBuffer> encoder_samples_[kLanes];
   std::atomic<bool> failed_ = false;
   std::atomic<double> busy_seconds_ = 0.0;

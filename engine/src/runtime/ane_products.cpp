@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <utility>
 
 #include "core/clock.hpp"
@@ -24,7 +25,11 @@ using format::AneProduct;
 namespace {
 
 // Longest wait for the GPU to reach a call; it only gets there if a command buffer has failed.
-constexpr auto kReadyTimeout = std::chrono::seconds(10);
+constexpr double kReadyTimeoutSeconds = 10.0;
+// How often the thread that runs the graphs looks whether the GPU has reached the next one. Being
+// notified (MTLSharedEventListener) is no way to wait: after 5 ms without work the notification
+// came 7-10 ms late, a tenth of a prefill deep in a context (macOS 27.3.1).
+constexpr auto kReadyPoll = std::chrono::microseconds(50);
 // Two lanes take three turns per layer each (CommandStream::yield()):
 //   1. the rest of the experts of the layer before, then the input of the attention's first product
 //   2. the attention, up to the input of its last product
@@ -225,8 +230,7 @@ Status AneProducts::load(backends::metal::MetalDevice& gpu, const ProductsArtifa
       }
     }
   }
-  listener_ = NS::TransferPtr(MTL::SharedEventListener::alloc()->init());
-  bool ok = static_cast<bool>(listener_);
+  bool ok = true;
   for (uint32_t lane = 0; lane < kLanes; ++lane) {
     ready_[lane] = NS::TransferPtr(gpu.device()->newSharedEvent());
     done_[lane] = NS::TransferPtr(gpu.device()->newSharedEvent());
@@ -415,12 +419,7 @@ class AneProducts::Pass::Lane final : public blocks::ProductUnit {
   // The Neural Engine may start with the calls added so far.
   void hand_over() {
     if (!pass_.stepwise_) {
-      const uint64_t value = o_.calls_before_[index_] + o_.calls_[index_].size();
-      stream_.signal(o_.ready_[index_].get(), value);
-      o_.ready_[index_]->notifyListener(
-          o_.listener_.get(), value,
-          MTL::SharedEventNotificationFunction(
-              [wake = o_.wake_](MTL::SharedEvent*, uint64_t) { wake->release(); }));
+      stream_.signal(o_.ready_[index_].get(), o_.calls_before_[index_] + o_.calls_[index_].size());
     }
   }
   void collect(uint64_t call) {
@@ -465,6 +464,7 @@ blocks::ProductUnit* AneProducts::Pass::unit(uint32_t lane, CommandStream& strea
 }
 
 Status AneProducts::Pass::serve(size_t count) {
+  double idle_since = 0.0;
   while (!stepwise_ && status_.is_ok() && next_[0] + next_[1] < std::min(count, calls())) {
     // Whole products first: their lane has nothing to do without them, while the GPU computes the
     // other experts during those of the Neural Engine.
@@ -488,7 +488,12 @@ Status AneProducts::Pass::serve(size_t count) {
       if (status_.is_ok()) {
         o_.done_[pick]->setSignaledValue(o_.calls_before_[pick] + ++next_[pick]);
       }
-    } else if (!o_.wake_->try_acquire_for(kReadyTimeout)) {
+      idle_since = 0.0;
+    } else if (const double now = core::monotonic_seconds(); idle_since == 0.0) {
+      idle_since = now;
+    } else if (now - idle_since < kReadyTimeoutSeconds) {
+      std::this_thread::sleep_for(kReadyPoll);
+    } else {
       o_.failed_ = true;
       status_ = {Code::kDevice, "the GPU did not reach a product of the Neural Engine"};
     }
