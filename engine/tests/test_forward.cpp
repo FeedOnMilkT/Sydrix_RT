@@ -146,6 +146,11 @@ void check_against_reference(const TinyConfig& c, const std::string& name,
   }
 }
 
+// Chunks of the recurrent mixers: 8 tokens make a block, so these end below it, on it and above it
+// (7, 8, 9), and in the middle of one with another chunk behind (5, 13 = 8 + 5, 9 = 8 + 1), which
+// goes on from the state and the convolutions' inputs that the one before left.
+const std::vector<uint32_t> kBlockChunks = {8U, 2U, 1U, 13U, 5U, 7U, 9U};
+
 }  // namespace
 
 TEST_CASE("forward: gptj partial rope, qkv bias, untied head vs CPU reference") {
@@ -289,7 +294,7 @@ TEST_CASE("forward: Kimi delta attention vs CPU reference") {
   TinyConfig c;
   c.mixers = {"kda"};
   c.seed = 41;
-  check_against_reference(c, "fwd_kda.sdx");
+  check_against_reference(c, "fwd_kda.sdx", {}, 37, kBlockChunks);
   TinyConfig k = k_quant_config();
   k.matrix_dtype = SdxDtype::kQ4K;
   k.mixers = {"kda"};
@@ -297,7 +302,7 @@ TEST_CASE("forward: Kimi delta attention vs CPU reference") {
   k.n_heads = 8;
   k.context_length = 512;
   k.seed = 42;
-  check_against_reference(k, "fwd_kda_q4k.sdx", {}, 300);
+  check_against_reference(k, "fwd_kda_q4k.sdx", {}, 300, kBlockChunks);
 }
 
 TEST_CASE("forward: gated delta nets and Mamba-2 vs CPU reference") {
@@ -306,7 +311,7 @@ TEST_CASE("forward: gated delta nets and Mamba-2 vs CPU reference") {
     TinyConfig c;
     c.mixers = {mixer};
     c.seed = seed++;
-    check_against_reference(c, std::string("fwd_") + mixer + ".sdx");
+    check_against_reference(c, std::string("fwd_") + mixer + ".sdx", {}, 37, kBlockChunks);
     TinyConfig k = k_quant_config();
     k.matrix_dtype = SdxDtype::kQ5K;
     k.mixers = {mixer};
@@ -316,7 +321,7 @@ TEST_CASE("forward: gated delta nets and Mamba-2 vs CPU reference") {
     k.n_heads = 8;
     k.context_length = 512;
     k.seed = seed++;
-    check_against_reference(k, std::string("fwd_") + mixer + "_q5k.sdx", {}, 300);
+    check_against_reference(k, std::string("fwd_") + mixer + "_q5k.sdx", {}, 300, kBlockChunks);
   }
 }
 
@@ -364,7 +369,7 @@ TEST_CASE("forward: a hybrid with a sub-block per layer vs CPU reference") {
   c.rope = "none";
   c.ffn_gate = false;
   c.seed = 93;
-  check_against_reference(c, "fwd_hybrid_parts.sdx");
+  check_against_reference(c, "fwd_hybrid_parts.sdx", {}, 37, kBlockChunks);
 }
 
 TEST_CASE("forward: gated latent attention vs CPU reference") {
