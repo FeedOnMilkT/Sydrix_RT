@@ -254,8 +254,10 @@ def server(cmd: list[str], log: Path) -> Iterator[tuple[str, float]]:
     url = f"http://127.0.0.1:{port}"
     started = time.monotonic()
     with log.open("w") as f, gpu_lock():
+        # Another program may have the GPU right now: wait for it, as the probe does.
+        env = {"SYDRIX_MEMORY_WAIT": "600", **os.environ}
         proc = subprocess.Popen([*cmd, "--host", "127.0.0.1", "--port", str(port)], cwd=REPO_ROOT,
-                                stdout=f, stderr=f)  # fmt: skip
+                                env=env, stdout=f, stderr=f)  # fmt: skip
         try:
             while True:
                 if proc.poll() is not None or time.monotonic() - started > 600:
