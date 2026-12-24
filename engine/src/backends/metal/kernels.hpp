@@ -14,6 +14,10 @@
 
 namespace sydrix::backends::metal {
 
+// Simdgroups of the threadgroup of k_moe_topk, at most: one for each 32 experts. kernels.cpp asks
+// the pipeline for this many threads, which is what MetalOps::moe_route() may dispatch.
+inline constexpr uint32_t kMoeTopkMaxSgs = 4;
+
 // One matmul kernel and the launch shape it was compiled for.
 struct MatmulKernel {
   MTL::ComputePipelineState* pso = nullptr;

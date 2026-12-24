@@ -164,7 +164,7 @@ Result<Kernels> Kernels::load(MetalDevice& gpu, const backends::metal::ChipProfi
     }
   }
   if (has(OpSet::kMoe)) {
-    wanted.push_back({"k_moe_topk", &k.moe_topk, line});
+    wanted.push_back({"k_moe_topk", &k.moe_topk, kMoeTopkMaxSgs * kSimdWidth});
     wanted.push_back({"k_moe_logits_tiles", &k.moe_logits_tiles, kSimdWidth});
     wanted.push_back({"k_moe_sort", &k.moe_sort, SDX_MOE_MAX_EXPERTS});
     wanted.push_back({"k_moe_sum", &k.moe_sum, line});
@@ -206,14 +206,14 @@ Result<Kernels> Kernels::load(MetalDevice& gpu, const backends::metal::ChipProfi
                                      {"k_relu2", &k.relu2, line},
                                      {"k_sigmoid_gate", &k.sigmoid_gate, line}};
   if (has(OpSet::kMoe)) {
-    inputs.push_back({"k_moe_logits", &k.moe_logits, line});
+    inputs.push_back({"k_moe_logits", &k.moe_logits, SDX_MOE_ROUTE_SGS * kSimdWidth});
   }
   if (has(OpSet::kMamba2)) {
     inputs.push_back({"k_mamba2_out", &k.mamba2_out, kSimdWidth});
   }
   if (has(OpSet::kLatentAttention)) {
     inputs.push_back({"k_latent_prep", &k.latent_prep, kSimdWidth});
-    inputs.push_back({"k_latent_merge", &k.latent_merge, line});
+    inputs.push_back({"k_latent_merge", &k.latent_merge, kSimdWidth});
   }
   for (const auto& [name, slot, threads] : inputs) {
     if (auto s = get_input_kernel(name, {}, threads, *slot); !s.is_ok()) {

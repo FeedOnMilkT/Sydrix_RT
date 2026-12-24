@@ -377,7 +377,8 @@ void MetalOps::moe_route(BufView x, const format::WeightRef& router, const forma
   set_params(e, params, 3);
   e->setBuffer(weights_, bias.offset, 4);  // absent: 0, bound but never read
   e->setComputePipelineState(k_.moe_topk);
-  const uint32_t topk_sgs = half_inputs_ ? std::min(ceil_div(experts, kSimdWidth), 4U) : 1;
+  const uint32_t topk_sgs =
+      half_inputs_ ? std::min(ceil_div(experts, kSimdWidth), kMoeTopkMaxSgs) : 1;
   e->dispatchThreadgroups(MTL::Size(rows, 1, 1), MTL::Size(topk_sgs * kSimdWidth, 1, 1));
 }
 
