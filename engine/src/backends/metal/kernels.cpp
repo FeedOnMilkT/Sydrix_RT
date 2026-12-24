@@ -141,7 +141,8 @@ Result<Kernels> Kernels::load(MetalDevice& gpu, const backends::metal::ChipProfi
   const auto has = [op_sets](OpSet set) { return (op_sets & bit(set)) != 0; };
   if (has(OpSet::kMamba2)) {
     wanted.push_back({"k_mamba2_conv", &k.mamba2_conv, kSimdWidth});
-    wanted.push_back({"k_mamba2_step", &k.mamba2_step, kSimdWidth});
+    wanted.push_back({"k_mamba2_step", &k.mamba2_step,
+                      SDX_MAMBA_MAX_HEAD_DIM / SDX_MAMBA_STEP_DIMS * kSimdWidth});
     wanted.push_back({"k_mamba2_mix", &k.mamba2_mix, kSimdWidth});
     wanted.push_back({"k_mamba2_recur", &k.mamba2_recur, kSimdWidth});
   }

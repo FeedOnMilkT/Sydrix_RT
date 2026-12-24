@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use super::{Item, Level};
+use super::Item;
 use crate::memory;
 
 /// Every mixer and FFN kind the layers of an ArchDescriptor use, e.g.
@@ -178,6 +178,7 @@ fn memory_item_of(plan: &sydrix::MemoryPlan, squeeze_mib: u32) -> Item {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Level;
     use super::*;
     use serde_json::json;
 

@@ -200,7 +200,7 @@ struct SdxDeltaBlock {
 #define SDX_MAMBA_STEP_DIMS 8    // values of x per simdgroup of k_mamba2_step
 #define SDX_MAMBA_RECUR_DIMS 16  // and of k_mamba2_recur
 #define SDX_MAMBA_MAX_TAPS 8
-#define SDX_MAMBA_MAX_HEAD_DIM 256
+#define SDX_MAMBA_MAX_HEAD_DIM 128  // k_mamba2_step has 4 threads for each: 512 of the 768 allowed
 struct SdxMambaParams {
   uint32_t rows;
   uint32_t n_heads;
