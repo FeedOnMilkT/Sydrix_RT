@@ -384,7 +384,8 @@ TEST_CASE("forward: layers with only a mixer or only an FFN vs CPU reference") {
   const Parts mixer_first = {"mixer", "ffn", "mixer", "mixer", "both"};
   const Parts ffn_first = {"ffn", "mixer", "ffn", "ffn", "mixer"};
   uint32_t seed = 60;
-  for (const auto& k : {Case{"gqa", mixer_first, {"gqa"}, 0}, Case{"gqa_ffn_first", ffn_first, {"gqa"}, 0},
+  for (const auto& k : {Case{"gqa", mixer_first, {"gqa"}, 0},
+                        Case{"gqa_ffn_first", ffn_first, {"gqa"}, 0},
                         Case{"kda", mixer_first, {"kda", "gqa"}, 0},
                         Case{"kda_ffn_first", ffn_first, {"gqa", "kda"}, 0},
                         Case{"moe", ffn_first, {"gqa", "kda"}, 8}}) {

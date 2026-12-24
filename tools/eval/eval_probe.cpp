@@ -854,7 +854,8 @@ class FfnTap final : public sydrix::runtime::ForwardTap {
       x_.assign(data, data + size_t{rows} * width);
       layer_ = name == "embd" ? 0 : layer_ + 1;
       // A layer without a mixer sends x itself into its FFN.
-      if (!first_.empty() && layer_ < arch_.layers.size() && !arch_.layers[layer_].mixer.present()) {
+      if (!first_.empty() && layer_ < arch_.layers.size() &&
+          !arch_.layers[layer_].mixer.present()) {
         keep_first(x_, {}, width);
       }
       return;
