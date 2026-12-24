@@ -237,8 +237,21 @@ pub struct WeightSet {
 impl WeightSet {
     /// Opens one GGUF file under its GGUF tensor names; returns the parsed header too.
     pub fn open_gguf(path: &Path) -> Result<(Self, GgufFile), SourceError> {
+        Self::open(path, GgufFile::parse)
+    }
+
+    /// As [`open_gguf`](Self::open_gguf) for a file that may be incomplete: the tensors beyond the
+    /// bytes that are there have shapes and types but no data ([`get`](Self::get) says so).
+    pub fn open_gguf_head(path: &Path) -> Result<(Self, GgufFile), SourceError> {
+        Self::open(path, GgufFile::parse_head)
+    }
+
+    fn open(
+        path: &Path,
+        parse: fn(&[u8]) -> Result<GgufFile, crate::gguf::GgufError>,
+    ) -> Result<(Self, GgufFile), SourceError> {
         let map = map_file(path)?;
-        let file = GgufFile::parse(&map).map_err(|e| SourceError::Gguf {
+        let file = parse(&map).map_err(|e| SourceError::Gguf {
             path: path.to_path_buf(),
             reason: e.0,
         })?;
@@ -275,6 +288,12 @@ impl WeightSet {
         self.index.keys().map(String::as_str)
     }
 
+    /// Type and shape of a tensor, which need no data.
+    pub fn info(&self, name: &str) -> Option<(SrcType, &[usize])> {
+        self.index.get(name).map(|e| (e.dtype, e.shape.as_slice()))
+    }
+
+    /// A tensor with its bytes; `None` if there is none of that name or the file ends before it.
     pub fn get(&self, name: &str) -> Option<SourceTensor<'_>> {
         let e = self.index.get(name)?;
         let data = self.map.get(e.range.clone())?;

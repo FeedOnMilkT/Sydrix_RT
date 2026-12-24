@@ -337,6 +337,16 @@ impl GgufFile {
     /// Parses the header and tensor table of a GGUF file held in `buf` (normally a memory map)
     /// and checks every tensor's data range lies inside `buf`.
     pub fn parse(buf: &[u8]) -> Result<Self, GgufError> {
+        Self::parse_with(buf, true)
+    }
+
+    /// As [`parse`](Self::parse), but `buf` may be only the beginning of the file (metadata and
+    /// tensor table come first): the data ranges are the file's, which `buf` may not reach.
+    pub fn parse_head(buf: &[u8]) -> Result<Self, GgufError> {
+        Self::parse_with(buf, false)
+    }
+
+    fn parse_with(buf: &[u8], whole: bool) -> Result<Self, GgufError> {
         let mut c = Cursor { buf, pos: 0 };
         if c.take(4)? != MAGIC {
             return err("missing GGUF magic");
@@ -421,7 +431,7 @@ impl GgufFile {
                 .ok_or_else(|| bad("offset overflows"))?;
             let end = begin
                 .checked_add(bytes)
-                .filter(|&e| e <= buf.len() as u64)
+                .filter(|&e| !whole || e <= buf.len() as u64)
                 .ok_or_else(|| bad("data runs past the end of the file"))?;
             tensors.push(GgufTensor {
                 name: r.name,
@@ -440,6 +450,15 @@ impl GgufFile {
 
     pub fn get(&self, key: &str) -> Option<&GgufValue> {
         self.kv.get(key)
+    }
+
+    /// Where the last tensor ends: the size that the whole file has at least.
+    pub fn data_end(&self) -> u64 {
+        self.tensors
+            .iter()
+            .map(|t| t.range.end as u64)
+            .max()
+            .unwrap_or(0)
     }
 
     /// `general.architecture`, e.g. `qwen3`.

@@ -19,6 +19,10 @@ const TOKENIZER_FILES: &[&str] = &[
     "chat_template.jinja",
 ];
 
+mod dry_run;
+
+pub use dry_run::{DryRun, Plan, TypeCount, Unsupported, dry_run};
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConvertError {
     #[error(transparent)]
@@ -92,25 +96,47 @@ fn source_shape(out: &OutTensor, shape: &[usize]) -> Vec<u64> {
         .collect()
 }
 
-/// Checks the plan against the actual weights before anything is written: every planned source
-/// exists with a matching shape, every row of every source tensor is used exactly once (an unmapped tensor
-/// means the family module misunderstands this checkpoint), and dropped duplicates really are
-/// bit-identical. Unused sources are only tolerated when `truncated` drops layers on purpose.
-fn check_plan(plan: &ArchPlan, weights: &WeightSet, truncated: bool) -> Result<(), ConvertError> {
+/// What a plan and a checkpoint say about each other. Every fault is listed, not only the
+/// first, so that someone who brings a model of their own sees all that is missing in one run.
+#[derive(Debug, Default, Clone)]
+pub struct PlanFindings {
+    /// Why the plan cannot be used with these weights: a source that is missing, a shape that
+    /// does not fit, rows used twice or not at all, a tied tensor that differs from its twin.
+    pub faults: Vec<String>,
+    /// Source tensors that no output tensor takes (the family module does not know them).
+    pub unmapped: Vec<String>,
+    /// Dropped duplicates whose bytes are not in the file (a file that ends early): they could
+    /// not be compared with their twins.
+    pub not_compared: Vec<String>,
+}
+
+/// Looks at the plan against the weights: every planned source exists with a matching shape,
+/// every row of every source tensor is used exactly once (an unmapped tensor means the family
+/// module misunderstands this checkpoint), and dropped duplicates really are bit-identical.
+/// Reads shapes and types only, except to compare duplicates.
+pub fn find_faults(plan: &ArchPlan, weights: &WeightSet) -> PlanFindings {
+    let mut found = PlanFindings::default();
     let mut used = BTreeSet::new();
     let mut picked: BTreeMap<&str, Vec<bool>> = BTreeMap::new(); // which rows are used
     for out in &plan.tensors {
         let mut rows = 0_u64;
+        let mut sound = true;
         for (idx, name) in out.sources.iter().enumerate() {
             let runs = out.picked_rows(idx);
             let first_use = used.insert(name.as_str());
             if !first_use && (runs.is_none() || !picked.contains_key(name.as_str())) {
-                return Err(ConvertError::Check(format!("source '{name}' used twice")));
+                found.faults.push(format!("source '{name}' used twice"));
+                sound = false;
+                continue;
             }
-            let src = weights.get(name).ok_or_else(|| {
-                ConvertError::Check(format!("'{}' needs missing source '{name}'", out.name))
-            })?;
-            let shape = source_shape(out, src.shape);
+            let Some((_, src_shape)) = weights.info(name) else {
+                found
+                    .faults
+                    .push(format!("'{}' needs missing source '{name}'", out.name));
+                sound = false;
+                continue;
+            };
+            let shape = source_shape(out, src_shape);
             let grouped = out.is_grouped(idx);
             // Grouped sources are `[groups, r, in]` stacks that contribute `groups * r` rows.
             let fits = if !grouped {
@@ -122,29 +148,36 @@ fn check_plan(plan: &ArchPlan, weights: &WeightSet, truncated: bool) -> Result<(
                     && shape[2] == out.shape[1]
             };
             if !fits {
-                return Err(ConvertError::Check(format!(
+                found.faults.push(format!(
                     "'{}': source '{name}' has shape {shape:?}, incompatible with {:?} \
                      ({} group(s))",
                     out.name, out.shape, out.groups
-                )));
+                ));
+                sound = false;
+                continue;
             }
             rows += if grouped {
                 shape[0] * shape[1]
             } else if let Some(runs) = runs {
-                let bad = |what| {
-                    ConvertError::Check(format!("'{}': {runs:?} of '{name}' {what}", out.name))
+                let mut bad = |what| {
+                    found
+                        .faults
+                        .push(format!("'{}': {runs:?} of '{name}' {what}", out.name));
                 };
                 let taken = picked
                     .entry(name)
                     .or_insert_with(|| vec![false; shape[0] as usize]);
+                let Some(ranges) = runs.ranges(shape[0]) else {
+                    bad("do not fit");
+                    sound = false;
+                    continue;
+                };
                 let mut count = 0;
-                for row in runs
-                    .ranges(shape[0])
-                    .ok_or_else(|| bad("do not fit"))?
-                    .flatten()
-                {
+                for row in ranges.flatten() {
                     if std::mem::replace(&mut taken[row as usize], true) {
-                        return Err(bad("are used twice"));
+                        bad("are used twice");
+                        sound = false;
+                        break;
                     }
                     count += 1;
                 }
@@ -153,31 +186,56 @@ fn check_plan(plan: &ArchPlan, weights: &WeightSet, truncated: bool) -> Result<(
                 shape[0]
             };
         }
-        if rows != out.shape[0] {
-            return Err(ConvertError::Check(format!(
+        if sound && rows != out.shape[0] {
+            found.faults.push(format!(
                 "'{}': sources stack to {rows} rows, config implies {}",
                 out.name, out.shape[0]
-            )));
+            ));
         }
     }
-    if let Some((name, _)) = picked.iter().find(|(_, rows)| rows.contains(&false)) {
-        return Err(ConvertError::Check(format!(
-            "'{name}': some rows are not used"
-        )));
+    for (name, rows) in &picked {
+        if rows.contains(&false) {
+            found
+                .faults
+                .push(format!("'{name}': some rows are not used"));
+        }
     }
     for (dup, original) in &plan.dropped_duplicates {
-        let Some(d) = weights.get(dup) else { continue };
-        let o = weights
-            .get(original)
-            .ok_or_else(|| ConvertError::Check(format!("missing '{original}'")))?;
-        if d.dtype != o.dtype || d.shape != o.shape || d.data != o.data {
-            return Err(ConvertError::Check(format!(
-                "'{dup}' is expected to equal '{original}' (tied) but differs"
-            )));
+        if weights.info(dup).is_none() {
+            continue;
+        }
+        if weights.info(original).is_none() {
+            found.faults.push(format!("missing '{original}'"));
+            continue;
         }
         used.insert(dup.as_str());
+        match (weights.get(dup), weights.get(original)) {
+            (Some(d), Some(o)) => {
+                if d.dtype != o.dtype || d.shape != o.shape || d.data != o.data {
+                    found.faults.push(format!(
+                        "'{dup}' is expected to equal '{original}' (tied) but differs"
+                    ));
+                }
+            }
+            _ => found.not_compared.push(dup.clone()),
+        }
     }
-    let unused: Vec<&str> = weights.names().filter(|n| !used.contains(n)).collect();
+    found.unmapped = weights
+        .names()
+        .filter(|n| !used.contains(n))
+        .map(str::to_string)
+        .collect();
+    found
+}
+
+/// [`find_faults`] before anything is written: the first fault is an error, and so are unmapped
+/// sources, unless `truncated` drops layers on purpose.
+fn check_plan(plan: &ArchPlan, weights: &WeightSet, truncated: bool) -> Result<(), ConvertError> {
+    let found = find_faults(plan, weights);
+    if let Some(fault) = found.faults.into_iter().next() {
+        return Err(ConvertError::Check(fault));
+    }
+    let unused = &found.unmapped;
     if !unused.is_empty() && !truncated {
         return Err(ConvertError::Check(format!(
             "{} source tensor(s) not mapped, e.g. {:?}",
@@ -263,8 +321,8 @@ fn segments(plan: &ArchPlan, weights: &WeightSet) -> Result<Vec<Segment>, Conver
             // conversion this converter does not do.
             let all_f32 = t.groups == 1
                 && t.sources.iter().all(|n| {
-                    weights.get(n).is_some_and(|w| {
-                        w.dtype == SrcType::F32 && source_shape(t, w.shape).len() == 2
+                    weights.info(n).is_some_and(|(dtype, shape)| {
+                        dtype == SrcType::F32 && source_shape(t, shape).len() == 2
                     })
                 });
             if !all_f32 {
@@ -287,14 +345,14 @@ fn segments(plan: &ArchPlan, weights: &WeightSet) -> Result<Vec<Segment>, Conver
         let mut runs: Vec<(Dtype, u64, Vec<Source>)> = Vec::new();
         for (idx, source) in sources_of(t).into_iter().enumerate() {
             let name = &source.name;
-            let src = weights
-                .get(name)
+            let (src_type, shape) = weights
+                .info(name)
                 .ok_or_else(|| ConvertError::Check(format!("missing source '{name}'")))?;
-            let dtype = matrix_dtype(name, src.dtype)?;
+            let dtype = matrix_dtype(name, src_type)?;
             let rows = match source.rows {
-                _ if t.is_grouped(idx) => (src.shape[0] * src.shape[1]) as u64,
-                Some(runs) => src.shape[0] as u64 / runs.step * runs.count,
-                None => src.shape[0] as u64,
+                _ if t.is_grouped(idx) => (shape[0] * shape[1]) as u64,
+                Some(runs) => shape[0] as u64 / runs.step * runs.count,
+                None => shape[0] as u64,
             };
             match runs.last_mut() {
                 Some((d, r, sources)) if *d == dtype => {
@@ -402,6 +460,50 @@ fn produce(seg: &Segment, weights: &WeightSet) -> Result<Vec<u8>, ConvertError> 
     Ok(bytes)
 }
 
+/// The repo that the tokenizer comes from may say what model it is: when it has a config.json,
+/// its ArchDescriptor must match the converted one, which catches pairing a GGUF with the wrong
+/// base model.
+fn compare_with_base(
+    base: &HfSnapshot,
+    plan: &mut ArchPlan,
+    max_layers: Option<u64>,
+) -> Result<(), ConvertError> {
+    if !base.dir.join("config.json").is_file() {
+        return Ok(());
+    }
+    let mut base_config = read_config(&base.dir)?;
+    if let Some(n) = max_layers {
+        arch::truncate_layers(&mut base_config, n)?;
+    }
+    let mut base_arch = arch::plan(&base_config)?.arch;
+    // One architecture may be published with several limits; the lowest one is safe.
+    let limit = |arch: &Value| arch["context_length"].as_u64();
+    if let (Some(a), Some(b)) = (limit(&plan.arch), limit(&base_arch)) {
+        plan.arch["context_length"] = a.min(b).into();
+        base_arch["context_length"] = a.min(b).into();
+    }
+    if base_arch != plan.arch {
+        return Err(ConvertError::Check(format!(
+            "{} describes a different model than the weights:\n  weights: {}\n  {}: {}",
+            repo_id(base),
+            plan.arch,
+            repo_id(base),
+            base_arch
+        )));
+    }
+    Ok(())
+}
+
+/// The repo's name for messages and provenance: `Org/Name`, else its directory's name.
+fn repo_id(s: &HfSnapshot) -> String {
+    s.repo_id.clone().unwrap_or_else(|| {
+        s.dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    })
+}
+
 fn read_config(dir: &Path) -> Result<Value, ConvertError> {
     let path = dir.join("config.json");
     let text = std::fs::read_to_string(&path).map_err(io(&path))?;
@@ -410,95 +512,61 @@ fn read_config(dir: &Path) -> Result<Value, ConvertError> {
         .map_err(ConvertError::ConfigJson)
 }
 
-/// Converts one snapshot. Output is deterministic: same snapshot + options + converter version
-/// give a byte-identical file (§2.5).
-pub fn convert(opts: &ConvertOptions) -> Result<ConvertReport, ConvertError> {
-    let dir = &opts.snapshot.dir;
-    let repo_id = |s: &HfSnapshot| {
-        s.repo_id.clone().unwrap_or_else(|| {
-            s.dir
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        })
-    };
+/// Where the GGUF file is.
+fn gguf_path(opts: &ConvertOptions) -> Result<PathBuf, ConvertError> {
     let file = &opts.gguf_file;
-    let path = dir.join(file);
-    if !path.is_file() {
-        return Err(ConvertError::Check(format!(
+    let path = opts.snapshot.dir.join(file);
+    if path.is_file() {
+        Ok(path)
+    } else {
+        Err(ConvertError::Check(format!(
             "{file} is not in {} — fetch it with `scripts/dev hf-fetch <repo> --include '{file}'`",
-            dir.display()
-        )));
+            opts.snapshot.dir.display()
+        )))
     }
-    let (mut weights, gguf) = WeightSet::open_gguf(&path)?;
-    let mapping = arch::gguf_mapping(&gguf)?;
-    weights.rename(mapping.rename)?;
-    let mut config = mapping.config;
-    if let Some(n) = opts.max_layers {
-        arch::truncate_layers(&mut config, n)?;
-    }
-    let mut plan = arch::plan(&config)?;
-    let quant_label = gguf.quant_label().unwrap_or_else(|| "GGUF".into());
-    let source = json!({
-        "kind": "hf",
-        "id": repo_id(&opts.snapshot),
-        "revision": opts.snapshot.revision,
-        "file": file,
-    });
-    check_plan(&plan, &weights, opts.max_layers.is_some())?;
+}
 
-    let tok_dir = opts
-        .tokenizer_from
+/// Where the tokenizer files are: the GGUF's repo unless `tokenizer_from` says otherwise.
+fn tokenizer_dir(opts: &ConvertOptions) -> &Path {
+    opts.tokenizer_from
         .as_ref()
-        .map_or(dir.as_path(), |s| s.dir.as_path());
-    if let Some(base) = &opts.tokenizer_from
-        && base.dir.join("config.json").is_file()
-    {
-        let mut base_config = read_config(&base.dir)?;
-        if let Some(n) = opts.max_layers {
-            arch::truncate_layers(&mut base_config, n)?;
-        }
-        let mut base_arch = arch::plan(&base_config)?.arch;
-        // One architecture may be published with several limits; the lowest one is safe.
-        let limit = |arch: &Value| arch["context_length"].as_u64();
-        if let (Some(a), Some(b)) = (limit(&plan.arch), limit(&base_arch)) {
-            plan.arch["context_length"] = a.min(b).into();
-            base_arch["context_length"] = a.min(b).into();
-        }
-        if base_arch != plan.arch {
-            return Err(ConvertError::Check(format!(
-                "{} describes a different model than the weights:\n  weights: {}\n  {}: {}",
-                repo_id(base),
-                plan.arch,
-                repo_id(base),
-                base_arch
-            )));
-        }
-    }
+        .map_or(opts.snapshot.dir.as_path(), |s| s.dir.as_path())
+}
 
-    let segments = segments(&plan, &weights)?;
-    let specs: Vec<TensorSpec> = segments
+fn tokenizer_files(dir: &Path) -> Vec<String> {
+    TOKENIZER_FILES
+        .iter()
+        .filter(|f| dir.join(f).is_file())
+        .map(|f| (*f).to_string())
+        .collect()
+}
+
+fn no_tokenizer(dir: &Path) -> ConvertError {
+    ConvertError::Check(format!(
+        "no tokenizer.json in {} — GGUF repos usually lack one; pass the original HF repo \
+         as tokenizer source (CLI: --tokenizer-from)",
+        dir.display()
+    ))
+}
+
+fn specs_of(segments: &[Segment]) -> Vec<TensorSpec> {
+    segments
         .iter()
         .map(|s| TensorSpec {
             name: s.name.clone(),
             dtype: s.dtype,
             shape: s.shape.clone(),
         })
-        .collect();
+        .collect()
+}
 
-    let tokenizer_files: Vec<String> = TOKENIZER_FILES
-        .iter()
-        .filter(|f| tok_dir.join(f).is_file())
-        .map(|f| (*f).to_string())
-        .collect();
-    if !tokenizer_files.iter().any(|f| f == "tokenizer.json") {
-        return Err(ConvertError::Check(format!(
-            "no tokenizer.json in {} — GGUF repos usually lack one; pass the original HF repo \
-             as tokenizer source (CLI: --tokenizer-from)",
-            tok_dir.display()
-        )));
-    }
-
+/// The `.sdx` header without its tensor list.
+fn header_of(
+    opts: &ConvertOptions,
+    arch: &Value,
+    quant_label: &str,
+    tokenizer_files: &[String],
+) -> Map<String, Value> {
     let mut header = Map::new();
     header.insert("format".into(), json!("sdx"));
     header.insert("model_id".into(), json!(opts.model_id));
@@ -506,8 +574,16 @@ pub fn convert(opts: &ConvertOptions) -> Result<ConvertReport, ConvertError> {
         "converter".into(),
         json!({"name": "sydrix-convert", "version": env!("CARGO_PKG_VERSION")}),
     );
-    header.insert("source".into(), source);
-    header.insert("arch".into(), plan.arch.clone());
+    header.insert(
+        "source".into(),
+        json!({
+            "kind": "hf",
+            "id": repo_id(&opts.snapshot),
+            "revision": opts.snapshot.revision,
+            "file": opts.gguf_file,
+        }),
+    );
+    header.insert("arch".into(), arch.clone());
     header.insert(
         "tokenizer".into(),
         json!({"embedded": false, "files": tokenizer_files}),
@@ -520,6 +596,37 @@ pub fn convert(opts: &ConvertOptions) -> Result<ConvertReport, ConvertError> {
         metadata["max_layers"] = json!(n);
     }
     header.insert("metadata".into(), metadata);
+    header
+}
+
+/// Converts one snapshot. Output is deterministic: same snapshot + options + converter version
+/// give a byte-identical file (§2.5).
+pub fn convert(opts: &ConvertOptions) -> Result<ConvertReport, ConvertError> {
+    let path = gguf_path(opts)?;
+    let (mut weights, gguf) = WeightSet::open_gguf(&path)?;
+    let mapping = arch::gguf_mapping(&gguf)?;
+    weights.rename(mapping.rename)?;
+    let mut config = mapping.config;
+    if let Some(n) = opts.max_layers {
+        arch::truncate_layers(&mut config, n)?;
+    }
+    let mut plan = arch::plan(&config)?;
+    let quant_label = gguf.quant_label().unwrap_or_else(|| "GGUF".into());
+    check_plan(&plan, &weights, opts.max_layers.is_some())?;
+
+    let tok_dir = tokenizer_dir(opts);
+    if let Some(base) = &opts.tokenizer_from {
+        compare_with_base(base, &mut plan, opts.max_layers)?;
+    }
+
+    let segments = segments(&plan, &weights)?;
+    let specs = specs_of(&segments);
+
+    let tokenizer_files = tokenizer_files(tok_dir);
+    if !tokenizer_files.iter().any(|f| f == "tokenizer.json") {
+        return Err(no_tokenizer(tok_dir));
+    }
+    let header = header_of(opts, &plan.arch, &quant_label, &tokenizer_files);
 
     let out_dir = opts
         .out_path

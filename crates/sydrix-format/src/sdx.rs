@@ -280,6 +280,53 @@ fn header_with_tensors(
     Ok(serde_json::to_vec(&Value::Object(header))?)
 }
 
+/// Offset and size of every tensor in the blob, and where the blob ends.
+fn layout(tensors: &[TensorSpec]) -> Result<(Vec<(u64, u64)>, u64), WriteError> {
+    let mut offsets = Vec::with_capacity(tensors.len());
+    let mut cursor = 0_u64;
+    for t in tensors {
+        let bytes = t
+            .dtype
+            .tensor_bytes(&t.shape)
+            .ok_or_else(|| WriteError::BadTensor {
+                name: t.name.clone(),
+                reason: format!("shape {:?} invalid for {}", t.shape, t.dtype.as_str()),
+            })?;
+        let offset = align_up(cursor, TENSOR_ALIGNMENT);
+        offsets.push((offset, bytes));
+        cursor = offset + bytes;
+    }
+    Ok((offsets, cursor))
+}
+
+/// A file with the header that [`write_streaming`] would write, but only a hole where the tensor
+/// data goes (it takes no disk space) and zeros for the hashes. It tells a reader of the header
+/// what the model is, so that what loading it would take can be worked out before the weights
+/// exist; it holds no weights and is no model.
+pub fn write_header_only(
+    path: &Path,
+    base: &Map<String, Value>,
+    tensors: &[TensorSpec],
+) -> Result<Written, WriteError> {
+    let (offsets, blob_bytes) = layout(tensors)?;
+    let hashes = vec![HASH_PLACEHOLDER.to_string(); tensors.len()];
+    let header = header_with_tensors(base, tensors, &offsets, &hashes)?;
+    let header_bytes = header.len() as u64;
+    let data_offset = align_up(PREAMBLE_BYTES + header_bytes, DATA_ALIGNMENT);
+    let file = std::fs::File::create(path)?;
+    let mut out = std::io::BufWriter::new(file);
+    write_preamble(&mut out, header_bytes)?;
+    out.write_all(&header)?;
+    out.flush()?;
+    out.into_inner()
+        .map_err(|e| e.into_error())?
+        .set_len(data_offset + blob_bytes)?;
+    Ok(Written {
+        header_bytes,
+        data_offset,
+    })
+}
+
 /// Streams a `.sdx` file: `base` is the JSON header without `tensors`; `produce` returns the
 /// stored bytes of each tensor in order (one tensor in memory at a time). Offsets are assigned
 /// sequentially with 256-byte alignment, each tensor is hashed with XXH64 (seed 0), and the
@@ -301,20 +348,7 @@ where
         }
         .into());
     }
-    let mut offsets = Vec::with_capacity(tensors.len());
-    let mut cursor = 0_u64;
-    for t in tensors {
-        let bytes = t
-            .dtype
-            .tensor_bytes(&t.shape)
-            .ok_or_else(|| WriteError::BadTensor {
-                name: t.name.clone(),
-                reason: format!("shape {:?} invalid for {}", t.shape, t.dtype.as_str()),
-            })?;
-        let offset = align_up(cursor, TENSOR_ALIGNMENT);
-        offsets.push((offset, bytes));
-        cursor = offset + bytes;
-    }
+    let (offsets, _) = layout(tensors)?;
 
     let mut hashes = vec![HASH_PLACEHOLDER.to_string(); tensors.len()];
     let draft = header_with_tensors(base, tensors, &offsets, &hashes)?;

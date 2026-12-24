@@ -19,4 +19,4 @@ pub mod testing;
 
 pub use sydrix_format::sdx;
 
-pub use convert::{ConvertError, ConvertOptions, ConvertReport, convert};
+pub use convert::{ConvertError, ConvertOptions, ConvertReport, DryRun, convert, dry_run};
