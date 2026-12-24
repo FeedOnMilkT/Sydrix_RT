@@ -42,6 +42,8 @@ Block 只做两件事：在 `BlockFootprint::carry_bytes` 里说明一份状态�
 
 `Session::truncate(n)` 返回实际退到的位置，它可能小于 n，调用方从那里重新 prefill。没有循环状态的模型行为不变。
 
+生成时如果 token 可能被拒收（[ADR-022](adr-022-constrained-tool-calls.md)），`advance` 可以多留一个状态。只在已经拒收过的回复里这样做，平时不占能回去的位置。
+
 ### ③ 状态用 f32
 
 记忆长达几千个 token 的维，每步衰减系数与 1 的差小于 f16 能分辨的间隔。权重仍是量化的，这里只涉及运行时状态。

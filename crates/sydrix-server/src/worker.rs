@@ -9,7 +9,6 @@
 //! and a prompt that continues a stored conversation starts from there. All of it happens between
 //! requests: generation does not know about it.
 
-use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Weak};
@@ -19,9 +18,9 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use sydrix::{
     ErrorKind, GenerateOptions, HostPolicy, LoadOptions, Runtime, RuntimeOptions, Sampling,
-    SessionOptions, WatchdogLevel,
+    SessionOptions, Verdict, WatchdogLevel,
 };
-use sydrix_chat::{ChatModel, Detokenizer, OutputEvent, OutputParser, RenderOptions};
+use sydrix_chat::{CallGuide, ChatModel, Detokenizer, OutputEvent, OutputParser, RenderOptions};
 use sydrix_session_store::common_prefix;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -323,6 +322,7 @@ struct State<'m, 'c> {
     /// Tokens currently in the session's KV cache (prompt + generated).
     history: Vec<i32>,
     chat: &'c ChatModel,
+    vocab_size: usize,
     max_context: usize,
     /// What `max_context` would be if there were enough memory.
     wanted_context: usize,
@@ -351,6 +351,11 @@ impl EngineThread {
         let dir = &self.model.dir;
         let chat = ChatModel::load(dir, self.model.card.chat_format()?)
             .with_context(|| format!("loading tokenizer / template from {}", dir.display()))?;
+        if chat.vocabulary.is_none() {
+            eprintln!(
+                "[engine] tool calls are not held to their schemas: unknown kind of tokenizer"
+            );
+        }
         let mut rt = Runtime::new(&self.runtime)?;
         if let Ok(stats) = rt.stats(false) {
             self.watchdog_level
@@ -450,14 +455,23 @@ impl EngineThread {
                     }
                 };
                 let actual_context = session.max_context();
+                let info = match engine_model.info() {
+                    Ok(info) => info,
+                    Err(e) => {
+                        if let Some(tx) = ready.take() {
+                            let _ = tx.send(Err(e.into()));
+                        }
+                        return;
+                    }
+                };
                 if let Some(tx) = ready.take() {
-                    let info = engine_model.info().map_err(anyhow::Error::from);
-                    let _ = tx.send(info.map(|i| (actual_context, i.placed_units)));
+                    let _ = tx.send(Ok((actual_context, info.placed_units)));
                 }
                 let mut state = State {
                     session,
                     history: Vec::new(),
                     chat: &chat,
+                    vocab_size: info.vocab_size as usize,
                     max_context: actual_context as usize,
                     wanted_context: self.session.max_context as usize,
                     debug_tokens,
@@ -666,23 +680,34 @@ impl State<'_, '_> {
         req: ChatRequest,
         cache: Option<&mut SessionCache>,
     ) -> anyhow::Result<()> {
-        let (prompt, mut parser) = self.chat.start_reply(&req.messages, &req.render)?;
-        self.generate(&prompt, &req.params, &req.events, parser.as_mut(), cache)
+        let reply = self.chat.start_reply(&req.messages, &req.render)?;
+        let (mut parser, guide) = (reply.parser, reply.guide);
+        self.generate(
+            &reply.prompt,
+            &req.params,
+            &req.events,
+            parser.as_mut(),
+            guide,
+            cache,
+        )
     }
 
     fn raw_job(&mut self, req: RawRequest, cache: Option<&mut SessionCache>) -> anyhow::Result<()> {
         let prompt = self.chat.tokenizer.encode(&req.prompt)?;
-        self.generate(&prompt, &req.params, &req.events, &mut PassThrough, cache)
+        let parser = &mut PassThrough;
+        self.generate(&prompt, &req.params, &req.events, parser, None, cache)
     }
 
     /// Prefills `prompt` (reusing the cached prefix) and generates until a stop condition; the
-    /// text goes through `parser` (the chat format) and its events are streamed out.
+    /// text goes through `parser` (the chat format) and its events are streamed out. No token
+    /// comes in that `guide` refuses (ADR-022).
     fn generate(
         &mut self,
         prompt: &[i32],
         params: &GenParams,
         events: &UnboundedSender<GenEvent>,
         parser: &mut dyn OutputParser,
+        mut guide: Option<CallGuide>,
         mut cache: Option<&mut SessionCache>,
     ) -> anyhow::Result<()> {
         if prompt.is_empty() {
@@ -753,17 +778,23 @@ impl State<'_, '_> {
         // context it reports itself.
         let mut stopped: Option<FinishReason> = None;
         let mut failure: Option<anyhow::Error> = None;
-        let options = GenerateOptions {
-            sampling: params.sampling,
-            max_tokens: params.max_tokens.unwrap_or(u32::MAX),
-            stop_tokens: &self.chat.stop_tokens,
-        };
-        let mut finish = if events.is_closed() {
-            FinishReason::Cancelled
-        } else {
-            // One engine call for the whole completion; the callback sees each accepted token
-            // (the stop token too) after it is in the engine's history, so `self.history` stays
-            // equal to it whatever ends the loop.
+        let limit = params.max_tokens.unwrap_or(u32::MAX);
+        let mut sampling = params.sampling;
+        let mut mask: Option<Vec<u32>> = None;
+        let mut finish = loop {
+            if events.is_closed() {
+                break FinishReason::Cancelled;
+            }
+            // One engine call for the whole completion, or up to the next token that the guide
+            // refuses. The callback sees every token (the stop token too), and those that it does
+            // not refuse are in the engine's history, so `self.history` stays equal to it whatever
+            // ends the loop.
+            let options = GenerateOptions {
+                sampling,
+                max_tokens: limit - usage.completion_tokens,
+                stop_tokens: &self.chat.stop_tokens,
+                first_mask: mask.as_deref(),
+            };
             let (history, chat, debug_tokens) = (&mut self.history, self.chat, self.debug_tokens);
             let generated = self.session.generate(&options, |token| {
                 if debug_tokens {
@@ -771,20 +802,26 @@ impl State<'_, '_> {
                         Ok(text) => eprintln!("[token] {token} {text:?}"),
                         Err(e) => {
                             failure = Some(e.into());
-                            return ControlFlow::Break(());
+                            return Verdict::Stop;
                         }
                     }
+                }
+                if !guide.as_mut().is_none_or(|guide| guide.accept(token)) {
+                    if debug_tokens {
+                        eprintln!("[token] {token} refused");
+                    }
+                    return Verdict::Refuse;
                 }
                 history.push(token);
                 usage.completion_tokens += 1;
                 if chat.stop_tokens.contains(&token) {
-                    return ControlFlow::Break(());
+                    return Verdict::Stop;
                 }
                 let text = match detok.push(&chat.tokenizer, token) {
                     Ok(text) => text,
                     Err(e) => {
                         failure = Some(e.into());
-                        return ControlFlow::Break(());
+                        return Verdict::Stop;
                     }
                 };
                 if !text.is_empty() {
@@ -795,19 +832,26 @@ impl State<'_, '_> {
                     }
                     if hit {
                         stopped = Some(FinishReason::Stop);
-                        return ControlFlow::Break(());
+                        return Verdict::Stop;
                     }
                 }
                 if events.is_closed() {
                     stopped = Some(FinishReason::Cancelled);
-                    return ControlFlow::Break(());
+                    return Verdict::Stop;
                 }
-                ControlFlow::Continue(())
+                Verdict::GoOn
             });
             if let Some(e) = failure {
                 return Err(e);
             }
-            match generated?.finish {
+            break match generated?.finish {
+                sydrix::FinishReason::Refused => {
+                    // Again, among those that fit, and not with the same luck.
+                    let words = self.vocab_size.div_ceil(32);
+                    mask = guide.as_ref().map(|guide| guide.mask(words));
+                    sampling.seed = sampling.seed.wrapping_add(1);
+                    continue;
+                }
                 sydrix::FinishReason::StopToken => FinishReason::Stop,
                 sydrix::FinishReason::MaxTokens | sydrix::FinishReason::ContextFull => {
                     FinishReason::Length
@@ -817,7 +861,7 @@ impl State<'_, '_> {
                     FinishReason::MemoryPressure
                 }
                 sydrix::FinishReason::Callback => stopped.unwrap_or(FinishReason::Stop),
-            }
+            };
         };
         if finish != FinishReason::Cancelled {
             // After a stop string nothing more is emitted: not the detokenizer's tail, not the

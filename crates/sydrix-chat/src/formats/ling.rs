@@ -25,13 +25,24 @@
 //! was closed but is malformed reaches the client with the arguments as the model wrote them, so
 //! that an agent can tell the model what is wrong.
 
+use serde_json::Value;
+use sydrix_guide::{Grammar, Id, Members};
+
+use super::arguments::bare;
 use super::scan::{Held, Runs, partial_tag_len};
-use super::{ChatFormat, OutputEvent, OutputParser, ReplyContext, ToolCall, ToolSchemas};
+use super::{
+    CallSyntax, ChatFormat, OutputEvent, OutputParser, ReplyContext, ToolCall, ToolSchemas,
+};
 
 pub const FORMAT: ChatFormat = ChatFormat {
     name: "ling",
     stop_strings: &["<|role_end|>", "<|endoftext|>"],
     parser: |ctx| Box::new(LingParser::new(ctx)),
+    calls: CallSyntax {
+        open: CALL_OPEN,
+        close: CALL_CLOSE,
+        grammar: call_grammar,
+    },
 };
 
 const THINK_CLOSE: &str = "</think>";
@@ -188,6 +199,57 @@ impl Call {
         };
         Some(ToolCall { name, arguments })
     }
+}
+
+fn call_grammar(g: &mut Grammar, tools: &ToolSchemas) -> Id {
+    let (space, close) = (g.space(), g.literal(CALL_CLOSE));
+    let calls: Vec<Id> = tools
+        .iter()
+        .map(|(name, parameters)| {
+            let name = g.literal(name);
+            let arguments = arguments_grammar(g, parameters, close);
+            g.seq(&[name, space, arguments])
+        })
+        .collect();
+    let call = g.choice(&calls);
+    g.seq(&[space, call])
+}
+
+/// The pairs of keys and values, each key once, and the end of the call.
+fn arguments_grammar(g: &mut Grammar, parameters: &Value, end: Id) -> Id {
+    let (space, value_open) = (g.space(), g.literal(VALUE_OPEN));
+    let required = |name: &str| {
+        (parameters.get("required").and_then(Value::as_array))
+            .is_some_and(|names| names.iter().any(|n| n.as_str() == Some(name)))
+    };
+    let mut members = Vec::new();
+    for (name, schema) in (parameters.get("properties").and_then(Value::as_object))
+        .into_iter()
+        .flatten()
+    {
+        let key = g.literal(&format!("{KEY_OPEN}{name}{KEY_CLOSE}"));
+        let value = bare(g, schema, parameters, VALUE_CLOSE);
+        let pair = g.seq(&[key, space, value_open, value, space]);
+        members.push((pair, required(name)));
+    }
+    // As in `Grammar::json`: other keys only if the schema says so, or names none.
+    let extra = match parameters.get("additionalProperties") {
+        Some(Value::Bool(allowed)) => *allowed,
+        Some(_) => true,
+        None => members.is_empty(),
+    };
+    let extra = extra.then(|| {
+        let key_open = g.literal(KEY_OPEN);
+        let (key, value) = (g.text_until(KEY_CLOSE), g.text_until(VALUE_CLOSE));
+        g.seq(&[key_open, key, space, value_open, value, space])
+    });
+    g.members(Members {
+        members,
+        extra,
+        between: None,
+        end,
+        nonempty: false,
+    })
 }
 
 fn valid_name(name: &str) -> bool {

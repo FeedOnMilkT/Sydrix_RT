@@ -8,12 +8,11 @@
 //! The smoke test on real models (ADR-003) lives in crates/sydrix-server/tests/smoke_models.rs.
 use std::path::{Path, PathBuf};
 
-use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use sydrix::{
     ErrorKind, FinishReason, GenerateOptions, LoadOptions, Runtime, RuntimeOptions, Sampling,
-    SessionOptions,
+    SessionOptions, Verdict,
 };
 use sydrix_convert::testing::{Hub, TinyQwen3};
 use sydrix_format::sdx::{Dtype, read_header};
@@ -362,7 +361,7 @@ fn generate_matches_decode_through_the_engine() -> TestResult {
         let mut tokens = Vec::new();
         let generated = s.generate(opts, |t| {
             tokens.push(t);
-            ControlFlow::Continue(())
+            Verdict::GoOn
         })?;
         Ok::<_, sydrix::Error>((tokens, generated))
     };
@@ -410,14 +409,47 @@ fn generate_matches_decode_through_the_engine() -> TestResult {
     let generated = a.generate(&GenerateOptions::default(), |t| {
         seen.push(t);
         if seen.len() == 2 {
-            ControlFlow::Break(())
+            Verdict::Stop
         } else {
-            ControlFlow::Continue(())
+            Verdict::GoOn
         }
     })?;
     assert_eq!(seen, want[..2]);
     assert_eq!(generated.tokens, 2);
     assert_eq!(generated.finish, FinishReason::Callback);
+
+    // A refused token was never drawn: under a mask that rules it out another one comes instead.
+    let mut a = fresh()?;
+    let mut seen = Vec::new();
+    let generated = a.generate(&GenerateOptions::default(), |t| {
+        if seen.len() == 2 {
+            return Verdict::Refuse;
+        }
+        seen.push(t);
+        Verdict::GoOn
+    })?;
+    assert_eq!(seen, want[..2]);
+    assert_eq!(
+        (generated.tokens, generated.finish),
+        (2, FinishReason::Refused)
+    );
+    assert_eq!(a.n_tokens(), prompt.len() + 2);
+    let mut mask = vec![u32::MAX; (model.info()?.vocab_size as usize).div_ceil(32)];
+    mask[want[2] as usize / 32] &= !(1 << (want[2] % 32));
+    let (tokens, generated) = collect(
+        &mut a,
+        &GenerateOptions {
+            max_tokens: 4,
+            first_mask: Some(&mask),
+            ..GenerateOptions::default()
+        },
+    )?;
+    assert_eq!(generated.tokens, 4);
+    assert_ne!(tokens[0], want[2]);
+    let mut b = fresh()?;
+    decode_n(&mut b, &greedy, 2)?;
+    assert_eq!(tokens[0], b.decode(&greedy, Some(&mask))?);
+    assert_eq!(tokens[1..], decode_n(&mut b, &greedy, 3)?);
 
     // A panic in the callback must not unwind through C: generation stops after that token, the
     // panic resumes in the caller, and the session is intact.
@@ -482,7 +514,7 @@ fn generate_matches_decode_through_the_engine() -> TestResult {
         ..GenerateOptions::default()
     };
     let err = a
-        .generate(&bad, |_| ControlFlow::Continue(()))
+        .generate(&bad, |_| Verdict::GoOn)
         .err()
         .ok_or("expected InvalidArgument")?;
     assert_eq!(err.kind, ErrorKind::InvalidArgument);

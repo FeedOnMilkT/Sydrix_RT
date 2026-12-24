@@ -276,8 +276,7 @@ Status Session::forward(std::span<const int32_t> tokens, Logits logits, const St
   model_.weights().used();
   history_.insert(history_.end(), tokens.begin(), tokens.end());
   logits_valid_ = logits != Logits::kNone;
-  logits_in_alt_ = false;
-  logits_row_ = logits == Logits::kAll ? rows - 1 : 0;
+  logits_at_ = {.alt = false, .row = logits == Logits::kAll ? rows - 1 : 0};
   return Status::ok();
 }
 
@@ -412,21 +411,14 @@ Status Session::ensure_logits() {
 }
 
 float* Session::logits_row() const {
-  const auto& st = pool_->gpu_state();
-  if (logits_in_alt_) {
-    return static_cast<float*>(st.logits_alt->contents());
-  }
-  const auto vocab = model_.plan().arch.vocab_size;
-  return static_cast<float*>(st.logits->contents()) + static_cast<size_t>(logits_row_) * vocab;
+  const auto view = logits_view();
+  return static_cast<float*>(view.buf->contents()) + view.offset / sizeof(float);
 }
 
 backends::metal::BufView Session::logits_view() const {
   const auto& st = pool_->gpu_state();
-  if (logits_in_alt_) {
-    return {st.logits_alt, 0};
-  }
-  return {st.logits,
-          static_cast<uint64_t>(logits_row_) * model_.plan().arch.vocab_size * sizeof(float)};
+  return {logits_at_.alt ? st.logits_alt : st.logits,
+          static_cast<uint64_t>(logits_at_.row) * model_.plan().arch.vocab_size * sizeof(float)};
 }
 
 std::span<const float> Session::pending_logits() const {
@@ -455,8 +447,8 @@ bool Session::watchdog_wants_release() {
   return false;
 }
 
-Result<int32_t> Session::decode_step(const sampling::SamplingParams& params,
-                                     std::span<const uint32_t> mask) {
+Result<int32_t> Session::draw(const sampling::SamplingParams& params,
+                              std::span<const uint32_t> mask) {
   if (auto s = check_state(); !s.is_ok()) {
     return s;
   }
@@ -479,21 +471,20 @@ Result<int32_t> Session::decode_step(const sampling::SamplingParams& params,
   auto step = params;
   step.seed = sampling::step_seed(params.seed, history_.size());
   auto token = sampler_.sample(std::span<float>(logits_row(), vocab), step, mask, history_);
-  if (!token.is_ok()) {
-    return token;
-  }
-  const int32_t t = token.value();
-  if (auto s = forward(std::span<const int32_t>(&t, 1), Logits::kLast, {}); !s.is_ok()) {
-    return s;
-  }
-  return t;
+  // The sampler applies the mask and the penalty in place, so nothing else may be drawn from them.
+  logits_valid_ = mask.empty() && params.repetition_penalty == 1.0F;
+  return token;
 }
 
 Result<int32_t> Session::decode(const sampling::SamplingParams& params,
                                 std::span<const uint32_t> mask) {
   const double t0 = core::monotonic_seconds();
-  auto token = decode_step(params, mask);
+  auto token = draw(params, mask);
   if (token.is_ok()) {
+    const int32_t t = token.value();
+    if (auto s = forward(std::span<const int32_t>(&t, 1), Logits::kLast, {}); !s.is_ok()) {
+      return s;
+    }
     auto& stats = model_.runtime().stats();
     stats.decode_tokens += 1;
     stats.decode_seconds += core::monotonic_seconds() - t0;
@@ -527,7 +518,7 @@ void Session::release_state() {
   written_ = 0;
   whole_from_ = 0;
   logits_valid_ = false;
-  logits_in_alt_ = false;
+  logits_at_ = {};
   model_.ane().yield();
 }
 

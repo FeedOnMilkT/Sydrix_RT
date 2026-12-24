@@ -7,7 +7,6 @@
 //! `decode`: that is what a server runs, so the measurement includes GPU sampling and the
 //! two-deep pipeline (ADR-008 ⑤) rather than one synchronous step per token.
 
-use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -15,6 +14,7 @@ use anyhow::{Context, bail, ensure};
 use serde_json::{Value, json};
 use sydrix::{
     FinishReason, GenerateOptions, KvDtype, LoadOptions, Pacing, Sampling, Session, SessionOptions,
+    Verdict,
 };
 use sydrix_format::sdx::{self, Header};
 use sydrix_server::card;
@@ -284,7 +284,7 @@ fn bench_decode(
     let options = GenerateOptions {
         sampling: Sampling::default(),
         max_tokens: n,
-        stop_tokens: &[],
+        ..GenerateOptions::default()
     };
     let (last, before) = prefix.split_last().context("an empty prefix")?;
     session.truncate(0)?;
@@ -297,7 +297,7 @@ fn bench_decode(
         }
         session.prefill(std::slice::from_ref(last))?; // the logits to start from
         timed(|| {
-            let generated = session.generate(&options, |_| ControlFlow::Continue(()))?;
+            let generated = session.generate(&options, |_| Verdict::GoOn)?;
             ensure!(
                 generated.tokens == n && generated.finish == FinishReason::MaxTokens,
                 "generate stopped after {} of {n} tokens ({:?})",

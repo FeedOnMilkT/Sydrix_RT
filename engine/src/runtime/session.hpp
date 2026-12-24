@@ -53,12 +53,15 @@ enum class FinishReason : uint8_t {
   kContextFull = 2,     // the next token would exceed max_context
   kCallbackStop = 3,    // the callback asked to stop
   kMemoryPressure = 4,  // the watchdog reached L3 (or the state was already released)
+  kRefused = 5,         // the callback refused the token that was drawn last
 };
 
 struct GenerateOptions {
   sampling::SamplingParams sampling;
   uint32_t max_tokens = std::numeric_limits<uint32_t>::max();
   std::span<const int32_t> stop_tokens;  // generation ends after one of these is accepted
+  // Which tokens may come first, as in Session::decode(); empty: any.
+  std::span<const uint32_t> first_mask;
 };
 
 struct GenerateResult {
@@ -69,26 +72,41 @@ struct GenerateResult {
   uint32_t discarded_steps = 0;
 };
 
-// Non-owning reference to a callable `bool(int32_t token)` (true = go on, false = stop), so that
-// handing one to generate() never allocates. The callable must outlive the call and must not use
-// the session.
+// What a callback says about a token.
+enum class Verdict : uint8_t {
+  kGoOn = 0,
+  kStop = 1,    // accepted, and the last one
+  kRefuse = 2,  // not accepted: as if it had never been drawn. Ends generation too
+};
+
+// Non-owning reference to a callable `Verdict(int32_t token)`, or `bool(int32_t token)` with
+// true = go on and false = stop, so that handing one to generate() never allocates. The callable
+// must outlive the call and must not use the session.
 class TokenCallback {
  public:
   TokenCallback() = default;
-  TokenCallback(bool (*fn)(void* user, int32_t token), void* user) : fn_(fn), user_(user) {}
+  TokenCallback(Verdict (*fn)(void* user, int32_t token), void* user) : fn_(fn), user_(user) {}
   template <typename F>
     requires(!std::is_same_v<std::remove_cvref_t<F>, TokenCallback> &&
-             std::is_invocable_r_v<bool, std::remove_reference_t<F>&, int32_t>)
+             (std::is_invocable_r_v<bool, std::remove_reference_t<F>&, int32_t> ||
+              std::is_invocable_r_v<Verdict, std::remove_reference_t<F>&, int32_t>))
   TokenCallback(F&& f)  // NOLINT(google-explicit-constructor)
       : fn_([](void* user, int32_t token) {
-          return (*static_cast<std::remove_reference_t<F>*>(user))(token);
+          const auto says = (*static_cast<std::remove_reference_t<F>*>(user))(token);
+          if constexpr (std::is_same_v<std::remove_cv_t<decltype(says)>, Verdict>) {
+            return says;
+          } else {
+            return says ? Verdict::kGoOn : Verdict::kStop;
+          }
         }),
         user_(const_cast<void*>(static_cast<const void*>(std::addressof(f)))) {}
 
-  [[nodiscard]] bool operator()(int32_t token) const { return fn_ == nullptr || fn_(user_, token); }
+  [[nodiscard]] Verdict operator()(int32_t token) const {
+    return fn_ == nullptr ? Verdict::kGoOn : fn_(user_, token);
+  }
 
  private:
-  bool (*fn_)(void*, int32_t) = nullptr;
+  Verdict (*fn_)(void*, int32_t) = nullptr;
   void* user_ = nullptr;
 };
 
@@ -113,10 +131,14 @@ class Session {
   // Samples one token from the pending logits, appends it and runs its forward pass.
   Result<int32_t> decode(const sampling::SamplingParams& params, std::span<const uint32_t> mask);
 
-  // Generates up to options.max_tokens tokens: each is drawn from the pending logits, appended to
-  // the history, and handed to `on_token`. Ends at a stop token, a full context, a stop request
+  // Generates up to options.max_tokens tokens: each is drawn from the pending logits, handed to
+  // `on_token`, and appended to the history. Ends at a stop token, a full context, a stop request
   // from the callback, memory pressure (L3: the state is released) or max_tokens; `result` says
   // how many tokens were accepted and why it ended, also when the status is an error.
+  //
+  // It also ends when the callback refuses a token (ADR-022). That one is not accepted, and the
+  // next is drawn from the same logits as it was: the caller goes on with a `first_mask`. This
+  // repeats no work in the pipeline, but for the first refusal in a session with recurrent state.
   //
   // Afterwards history, KV cache and pending logits are exactly what n_tokens decode() calls
   // would have left. Greedy and temperature + top_k <= 64 sampling run on the GPU, two steps in
@@ -219,18 +241,18 @@ class Session {
   // Applied between two steps (ADR-007 ④): pauses at L1 and L2 as long as the resource policy
   // says; true at L3, when the caller must release the state.
   bool watchdog_wants_release();
-  // decode() without the statistics.
-  Result<int32_t> decode_step(const sampling::SamplingParams& params,
-                              std::span<const uint32_t> mask);
+  // Draws the next token on the CPU, if there may be one more. Does not append it.
+  Result<int32_t> draw(const sampling::SamplingParams& params, std::span<const uint32_t> mask);
   // The row the next token is drawn from.
   [[nodiscard]] float* logits_row() const;
   [[nodiscard]] backends::metal::BufView logits_view() const;
-  // Counts one accepted token (already in the history), calls the callback and decides whether
-  // generation ends; sets result.reason when it does.
+  // Shows the callback the next token and decides whether generation ends with it; sets
+  // result.reason when it does. The caller appends the token unless it was refused.
   bool accept_token(int32_t token, const GenerateOptions& options, const TokenCallback& on_token,
                     GenerateResult& result);
-  Status generate_stepwise(const GenerateOptions& options, const TokenCallback& on_token,
-                           GenerateResult& result);
+  // Up to `steps` tokens, one after another. `ended`: generation is over, not just the steps.
+  Status generate_stepwise(const GenerateOptions& options, uint32_t steps,
+                           const TokenCallback& on_token, GenerateResult& result, bool& ended);
   Status generate_pipelined(const GenerateOptions& options, const TokenCallback& on_token,
                             GenerateResult& result);
 
@@ -246,8 +268,12 @@ class Session {
   GpuPacer pacer_;
   DutyCycle duty_;
   bool logits_valid_ = false;
-  uint32_t logits_row_ = 0;
-  bool logits_in_alt_ = false;  // pending logits are in GpuState::logits_alt (after generate())
+  // Where the pending logits are: in GpuState::logits, or after generate() maybe in logits_alt.
+  struct LogitsAt {
+    bool alt = false;
+    uint32_t row = 0;
+  };
+  LogitsAt logits_at_;
   std::array<backends::metal::PendingCbs, kGenSlots> pending_;  // generate()
   ForwardTap* tap_ = nullptr;
   backends::metal::OpProfiler* profiler_ = nullptr;

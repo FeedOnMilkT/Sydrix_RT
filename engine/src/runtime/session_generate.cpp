@@ -1,6 +1,7 @@
 // Session::generate(): the CPU-sampled loop and the two-step GPU pipeline (ADR-008 ⑤).
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 #include "common/sdx_shared.h"
 #include "core/clock.hpp"
@@ -37,14 +38,18 @@ class CpuSpan {
 
 bool Session::accept_token(int32_t token, const GenerateOptions& options,
                            const TokenCallback& on_token, GenerateResult& result) {
+  const Verdict verdict = on_token(token);
+  if (verdict == Verdict::kRefuse) {
+    result.reason = FinishReason::kRefused;
+    return true;
+  }
   ++result.n_tokens;
-  const bool keep_going = on_token(token);
   if (std::find(options.stop_tokens.begin(), options.stop_tokens.end(), token) !=
       options.stop_tokens.end()) {
     result.reason = FinishReason::kStopToken;
     return true;
   }
-  if (!keep_going) {
+  if (verdict == Verdict::kStop) {
     result.reason = FinishReason::kCallbackStop;
     return true;
   }
@@ -52,7 +57,7 @@ bool Session::accept_token(int32_t token, const GenerateOptions& options,
     result.reason = FinishReason::kMaxTokens;
     return true;
   }
-  if (history_.size() >= max_ctx_) {
+  if (history_.size() + 1 >= max_ctx_) {
     result.reason = FinishReason::kContextFull;
     return true;
   }
@@ -80,29 +85,46 @@ Status Session::generate(const GenerateOptions& options, TokenCallback on_token,
   // A tap or profiler needs every forward to end synchronously, which the pipeline does not do.
   const bool pipelined =
       sampling::gpu_sampling_supported(options.sampling) && tap_ == nullptr && profiler_ == nullptr;
-  const Status status = pipelined ? generate_pipelined(options, on_token, result)
-                                  : generate_stepwise(options, on_token, result);
+  Status status = Status::ok();
+  bool ended = false;
+  if (!pipelined || !options.first_mask.empty()) {  // the GPU draws without a mask
+    const uint32_t steps = pipelined ? 1 : std::numeric_limits<uint32_t>::max();
+    status = generate_stepwise(options, steps, on_token, result, ended);
+  }
+  if (pipelined && status.is_ok() && !ended) {
+    status = generate_pipelined(options, on_token, result);
+  }
   auto& stats = model_.runtime().stats();
   stats.decode_tokens += result.n_tokens;
   stats.decode_seconds += core::monotonic_seconds() - t0;
   return status;
 }
 
-Status Session::generate_stepwise(const GenerateOptions& options, const TokenCallback& on_token,
-                                  GenerateResult& result) {
-  for (;;) {
-    const auto token = decode_step(options.sampling, {});
+Status Session::generate_stepwise(const GenerateOptions& options, uint32_t steps,
+                                  const TokenCallback& on_token, GenerateResult& result,
+                                  bool& ended) {
+  for (uint32_t step = 0; step < steps && !ended; ++step) {
+    const auto mask = step == 0 ? options.first_mask : std::span<const uint32_t>();
+    const auto token = draw(options.sampling, mask);
     if (!token.is_ok()) {
       if (token.status().code() == Code::kMemoryPressure) {
         result.reason = FinishReason::kMemoryPressure;
+        ended = true;
         return Status::ok();
       }
       return token.status();
     }
-    if (accept_token(token.value(), options, on_token, result)) {
-      return Status::ok();
+    const int32_t t = token.value();
+    ended = accept_token(t, options, on_token, result);
+    if (result.reason == FinishReason::kRefused) {
+      break;
+    }
+    if (auto s = forward(std::span<const int32_t>(&t, 1), Logits::kLast, {}); !s.is_ok()) {
+      --result.n_tokens;
+      return s;
     }
   }
+  return Status::ok();
 }
 
 Status Session::generate_pipelined(const GenerateOptions& options, const TokenCallback& on_token,
@@ -122,11 +144,25 @@ Status Session::generate_pipelined(const GenerateOptions& options, const TokenCa
   sample.min_p = sp.min_p;
 
   // Step i draws the token at position n0 + i from the logits the previous step left, runs it,
-  // and writes the next logits to buffer i % 2, so that the logits of the last accepted token
-  // survive the one step that may already be running behind it.
+  // and writes the next logits. The steps take turns with one place more than there are steps in
+  // flight: the logits that the oldest of them drew from survive until its token is accepted.
   const size_t n0 = history_.size();
+  const uint32_t budget = options.max_tokens - result.n_tokens;
+  const uint32_t before = result.n_tokens;
+  uint32_t start = 0;  // whose turn it was before step 0
+  // The recurrent state from before a token is needed again if that token is refused, and the step
+  // behind it would write over it. Keeping it takes a slot, that is a place that the next prompt
+  // could go back to; so it is kept where a token has been refused already. The first time, the
+  // state is computed again.
+  const bool spare = !options.first_mask.empty();
+  const auto place_of = [&start](uint32_t i) -> LogitsAt {
+    const uint32_t turn = (start + 1 + i) % (kGenSlots + 1);
+    return turn == 0 ? LogitsAt{} : LogitsAt{.alt = true, .row = turn - 1};
+  };
   const auto logits_of = [&](uint32_t i) {
-    return BufView{i % 2 == 0 ? st.logits : st.logits_alt};
+    const LogitsAt at = place_of(i);
+    return BufView{at.alt ? st.logits_alt : st.logits,
+                   uint64_t{at.row} * sample.vocab * sizeof(float)};
   };
   uint32_t submitted = 0;
   uint32_t retired = 0;
@@ -135,7 +171,7 @@ Status Session::generate_pipelined(const GenerateOptions& options, const TokenCa
   Status error = Status::ok();
 
   while (!done) {
-    while (submitted - retired < kGenSlots && submitted < options.max_tokens &&
+    while (submitted - retired < kGenSlots && submitted < budget &&
            n0 + submitted + 1 <= max_ctx_) {
       if (watchdog_wants_release()) {
         release = true;
@@ -146,6 +182,7 @@ Status Session::generate_pipelined(const GenerateOptions& options, const TokenCa
         if (!error.is_ok()) {
           break;
         }
+        start = logits_at_.alt ? logits_at_.row + 1 : 0;
       }
       duty_.wait_turn(model_.runtime().gpu_duty_cycle_pct());
       const CpuSpan span(pipeline_trace_, "encode");
@@ -161,7 +198,7 @@ Status Session::generate_pipelined(const GenerateOptions& options, const TokenCa
           .token_slot = {st.gen_tokens, (i % kGenSlots) * kGenSlotWords * sizeof(int32_t)},
           .logits_out = logits_of(i),
           .sample = sample,
-          .carry = carry_.advance(position, position + 1)};
+          .carry = carry_.advance(position, position + 1, spare && i > 0 ? position - 1 : 0)};
       error = model_.forward().submit_sampled(st, step, static_cast<uint32_t>(position),
                                               layers_per_cb({}), pending_[i % kGenSlots]);
       if (!error.is_ok()) {
@@ -185,9 +222,11 @@ Status Session::generate_pipelined(const GenerateOptions& options, const TokenCa
     }
     const int32_t token =
         static_cast<const int32_t*>(st.gen_tokens->contents())[slot * kGenSlotWords];
-    history_.push_back(token);
     const CpuSpan span(pipeline_trace_, "callback");
     done = accept_token(token, options, on_token, result);
+    if (result.reason != FinishReason::kRefused) {
+      history_.push_back(token);
+    }
   }
 
   // Steps still in flight ran past the end. They are discarded: the history does not grow, the KV
@@ -213,12 +252,19 @@ Status Session::generate_pipelined(const GenerateOptions& options, const TokenCa
     logits_valid_ = false;
     return error;
   }
-  if (result.n_tokens > 0) {
-    logits_in_alt_ = (result.n_tokens - 1) % 2 == 1;
-    logits_row_ = 0;
-    logits_valid_ = true;
-  } else if (submitted > 0) {
-    logits_valid_ = false;  // the discarded step overwrote them
+  if (const uint32_t accepted = result.n_tokens - before; accepted > 0) {
+    logits_at_ = place_of(accepted - 1);
+  }
+  // The state after the last token is gone if the one after it was refused and not `spare`.
+  if (carry_.held(history_.size()) != history_.size()) {
+    logits_valid_ = false;
+    const Status again = ensure_logits();
+    if (again.code() == Code::kMemoryPressure) {
+      release_state();
+      result.reason = FinishReason::kMemoryPressure;
+      return Status::ok();
+    }
+    return again;
   }
   return Status::ok();
 }

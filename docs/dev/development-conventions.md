@@ -54,7 +54,8 @@ Sydrix_RT/
 ├── crates/                     # Rust 前端（Cargo workspace members）
 │   ├── sydrix-sys/             #   手写 FFI + build.rs 调用 CMake
 │   ├── sydrix/                 #   安全封装
-│   ├── sydrix-chat/            #   tokenizer、chat template、formats/<family>.rs 工具调用解析
+│   ├── sydrix-guide/           #   语法与 JSON Schema → 检查 token、算 mask（ADR-022）：只认字节，不认识模型和引擎
+│   ├── sydrix-chat/            #   tokenizer、chat template、formats/<family>.rs 工具调用的解析和语法
 │   ├── sydrix-session-store/   #   闲置会话的状态存盘（ADR-009）：只认字节和 token，不链接引擎
 │   ├── sydrix-server/          #   模型卡、引擎工作线程、会话缓存的时机、OpenAI 兼容 HTTP/SSE、冒烟用例
 │   ├── sydrix-format/          #   .sdx 读写与 dtype 表、$SYDRIX_HOME 模型库（纯 Rust，不链接引擎）

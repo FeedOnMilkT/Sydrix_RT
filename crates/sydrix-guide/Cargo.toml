@@ -1,0 +1,13 @@
+[package]
+name = "sydrix-guide"
+description = "Holds generated text to a grammar (ADR-022): matching bytes, JSON Schema, token masks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

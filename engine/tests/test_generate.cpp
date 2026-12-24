@@ -2,6 +2,7 @@
 // repeated decode(), the GPU sampling kernels against the CPU sampler, watchdog behaviour and the
 // C ABI. Nothing here loads a real model.
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <vector>
@@ -26,6 +27,7 @@ using sydrix::test::load_tiny;
 using sydrix::test::make_session;
 using sydrix::test::TinyConfig;
 using sydrix::test::token_seq;
+using sydrix::runtime::Verdict;
 
 std::vector<float> copy_logits(const Session& s) {
   const auto l = s.pending_logits();
@@ -255,6 +257,162 @@ TEST_CASE("generate: the callback can stop; it sees the stop token too") {
   const auto got = run_generate(*a, options, 1);
   CHECK(got.result.reason == FinishReason::kStopToken);
   CHECK(got.tokens == first);
+}
+
+// ADR-022. What is refused was never drawn: not in the history, the caches or the recurrent state.
+TEST_CASE("generate: after a refused token the session is as before it, and goes on under a mask") {
+  TinyConfig plain;
+  TinyConfig recurrent;
+  recurrent.mixers = {"kda", "gated_mla"};
+  recurrent.context_length = 1024;
+  SamplingParams greedy;
+  SamplingParams hot;  // on the GPU
+  hot.temperature = 0.9F;
+  hot.top_k = 40;
+  hot.seed = 11;
+  SamplingParams cpu = hot;  // one step at a time, and the penalty changes the logits in place
+  cpu.repetition_penalty = 1.3F;
+  // Refuses the token after `accepted` others.
+  const auto refuse = [](Session& s, const GenerateOptions& options, uint32_t accepted,
+                         std::vector<int32_t>& tokens) {
+    tokens.clear();
+    int32_t refused = -1;
+    GenerateResult result;
+    const auto on_token = [&](int32_t t) {
+      if (tokens.size() == accepted) {
+        refused = t;
+        return Verdict::kRefuse;
+      }
+      tokens.push_back(t);
+      return Verdict::kGoOn;
+    };
+    CHECK(s.generate(options, on_token, result).is_ok());
+    CHECK(result.reason == FinishReason::kRefused);
+    CHECK(result.n_tokens == accepted);
+    return refused;
+  };
+  for (const auto& c : {plain, recurrent}) {
+    auto fx = load_tiny(c, "gen_refuse.sdx");
+    if (!fx) {
+      SKIP("GPU runtime / metallib unavailable");
+    }
+    const auto prompt = token_seq(33, c.vocab, 3);
+    const std::vector<uint32_t> any((c.vocab + 31) / 32, 0xFFFFFFFFU);
+    std::vector<int32_t> tokens;
+    for (const auto& p : {greedy, hot, cpu}) {
+      for (const uint32_t accepted : {0U, 1U, 2U, 3U, 4U, 9U}) {
+        auto a = make_session(*fx->model, 128);
+        auto b = make_session(*fx->model, 128);
+        REQUIRE(a && b);
+        CHECK(a->prefill(prompt).is_ok());
+        CHECK(b->prefill(prompt).is_ok());
+        GenerateOptions options;
+        options.sampling = p;
+
+        // The first time in a reply the state and the logits may have to be computed again, in
+        // other passes than before, which round elsewhere.
+        (void)refuse(*a, options, accepted, tokens);
+        CHECK(tokens == decode_n(*b, p, accepted));
+        CHECK(std::equal(a->tokens().begin(), a->tokens().end(), b->tokens().begin(),
+                         b->tokens().end()));
+        const auto la = copy_logits(*a);
+        const auto lb = copy_logits(*b);
+        CHECK(la.empty() == (p.repetition_penalty != 1.0F));
+        if (!la.empty() && !lb.empty()) {
+          float worst = 0;
+          for (size_t t = 0; t < la.size(); ++t) {
+            worst = std::max(worst, std::abs(la[t] - lb[t]));
+          }
+          CHECK(worst < 1e-2F);
+        }
+
+        // From then on nothing is computed again. Twice in a row: the second time the pending
+        // logits are somewhere else.
+        a = make_session(*fx->model, 128);
+        b = make_session(*fx->model, 128);
+        REQUIRE(a && b);
+        CHECK(a->prefill(prompt).is_ok());
+        CHECK(b->prefill(prompt).is_ok());
+        CHECK(decode_n(*a, greedy, 1) == decode_n(*b, greedy, 1));
+        for (int round = 0; round < 2; ++round) {
+          options.first_mask = any;
+          options.max_tokens = 100;
+          const int32_t refused = refuse(*a, options, accepted, tokens);
+          CHECK(tokens == decode_n(*b, p, accepted));
+
+          // Everything but that token, as one mask for one token.
+          auto mask = any;
+          const auto r = static_cast<uint32_t>(refused);
+          mask[r / 32] &= ~(1U << (r % 32));
+          options.first_mask = mask;
+          options.max_tokens = 5;
+          const auto more = run_generate(*a, options);
+          CHECK(more.status.is_ok());
+          const auto first = b->decode(p, mask);
+          REQUIRE(first.is_ok());
+          CHECK(first.value() != refused);
+          std::vector<int32_t> want{first.value()};
+          for (const int32_t t : decode_n(*b, p, 4)) {
+            want.push_back(t);
+          }
+          CHECK(more.tokens == want);
+        }
+        check_same_state(*a, *b, greedy);
+      }
+    }
+  }
+}
+
+TEST_CASE("generate: a refused token leaves its logits pending, and a mask can end generation") {
+  TinyConfig c;
+  auto fx = load_tiny(c, "gen_refuse_ends.sdx");
+  if (!fx) {
+    SKIP("GPU runtime / metallib unavailable");
+  }
+  const auto prompt = token_seq(9, c.vocab, 3);
+  auto s = make_session(*fx->model, 12);
+  REQUIRE(s != nullptr);
+  CHECK(s->prefill(prompt).is_ok());
+  const auto before = copy_logits(*s);
+  GenerateResult result;
+  const auto refuse = [](int32_t) { return Verdict::kRefuse; };
+  CHECK(s->generate({}, refuse, result).is_ok());
+  CHECK(result.reason == FinishReason::kRefused);
+  CHECK(result.n_tokens == 0);
+  CHECK(copy_logits(*s) == before);
+
+  // One token allowed: it is that one, whatever the logits say. It can be the last in every way.
+  std::vector<uint32_t> only((c.vocab + 31) / 32, 0U);
+  only[0] = 1U << 7;
+  const std::array<int32_t, 1> stop{7};
+  GenerateOptions options;
+  options.first_mask = only;
+  options.stop_tokens = stop;
+  auto got = run_generate(*s, options);
+  CHECK(got.tokens == std::vector<int32_t>{7});
+  CHECK(got.result.reason == FinishReason::kStopToken);
+  options.stop_tokens = {};
+  options.max_tokens = 1;
+  got = run_generate(*s, options);
+  CHECK(got.tokens == std::vector<int32_t>{7});
+  CHECK(got.result.reason == FinishReason::kMaxTokens);
+  options.max_tokens = 9;
+  got = run_generate(*s, options);  // the context has room for one more
+  CHECK(got.tokens == std::vector<int32_t>{7});
+  CHECK(got.result.reason == FinishReason::kContextFull);
+
+  CHECK(s->truncate(9).is_ok());
+  const std::vector<uint32_t> none(only.size(), 0U);
+  options.first_mask = none;
+  CHECK(run_generate(*s, options).status.code() == Code::kInvalidArgument);
+  options.first_mask = std::span(only).first(1);
+  CHECK(run_generate(*s, options).status.code() == Code::kInvalidArgument);
+  CHECK(copy_logits(*s).empty());  // a mask is applied in place, so they are computed again
+  options = {};
+  options.max_tokens = 2;
+  auto fresh = make_session(*fx->model, 12);
+  CHECK(fresh->prefill(prompt).is_ok());
+  CHECK(run_generate(*s, options).tokens == decode_n(*fresh, {}, 2));
 }
 
 TEST_CASE("generate: context full, max_tokens 0 and 1, and continuing after each") {

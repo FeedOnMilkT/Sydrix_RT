@@ -101,7 +101,9 @@ fn round_trip(
     let history = format!("[{USER}]");
     let options = options(thinking)?;
     let (prompt, _) = chat.prompt_tokens(&json_to_value(&history)?, &options)?;
-    let (_, mut parser) = chat.start_reply(&json_to_value(&history)?, &options)?;
+    let mut parser = chat
+        .start_reply(&json_to_value(&history)?, &options)?
+        .parser;
     // Pieces of three characters, as a stream of tokens.
     let chars: Vec<char> = reply.chars().collect();
     let mut events = Vec::new();

@@ -20,12 +20,13 @@ constexpr double kMarked = 4.0;
 
 }  // namespace
 
-CarrySlots CarryBook::advance(size_t from, size_t to) {
+CarrySlots CarryBook::advance(size_t from, size_t to, size_t also) {
   if (slots_.empty()) {
     return {};
   }
   const uint32_t in = from == 0 ? kNone : slot_of(from);
-  const uint32_t out = take_slot(to, in);
+  const bool can_spare = also != 0 && slots_.size() > kMinSlots && held(also) == also;
+  const uint32_t out = take_slot(to, in, can_spare ? slot_of(also) : kNone);
   slots_[out] = {.tokens = to};
   return {in == kNone ? out : in, out};
 }
@@ -56,7 +57,7 @@ void CarryBook::mark(size_t n) {
 }
 
 uint32_t CarryBook::adopt(size_t n) {
-  const uint32_t slot = take_slot(n, kNone);
+  const uint32_t slot = take_slot(n, kNone, kNone);
   slots_[slot] = {.tokens = n};
   return slot;
 }
@@ -68,7 +69,7 @@ uint32_t CarryBook::slot_of(size_t n) const {
 
 // A free slot, or the one whose loss costs the least: the tokens to repeat in its absence, those
 // since the state before it, times how likely the session is to go back to it.
-uint32_t CarryBook::take_slot(size_t end, uint32_t keep) {
+uint32_t CarryBook::take_slot(size_t end, uint32_t keep, uint32_t also) {
   uint32_t cheapest = 0;
   double least = std::numeric_limits<double>::infinity();
   for (uint32_t i = 0; i < slots_.size(); ++i) {
@@ -76,7 +77,7 @@ uint32_t CarryBook::take_slot(size_t end, uint32_t keep) {
     if (s.tokens == 0 || s.tokens == end) {
       return i;
     }
-    if (i == keep) {
+    if (i == keep || i == also) {
       continue;
     }
     size_t before = 0;

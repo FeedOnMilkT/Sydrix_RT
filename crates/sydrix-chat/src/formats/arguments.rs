@@ -2,6 +2,7 @@
 //! </arg_value>`): whether `42` is a number or a string can only be told from the tool's schema.
 
 use serde_json::Value;
+use sydrix_guide::{Grammar, Id};
 
 /// The parameter schemas of the request's tools.
 #[derive(Debug, Clone, Default)]
@@ -27,6 +28,17 @@ impl ToolSchemas {
             })
             .collect();
         Self { tools }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tools.is_empty()
+    }
+
+    /// Every tool's name and the schema of its parameters.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &Value)> {
+        self.tools
+            .iter()
+            .map(|(name, value)| (name.as_str(), value))
     }
 
     fn parameter(&self, tool: &str, parameter: &str) -> Option<&Value> {
@@ -127,6 +139,38 @@ fn typed(text: &str, schema: Option<&Value>) -> String {
         Some(_) => value(),
         None => string(),
     }
+}
+
+/// What [`typed`] reads as a value of the parameter's `schema`, followed by `end`: bare text where
+/// a string is allowed, else JSON. References are looked up in `root`.
+pub(super) fn bare(grammar: &mut Grammar, schema: &Value, root: &Value, end: &str) -> Id {
+    let only = match (schema.get("enum"), schema.get("const")) {
+        (Some(Value::Array(values)), _) => values.as_slice(),
+        (_, Some(value)) => std::slice::from_ref(value),
+        _ => &[],
+    };
+    if !only.is_empty() && !only.iter().any(|v| v.is_array() || v.is_object()) {
+        let options: Vec<Id> = (only.iter())
+            .map(|value| match value {
+                Value::String(text) => grammar.literal(&format!("{text}{end}")),
+                other => grammar.literal(&format!("{other}{end}")),
+            })
+            .collect();
+        return grammar.choice(&options);
+    }
+    let mut allowed = Allowed::default();
+    allowed.collect(schema);
+    // `typed` does not follow references, and takes what it cannot tell for a string.
+    let unknown = allowed.types.is_empty() || schema.to_string().contains("\"$ref\"");
+    if unknown || allowed.allows_string() {
+        return grammar.text_until(end);
+    }
+    let (space, value, end) = (
+        grammar.space(),
+        grammar.json(schema, root),
+        grammar.literal(end),
+    );
+    grammar.seq(&[space, value, space, end])
 }
 
 #[cfg(test)]

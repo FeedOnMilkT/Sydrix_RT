@@ -63,7 +63,7 @@ struct GpuState {
   MTL::Buffer* ffn_out = nullptr;           // ffn output [pass_rows, hidden]
   MTL::Buffer* scratch = nullptr;           // Block scratch, what the plan asks for
   MTL::Buffer* logits = nullptr;            // [max_logit_rows, vocab]
-  MTL::Buffer* logits_alt = nullptr;        // [vocab]: generate() alternates with logits row 0
+  MTL::Buffer* logits_alt = nullptr;        // [kGenSlots, vocab]: take turns with logits row 0
   MTL::Buffer* gen_tokens = nullptr;        // int32 [kGenSlots * kGenSlotWords]: sampled tokens
   MTL::Buffer* sample_scratch = nullptr;    // SdxCand [SDX_SAMPLE_GROUPS * SDX_SAMPLE_MAX_K]
   MTL::Buffer* rope_inv_freq = nullptr;     // f32, runtime::rope_inv_freq()

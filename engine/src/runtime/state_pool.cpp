@@ -29,8 +29,8 @@ std::vector<std::pair<uint64_t, MTL::Buffer**>> activation_buffers(const Executi
       {pass_residual, &st.ffn_out},
       {plan.scratch_bytes(rows), &st.scratch},
       {static_cast<uint64_t>(s.max_logit_rows) * plan.arch.vocab_size * sizeof(float), &st.logits},
-      // generate(): a second logits row, the token slots, the GPU sampler's candidate lists
-      {static_cast<uint64_t>(plan.arch.vocab_size) * sizeof(float), &st.logits_alt},
+      // generate(): more rows of logits, the token slots, the GPU sampler's candidate lists
+      {uint64_t{runtime::kGenSlots} * plan.arch.vocab_size * sizeof(float), &st.logits_alt},
       {runtime::kGenSlots * runtime::kGenSlotWords * sizeof(int32_t), &st.gen_tokens},
       {static_cast<uint64_t>(SDX_SAMPLE_GROUPS) * SDX_SAMPLE_MAX_K * sizeof(SdxCand),
        &st.sample_scratch}};

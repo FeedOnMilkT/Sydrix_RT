@@ -1,6 +1,10 @@
 //! HF `tokenizers` wrapper and incremental detokenization.
 
+use std::collections::HashMap;
 use std::path::Path;
+
+use sydrix_guide::Vocabulary;
+use tokenizers::DecoderWrapper;
 
 use crate::{ChatError, Result};
 
@@ -41,11 +45,50 @@ impl Tokenizer {
             .map_err(|e| ChatError::Tokenizer(e.to_string()))
     }
 
+    /// The bytes of every token, special ones aside: they are not text. `None` for a tokenizer
+    /// that is not byte-level, whose tokens do not say which bytes they are.
+    pub fn vocabulary(&self) -> Option<Vocabulary> {
+        if !matches!(self.inner.get_decoder(), Some(DecoderWrapper::ByteLevel(_))) {
+            return None;
+        }
+        let bytes = byte_level();
+        let added = self.inner.get_added_tokens_decoder();
+        let known = self.inner.get_vocab(true);
+        let count = known.values().max().map_or(0, |&id| id as usize + 1);
+        let mut tokens = vec![None; count];
+        for (token, id) in known {
+            tokens[id as usize] = match added.get(&id) {
+                Some(added) if added.special => None,
+                Some(_) => Some(token.into_bytes()),
+                None => token.chars().map(|c| bytes.get(&c).copied()).collect(),
+            };
+        }
+        Some(Vocabulary::new(tokens))
+    }
+
     pub fn token_id(&self, token: &str) -> Option<i32> {
         self.inner
             .token_to_id(token)
             .and_then(|id| i32::try_from(id).ok())
     }
+}
+
+/// How byte-level tokenizers write a byte as a character (GPT-2): the printable ones of Latin-1 as
+/// they are, the others from U+0100 on.
+fn byte_level() -> HashMap<char, u8> {
+    let mut next = 0x100_u32;
+    (0..=255_u8)
+        .filter_map(|byte| {
+            let as_it_is = matches!(byte, b'!'..=b'~' | 0xA1..=0xAC | 0xAE..=0xFF);
+            let c = if as_it_is {
+                Some(char::from(byte))
+            } else {
+                next += 1;
+                char::from_u32(next - 1)
+            };
+            c.map(|c| (c, byte))
+        })
+        .collect()
 }
 
 /// Turns a stream of token ids into text pieces. Byte-level BPE tokens can end in the middle of

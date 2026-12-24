@@ -1,5 +1,6 @@
 //! ADR-003 smoke test on every converted model of every known model card under
-//! `$SYDRIX_HOME/models` (same cases as `sydrix smoke --all`). Missing models are skipped.
+//! `$SYDRIX_HOME/models` (same cases as `sydrix smoke --all`). Missing models are skipped, and so
+//! are those without a card, which another version of the program may have converted.
 //!
 //! A model that admission refuses for lack of system memory (`ErrorKind::OutOfMemory` from
 //! `Worker::start`) is reported as a skip with its reason, not a failure. Every other error still
@@ -7,7 +8,7 @@
 //! machine that is too full never looks green.
 use sydrix::{Error as EngineError, ErrorKind};
 use sydrix_format::store::ModelStore;
-use sydrix_server::card;
+use sydrix_server::card::{self, ModelCard};
 use sydrix_server::worker::{Worker, WorkerOptions};
 
 /// The engine's typed refusal from admission, if `err` carries one anywhere in its chain.
@@ -25,6 +26,11 @@ fn converted_models_answer_the_smoke_questions() -> anyhow::Result<()> {
     let mut models_ran = 0;
     let mut cases = 0;
     for id in store.models() {
+        let dir = store.model_dir(&id);
+        if !dir.join("card.toml").is_file() && ModelCard::of(&id, &dir).is_err() {
+            eprintln!("skip: there is no card for {id}");
+            continue;
+        }
         for quant in store.quants(&id) {
             models_found += 1;
             let model = card::resolve(&id, Some(&quant))?;

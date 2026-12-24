@@ -66,6 +66,22 @@ TEST_CASE("carry: a pass never writes the slot that it reads") {
   CHECK(book.slot_of(at + 1) == kept.out);
 }
 
+TEST_CASE("carry: a pass can spare one more state, if there are slots enough") {
+  for (const uint32_t slots : {2U, 3U, 4U, 8U}) {
+    CarryBook book(slots);
+    book.advance(0, 100);
+    book.mark(100);
+    size_t at = 100;
+    for (int i = 0; i < 50; ++i, ++at) {
+      book.advance(at, at + 1, at == 100 ? at : at - 1);
+      CHECK(book.held(at + 1) == at + 1);
+      CHECK(book.held(at) == at);
+      CHECK((slots == 2 || at == 100 || book.held(at - 1) == at - 1));
+    }
+    CHECK((book.held(100) == 100) == (slots > 3));  // the place to go back to needs a slot too
+  }
+}
+
 TEST_CASE("carry: no slots hold everything, and the state after no token always is held") {
   CarryBook none(0);
   CHECK(none.held(12345) == 12345);

@@ -8,8 +8,10 @@
 //! A thinking model sometimes ends its turn with a call but forgets to close `<think>` first. A
 //! call that ends the turn is meant, wherever it stands; one that more text follows is not.
 
+use sydrix_guide::{Grammar, Id};
+
 use super::scan::{Held, Runs, partial_tag_len};
-use super::{ChatFormat, OutputEvent, OutputParser, ToolCall};
+use super::{CallSyntax, ChatFormat, OutputEvent, OutputParser, ToolCall, ToolSchemas};
 
 /// Qwen3 (also Qwen2.5-style tool calls). The prompt usually leaves the model to open `<think>`
 /// itself (`enable_thinking` true, the template default); one that opens it starts in reasoning.
@@ -17,6 +19,11 @@ pub const FORMAT: ChatFormat = ChatFormat {
     name: "qwen3",
     stop_strings: &["<|im_end|>", "<|endoftext|>"],
     parser: |ctx| Box::new(Qwen3Parser::starting_in(ctx.reasoning_open)),
+    calls: CallSyntax {
+        open: CALL_OPEN,
+        close: CALL_CLOSE,
+        grammar: call_grammar,
+    },
 };
 
 const THINK_OPEN: &str = "<think>";
@@ -122,6 +129,34 @@ fn malformed_call(raw: &str) -> Option<ToolCall> {
         name,
         arguments: arguments.to_owned(),
     })
+}
+
+/// The name comes first, as the template writes it: only then is it known what the arguments are.
+fn call_grammar(g: &mut Grammar, tools: &ToolSchemas) -> Id {
+    let space = g.space();
+    let colon = g.literal(":");
+    let field = |g: &mut Grammar, name: &str| {
+        let name = g.literal(name);
+        g.seq(&[name, space, colon, space])
+    };
+    let (open, comma, end) = (g.literal("{"), g.literal(","), g.literal("}"));
+    let (name_is, arguments_are) = (field(g, "\"name\""), field(g, "\"arguments\""));
+    let no_schema = serde_json::json!({"type": "object"});
+    let calls: Vec<Id> = tools
+        .iter()
+        .map(|(name, parameters)| {
+            let name = g.literal(&serde_json::Value::from(name).to_string());
+            let parameters = match parameters.as_object() {
+                Some(schema) if !schema.is_empty() => parameters,
+                _ => &no_schema,
+            };
+            let arguments = g.json(parameters, parameters);
+            g.seq(&[name, space, comma, space, arguments_are, arguments])
+        })
+        .collect();
+    let call = g.choice(&calls);
+    let close = g.literal(CALL_CLOSE);
+    g.seq(&[space, open, space, name_is, call, space, end, space, close])
 }
 
 impl OutputParser for Qwen3Parser {

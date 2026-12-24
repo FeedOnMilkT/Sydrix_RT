@@ -50,7 +50,7 @@ P6 接 Ling-3.0-tiny 时走的顺序。引擎里不出现模型名；每一步�
 
    大矩阵一律经 `product()` 交出去：ANE 能不能分担由它决定，Block 不用管。
 5. **黄金数据**：`scripts/dev golden` 对切片模型导出每层输出，写进 `tests/golden/`。
-6. **对话格式**：`formats/<family>.rs`。解析器从 `ReplyContext` 得到请求里的工具定义，因此能按参数的类型还原文本里的值。
+6. **对话格式**：`formats/<family>.rs`。解析器从 `ReplyContext` 得到请求里的工具定义，因此能按参数的类型还原文本里的值。同一个文件里的 `CallSyntax` 写明调用怎么开始、怎么结束、参数的语法，工具调用就会守住工具的 schema（[ADR-022](../kb/decisions/adr-022-constrained-tool-calls.md)）；引擎和服务端不用改。
 7. **评测与校准**：`scripts/dev eval --quick --models <id>/<quant>`，然后 `scripts/dev ane-calibrate <id>`。校准自己从权重表里找值得分担的矩阵。
 8. **接入 pi**：在 `configs/pi/models.json` 加窗口和回复上限，在 `configs/pi/settings.json` 加压缩阈值（[规则](development-plan.md)，3.3 节）。漏了任何一个，`tools/eval/test_pi_settings.py` 会失败。
 

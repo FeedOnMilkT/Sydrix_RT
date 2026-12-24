@@ -6,7 +6,7 @@
 
 use std::os::raw::{c_char, c_int, c_void};
 
-pub const SDX_ABI_VERSION: u32 = 5;
+pub const SDX_ABI_VERSION: u32 = 6;
 
 pub type sdx_status = i32;
 pub const SDX_OK: sdx_status = 0;
@@ -202,8 +202,14 @@ pub const SDX_FINISH_STOP_TOKEN: sdx_finish_reason = 1;
 pub const SDX_FINISH_CONTEXT_FULL: sdx_finish_reason = 2;
 pub const SDX_FINISH_CALLBACK: sdx_finish_reason = 3;
 pub const SDX_FINISH_MEMORY_PRESSURE: sdx_finish_reason = 4;
+pub const SDX_FINISH_REFUSED: sdx_finish_reason = 5;
 
-/// Called with every accepted token; returns 0 to go on, non-zero to stop.
+pub type sdx_token_verdict = c_int;
+pub const SDX_TOKEN_GO_ON: sdx_token_verdict = 0;
+pub const SDX_TOKEN_STOP: sdx_token_verdict = 1;
+pub const SDX_TOKEN_REFUSE: sdx_token_verdict = 2;
+
+/// Called with every token that was drawn; returns an `sdx_token_verdict`.
 pub type sdx_token_fn = Option<unsafe extern "C" fn(token: i32, user: *mut c_void) -> c_int>;
 
 #[repr(C)]
@@ -216,6 +222,8 @@ pub struct sdx_generate_options {
     pub n_stop_tokens: usize,
     pub on_token: sdx_token_fn,
     pub user: *mut c_void,
+    pub first_mask: *const u32,
+    pub first_mask_words: usize,
 }
 
 #[repr(C)]
@@ -427,6 +435,6 @@ mod tests {
         assert_eq!(std::mem::size_of::<sdx_memory_plan>(), 104);
         assert_eq!(std::mem::size_of::<sdx_pacing>(), 24);
         assert_eq!(std::mem::size_of::<sdx_stats>(), 248);
-        assert_eq!(std::mem::size_of::<sdx_generate_options>(), 48);
+        assert_eq!(std::mem::size_of::<sdx_generate_options>(), 64);
     }
 }

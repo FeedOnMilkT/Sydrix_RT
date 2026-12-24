@@ -83,7 +83,7 @@ BaseRT 自己承认的短板，正好是我们要用其他论文补的：**Prefi
 ┌──────────────────────────── Rust 前端 (crates/) ───────────────────────────┐
 │ sydrix-server : axum/tokio，OpenAI 兼容接口，请求串行化，前缀缓存匹配         │
 │ sydrix-chat   : HF tokenizers、chat template (minijinja)、各家族工具调用解析器 │
-│ sydrix-guide  : （未建）结构化约束（JSON Schema / 语法 → token mask，候选 llguidance）│
+│ sydrix-guide  : 结构化约束（JSON Schema / 语法 → 检查 token、算 mask）        │
 │ sydrix-cli    : sydrix serve | run | bench | convert | calibrate | profile    │
 │ sydrix-convert: HF 上的量化 GGUF → .sdx（融合、重排，量化无损保留）          │
 │ sydrix-format : .sdx 读写、dtype 表、模型库路径（转换器 / 服务 / CLI 共用）   │
@@ -111,7 +111,7 @@ BaseRT 自己承认的短板，正好是我们要用其他论文补的：**Prefi
 
 - **C++ 后端只做「张量进，token 出」**：加载、放置、前向、KV/状态管理、采样、资源调控。它不知道 chat template、工具调用或 HTTP。
 - **Rust 前端负责所有「文本世界」的事**：分词、模板、工具调用解析、约束规则、协议、配置、模型管理。
-- **约束解码**：前端算出允许的 token 位图，后端在 GPU 采样内核里应用。
+- **约束解码**：前端检查每个采出的 token；不合格就拒收，再给出允许的 token 位图，后端用它重抽一个（[ADR-022](../kb/decisions/adr-022-constrained-tool-calls.md)）。
 
 ### 3.2 C ABI 概要（已在 P0 定稿，以 [`c-abi.md`](../specs/c-abi.md) 为准）
 
@@ -226,7 +226,7 @@ const char* sdx_last_error(void);
 
 ### 5.4 CPU 的角色
 
-- Rust 侧：分词、约束 mask 计算（和 GPU Decode 重叠执行）。
+- Rust 侧：分词、工具调用的格式检查（和 GPU Decode 重叠执行；mask 只在拒收时才算，[ADR-022](../kb/decisions/adr-022-constrained-tool-calls.md)）。
 - C++ 侧：MoE 路由和 scatter/gather（给 ANE 路径用）、SSM 的 fp32 小状态运算（BaseRT 也把 SSM_A 放在 CPU）、companion 档位下的冷专家，以及 Accelerate（AMX）能赢的小矩阵。
 - PhaseGate 的结论：CPU 侧的内存密集任务会拖慢 GPU Decode。所以 CPU 任务要避开 Decode 的关键窗口，由 Scheduler 统一排期。
 
@@ -279,7 +279,7 @@ const char* sdx_last_error(void);
 - 转换器：HF 上的量化 GGUF → `.sdx`（`q8_0`、`q4_k`、`q6_k`，无损保留源量化，见 [ADR-002](../kb/decisions/adr-002-gguf-input-lossless-quant.md)；只接入量化模型，见 [ADR-004](../kb/decisions/adr-004-quantized-models-only.md)）。
 - 内核：embedding、RMSNorm、RoPE、GEMV（f16 / q8_0 / q4_k / q6_k）、decode attention（GQA + QK-norm）、SwiGLU。采样在 P1 走 CPU（直接读共享内存），GPU 采样移到 P2。
 - StatePool + ExecutionPlan，**零分配解码**。
-- Rust：tokenizer、Qwen3 模板、工具调用解析、OpenAI 兼容 SSE 服务；**pi 完成一次带工具调用的对话**。约束解码（`sydrix-guide`）pi 不需要，推迟到需要结构化输出的阶段再做。
+- Rust：tokenizer、Qwen3 模板、工具调用解析、OpenAI 兼容 SSE 服务；**pi 完成一次带工具调用的对话**。约束解码（`sydrix-guide`）推迟到需要时再做：P6 的评测里小模型常写坏工具调用，已于 2026-12-25 加上（[ADR-022](../kb/decisions/adr-022-constrained-tool-calls.md)）。
 - 实测（2026-12-10）：pi + Qwen3-4B Q4_K_M 两轮会话、两次工具调用（读文件、追加一行）结果正确，每轮只重算 25–53 个新 token。长上下文解码偏慢（4B 在 1.4K 上下文 7 tok/s、prefill 66 tok/s），由 P2 解决。
 - **退出标准**：Qwen3-0.6B 的 Q8_0 与 Q4_K_M 与同一份 GGUF 解量化后的 HF 参考对拍：逐层余弦相似度 ≥ 0.999，top-1 一致率 ≥ 99%；Qwen3-4B 的 Q8_0 与 Q4_K_M 通过固定问题冒烟测试（验证分档见 [ADR-003](../kb/decisions/adr-003-validation-tiers.md)）；pi 端到端多轮对话加至少一次工具调用。
 
@@ -352,7 +352,7 @@ const char* sdx_last_error(void);
 | D2 | 自有 `.sdx` 权重格式（参考 `.base` v1）；GGUF / safetensors 只作为转换输入（ADR-004 起只接受量化 GGUF） |
 | D3 | `.sdx` 转换器用 Rust；Python 只用于离线工具（Golden、基准、ANE 子图编译），运行期不依赖 Python |
 | D4 | **极致异构**：CPU / GPU / ANE 都是一等后端；GPU 先打基线（P1–P2），异构 v1 紧随其后（P3） |
-| D5 | 约束解码：前端算 token mask，后端在 GPU 采样时应用 |
+| D5 | 约束解码：先在 GPU 上自由采样，前端检查；不合格的 token 拒收，前端算出 mask 再抽一次（ADR-022；原设想是每一步都用 mask） |
 | D6 | 内核参考 llama.cpp / MLX Steel / llm.c / Apple MPP 指南 |
 | D7 | 放置方法：本机 roofline + 离线 profiling 代价表 + DP Planner（+ 可选的 trace 引导搜索），加载期固定，运行期不搜索。P3 先只选一个切分比例，DP 推迟到 P5 / P6（ADR-010） |
 | D8 | ANE 只通过公开框架使用：Core ML 与 Core AI 在同一接口后并存（ADR-010；用户 2026-12-23 决定 Core AI 一直保留）；Objective-C++ 和 Swift 只允许出现在 `engine/src/backends/ane/` |

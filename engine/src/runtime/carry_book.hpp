@@ -21,8 +21,9 @@ class CarryBook {
   explicit CarryBook(uint32_t slots) : slots_(slots) {}
 
   // The slots for a pass over the tokens [from, to). The state after `from` tokens must be held; if
-  // the pass fails, drop_after(from).
-  CarrySlots advance(size_t from, size_t to);
+  // the pass fails, drop_after(from). That after `also` tokens is not given up for it, provided
+  // that there are more than kMinSlots.
+  CarrySlots advance(size_t from, size_t to, size_t also = 0);
   // The most tokens, `n` at most, after which the state is held. That after none always is.
   [[nodiscard]] size_t held(size_t n) const;
   // Forgets the states after more than `n` tokens.
@@ -39,7 +40,7 @@ class CarryBook {
     size_t tokens = 0;  // 0: free
     bool marked = false;
   };
-  uint32_t take_slot(size_t end, uint32_t keep);
+  uint32_t take_slot(size_t end, uint32_t keep, uint32_t also);
 
   std::vector<Slot> slots_;
 };

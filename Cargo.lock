@@ -1110,6 +1110,7 @@ dependencies = [
  "minijinja",
  "minijinja-contrib",
  "serde_json",
+ "sydrix-guide",
  "thiserror",
  "tokenizers",
 ]
@@ -1150,6 +1151,13 @@ dependencies = [
  "serde_json",
  "thiserror",
  "xxhash-rust",
+]
+
+[[package]]
+name = "sydrix-guide"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]
