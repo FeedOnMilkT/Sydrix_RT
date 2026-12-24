@@ -304,7 +304,9 @@ class Calibration:
             for g in graphs_of(v, self.shapes):
                 calls = g.get("calls", 1)
                 shape = (g["kind"], g.get("rows"), g.get("cols"), g.get("of"))
-                if any(f == g["file"] and c >= calls for f, _, c in loaded):
+                # The same graph, as the engine's covers(): a file is also made for rows that are
+                # `of` another matrix's, and then it is loaded again, with weights of its own.
+                if any(f == g["file"] and s == shape and c >= calls for f, s, c in loaded):
                     continue
                 weights, rest = surfaces_of(g)
                 total += self.graph_bytes + 2 * calls * rest  # two chunks

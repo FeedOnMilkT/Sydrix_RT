@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -68,6 +69,22 @@ class Memory(unittest.TestCase):
         self.assertEqual((small["rows"], small["of"]), (64, 100))  # whole tiles
         self.assertNotIn("of", c.graphs_of(Variant(256, 0, 0, 2), shapes)[0])
         self.assertEqual([c.rows_for(100, n) for n in (4, 6, 8)], [64, 100, 100])
+
+    def test_a_graph_of_the_same_file_for_another_matrix_is_loaded_again(self):
+        # Rows that are cut to a tile have the same count for 18432 and 18400, and so the same file.
+        products = [(18432, 2560), (18400, 2560)]
+        shapes = SimpleNamespace(**vars(DENSE) | {"products": products})
+        run, v = calibration(), Variant(256, 0, 0, 2, 7)
+        run.shapes = shapes
+        graphs = c.graphs_of(v, shapes)
+        self.assertEqual(graphs[0]["file"], graphs[1]["file"])
+        self.assertEqual([g["of"] for g in graphs], [18432, 18400])
+        weights, rest = c.surfaces_of(graphs[0])
+        self.assertEqual(run.bytes_of([v]), 2 * (weights + 2 * rest))
+        # A set of smaller chunks brings its activations only: the weights are lent by the first.
+        small = replace(v, tokens=128)
+        smaller = c.surfaces_of(c.graphs_of(small, shapes)[0])[1]
+        self.assertEqual(run.bytes_of([v, small]), run.bytes_of([v]) + 2 * (2 * smaller))
 
     def test_sets_share_weights_but_not_activations(self):
         run = calibration()
