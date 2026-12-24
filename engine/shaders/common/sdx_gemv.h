@@ -23,24 +23,30 @@ constant uint kRows [[function_constant(SDX_FC_GEMV_ROWS)]];
 constant uint kTokensSet [[function_constant(SDX_FC_GEMV_TOKENS)]];
 constant bool kTwoTokens = is_function_constant_defined(kTokensSet) && kTokensSet == 2;
 
-// The rows of W one simdgroup reads: first, first + step, ... Only `valid` of them exist; the
-// others re-read the last one instead of reading out of bounds, and their results are dropped.
+// The kRows rows of W one simdgroup reads: consecutive ones from `first` on, or with `pair` != 0
+// the rows first, first + pair, first + 1, first + 1 + pair, ... Only `valid` of them exist; the
+// others re-read the last one (of their half) instead of reading out of bounds, and their results
+// are dropped.
 struct GemvRows {
   ulong first;
-  uint step;
+  uint pair;
   uint valid;
+
+  uint at(uint r) const thread {
+    return pair == 0 ? min(r, valid - 1) : min(r / 2, valid / 2 - 1) + (r % 2) * pair;
+  }
 };
 
 // The kRows consecutive rows from `first` on, of n. A specialized pipeline knows n, and nearly
 // always that no simdgroup hangs over the end; a bound that is not a constant costs 2% of the
 // decode speed.
 static inline GemvRows gemv_rows(ulong row0, uint first, uint n) {
-  return GemvRows{row0 + first, 1, n % kRows == 0 ? kRows : n - first};
+  return GemvRows{row0 + first, 0, n % kRows == 0 ? kRows : n - first};
 }
 
 // Distance to the data of the row after row r, whose stored length is `stride`.
-static inline ulong row_step(thread const GemvRows& rows, uint r, uint stride) {
-  return r + 1 < rows.valid ? (ulong)rows.step * stride : 0;
+static inline long row_step(thread const GemvRows& rows, uint r, uint stride) {
+  return r + 1 < kRows ? ((long)rows.at(r + 1) - (long)rows.at(r)) * (long)stride : 0;
 }
 
 // A loader is one dtype. kLanes lanes share a group of kGroup weights. Per group and lane it has
@@ -48,6 +54,19 @@ static inline ulong row_step(thread const GemvRows& rows, uint r, uint stride) {
 //   Row    where the lane's weights of one row are; next() moves on to the next row
 //   W      those weights, decoded; term() is their part of the dot product
 // `stride` is always the weights per stored row.
+//
+// Small integers become floats two at a time: masked out of a uint in place and or-ed with
+// kHalfBits, they are the halves 1024 + v (sdx_u10_to_half), and half operands cost nothing in f32
+// math. What is too much, 1024 or more per weight, comes off the sum at the end by way of the sum
+// of the activations, which all rows share. Per weight that is 2 to 3 instructions besides the
+// multiply-add instead of 5 to 7.
+constant constexpr uint kHalfBits = 0x64006400u;
+
+static inline half4 sdx_halves(uint2 v) { return as_type<half4>(v | kHalfBits); }
+template <typename T>
+static inline float sdx_sum(vec<T, 4> a, vec<T, 4> b) {
+  return dot(float4(a) + float4(b), 1.0f);
+}
 
 struct GemvF16 {
   static constexpr constant uint kLanes = 1;
@@ -86,103 +105,119 @@ struct GemvQ8 {
   device const half* scales;
   uint stride;
 
+  // Even positions in e, odd ones in o.
   template <typename T>
   struct X {
-    vec<T, 4> a, b;
+    vec<T, 4> e, o;
+    float sum;
     X(device const T* x, uint g, uint lane) {
       device const vec<T, 4>* v = (device const vec<T, 4>*)x + 8 * g + 2 * (lane % 4);
-      a = v[0];
-      b = v[1];
+      const vec<T, 4> a = v[0], b = v[1];
+      sum = sdx_sum(a, b);
+      e = vec<T, 4>(a.xz, b.xz);
+      o = vec<T, 4>(a.yw, b.yw);
     }
   };
   struct Row {
-    device const char4* q;
+    device const uint2* q;
     device const half* s;
   };
   struct W {
-    float4 a, b;
+    float4 e, o;  // 1024 + 128 + the weight
     float s;
   };
   Row row(ulong first, uint g, uint lane) const {
-    return Row{(device const char4*)(qs + first * stride) + 2 * (lane % 4) + 8 * g,
+    return Row{(device const uint2*)(qs + first * stride) + lane % 4 + 4 * g,
                scales + first * (stride / 32) + g};
   }
   void next(thread Row& p, thread const GemvRows& rows, uint r) const {
-    p.q += row_step(rows, r, stride / 4);
+    p.q += row_step(rows, r, stride / 8);
     p.s += row_step(rows, r, stride / 32);
   }
-  static W load(thread const Row& p) { return W{float4(p.q[0]), float4(p.q[1]), float(*p.s)}; }
+  static W load(thread const Row& p) {
+    const uint2 q = *p.q ^ 0x80808080u;  // + 128
+    return W{float4(sdx_halves(q & 0x00FF00FFu)), float4(sdx_halves((q >> 8) & 0x00FF00FFu)),
+             float(*p.s)};
+  }
   template <typename T>
   static float term(thread const X<T>& x, thread const W& w) {
-    return w.s * (dot(float4(x.a), w.a) + dot(float4(x.b), w.b));
+    return w.s * (dot(float4(x.e), w.e) + dot(float4(x.o), w.o) - 1152.0f * x.sum);
   }
 };
 
 struct GemvQ5 {
-  static constexpr constant uint kLanes = 2;
+  static constexpr constant uint kLanes = 1;
   static constexpr constant uint kGroup = 32;
   device const uchar* qs;
   device const uchar* qh;
   device const half* scales;
   uint stride;
 
+  // Weights 0 .. 7 (a), 8 .. 15 (b), 16 .. 23 (c) and 24 .. 31 (d), even and odd positions.
   template <typename T>
   struct X {
-    vec<T, 4> a, b, c, d;  // weights 8 il .. and 16 + 8 il ..
+    vec<T, 4> ae, ao, be, bo, ce, co, de, od;
     float sum;
-    X(device const T* x, uint g, uint lane) {
-      device const vec<T, 4>* v = (device const vec<T, 4>*)x + 8 * g + 2 * (lane % 2);
-      a = v[0];
-      b = v[1];
-      c = v[4];
-      d = v[5];
-      sum = dot(float4(a) + float4(b) + float4(c) + float4(d), 1.0f);
+    X(device const T* x, uint g, uint) {
+      typedef vec<T, 4> T4;
+      device const T4* v = (device const T4*)x + 8 * g;
+      const T4 a0 = v[0], a1 = v[1], b0 = v[2], b1 = v[3];
+      const T4 c0 = v[4], c1 = v[5], d0 = v[6], d1 = v[7];
+      sum = sdx_sum(a0, a1) + sdx_sum(b0, b1) + sdx_sum(c0, c1) + sdx_sum(d0, d1);
+      ae = T4(a0.xz, a1.xz);
+      ao = T4(a0.yw, a1.yw);
+      be = T4(b0.xz, b1.xz);
+      bo = T4(b0.yw, b1.yw);
+      ce = T4(c0.xz, c1.xz);
+      co = T4(c0.yw, c1.yw);
+      de = T4(d0.xz, d1.xz);
+      od = T4(d0.yw, d1.yw);
     }
   };
   struct Row {
-    device const uchar4* q;
-    device const uchar* h;
+    device const uint4* q;
+    device const uchar4* h;
     device const half* s;
   };
   struct W {
-    float4 a, b, c, d;
+    float4 ae, ao, be, bo, ce, co, de, od;  // 1024 + 16 + the weight
     float s;
   };
-  // The fifth bits of 4 weights, as 0 or 16.
-  static ushort4 high(uchar bits) {
-    return select(ushort4(0), ushort4(16), (ushort4(bits) & ushort4(1, 2, 4, 8)) != 0);
-  }
-  Row row(ulong first, uint g, uint lane) const {
-    const uint il = lane % 2;
-    return Row{(device const uchar4*)(qs + first * (stride / 2)) + 2 * il + 4 * g,
-               qh + first * (stride / 8) + il + 4 * g, scales + first * (stride / 32) + g};
+  // The fifth bits of the weights i and i + 2 of 8, where they belong next to the other four: at
+  // bits 4 and 20. `bits` holds them at 4 + i and 18 + i.
+  static uint2 high(uint bits, uint2 i) { return (uint2(bits) >> i) & 0x00100010u; }
+  Row row(ulong first, uint g, uint) const {
+    return Row{(device const uint4*)(qs + first * (stride / 2)) + g,
+               (device const uchar4*)(qh + first * (stride / 8)) + g,
+               scales + first * (stride / 32) + g};
   }
   void next(thread Row& p, thread const GemvRows& rows, uint r) const {
-    p.q += row_step(rows, r, stride / 8);
-    p.h += row_step(rows, r, stride / 8);
+    p.q += row_step(rows, r, stride / 32);
+    p.h += row_step(rows, r, stride / 32);
     p.s += row_step(rows, r, stride / 32);
   }
   static W load(thread const Row& p) {
-    const ushort4 a = ushort4(p.q[0]);
-    const ushort4 b = ushort4(p.q[1]);
-    const uchar lo = p.h[0];
-    const uchar hi = p.h[2];
-    return W{float4(sdx_u10_to_half((a & 0xF) | high(lo))),
-             float4(sdx_u10_to_half((b & 0xF) | high(lo >> 4))),
-             float4(sdx_u10_to_half((a >> 4) | high(hi))),
-             float4(sdx_u10_to_half((b >> 4) | high(hi >> 4))), float(*p.s)};
+    const uint4 q = *p.q;
+    const uint4 h = uint4(*p.h) * 0x00040010u;
+    return W{float4(sdx_halves((q.xy & 0x000F000Fu) | high(h.x, uint2(0, 4)))),
+             float4(sdx_halves(((q.xy >> 8) & 0x000F000Fu) | high(h.x, uint2(1, 5)))),
+             float4(sdx_halves((q.zw & 0x000F000Fu) | high(h.y, uint2(0, 4)))),
+             float4(sdx_halves(((q.zw >> 8) & 0x000F000Fu) | high(h.y, uint2(1, 5)))),
+             float4(sdx_halves(((q.xy >> 4) & 0x000F000Fu) | high(h.z, uint2(0, 4)))),
+             float4(sdx_halves(((q.xy >> 12) & 0x000F000Fu) | high(h.z, uint2(1, 5)))),
+             float4(sdx_halves(((q.zw >> 4) & 0x000F000Fu) | high(h.w, uint2(0, 4)))),
+             float4(sdx_halves(((q.zw >> 12) & 0x000F000Fu) | high(h.w, uint2(1, 5)))),
+             float(*p.s)};
   }
   template <typename T>
   static float term(thread const X<T>& x, thread const W& w) {
-    const float acc = dot(float4(x.a), w.a) + dot(float4(x.b), w.b) + dot(float4(x.c), w.c) +
-                      dot(float4(x.d), w.d);
-    return w.s * (acc - 16.0f * x.sum);
+    const float acc = dot(float4(x.ae), w.ae) + dot(float4(x.ao), w.ao) + dot(float4(x.be), w.be) +
+                      dot(float4(x.bo), w.bo) + dot(float4(x.ce), w.ce) + dot(float4(x.co), w.co) +
+                      dot(float4(x.de), w.de) + dot(float4(x.od), w.od);
+    return w.s * (acc - 1040.0f * x.sum);
   }
 };
 
-// Runs at 137 GB/s on M2 Pro, between 160 with the weights in the cache and 189 for reading them
-// only. No faster there: spreading left-over super-blocks over idle lanes, fewer and wider loads,
-// half activations (+4%), more rows per simdgroup, nibbles converted by the texture unit (62 GB/s).
 struct GemvQ4K {
   static constexpr constant uint kLanes = 8;
   static constexpr constant uint kGroup = 256;
@@ -192,9 +227,7 @@ struct GemvQ4K {
   uint stride;
 
   // A lane holds 8 consecutive positions of 4 sub-blocks: 2 iq, 2 iq + 1 (low, high nibbles of the
-  // 64-weight chunk iq = 0 or 1), then the same of chunk iq + 2. Even positions sit in the low byte
-  // of a ushort, odd ones in the high byte. Byte loads would avoid the shuffle but run 20% slower
-  // on M2 Pro.
+  // 64-weight chunk iq = 0 or 1), then the same of chunk iq + 2; even positions in ?e, odd in ?o.
   template <typename T>
   struct X {
     vec<T, 4> ae, ao, be, bo, ce, co, ee, eo;
@@ -204,8 +237,7 @@ struct GemvQ4K {
       device const T4* v = (device const T4*)(x + 256 * g + 64 * ((lane % 8) / 4) + 8 * (lane % 4));
       const T4 a0 = v[0], a1 = v[1], b0 = v[8], b1 = v[9];
       const T4 c0 = v[32], c1 = v[33], e0 = v[40], e1 = v[41];
-      sums = float4(dot(float4(a0 + a1), 1.0f), dot(float4(b0 + b1), 1.0f),
-                    dot(float4(c0 + c1), 1.0f), dot(float4(e0 + e1), 1.0f));
+      sums = float4(sdx_sum(a0, a1), sdx_sum(b0, b1), sdx_sum(c0, c1), sdx_sum(e0, e1));
       ae = T4(a0.xz, a1.xz);
       ao = T4(a0.yw, a1.yw);
       be = T4(b0.xz, b1.xz);
@@ -217,11 +249,11 @@ struct GemvQ4K {
     }
   };
   struct Row {
-    device const ushort* q;
+    device const uint2* q;
     device const ushort* s;
     device const half* d;
   };
-  // The nibbles as they are masked: 16, 256 or 4096 times their value.
+  // 1024 + the low nibbles (a, c), 1024 + 16 times the high ones (b, e).
   struct W {
     float4 ae, ao, be, bo, ce, co, ee, eo;
     float4 scales, mins;
@@ -230,34 +262,32 @@ struct GemvQ4K {
   Row row(ulong first, uint g, uint lane) const {
     const uint snb = stride / 256;
     const uint iq = (lane % 8) / 4;
-    return Row{qs + first * snb * 64 + 64 * g + 16 * iq + 4 * (lane % 4),
+    return Row{(device const uint2*)(qs + first * snb * 64 + 64 * g + 16 * iq + 4 * (lane % 4)),
                scales + first * snb * 6 + 6 * g + iq, dm + first * snb * 2 + 2 * g};
   }
   void next(thread Row& p, thread const GemvRows& rows, uint r) const {
     const uint snb = stride / 256;
-    p.q += row_step(rows, r, snb * 64);
+    p.q += row_step(rows, r, snb * 16);
     p.s += row_step(rows, r, snb * 6);
     p.d += row_step(rows, r, snb * 2);
   }
-  // The low-byte nibbles and the scales skip the convert instruction (sdx_u10_to_half); the
-  // high-byte ones do not fit a half's mantissa, and the f32 form of the trick or a shift costs
-  // more than the convert. 6-bit scales and mins (get_scale_min_k4 of llama.cpp), two per ushort.
+  // 6-bit scales and mins (get_scale_min_k4 of llama.cpp), two per ushort.
   static W load(thread const Row& p) {
-    const ushort4 lo = *(device const ushort4*)p.q;
-    const ushort4 hi = *(device const ushort4*)(p.q + 32);
+    const uint2 lo = p.q[0];
+    const uint2 hi = p.q[8];
     device const ushort* s = p.s;
     const ushort s_lo = s[0] & 0x3F3F;
     const ushort m_lo = s[2] & 0x3F3F;
     const ushort s_hi = (s[4] & 0x0F0F) | ((s[0] & 0xC0C0) >> 2);
     const ushort m_hi = ((s[4] >> 4) & 0x0F0F) | ((s[2] & 0xC0C0) >> 2);
-    return W{float4(sdx_u10_to_half(lo & 0x000F)),
-             float4(lo & 0x0F00),
-             float4(sdx_u10_to_half(lo & 0x00F0)),
-             float4(lo & 0xF000),
-             float4(sdx_u10_to_half(hi & 0x000F)),
-             float4(hi & 0x0F00),
-             float4(sdx_u10_to_half(hi & 0x00F0)),
-             float4(hi & 0xF000),
+    return W{float4(sdx_halves(lo & 0x000F000Fu)),
+             float4(sdx_halves((lo >> 8) & 0x000F000Fu)),
+             float4(sdx_halves(lo & 0x00F000F0u)),
+             float4(sdx_halves((lo >> 8) & 0x00F000F0u)),
+             float4(sdx_halves(hi & 0x000F000Fu)),
+             float4(sdx_halves((hi >> 8) & 0x000F000Fu)),
+             float4(sdx_halves(hi & 0x00F000F0u)),
+             float4(sdx_halves((hi >> 8) & 0x00F000F0u)),
              float4(sdx_u10_to_half(ushort4(s_lo & 0xFF, s_lo >> 8, s_hi & 0xFF, s_hi >> 8))),
              float4(sdx_u10_to_half(ushort4(m_lo & 0xFF, m_lo >> 8, m_hi & 0xFF, m_hi >> 8))),
              float(p.d[0]),
@@ -265,13 +295,13 @@ struct GemvQ4K {
   }
   template <typename T>
   static float term(thread const X<T>& x, thread const W& w) {
+    const float4 acc = float4(dot(float4(x.ae), w.ae) + dot(float4(x.ao), w.ao),
+                              dot(float4(x.be), w.be) + dot(float4(x.bo), w.bo),
+                              dot(float4(x.ce), w.ce) + dot(float4(x.co), w.co),
+                              dot(float4(x.ee), w.ee) + dot(float4(x.eo), w.eo)) -
+                       1024.0f * x.sums;
     constexpr float k16 = 1.0f / 16.0f;
-    constexpr float k256 = 1.0f / 256.0f;
-    const float4 acc = float4(dot(float4(x.ae), w.ae) + dot(float4(x.ao), w.ao) * k256,
-                              (dot(float4(x.be), w.be) + dot(float4(x.bo), w.bo) * k256) * k16,
-                              dot(float4(x.ce), w.ce) + dot(float4(x.co), w.co) * k256,
-                              (dot(float4(x.ee), w.ee) + dot(float4(x.eo), w.eo) * k256) * k16);
-    return w.d * dot(acc, w.scales) - w.m * dot(x.sums, w.mins);
+    return w.d * dot(acc * float4(1.0f, k16, 1.0f, k16), w.scales) - w.m * dot(x.sums, w.mins);
   }
 };
 
@@ -284,72 +314,104 @@ struct GemvQ6K {
   device const half* d;
   uint stride;
 
-  // A lane holds positions l0 .. l0 + 3 of the four 32-weight parts of one 128-weight half.
+  // A lane holds positions l0 .. l0 + 3 of the four 32-weight parts of one 128-weight half, in the
+  // order 0, 2, 1, 3.
   template <typename T>
   struct X {
     vec<T, 4> v0, v1, v2, v3;
+    float4 sums;
     X(device const T* x, uint g, uint lane) {
       device const vec<T, 4>* v =
           (device const vec<T, 4>*)(x + 256 * g + 128 * ((lane % 16) / 8) + 4 * (lane % 8));
-      v0 = v[0];
-      v1 = v[8];
-      v2 = v[16];
-      v3 = v[24];
+      v0 = v[0].xzyw;
+      v1 = v[8].xzyw;
+      v2 = v[16].xzyw;
+      v3 = v[24].xzyw;
+      sums = float4(dot(float4(v0), 1.0f), dot(float4(v1), 1.0f), dot(float4(v2), 1.0f),
+                    dot(float4(v3), 1.0f));
     }
   };
   struct Row {
-    device const uchar* l;
-    device const uchar* h;
+    device const uint* l;
+    device const uint* h;
     device const char* s;
     device const half* d;
   };
   struct W {
-    float4 v0, v1, v2, v3, s;
+    float4 v0, v1, v2, v3, s;  // 1024 + 32 + the weights
     float d;
   };
   Row row(ulong first, uint g, uint lane) const {
     const uint snb = stride / 256;
     const uint half_ = (lane % 16) / 8;
     const uint l0 = (lane % 8) * 4;
-    return Row{ql + first * snb * 128 + 128 * g + 64 * half_ + l0,
-               qh + first * snb * 64 + 64 * g + 32 * half_ + l0,
+    return Row{(device const uint*)(ql + first * snb * 128 + 128 * g + 64 * half_ + l0),
+               (device const uint*)(qh + first * snb * 64 + 64 * g + 32 * half_ + l0),
                scales + first * snb * 16 + 16 * g + 8 * half_ + l0 / 16, d + first * snb + g};
   }
   void next(thread Row& p, thread const GemvRows& rows, uint r) const {
     const uint snb = stride / 256;
-    p.l += row_step(rows, r, snb * 128);
-    p.h += row_step(rows, r, snb * 64);
+    p.l += row_step(rows, r, snb * 32);
+    p.h += row_step(rows, r, snb * 16);
     p.s += row_step(rows, r, snb * 16);
     p.d += row_step(rows, r, snb);
   }
   static W load(thread const Row& p) {
-    const uchar4 a = *(device const uchar4*)p.l;
-    const uchar4 c = *(device const uchar4*)(p.l + 32);
-    const uchar4 h = *(device const uchar4*)p.h;
-    return W{float4(sdx_u6_minus32_to_half(ushort4((a & 0xF) | ((h & 0x03) << 4)))),
-             float4(sdx_u6_minus32_to_half(ushort4((c & 0xF) | ((h & 0x0C) << 2)))),
-             float4(sdx_u6_minus32_to_half(ushort4((a >> 4) | (h & 0x30)))),
-             float4(sdx_u6_minus32_to_half(ushort4((c >> 4) | ((h & 0xC0) >> 2)))),
+    const uint a = p.l[0];
+    const uint c = p.l[8];
+    const uint h = p.h[0];
+    // Bytes 0 and 2 of a word, then 1 and 3.
+    const uint2 a2 = uint2(a, a >> 8);
+    const uint2 c2 = uint2(c, c >> 8);
+    const uint2 h2 = uint2(h, h >> 8);
+    return W{float4(sdx_halves((a2 & 0x000F000Fu) | ((h2 << 4) & 0x00300030u))),
+             float4(sdx_halves((c2 & 0x000F000Fu) | ((h2 << 2) & 0x00300030u))),
+             float4(sdx_halves(((a2 >> 4) & 0x000F000Fu) | (h2 & 0x00300030u))),
+             float4(sdx_halves(((c2 >> 4) & 0x000F000Fu) | ((h2 >> 2) & 0x00300030u))),
              float4(p.s[0], p.s[2], p.s[4], p.s[6]),
              float(*p.d)};
   }
   template <typename T>
   static float term(thread const X<T>& x, thread const W& w) {
     return w.d * dot(float4(dot(float4(x.v0), w.v0), dot(float4(x.v1), w.v1),
-                            dot(float4(x.v2), w.v2), dot(float4(x.v3), w.v3)),
+                            dot(float4(x.v2), w.v2), dot(float4(x.v3), w.v3)) -
+                         1056.0f * x.sums,
                      w.s);
   }
 };
 
+// The groups of weights are dealt to the teams of kLanes lanes, all rows of a group to one team. K
+// = 2304 has 9 groups of q4_k for 4 teams: when a last round would leave teams idle, every team
+// takes a single row of the groups that are left instead. In units of a group of one row that round
+// then takes `ceil(left / teams per row)` instead of kRows.
 template <typename T, typename Loader>
 static inline void gemv_add_as(Loader w, device const T* x, GemvRows rows, uint k, uint lane,
                                thread float* sum) {
-  for (uint g = lane / Loader::kLanes; g < k / Loader::kGroup; g += 32 / Loader::kLanes) {
+  constexpr uint teams = 32 / Loader::kLanes;
+  const uint team = lane / Loader::kLanes;
+  const uint groups = k / Loader::kGroup;
+  const uint left = groups % teams;
+  const uint per_row = max(teams / kRows, 1u);
+  const bool deal = left != 0 && teams % kRows == 0 && (left + per_row - 1) / per_row < kRows;
+  const uint whole = deal ? groups - left : groups;
+  for (uint g = team; g < whole; g += teams) {
     const typename Loader::template X<T> xv(x, g, lane);
-    typename Loader::Row row = w.row(rows.first, g, lane);
+    typename Loader::Row row = w.row(rows.first + rows.at(0), g, lane);
     for (uint r = 0; r < kRows; ++r) {
       sum[r] += Loader::term(xv, Loader::load(row));
       w.next(row, rows, r);
+    }
+  }
+  if (deal) {
+    const uint mine = team / per_row;
+    const ulong at = rows.first + rows.at(mine);
+    float rest = 0.0f;
+    for (uint g = whole + team % per_row; g < groups; g += per_row) {
+      const typename Loader::template X<T> xv(x, g, lane);
+      rest += Loader::term(xv, Loader::load(w.row(at, g, lane)));
+    }
+    for (uint r = 0; r < kRows; ++r) {
+      sum[r] += r == mine ? rest : 0.0f;
     }
   }
 }
@@ -373,7 +435,7 @@ static inline void gemv_add2(Loader w, device const float* x, ulong at_a, ulong 
   for (uint g = lane / Loader::kLanes; g < k / Loader::kGroup; g += 32 / Loader::kLanes) {
     const typename Loader::template X<half> xa((device const half*)x + at_a, g, lane);
     const typename Loader::template X<half> xb((device const half*)x + at_b, g, lane);
-    typename Loader::Row row = w.row(rows.first, g, lane);
+    typename Loader::Row row = w.row(rows.first + rows.at(0), g, lane);
     for (uint r = 0; r < kRows; ++r) {
       const typename Loader::W weights = Loader::load(row);
       sum_a[r] += Loader::term(xa, weights);

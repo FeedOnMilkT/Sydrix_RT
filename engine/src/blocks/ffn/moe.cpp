@@ -18,11 +18,6 @@ Status unsupported(const std::string& what) { return {Code::kUnsupported, "moe: 
 constexpr uint64_t kAlign = 256;
 constexpr uint64_t aligned(uint64_t bytes) { return (bytes + kAlign - 1) / kAlign * kAlign; }
 
-// Values per entry of the buffer that takes gate | up first and the results of `down` later.
-uint64_t wide(const MoeParams& p, uint32_t hidden) {
-  return std::max(2 * p.expert_intermediate, hidden);
-}
-
 }  // namespace
 
 Result<MoeParams> parse_moe(const core::SubBlockDesc& ffn) {
@@ -78,10 +73,11 @@ Result<std::unique_ptr<Block>> MoeBlock::create(const core::SubBlockDesc& desc,
 
 BlockFootprint MoeBlock::footprint() const {
   // The regions of encode(): per row the router's logits, per entry the routing (4 values), a share
-  // of a tile and the activations; besides, the grids, the partial tiles of every expert and the
-  // alignment of 10 regions.
-  const uint64_t per_entry = 4 * sizeof(uint32_t) + sizeof(SdxMoeTile) +
-                             (wide(p_, hidden_) + p_.expert_intermediate) * sizeof(float);
+  // of a tile, the activations and the result; besides, the grids, the partial tiles of every
+  // expert and the alignment of 10 regions.
+  const uint64_t per_entry =
+      4 * sizeof(uint32_t) + sizeof(SdxMoeTile) +
+      (static_cast<uint64_t>(hidden_) + p_.expert_intermediate) * sizeof(float);
   return {
       .scratch_bytes_per_row = p_.n_experts * sizeof(float) + p_.top_k * per_entry,
       .scratch_bytes_fixed =
@@ -130,7 +126,7 @@ MoeBlock::Regions MoeBlock::regions(const BlockIo& io) const {
     *v = take(entries * sizeof(uint32_t));
   }
   s.act = take(entries * p_.expert_intermediate * sizeof(float));
-  s.results = take(entries * wide(p_, hidden_) * sizeof(float));
+  s.results = take(entries * hidden_ * sizeof(float));
   return s;
 }
 
@@ -173,7 +169,7 @@ void MoeBlock::encode(backends::metal::MetalOps& ops, const BlockIo& io) const {
     if (shared) {
       io.unit->begin_experts(ops, io.in, w_.gate_up, w_.down, r, spec, io.rows);
     }
-    ops.moe_ffn_sorted(io.in, w_.gate_up, w_.down, r, results, act, io.out, spec, io.rows);
+    ops.moe_ffn_sorted(io.in, w_.gate_up, w_.down, r, act, results, io.out, spec, io.rows);
     if (shared) {
       io.unit->end_experts(ops, r, io.out, spec, io.rows);
     }

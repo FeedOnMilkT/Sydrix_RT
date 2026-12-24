@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
+#include <cstddef>
 
 #include "common/sdx_shared.h"
 #include "format/sdx_file.hpp"
@@ -189,6 +191,64 @@ void MetalOps::qk_prep(BufView qkv, const format::HeadShape& h, const QkSpec& sp
                           MTL::Size(kSimdWidth, 1, 1));
 }
 
+uint32_t MetalOps::attention_decode_sgs(uint32_t keys, uint32_t most) const {
+  const uint32_t wanted = std::max(profile_.attention_decode_min_sgs,
+                                   ceil_div(keys, profile_.attention_decode_keys_per_sg));
+  return std::min({wanted, profile_.attention_decode_max_sgs, most});
+}
+
+const SdxRotation& MetalOps::rotation(BufView inv_freq, uint32_t pos) {
+  for (const auto& r : rotations_) {
+    if (r.buf == inv_freq.buf && r.offset == inv_freq.offset && r.pos == pos) {
+      return r.values;
+    }
+  }
+  auto& r = rotations_[next_rotation_++ % rotations_.size()];
+  r.buf = inv_freq.buf;
+  r.offset = inv_freq.offset;
+  r.pos = pos;
+  const auto* f = reinterpret_cast<const float*>(
+      static_cast<const std::byte*>(inv_freq.buf->contents()) + inv_freq.offset);
+  for (uint32_t i = 0; i < SDX_ATTN_TOKEN_HEAD_DIM / 2; ++i) {
+    const float angle = static_cast<float>(pos) * f[i];
+    r.values.cosines[i] = std::cos(angle);
+    r.values.sines[i] = std::sin(angle);
+  }
+  return r.values;
+}
+
+bool MetalOps::attention_token(BufView qkv, const format::HeadShape& h, const QkSpec& spec,
+                               BufView inv_freq, const KvView& kv, BufView out, uint32_t pos,
+                               float scale, uint32_t window) {
+  auto* pso = half_inputs_ ? k_.attention_token[h.shape] : nullptr;
+  if (pso == nullptr || (spec.rotary_dim != 0 && spec.rotary_dim != h.head_dim)) {
+    return false;
+  }
+  const uint32_t keys = std::min(pos + 1, window);
+  auto* e = stream_.begin("k_attention_token", 2ULL * h.kv_width() * sizeof(uint16_t) * keys,
+                          4ULL * h.n_heads * h.head_dim * keys);
+  set(e, qkv, 0);
+  // Without QK norm the offsets are 0: bound, never read.
+  e->setBuffer(weights_, spec.q_norm.offset, 1);
+  e->setBuffer(weights_, spec.k_norm.offset, 2);
+  set_params(e, spec.rotary_dim != 0 ? rotation(inv_freq, pos) : SdxRotation{}, 3);
+  set(e, kv.k, 4);
+  set(e, kv.v, 5);
+  set(e, out, 6);
+  set_params(e,
+             SdxAttentionTokenParams{pos, kv.capacity, window, spec.rotary_dim != 0 ? 1U : 0U,
+                                     spec.neox ? 1U : 0U, spec.q_norm.present ? 1U : 0U,
+                                     spec.norm.eps, spec.norm.offset, scale},
+             7);
+  e->setComputePipelineState(pso);
+  const auto pso_sgs = static_cast<uint32_t>(pso->maxTotalThreadsPerThreadgroup()) / kSimdWidth;
+  const uint32_t sgs = attention_decode_sgs(keys, std::min(pso_sgs, uint32_t{SDX_ATTN_TOKEN_SGS}));
+  e->dispatchThreadgroups(
+      MTL::Size(h.n_heads / SDX_ATTN_TOKEN_SHARE(h.n_heads, h.n_kv_heads), 1, 1),
+      MTL::Size(sgs * kSimdWidth, 1, 1));
+  return true;
+}
+
 void MetalOps::attention(BufView qkv, const format::HeadShape& h, const KvView& kv, BufView out,
                          uint32_t rows, uint32_t pos0, float scale, uint32_t window) {
   const bool few = half_inputs_ || rows <= profile_.attention_decode_max_rows;
@@ -219,11 +279,9 @@ void MetalOps::attention(BufView qkv, const format::HeadShape& h, const KvView& 
     auto* pso = k_.attention_decode[h.shape].get(half_inputs_);
     e->setComputePipelineState(pso);
     const auto pso_sgs = static_cast<uint32_t>(pso->maxTotalThreadsPerThreadgroup()) / kSimdWidth;
-    const uint32_t wanted =
-        std::max(profile_.attention_decode_min_sgs,
-                 ceil_div(std::min(pos0 + rows, window), profile_.attention_decode_keys_per_sg));
-    const uint32_t sgs = std::min({wanted, profile_.attention_decode_max_sgs, pso_sgs,
-                                   uint32_t{SDX_ATTN_MERGE_FLOATS} / h.head_dim});
+    const uint32_t sgs =
+        attention_decode_sgs(std::min(pos0 + rows, window),
+                             std::min(pso_sgs, uint32_t{SDX_ATTN_MERGE_FLOATS} / h.head_dim));
     e->dispatchThreadgroups(MTL::Size(h.n_heads, rows, 1), MTL::Size(sgs * kSimdWidth, 1, 1));
     return;
   }
@@ -249,7 +307,8 @@ void MetalOps::swiglu(BufView gate_up, BufView out, uint32_t rows, uint32_t widt
 
 void MetalOps::moe_route(BufView x, const format::WeightRef& router, const MoeRouting& r,
                          const MoeSpec& spec, uint32_t rows) {
-  const MTL::Size simdgroup(kSimdWidth, 1, 1);
+  // Many tokens fill the GPU by themselves.
+  const uint32_t sgs = half_inputs_ ? SDX_MOE_ROUTE_SGS : 1;
   auto* e = stream_.begin("moe_logits", router.bytes, 2ULL * rows * spec.n_experts * spec.hidden);
   set(e, x, 0);
   e->setBuffer(weights_, router.offset, 1);
@@ -257,14 +316,14 @@ void MetalOps::moe_route(BufView x, const format::WeightRef& router, const MoeRo
   set_params(e, moe_params(spec, rows), 3);
   e->setComputePipelineState(k_.moe_logits.get(half_inputs_));
   e->dispatchThreadgroups(MTL::Size(ceil_div(spec.n_experts, SDX_MOE_ROUTE_EXPERTS), rows, 1),
-                          simdgroup);
+                          MTL::Size(sgs * kSimdWidth, 1, 1));
   e = stream_.begin("moe_topk");
   set(e, r.logits, 0);
   set(e, r.experts, 1);
   set(e, r.probs, 2);
   set_params(e, moe_params(spec, rows), 3);
   e->setComputePipelineState(k_.moe_topk);
-  e->dispatchThreadgroups(MTL::Size(rows, 1, 1), simdgroup);
+  e->dispatchThreadgroups(MTL::Size(rows, 1, 1), MTL::Size(kSimdWidth, 1, 1));
 }
 
 bool MetalOps::moe_sorts(const format::MatrixPart& gate_up, const MoeSpec& spec,
@@ -314,12 +373,17 @@ void MetalOps::moe_gemm(uint32_t grids, const format::MatrixPart& w, BufView x, 
   const auto& kernels = k_.shaped[w.shape].gemm;
   const uint32_t entries = rows * spec.top_k;
   auto* e = begin_experts(kernels[0], std::min(entries, spec.n_experts), w, x, y, spec, rows);
-  set(e, r.order, 7);
-  set_params(e, grids == SDX_MOE_GRID_DOWN ? 0U : spec.top_k, 9);
+  if (grids != SDX_MOE_GRID_DOWN) {
+    set(e, r.order, 7);
+    set_params(e, spec.top_k, 9);
+    set(e, r.probs, 11);
+  }
   for (uint32_t shape = 0; shape < SDX_GEMM_SHAPES; ++shape) {
     e->setComputePipelineState(kernels[shape].pso);
     e->setThreadgroupMemoryLength(kernels[shape].threadgroup_bytes, 0);
-    set_params(e, grids == SDX_MOE_GRID_REST ? sdx_moe_head(w.rows, shape, spec.head) : 0U, 10);
+    if (grids != SDX_MOE_GRID_DOWN) {
+      set_params(e, grids == SDX_MOE_GRID_REST ? sdx_moe_head(w.rows, shape, spec.head) : 0U, 10);
+    }
     set(e, r.tiles.bytes_at(sdx_moe_tiles_at(entries, spec.n_experts, shape) * sizeof(SdxMoeTile)),
         8);
     e->dispatchThreadgroups(
@@ -424,25 +488,16 @@ void MetalOps::unpack_experts(const format::MatrixPart& w, BufView picked, uint3
 }
 
 void MetalOps::moe_ffn_sorted(BufView x, const format::MatrixPart& gate_up,
-                              const format::MatrixPart& down, const MoeRouting& r, BufView wide,
-                              BufView act, BufView out, const MoeSpec& spec, uint32_t rows) {
-  const uint32_t entries = rows * spec.top_k;
+                              const format::MatrixPart& down, const MoeRouting& r, BufView act,
+                              BufView results, BufView out, const MoeSpec& spec, uint32_t rows) {
   if (spec.head != 0) {
-    moe_gemm(SDX_MOE_GRID_HEAD, gate_up, x, wide, r, spec, rows);
+    moe_gemm(SDX_MOE_GRID_HEAD, gate_up, x, act, r, spec, rows);
     stream_.yield();
   }
-  moe_gemm(SDX_MOE_GRID_REST, gate_up, x, wide, r, spec, rows);
-  auto* e = stream_.begin("moe_act");
-  set(e, wide, 0);
-  set(e, act, 1);
-  set(e, r.order, 2);
-  set(e, r.probs, 3);
-  set_params(e, moe_params(spec, rows), 4);
-  e->setComputePipelineState(k_.moe_act);
-  e->dispatchThreads(MTL::Size(spec.inter, entries, 1), line(spec.inter));
-  moe_gemm(SDX_MOE_GRID_DOWN, down, act, wide, r, spec, rows);
-  e = stream_.begin("moe_sum");
-  set(e, wide, 0);
+  moe_gemm(SDX_MOE_GRID_REST, gate_up, x, act, r, spec, rows);
+  moe_gemm(SDX_MOE_GRID_DOWN, down, act, results, r, spec, rows);
+  auto* e = stream_.begin("moe_sum");
+  set(e, results, 0);
   set(e, out, 1);
   set(e, r.place, 2);
   set_params(e, moe_params(spec, rows), 3);

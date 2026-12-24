@@ -42,7 +42,7 @@ struct ChipProfile {
   // Indexed by format::index_of(dtype): f32 (no matrix kernels), f16 (not tuned), q8_0, q4_k, q6_k,
   // q5_0.
   std::array<GemvShape, format::kDtypeCount> gemv = {
-      {{4, 2}, {4, 2}, {4, 2}, {2, 2}, {2, 2}, {4, 2}}};
+      {{4, 2}, {4, 2}, {4, 2}, {2, 2}, {2, 2}, {8, 2}}};
   // From this many token rows on, matmul uses the simdgroup_matrix GEMM (k_gemm_<dtype>), whose
   // cost hardly depends on the row count up to 32; below, one GEMV per row is faster. Indexed like
   // `gemv`.

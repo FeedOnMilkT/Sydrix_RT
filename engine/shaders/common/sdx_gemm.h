@@ -34,34 +34,78 @@ typedef matrix<WeightT, 4, 4> Weight4x4;
 constant uint kGemmShapeSet [[function_constant(SDX_FC_GEMM_SHAPE)]];
 constant uint kGemmShape = is_function_constant_defined(kGemmShapeSet) ? kGemmShapeSet : 0;
 
+// A loader is one dtype. Its Row is what a thread keeps of the weight row it unpacks: start() comes
+// before the first of every 256 weights, load() returns the 16 from k0 on.
 struct GemmF16 {
   device const half* w;
   uint k;
   uint stride;
-  Weight4x4 load(uint row, uint k0) const {
-    return sdx_dequant_f16<WeightT>(w + (ulong)row * stride, k0, k);
-  }
+  struct Row {
+    device const half* w;
+    uint k;
+    void start(uint) thread {}
+    Weight4x4 load(uint k0) const thread { return sdx_dequant_f16<WeightT>(w, k0, k); }
+  };
+  Row row(uint r) const { return Row{w + (ulong)r * stride, k}; }
 };
 
 struct GemmQ8 {
   device const char* qs;
   device const half* scales;
   uint stride;
-  Weight4x4 load(uint row, uint k0) const {
-    return sdx_dequant_q8_0<WeightT>(qs + (ulong)row * stride, scales + (ulong)row * (stride / 32),
-                                     k0);
-  }
+  struct Row {
+    device const char* qs;
+    device const half* scales;
+    void start(uint) thread {}
+    Weight4x4 load(uint k0) const thread { return sdx_dequant_q8_0<WeightT>(qs, scales, k0); }
+  };
+  Row row(uint r) const { return Row{qs + (ulong)r * stride, scales + (ulong)r * (stride / 32)}; }
 };
 
+// The scales of 256 weights are packed into 12 bytes. Taking them apart anew for every step of 32
+// cost a tenth of the product.
 struct GemmQ4K {
   device const uchar* qs;
   device const uchar* scales;
   device const half* dm;
   uint stride;
-  Weight4x4 load(uint row, uint k0) const {
-    const ulong nb = stride / 256;
-    return sdx_dequant_q4_k<WeightT>(qs + row * nb * 128, scales + row * nb * 12, dm + row * nb * 2,
-                                     k0);
+  struct Row {
+    device const uchar* qs;
+    device const packed_uint3* scales;
+    device const half* dm;
+    uint2 scale;  // 6 bits per byte: those of the 32 weights from 32 j on in byte j
+    uint2 lowest;
+    float d;
+    float dmin;
+    void start(uint k0) thread {
+      const uint b = k0 / 256;
+      const uint3 v = scales[b];
+      const uint2 top = (v.xy & 0xC0C0C0C0u) >> 2;
+      scale = uint2(v.x & 0x3F3F3F3Fu, (v.z & 0x0F0F0F0Fu) | top.x);
+      lowest = uint2(v.y & 0x3F3F3F3Fu, ((v.z >> 4) & 0x0F0F0F0Fu) | top.y);
+      d = dm[2 * b];
+      dmin = dm[2 * b + 1];
+    }
+    Weight4x4 load(uint k0) const thread {
+      const ushort j = ushort(k0 / 32) % 8;
+      const bool high = j % 2 != 0;  // the high nibbles, read in place as 16 x value
+      const ushort shift = 8 * (j % 4);
+      const float unit =
+          d * float(((j < 4 ? scale.x : scale.y) >> shift) & 0xFF) * (high ? 1.0f / 16.0f : 1.0f);
+      const float low = dmin * float(((j < 4 ? lowest.x : lowest.y) >> shift) & 0xFF);
+      const ushort mask = high ? 0xF0 : 0x0F;
+      device const uchar4* q =
+          (device const uchar4*)(qs + k0 / 256 * 128 + 32 * (j / 2) + ushort(k0) % 32);
+      Weight4x4 r;
+      for (ushort i = 0; i < 4; ++i) {
+        r[i] = vec<WeightT, 4>(float4(ushort4(q[i]) & mask) * unit - low);
+      }
+      return r;
+    }
+  };
+  Row row(uint r) const {
+    const ulong b = (ulong)r * (stride / 256);
+    return Row{qs + b * 128, (device const packed_uint3*)(scales + b * 12), dm + b * 2, 0, 0, 0, 0};
   }
 };
 
@@ -71,10 +115,19 @@ struct GemmQ6K {
   device const char* scales;
   device const half* d;
   uint stride;
-  Weight4x4 load(uint row, uint k0) const {
-    const ulong nb = stride / 256;
-    return sdx_dequant_q6_k<WeightT>(ql + row * nb * 128, qh + row * nb * 64,
-                                     scales + row * nb * 16, d + row * nb, k0);
+  struct Row {
+    device const uchar* ql;
+    device const uchar* qh;
+    device const char* scales;
+    device const half* d;
+    void start(uint) thread {}
+    Weight4x4 load(uint k0) const thread {
+      return sdx_dequant_q6_k<WeightT>(ql, qh, scales, d, k0);
+    }
+  };
+  Row row(uint r) const {
+    const ulong b = (ulong)r * (stride / 256);
+    return Row{ql + b * 128, qh + b * 64, scales + b * 16, d + b};
   }
 };
 
@@ -83,9 +136,16 @@ struct GemmQ5 {
   device const ushort* qh;
   device const half* scales;
   uint stride;
-  Weight4x4 load(uint row, uint k0) const {
-    const ulong g = (ulong)row * (stride / 32);
-    return sdx_dequant_q5_0<WeightT>(qs + g * 16, qh + g * 2, scales + g, k0);
+  struct Row {
+    device const uchar* qs;
+    device const ushort* qh;
+    device const half* scales;
+    void start(uint) thread {}
+    Weight4x4 load(uint k0) const thread { return sdx_dequant_q5_0<WeightT>(qs, qh, scales, k0); }
+  };
+  Row row(uint r) const {
+    const ulong g = (ulong)r * (stride / 32);
+    return Row{qs + g * 16, qh + g * 2, scales + g};
   }
 };
 
@@ -98,10 +158,29 @@ struct GemmTile {
   ushort nr1;
 };
 
+// What a tile's columns are and what becomes of them: here just the columns of the output. Another
+// one may choose the weight row of a tile's column itself and take the whole tile from threadgroup
+// memory (kStaged) as staged[token * NR0 + column].
+struct PlainColumns {
+  static constant constexpr bool kStaged = false;
+  static uint weight_row(GemmTile tile, ushort column, ushort /*NR0*/) {
+    return tile.w_row0 + tile.r0 + min(column, ushort(tile.nr0 - 1));
+  }
+  void store(threadgroup const float* staged, device float* y, GemmTile tile, uint y_stride,
+             ushort NR0, ushort tid) const {
+    const ushort c = tid % NR0;  // a column per thread or two: no division by the size of the tile
+    if (c < tile.nr0) {
+      for (ushort j = tid / NR0; j < tile.nr1; j += SDX_GEMM_THREADS / NR0) {
+        y[(ulong)j * y_stride + tile.r0 + c] = staged[j * NR0 + c];
+      }
+    }
+  }
+};
+
 // `x_row(j)`: the activations of the tile's token j. `k_tail`: K is not a multiple of 32, so the
 // last K step is partial (x reads past the row end are skipped, the loader zero-fills the weights).
-template <uint shape, bool k_tail, typename Loader, typename XRow>
-static inline void gemm_tile(Loader w, XRow x_row, device float* y, GemmTile tile,
+template <uint shape, bool k_tail, typename Loader, typename XRow, typename Columns>
+static inline void gemm_tile(Loader w, XRow x_row, Columns columns, device float* y, GemmTile tile,
                              thread const SdxMatmulParams& p, threadgroup char* shmem, ushort tid,
                              ushort sg) {
   constexpr ushort NR0 = SDX_GEMM_ROWS(shape);
@@ -136,7 +215,7 @@ static inline void gemm_tile(Loader w, XRow x_row, device float* y, GemmTile til
   threadgroup WeightT* a_to = sa + 64 * (2 * A * a_load + a_row / 8) + a_row % 8;
   threadgroup float* b_to =
       sb + 64 * (B * (b_load / 2) + b_row / 8) + 8 * (b_row % 8) + 4 * (b_load % 2);
-  const uint wrow = tile.w_row0 + r0 + min(a_row, ushort(nr0 - 1));
+  typename Loader::Row weights = w.row(columns.weight_row(tile, a_row, NR0));
   device const float* xr = x_row(min(b_row, ushort(nr1 - 1))) + b_at;
   // The part of the tile this simdgroup multiplies: from n = 32 sg_n and token 8 OWN sg_t on.
   const ushort sg_n = shape == 2 ? sg : sg % 2;
@@ -150,8 +229,11 @@ static inline void gemm_tile(Loader w, XRow x_row, device float* y, GemmTile til
   }
 
   for (uint k0 = 0; k0 < p.k; k0 += NK) {
+    if (k0 % 256 == 0) {
+      weights.start(k0);
+    }
     Weight4x4 a[a_loads];
-    SDX_UNROLL for (short l = 0; l < a_loads; ++l) { a[l] = w.load(wrow, k0 + 16 * (a_load + l)); }
+    SDX_UNROLL for (short l = 0; l < a_loads; ++l) { a[l] = weights.load(k0 + 16 * (a_load + l)); }
     float4 b[b_loads];
     SDX_UNROLL for (short l = 0; l < b_loads; ++l) {
       const uint at = k0 + 4 * l;
@@ -191,14 +273,14 @@ static inline void gemm_tile(Loader w, XRow x_row, device float* y, GemmTile til
     }
   }
 
-  if (nr0 == NR0 && nr1 == NR1) {
+  if (!Columns::kStaged && nr0 == NR0 && nr1 == NR1) {
     device float* c = y + (r0 + 32 * sg_n) + (ulong)(8 * OWN * sg_t) * p.y_stride;
     for (short i = 0; i < 4 * OWN; ++i) {
       simdgroup_store(mc[i], c + 8 * (i % 4) + (ulong)8 * p.y_stride * (i / 4), p.y_stride, 0,
                       false);
     }
   } else {
-    // Edge tile: stage the f32 tile [token][n] in threadgroup memory, then store the valid part.
+    // Stage the f32 tile [token][n] in threadgroup memory; of an edge tile only a part is valid.
     threadgroup_barrier(mem_flags::mem_threadgroup);
     threadgroup float* staged = (threadgroup float*)shmem;
     threadgroup float* mine = staged + 32 * sg_n + 8 * OWN * sg_t * NR0;
@@ -206,25 +288,20 @@ static inline void gemm_tile(Loader w, XRow x_row, device float* y, GemmTile til
       simdgroup_store(mc[i], mine + 8 * (i % 4) + 8 * NR0 * (i / 4), NR0, 0, false);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const ushort c = tid % NR0;  // a column per thread or two: no division by the size of the tile
-    if (c < nr0) {
-      for (ushort j = tid / NR0; j < nr1; j += SDX_GEMM_THREADS / NR0) {
-        y[(ulong)j * p.y_stride + r0 + c] = staged[j * NR0 + c];
-      }
-    }
+    columns.store(staged, y, tile, p.y_stride, NR0, tid);
   }
 }
 
-template <bool k_tail, typename Loader, typename XRow>
+template <bool k_tail, typename Loader, typename XRow, typename Columns = PlainColumns>
 static inline void sdx_gemm(Loader w, XRow x_row, device float* y, GemmTile tile,
                             thread const SdxMatmulParams& p, threadgroup char* shmem, ushort tid,
-                            ushort sg) {
+                            ushort sg, Columns columns = {}) {
   if (kGemmShape == 0) {
-    gemm_tile<0, k_tail>(w, x_row, y, tile, p, shmem, tid, sg);
+    gemm_tile<0, k_tail>(w, x_row, columns, y, tile, p, shmem, tid, sg);
   } else if (kGemmShape == 1) {
-    gemm_tile<1, k_tail>(w, x_row, y, tile, p, shmem, tid, sg);
+    gemm_tile<1, k_tail>(w, x_row, columns, y, tile, p, shmem, tid, sg);
   } else {
-    gemm_tile<2, k_tail>(w, x_row, y, tile, p, shmem, tid, sg);
+    gemm_tile<2, k_tail>(w, x_row, columns, y, tile, p, shmem, tid, sg);
   }
 }
 

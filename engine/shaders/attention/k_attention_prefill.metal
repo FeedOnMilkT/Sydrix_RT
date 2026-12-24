@@ -27,7 +27,8 @@ constant constexpr uint kRows = SDX_ATTN_MMA_ROWS;
 constant constexpr uint kKeys = 128;  // per step, a block per simdgroup
 constant constexpr uint kBlock = SDX_ATTN_MMA_KEY_BLOCK;
 
-// s[4 r + k] = Q K^T for 32 rows (row blocks r) and the 8 * `n8` keys from `keys` on.
+// s[4 r + k] = K Q^T, a block of scores [key][row], for 32 rows (row blocks r) and the 8 * `n8`
+// keys from `keys` on. Transposing the keys while reading them instead took 6% longer.
 template <bool kAll>
 static inline void score_keys(thread simdgroup_float8x8* s, threadgroup const half* q,
                               device const half* keys, ushort n8) {
@@ -37,16 +38,16 @@ static inline void score_keys(thread simdgroup_float8x8* s, threadgroup const ha
     simdgroup_half8x8 mq[4];
     SDX_UNROLL for (ushort i = 0; i < 4; ++i) {
       if (kAll || i < n8) {
-        simdgroup_load(mk[i], keys + 8 * i * kDim + 8 * d, kDim, 0, true);
+        simdgroup_load(mk[i], keys + 8 * i * kDim + 8 * d, kDim, 0, false);
       } else {
         mk[i] = make_filled_simdgroup_matrix<half, 8>(0);
       }
     }
     SDX_UNROLL for (ushort i = 0; i < 4; ++i) {
-      simdgroup_load(mq[i], q + 8 * i * kDim + 8 * d, kDim, 0, false);
+      simdgroup_load(mq[i], q + 8 * d * kRows + 8 * i, kRows, 0, false);
     }
     SDX_UNROLL for (ushort i = 0; i < 16; ++i) {
-      simdgroup_multiply_accumulate(s[i], mq[i / 4], mk[i % 4], s[i]);
+      simdgroup_multiply_accumulate(s[i], mk[i % 4], mq[i / 4], s[i]);
     }
   }
 }
@@ -57,7 +58,7 @@ kernel void k_attention_prefill(
     constant SdxAttentionParams& p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup half q[kRows * kDim];
+  threadgroup half q[kDim * kRows];        // [dim][row], so that the keys are read as they lie
   threadgroup float score[kRows * kKeys];  // S, then P in place; the output rows at the end
   threadgroup float4 part_max4[kRows];
   threadgroup float4 part_sum4[kRows];
@@ -79,7 +80,7 @@ kernel void k_attention_prefill(
 
   device const float* qr = qkv + (ulong)r0 * p.q_stride + (ulong)h * kDim + tid;
   for (uint r = 0; r < kRows; ++r) {
-    q[r * kDim + tid] = r < nr ? half(qr[(ulong)r * p.q_stride] * p.scale) : 0.0h;
+    q[tid * kRows + r] = r < nr ? half(qr[(ulong)r * p.q_stride] * p.scale) : 0.0h;
   }
   for (uint i = tid; i < 4 * 64; i += 128) {
     rescale[i] = 0.0f;
@@ -112,7 +113,7 @@ kernel void k_attention_prefill(
         score_keys<false>(s, q, keys, n8);
       }
       SDX_UNROLL for (ushort i = 0; i < 16; ++i) {
-        simdgroup_store(s[i], mine + 8 * (i / 4) * kKeys + 8 * (i % 4), kKeys, 0, false);
+        simdgroup_store(s[i], mine + 8 * (i / 4) * kKeys + 8 * (i % 4), kKeys, 0, true);
       }
       simdgroup_barrier(mem_flags::mem_threadgroup);
     }

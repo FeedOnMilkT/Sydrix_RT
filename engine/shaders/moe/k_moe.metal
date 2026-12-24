@@ -9,8 +9,9 @@
 // weights of an expert that both tokens chose only once (28% of the entries of Mellum 2).
 // Many tokens (prefill) are sorted by expert, so that experts run as matrix products:
 //   k_moe_sort         order of the entries, tiles of one expert each by shape, indirect grids
-//   k_moe_gemm_*       one threadgroup per tile and its output columns, for gate | up and for down
-//   k_moe_act, k_moe_sum
+//   k_moe_gemm_up_*    one threadgroup per tile and its output columns: act, as k_moe_gemv_up_*
+//   k_moe_gemm_down_*  the same for down, a row per entry
+//   k_moe_sum          out[t] from the rows of its entries
 // Some experts may be left to another compute unit (SdxMoeParams::absent), which learns the tokens'
 // probabilities from k_moe_channel_rows.
 //
@@ -28,35 +29,48 @@ using namespace metal;
 
 constant constexpr float kNegLarge = -1.0e30f;  // finite "-inf": fast-math leaves inf undefined
 
-static inline float silu(float g) {
+template <typename T>
+static inline T silu(T g) {
   return g / (1.0f + exp(min(-g, 80.0f)));  // clamp: no inf under fast-math
 }
 
-// logits[t, e] = x[t] . router[e]: one simdgroup per threadgroup and SDX_MOE_ROUTE_EXPERTS experts,
-// so that a single token already spreads over the GPU cores. Grid (E / SDX_MOE_ROUTE_EXPERTS,
-// tokens).
+// logits[t, e] = x[t] . router[e], SDX_MOE_ROUTE_EXPERTS experts per threadgroup, whose simdgroups
+// (at most SDX_MOE_ROUTE_SGS) share the columns: a single token has too little work for the GPU
+// cores otherwise. Grid (E / SDX_MOE_ROUTE_EXPERTS, tokens).
 kernel void k_moe_logits(device const float* x [[buffer(0)]],
                          device const float4* router [[buffer(1)]],
                          device float* logits [[buffer(2)]], constant SdxMoeParams& p [[buffer(3)]],
                          uint2 tg [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]],
+                         uint sgs [[simdgroups_per_threadgroup]],
+                         uint sg [[simdgroup_index_in_threadgroup]],
                          uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float parts[SDX_MOE_ROUTE_SGS][SDX_MOE_ROUTE_EXPERTS];
   const uint n4 = p.hidden / 4;
   const uint first = tg.x * SDX_MOE_ROUTE_EXPERTS;
   const uint n = min(uint(SDX_MOE_ROUTE_EXPERTS), p.n_experts - first);
   const ulong row = (ulong)tg.y * n4;
   device const float4* w = router + (ulong)first * n4;
   float sum[SDX_MOE_ROUTE_EXPERTS] = {0.0f};
-  for (uint i = lane; i < n4; i += 32) {
+  for (uint i = tid; i < n4; i += 32 * sgs) {
     const float4 v = load_input((device const float4*)x, row + i);
     for (uint e = 0; e < SDX_MOE_ROUTE_EXPERTS; ++e) {
       sum[e] += dot(v, w[(ulong)min(e, n - 1) * n4 + i]);
     }
   }
-  for (uint e = 0; e < n; ++e) {
+  for (uint e = 0; e < SDX_MOE_ROUTE_EXPERTS; ++e) {
     const float s = simd_sum(sum[e]);
     if (lane == 0) {
-      logits[(ulong)tg.y * p.n_experts + first + e] = s;
+      parts[sg][e] = s;
     }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < n) {
+    float s = 0.0f;
+    for (uint i = 0; i < sgs; ++i) {
+      s += parts[i][tid];
+    }
+    logits[(ulong)tg.y * p.n_experts + first + tid] = s;
   }
 }
 
@@ -223,17 +237,6 @@ kernel void k_moe_sort(device const uint* experts [[buffer(0)]], device uint* or
   }
 }
 
-// act[i] = p * silu(gate) * up of the sorted entries i; gate_up rows [gate | up].
-kernel void k_moe_act(device const float* gate_up [[buffer(0)]], device float* act [[buffer(1)]],
-                      device const uint* order [[buffer(2)]],
-                      device const float* probs [[buffer(3)]],
-                      constant SdxMoeParams& p [[buffer(4)]],
-                      uint2 gid [[thread_position_in_grid]]) {
-  device const float* row = gate_up + (ulong)gid.y * (2 * p.inter);
-  act[(ulong)gid.y * p.inter + gid.x] =
-      probs[order[gid.y]] * silu(row[gid.x]) * row[p.inter + gid.x];
-}
-
 // out[t] = the sum of the results of token t's entries, which lie at place[entry] if there are any.
 kernel void k_moe_sum(device const float4* results [[buffer(0)]], device float4* out [[buffer(1)]],
                       device const uint* place [[buffer(2)]],
@@ -302,14 +305,16 @@ static inline uint shared_entry(device const uint* experts, uint top_k, uint ent
   return found;
 }
 
-// SdxMatmulParams::n = rows of one expert. Compiled with kRows = 2: a gate row and the up row of
-// the same unit. Grid (units / simdgroups, entries).
+// SdxMatmulParams::n = rows of one expert. The kRows rows of a simdgroup are the gate and the up
+// row of kRows / 2 units. Grid (units / (kRows / 2 * simdgroups), entries).
 template <typename Loader>
 static inline void moe_gemv_up(Loader w, device const float* x, device float* act,
                                device const uint* experts, device const float* probs,
-                               thread const SdxMatmulParams& p, uint top_k, uint entry, uint unit,
+                               thread const SdxMatmulParams& p, uint top_k, uint entry, uint group,
                                uint lane) {
   const uint inter = p.n / 2;
+  const uint units = kRows / 2;
+  const uint unit = group * units;
   if (unit >= inter) {
     return;
   }
@@ -319,23 +324,26 @@ static inline void moe_gemv_up(Loader w, device const float* x, device float* ac
     return;  // done with the entry of the first token
   }
   const ulong at = (ulong)(entry / top_k) * p.x_stride;
-  const GemvRows rows{(ulong)experts[entry] * p.n + unit, inter, 2};
+  const GemvRows rows{(ulong)experts[entry] * p.n + unit, inter,
+                      inter % units == 0 ? kRows : 2 * min(units, inter - unit)};
   float a[SDX_GEMV_MAX_ROWS] = {0.0f};
   float b[SDX_GEMV_MAX_ROWS] = {0.0f};
   if (both) {
     gemv_add2(w, x, at, at + p.x_stride, rows, p.k, lane, a, b);
-    const float gate = gemv_result(b[0]);
-    const float up = gemv_result(b[1]);
-    if (lane == 0) {
-      store_input(act, (ulong)twin * inter + unit, probs[twin] * silu(gate) * up);
-    }
   } else {
     gemv_add(w, x, at, rows, p.k, lane, a);
   }
-  const float gate = gemv_result(a[0]);
-  const float up = gemv_result(a[1]);
-  if (lane == 0) {
-    store_input(act, (ulong)entry * inter + unit, probs[entry] * silu(gate) * up);
+  for (uint u = 0; u < units && unit + u < inter; ++u) {
+    const float gate = gemv_result(a[2 * u]);
+    const float up = gemv_result(a[2 * u + 1]);
+    const float gate_b = kTwoTokens ? gemv_result(b[2 * u]) : 0.0f;
+    const float up_b = kTwoTokens ? gemv_result(b[2 * u + 1]) : 0.0f;
+    if (lane == 0) {
+      store_input(act, (ulong)entry * inter + unit + u, probs[entry] * silu(gate) * up);
+      if (both) {
+        store_input(act, (ulong)twin * inter + unit + u, probs[twin] * silu(gate_b) * up_b);
+      }
+    }
   }
 }
 
@@ -401,48 +409,91 @@ struct SortedRows {  // sorted entry j itself, for down
   device const float* operator()(ushort j) const { return x + (ulong)j * stride; }
 };
 
-// `gather`: top_k for gate | up, 0 for down. `first`: threadgroups along the columns before these.
-template <typename Loader>
-static inline void moe_gemm(Loader w, device const float* x, device float* y,
-                            device const uint* order, SdxMoeTile t, uint gather, uint first,
-                            thread const SdxMatmulParams& p, threadgroup char* shmem, uint2 tg,
-                            ushort tid, ushort sg) {
-  const uint columns = SDX_GEMM_ROWS(kGemmShape);
-  const uint r0 = (first + tg.y) * columns;
-  const GemmTile tile{t.expert * p.n, r0, ushort(min(columns, p.n - r0)), ushort(t.count)};
-  device float* yt = y + (ulong)t.first * p.y_stride;
-  if (gather != 0) {
-    sdx_gemm<false>(w, GatheredRows{x, order + t.first, gather, p.x_stride}, yt, tile, p, shmem,
-                    tid, sg);
-  } else {
-    sdx_gemm<false>(w, SortedRows{x + (ulong)t.first * p.x_stride, p.x_stride}, yt, tile, p, shmem,
-                    tid, sg);
+// The first half of a tile's columns belongs to gate, the other one to the same units of up, so
+// that their product never leaves the threadgroup: act = p * silu(gate) * up for units [r0, r0 +
+// nr0).
+struct GatedColumns {
+  static constant constexpr bool kStaged = true;
+  device const float* probs;
+  device const uint* order;  // from the tile's first entry on
+  uint inter;
+  uint weight_row(GemmTile tile, ushort column, ushort NR0) const {
+    const ushort half_tile = NR0 / 2;
+    const uint unit = tile.r0 + min(ushort(column % half_tile), ushort(tile.nr0 - 1));
+    return tile.w_row0 + unit + (column < half_tile ? 0 : inter);
   }
+  void store(threadgroup const float* staged, device float* act, GemmTile tile, uint stride,
+             ushort NR0, ushort tid) const {
+    const ushort groups = NR0 / 8;  // of four units
+    const ushort c = 4 * (tid % groups);
+    if (c >= tile.nr0) {
+      return;
+    }
+    for (ushort j = tid / groups; j < tile.nr1; j += SDX_GEMM_THREADS / groups) {
+      threadgroup const float* row = staged + j * NR0 + c;
+      const float4 gate = *(threadgroup const float4*)row;
+      const float4 up = *(threadgroup const float4*)(row + NR0 / 2);
+      *(device float4*)(act + (ulong)j * stride + tile.r0 + c) = probs[order[j]] * silu(gate) * up;
+    }
+  }
+};
+
+// `first`: threadgroups along the columns before these.
+template <typename Loader>
+static inline void moe_gemm_up(Loader w, device const float* x, device float* act,
+                               device const uint* order, device const float* probs, SdxMoeTile t,
+                               uint top_k, uint first, SdxMatmulParams p, threadgroup char* shmem,
+                               uint2 tg, ushort tid, ushort sg) {
+  const uint inter = p.n / 2;
+  p.y_stride = inter;
+  const uint units = SDX_GEMM_ROWS(kGemmShape) / 2;
+  const uint r0 = (first + tg.y) * units;
+  const GemmTile tile{t.expert * p.n, r0, ushort(min(units, inter - r0)), ushort(t.count)};
+  sdx_gemm<false>(w, GatheredRows{x, order + t.first, top_k, p.x_stride},
+                  act + (ulong)t.first * p.y_stride, tile, p, shmem, tid, sg,
+                  GatedColumns{probs, order + t.first, inter});
 }
 
-#define SDX_MOE_GEMM_ARGS                                                                    \
-  constant SdxMatmulParams &args [[buffer(3)]], device const uint *order [[buffer(7)]],      \
-      device const SdxMoeTile *tiles [[buffer(8)]], constant uint &gather [[buffer(9)]],     \
-      constant uint &first [[buffer(10)]], threadgroup char *shmem [[threadgroup(0)]],       \
-      uint2 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]], \
-      ushort sg [[simdgroup_index_in_threadgroup]]
+template <typename Loader>
+static inline void moe_gemm_down(Loader w, device const float* act, device float* y, SdxMoeTile t,
+                                 thread const SdxMatmulParams& p, threadgroup char* shmem, uint2 tg,
+                                 ushort tid, ushort sg) {
+  const uint columns = SDX_GEMM_ROWS(kGemmShape);
+  const uint r0 = tg.y * columns;
+  const GemmTile tile{t.expert * p.n, r0, ushort(min(columns, p.n - r0)), ushort(t.count)};
+  sdx_gemm<false>(w, SortedRows{act + (ulong)t.first * p.x_stride, p.x_stride},
+                  y + (ulong)t.first * p.y_stride, tile, p, shmem, tid, sg);
+}
 
-// The three kernels of one dtype. PLANES: its weight buffers, GEMV / GEMM: the loaders over them.
-#define SDX_MOE_KERNELS(NAME, PLANES, GEMV, GEMM)                                        \
-  kernel void k_moe_gemv_up_##NAME(device const float* x [[buffer(0)]], PLANES,          \
-                                   device float* act [[buffer(2)]], SDX_MOE_GEMV_ARGS) { \
-    const SdxMatmulParams p = sdx_specialized(args);                                     \
-    moe_gemv_up(GEMV, x, act, experts, probs, p, top_k, tg.y, tg.x * sgs + sg, lane);    \
-  }                                                                                      \
-  kernel void k_moe_gemv_down_##NAME(device const float* act [[buffer(0)]], PLANES,      \
-                                     device float* y [[buffer(2)]], SDX_MOE_GEMV_ARGS) { \
-    const SdxMatmulParams p = sdx_specialized(args);                                     \
-    moe_gemv_down(GEMV, act, y, experts, p, top_k, tg.y, tg.x * sgs + sg, lane);         \
-  }                                                                                      \
-  kernel void k_moe_gemm_##NAME(device const float* x [[buffer(0)]], PLANES,             \
-                                device float* y [[buffer(2)]], SDX_MOE_GEMM_ARGS) {      \
-    const SdxMatmulParams p = sdx_specialized(args);                                     \
-    moe_gemm(GEMM, x, y, order, tiles[tg.x], gather, first, p, shmem, tg, tid, sg);      \
+#define SDX_MOE_GEMM_ARGS                                                                     \
+  constant SdxMatmulParams &args [[buffer(3)]], device const SdxMoeTile *tiles [[buffer(8)]], \
+      threadgroup char *shmem [[threadgroup(0)]], uint2 tg [[threadgroup_position_in_grid]],  \
+      ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]]
+
+// The four kernels of one dtype. PLANES: its weight buffers, GEMV / GEMM: the loaders over them.
+#define SDX_MOE_KERNELS(NAME, PLANES, GEMV, GEMM)                                              \
+  kernel void k_moe_gemv_up_##NAME(device const float* x [[buffer(0)]], PLANES,                \
+                                   device float* act [[buffer(2)]], SDX_MOE_GEMV_ARGS) {       \
+    const SdxMatmulParams p = sdx_specialized(args);                                           \
+    moe_gemv_up(GEMV, x, act, experts, probs, p, top_k, tg.y, tg.x * sgs + sg, lane);          \
+  }                                                                                            \
+  kernel void k_moe_gemv_down_##NAME(device const float* act [[buffer(0)]], PLANES,            \
+                                     device float* y [[buffer(2)]], SDX_MOE_GEMV_ARGS) {       \
+    const SdxMatmulParams p = sdx_specialized(args);                                           \
+    moe_gemv_down(GEMV, act, y, experts, p, top_k, tg.y, tg.x * sgs + sg, lane);               \
+  }                                                                                            \
+  kernel void k_moe_gemm_up_##NAME(                                                            \
+      device const float* x [[buffer(0)]], PLANES, device float* act [[buffer(2)]],            \
+      device const uint* order [[buffer(7)]], constant uint& top_k [[buffer(9)]],              \
+      constant uint& first [[buffer(10)]], device const float* probs [[buffer(11)]],           \
+      SDX_MOE_GEMM_ARGS) {                                                                     \
+    const SdxMatmulParams p = sdx_specialized(args);                                           \
+    moe_gemm_up(GEMM, x, act, order, probs, tiles[tg.x], top_k, first, p, shmem, tg, tid, sg); \
+  }                                                                                            \
+  kernel void k_moe_gemm_down_##NAME(device const float* act [[buffer(0)]], PLANES,            \
+                                     device float* y [[buffer(2)]], SDX_MOE_GEMM_ARGS) {       \
+    const SdxMatmulParams p = sdx_specialized(args);                                           \
+    moe_gemm_down(GEMM, act, y, tiles[tg.x], p, shmem, tg, tid, sg);                           \
   }
 
 #define SDX_PLANES_F16 device const half* w [[buffer(1)]]

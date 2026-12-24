@@ -42,9 +42,9 @@ Result<MatmulKernels> load_matmul(MetalDevice& gpu, const backends::metal::ChipP
   if (shape != nullptr && shape->use != format::MatrixUse::kDense) {
     const bool up = shape->use == format::MatrixUse::kExpertGateUp;
     gemv = up ? "k_moe_gemv_up_" : "k_moe_gemv_down_";
-    gemm = "k_moe_gemm_";
+    gemm = up ? "k_moe_gemm_up_" : "k_moe_gemm_down_";
     if (up) {
-      g.rows_per_sg = 2;  // the gate and the up row of a unit
+      g.rows_per_sg += g.rows_per_sg % 2;  // the gate and the up row of each unit
     }
   }
   MatmulKernels k;
@@ -137,7 +137,6 @@ Result<Kernels> Kernels::load(MetalDevice& gpu, const backends::metal::ChipProfi
                           [](const auto& s) { return s.use != format::MatrixUse::kDense; })) {
     wanted.push_back({"k_moe_topk", &k.moe_topk, line});
     wanted.push_back({"k_moe_sort", &k.moe_sort, SDX_MOE_MAX_EXPERTS});
-    wanted.push_back({"k_moe_act", &k.moe_act, line});
     wanted.push_back({"k_moe_sum", &k.moe_sum, line});
     wanted.push_back({"k_moe_channel_rows", &k.moe_channel_rows, line});
     wanted.push_back({"k_moe_gather", &k.moe_gather, kChannelRowsThreads});
@@ -206,6 +205,16 @@ Result<Kernels> Kernels::load(MetalDevice& gpu, const backends::metal::ChipProfi
                                    {SDX_FC_ATTN_HEAD_DIM, h.head_dim}},
                                   kSimdWidth, k.attention_decode.emplace_back());
         !s.is_ok()) {
+      return s;
+    }
+    auto*& token = k.attention_token.emplace_back(nullptr);
+    if (h.head_dim != SDX_ATTN_TOKEN_HEAD_DIM) {
+      continue;
+    }
+    const std::vector<MetalDevice::Constant> heads = {{SDX_FC_ATTN_HEADS, h.n_heads},
+                                                      {SDX_FC_ATTN_KV_HEADS, h.n_kv_heads},
+                                                      {SDX_FC_HALF_INPUT, 1}};
+    if (auto s = get("k_attention_token", heads, kSimdWidth, token); !s.is_ok()) {
       return s;
     }
   }

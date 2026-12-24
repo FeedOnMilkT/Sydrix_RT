@@ -63,8 +63,10 @@ static inline void unpack(Unpack u, device char4* y, device half* scales,
   top = max(simd_max(top), 1.0e-6f);
   const float to_int = 127.0f / top;
   device char4* row = y + (ulong)to * (p.y_stride / 4);
+  auto weights = u.w.row(from);
   for (uint k0 = 16 * lane; k0 < p.k; k0 += 16 * 32) {
-    const Weight4x4 w = u.w.load(from, k0);
+    weights.start(k0);
+    const Weight4x4 w = weights.load(k0);
     for (uint j = 0; j < 4; ++j) {
       row[k0 / 4 + j] = char4(clamp(rint(float4(w[j]) * to_int), -127.0f, 127.0f));
     }

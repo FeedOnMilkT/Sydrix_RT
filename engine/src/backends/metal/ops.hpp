@@ -134,6 +134,11 @@ class MetalOps {
   // `qkv` keep their projected values.
   void qk_prep(BufView qkv, const format::HeadShape& h, const QkSpec& spec, BufView inv_freq,
                const KvView& kv, uint32_t rows, uint32_t pos0);
+  // qk_prep() and attention() of a single token in one dispatch, from the same arguments. False,
+  // and nothing encoded, if there is no kernel for that: the caller then uses those two.
+  bool attention_token(BufView qkv, const format::HeadShape& h, const QkSpec& spec,
+                       BufView inv_freq, const KvView& kv, BufView out, uint32_t pos, float scale,
+                       uint32_t window);
   // Causal GQA attention of the Q heads of fused QKV rows over the last `window` positions of the
   // cache (SDX_ATTN_NO_WINDOW = all); scores are multiplied by `scale`; out [rows, q_width].
   void attention(BufView qkv, const format::HeadShape& h, const KvView& kv, BufView out,
@@ -157,10 +162,9 @@ class MetalOps {
   // of them (0: not chosen), f16 [experts, stride] in channel rows.
   void moe_channel_rows(const MoeRouting& r, std::span<const uint32_t> experts, BufView y,
                         const MoeSpec& spec, uint32_t rows, uint32_t stride);
-  // The whole FFN after moe_sort(). wide: f32 [entries, max(2 inter, hidden)], act: [entries,
-  // inter]
+  // The whole FFN after moe_sort(). act: f32 [entries, inter], results: f32 [entries, hidden].
   void moe_ffn_sorted(BufView x, const format::MatrixPart& gate_up, const format::MatrixPart& down,
-                      const MoeRouting& r, BufView wide, BufView act, BufView out,
+                      const MoeRouting& r, BufView act, BufView results, BufView out,
                       const MoeSpec& spec, uint32_t rows);
   // For the unit that has picked experts, after moe_sort(): the activations of their entries, and
   // out[rows, hidden] += its results times the probabilities.
@@ -190,6 +194,10 @@ class MetalOps {
   // `first`: the weight to start at, the beginning of a row.
   void bind_weight(MTL::ComputeCommandEncoder* e, const format::WeightRef& w, uint64_t elements,
                    uint64_t first = 0);
+  // cos and sin of every angle at `pos`, kept for the layers to come.
+  const SdxRotation& rotation(BufView inv_freq, uint32_t pos);
+  // Simdgroups per threadgroup that scan `keys` cached keys, not more than `most`.
+  [[nodiscard]] uint32_t attention_decode_sgs(uint32_t keys, uint32_t most) const;
   // The kernel for rows that are too few for `gemm`.
   [[nodiscard]] const MatmulKernel& few_rows(const MatmulKernels& kernels, uint32_t rows) const;
   // The products of all entries with the experts stacked in `w`: few tokens entry by entry, or the
@@ -210,6 +218,14 @@ class MetalOps {
   MTL::Buffer* weights_;
   const ChipProfile& profile_;
   bool half_inputs_;
+  struct Rotation {
+    const MTL::Buffer* buf = nullptr;  // of the inverse frequencies
+    uint64_t offset = 0;
+    uint32_t pos = 0;
+    SdxRotation values;
+  };
+  std::array<Rotation, 2> rotations_{};  // global and windowed layers differ in their frequencies
+  uint32_t next_rotation_ = 0;
 };
 
 }  // namespace sydrix::backends::metal

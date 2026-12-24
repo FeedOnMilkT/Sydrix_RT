@@ -168,8 +168,11 @@ void GqaBlock::encode(backends::metal::MetalOps& ops, const BlockIo& io) const {
   if (io.unit != nullptr) {
     io.unit->begin_state();
   }
-  ops.qk_prep(qkv, h, spec, io.rope_inv_freq, kv, io.rows, io.pos0);
-  ops.attention(qkv, h, kv, attn, io.rows, io.pos0, p_.scale(), p_.window);
+  if (io.rows != 1 || !ops.attention_token(qkv, h, spec, io.rope_inv_freq, kv, attn, io.pos0,
+                                           p_.scale(), p_.window)) {
+    ops.qk_prep(qkv, h, spec, io.rope_inv_freq, kv, io.rows, io.pos0);
+    ops.attention(qkv, h, kv, attn, io.rows, io.pos0, p_.scale(), p_.window);
+  }
   if (io.unit != nullptr) {
     io.unit->end_state();
   }

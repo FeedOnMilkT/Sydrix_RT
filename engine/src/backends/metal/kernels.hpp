@@ -57,6 +57,8 @@ struct Kernels {
   MTL::ComputePipelineState* attention = nullptr;
   // k_attention_decode compiled for each ExecutionPlan::head_shapes entry (HeadShape::shape).
   std::vector<InputKernel> attention_decode;
+  // k_attention_token for the same shapes, null where the head is not one it knows.
+  std::vector<MTL::ComputePipelineState*> attention_token;
   MTL::ComputePipelineState* attention_prefill = nullptr;
   MTL::ComputePipelineState* add = nullptr;
   InputKernel swiglu;
@@ -67,7 +69,6 @@ struct Kernels {
   InputKernel moe_logits;
   MTL::ComputePipelineState* moe_topk = nullptr;
   MTL::ComputePipelineState* moe_sort = nullptr;
-  MTL::ComputePipelineState* moe_act = nullptr;
   MTL::ComputePipelineState* moe_sum = nullptr;
   MTL::ComputePipelineState* moe_channel_rows = nullptr;
   MTL::ComputePipelineState* moe_gather = nullptr;

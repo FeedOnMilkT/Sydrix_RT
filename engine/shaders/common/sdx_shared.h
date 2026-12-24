@@ -10,15 +10,19 @@
 #endif
 
 // Launch geometry constants (host dispatch code and kernels must agree).
-#define SDX_GEMV_MAX_ROWS 8         // upper bound of ChipProfile::gemv rows_per_sg
-#define SDX_NORM_THREADS 256        // upper bound of threads per row in k_rmsnorm
-#define SDX_ATTN_MERGE_FLOATS 4096  // threadgroup floats k_attention_decode merges through
-#define SDX_ATTN_MMA_HEAD_DIM 128   // the only head width of k_attention_prefill
-#define SDX_ATTN_MMA_ROWS 32        // query tokens per threadgroup of k_attention_prefill
-#define SDX_ATTN_MMA_THREADS 128    // and its threads (4 simdgroups)
-#define SDX_ATTN_MMA_KEY_BLOCK 32   // keys it reads as one piece of the cache
-#define SDX_CHANNEL_ROWS_SIDE 32    // k_*_channel_rows: threadgroup of side x side threads
-#define SDX_MAX_HEAD_DIM 256        // k_attention keeps head_dim / 32 values per lane
+#define SDX_GEMV_MAX_ROWS 8          // upper bound of ChipProfile::gemv rows_per_sg
+#define SDX_NORM_THREADS 256         // upper bound of threads per row in k_rmsnorm
+#define SDX_ATTN_MERGE_FLOATS 4096   // threadgroup floats k_attention_decode merges through
+#define SDX_ATTN_TOKEN_HEAD_DIM 128  // the only head width of k_attention_token
+#define SDX_ATTN_TOKEN_SGS 28        // and its simdgroups per threadgroup, at most
+// Query heads that share one read of their KV head there.
+#define SDX_ATTN_TOKEN_SHARE(heads, kv_heads) ((heads) / (kv_heads) % 2 == 0 ? 2 : 1)
+#define SDX_ATTN_MMA_HEAD_DIM 128  // the only head width of k_attention_prefill
+#define SDX_ATTN_MMA_ROWS 32       // query tokens per threadgroup of k_attention_prefill
+#define SDX_ATTN_MMA_THREADS 128   // and its threads (4 simdgroups)
+#define SDX_ATTN_MMA_KEY_BLOCK 32  // keys it reads as one piece of the cache
+#define SDX_CHANNEL_ROWS_SIDE 32   // k_*_channel_rows: threadgroup of side x side threads
+#define SDX_MAX_HEAD_DIM 256       // k_attention keeps head_dim / 32 values per lane
 // k_gemm_*, k_moe_gemm_*: one threadgroup (4 simdgroups) computes one tile of the output, K in
 // steps of 32. A weight is dequantized once per tile, so tiles of many tokens are the fastest, but
 // tokens missing from a tile are multiplied all the same. Hence three shapes, n x tokens: 0 is 64 x
@@ -41,7 +45,8 @@
                                                               : SDX_GEMM_OUTPUT_BYTES(shape))
 #define SDX_MOE_MAX_EXPERTS 256  // k_moe_topk, k_moe_sort: experts of one layer
 #define SDX_MOE_MAX_TOP_K 16     // and experts per token
-#define SDX_MOE_ROUTE_EXPERTS 4  // rows of the router per simdgroup of k_moe_logits
+#define SDX_MOE_ROUTE_EXPERTS 4  // k_moe_logits: rows of the router per threadgroup
+#define SDX_MOE_ROUTE_SGS 4      // and simdgroups that share them, at most
 #define SDX_SAMPLE_GROUPS 64     // threadgroups of k_sample_topk: each scans a slice of the vocab
 #define SDX_SAMPLE_THREADS 256   // threads per threadgroup of both sampling kernels
 #define SDX_SAMPLE_MAX_K 64      // largest top-k the GPU sampler handles
@@ -116,6 +121,27 @@ struct SdxAttentionParams {
   uint32_t out_stride;
   float scale;
   uint32_t window;
+};
+
+// k_attention_token: QK norm, rotation (of the whole head), KV store and attention of the token at
+// `pos`. Flags are 0 or 1; the rest as in the two structs above.
+struct SdxAttentionTokenParams {
+  uint32_t pos;
+  uint32_t capacity;
+  uint32_t window;
+  uint32_t rotary;
+  uint32_t neox;
+  uint32_t qk_norm;
+  float eps;
+  float offset;
+  float scale;
+};
+
+// The angles of one position, for every pair of dims. All layers and simdgroups need the same ones,
+// so the host works them out once per token.
+struct SdxRotation {
+  float cosines[SDX_ATTN_TOKEN_HEAD_DIM / 2];
+  float sines[SDX_ATTN_TOKEN_HEAD_DIM / 2];
 };
 
 struct SdxEmbedParams {
@@ -251,6 +277,8 @@ static_assert(sizeof(SdxMatmulParams) == 24, "SdxMatmulParams layout changed");
 static_assert(sizeof(SdxRmsNormParams) == 16, "SdxRmsNormParams layout changed");
 static_assert(sizeof(SdxQkPrepParams) == 48, "SdxQkPrepParams layout changed");
 static_assert(sizeof(SdxAttentionParams) == 40, "SdxAttentionParams layout changed");
+static_assert(sizeof(SdxAttentionTokenParams) == 36, "SdxAttentionTokenParams layout changed");
+static_assert(sizeof(SdxRotation) == 512, "SdxRotation layout changed");
 static_assert(sizeof(SdxEmbedParams) == 8, "SdxEmbedParams layout changed");
 static_assert(sizeof(SdxSwigluParams) == 16, "SdxSwigluParams layout changed");
 static_assert(sizeof(SdxMoeParams) == 68, "SdxMoeParams layout changed");
