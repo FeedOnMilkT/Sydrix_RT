@@ -3,14 +3,14 @@ title: "ADR-015: 权重运行时传入——GPU 解包，ANE 做乘法"
 slug: "adr-015-run-time-weights"
 source: "local"
 status: "draft"
-updated: "2026-12-23"
+updated: "2026-12-25"
 tags: [adr, p5, ane, moe, prefill, heterogeneous, scheduling, metal]
 summary: "MoE 的 prefill 不再把权重固化进 ANE 图：图只有形状，权重是输入，由 GPU 在调用前从 .sdx 解包成 int8。Mellum2.1-12B 在 M2 Pro 上 1024 token 从 1262 ms 降到 800 ms（1.58×），平衡点约 240 token，不丢 token；系统多锁定约 0.4 GiB。记录 ANE int8 乘法会静默算错的条件、Metal 不在两条队列之间切换的问题、两块的固定次序，以及精度的测法。"
 ---
 
 # ADR-015：权重运行时传入——GPU 解包，ANE 做乘法
 
-> 适用于 MoE。稠密模型仍按 [ADR-010](adr-010-p3-ane-prefill-split.md)、[ADR-014](adr-014-calibration-v2.md)（权重固化在图里）。磁盘格式见 [`ane-artifacts.md`](../../specs/ane-artifacts.md) §6。
+> 最初为 MoE 而做；2026-12-25 起适用于所有模型（见 ⑥）。ADR-010、ADR-014 的权重固化在图里的做法只留给已经存在的产物。磁盘格式见 [`ane-artifacts.md`](../../specs/ane-artifacts.md) §6。
 
 ## 背景
 
@@ -143,6 +143,12 @@ ADR-010 的「top-1 ≥ 99%」不适用于 MoE：微小的误差会让 token 换
    另一个会话用自己的副本独立复测，只装 256 一档：1085 / 1081 → 198 / 189 MiB，速度也没有变差；只拆编码器、不打时间戳仍要 909 MiB。它还发现纯 GPU 的 prefill 有同样的问题，分开后少约 150 MiB（[ADR-016](adr-016-memory-for-both-units.md) ①）。
 
 2. **内存账本先把余量全部留给其他程序**（上限 2 GiB，ADR-007 ②），ANE 只能用超出的部分。装下模型后只剩约 1.5 GiB 时，ANE 永远分不到。用户已决定（2026-12-23）让 ANE 也动用余量，下限 1 GiB 不变，见 [ADR-016](adr-016-memory-for-both-units.md) ⑥。
+
+### ⑥ 任何模型都用同一种图
+
+每个 Block 都通过 `Block::product()` 交出它的全部权重矩阵（gqa、各种 delta net、Mamba-2、两种稠密 FFN），引擎不看是哪个模型。校准因此也不需要知道架构：`Sdx.products()` 从 .sdx 的张量表取各层 `attn.*` 的量化矩阵，和不是 MoE 的层的 `ffn.*` 的量化矩阵（行分块的合并成一张），同一形状的只做一张图；没有混合器或没有 FFN 的层自然没有对应的矩阵。没有专家的模型，集合里只有 `product` 图，`experts_head` 为 0。
+
+行数超过 16384 的矩阵（Qwen3.5 `ffn.gate_up` 18432、`attn.proj` 16448，Nemotron `attn.proj` 17504）：图里把它切成 `groups` 块，每块各算同一份 `x`（`products.json` v4）。没有选「前面几行给图、其余给 GPU」，因为输出的搬运核只能把整行通道写回连续的行，部分行要改着色器；分块则是 `matrices` 维，`experts` 图早就这样用，GPU 的解包和回写都不变。引擎里只多了：图的端口按 `groups` 排，`x` 搬 `groups` 次。块数多的图成本由校准实测，不够快就不装。
 
 ## 后果
 

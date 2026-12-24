@@ -5,23 +5,14 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import calibrate_products as c
+import fake_sdx
 from pass_plan import Variant
 
-MATRICES = [  # the mixers of a hybrid model, a matrix in two parts among them
-    {"name": "layers.0.attn.proj.part0", "dtype": "q4_k", "shape": [8208, 1536]},
-    {"name": "layers.0.attn.proj.part1", "dtype": "q6_k", "shape": [2048, 1536]},
-    {"name": "layers.0.attn.o", "dtype": "q4_k", "shape": [1536, 2048]},
-    {"name": "layers.0.attn.conv", "dtype": "f32", "shape": [6144, 4]},
-    {"name": "layers.0.attn.o_norm", "dtype": "f32", "shape": [128]},
-    {"name": "layers.0.ffn.gate_up", "dtype": "q4_k", "shape": [9216, 1536]},
-    {"name": "layers.1.attn.down", "dtype": "q4_k", "shape": [848, 1536]},
-    {"name": "layers.1.attn.o", "dtype": "q4_k", "shape": [1536, 2048]},
-    {"name": "lm_head", "dtype": "q6_k", "shape": [157184, 1536]},
-]
 SHAPES = SimpleNamespace(
-    hidden=2304, inter=896, products=[(5120, 2304), (2304, 4096)], shrink=4,
-    busiest={512: [0.5] * 64}, side={n: 0 for n in c.SIZES},
+    hidden=2304, experts=(2304, 896), calls=c.CALLS, products=[(5120, 2304), (2304, 4096)],
+    shrink=4, busiest={512: [0.5] * 64}, side={n: 0 for n in c.SIZES},
 )  # fmt: skip
+DENSE = SimpleNamespace(**vars(SHAPES) | {"experts": None, "calls": (0,)})
 
 
 def calibration() -> c.Calibration:
@@ -40,8 +31,33 @@ def turns(wall_s: float) -> list[dict]:
 
 
 class Memory(unittest.TestCase):
-    def test_the_big_matrices_of_any_mixer_get_graphs(self):
-        self.assertEqual(c.big_products(MATRICES), [(10256, 1536), (1536, 2048)])
+    def test_the_big_matrices_of_any_model_get_graphs(self):
+        # By the work they make in all layers; what is under a tenth of it is too little.
+        self.assertEqual(
+            c.big_products(fake_sdx.qwen35()),
+            [(18432, 2560), (16448, 2560), (2560, 9216)],
+        )
+        self.assertEqual(
+            c.big_products(fake_sdx.nemotron()),
+            [(17504, 3136), (12544, 3136), (3136, 12544), (3136, 7680)],
+        )
+
+    def test_matrices_that_do_not_fit_a_tensor_are_cut_into_blocks(self):
+        self.assertEqual([c.groups_of(n) for n in (2560, 12544, 16384, 16385, 17504, 18432)],
+                         [1, 1, 1, 2, 2, 2])  # fmt: skip
+        products = [(18432, 2560), (2560, 9216)]
+        shapes = SimpleNamespace(**vars(DENSE) | {"products": products})
+        found = {g["rows"]: g for g in c.graphs_of(Variant(256, 0, 0, 2), shapes)}
+        self.assertEqual(found[18432]["groups"], 2)
+        self.assertNotIn("groups", found[2560])
+        # Two blocks of 9216 rows, each with its own copy of x.
+        weights, rest = c.surfaces_of(found[18432])
+        self.assertEqual(weights, c.surface(2, 9216, 2560, 1) + c.surface(2, 9216, 1, 2))
+        self.assertEqual(rest, c.surface(2, 2560, 256, 2) + c.surface(2, 9216, 256, 2))
+        # A last block that is short is padded.
+        odd = {"kind": "product", "rows": 16385, "cols": 64, "tokens": 64, "groups": 2}
+        weights = c.surface(2, 8193, 64, 1) + c.surface(2, 8193, 1, 2)
+        self.assertEqual(c.surfaces_of(odd)[0], weights)
 
     def test_sets_share_weights_but_not_activations(self):
         run = calibration()
@@ -135,7 +151,44 @@ class Artifact(unittest.TestCase):
         for g in found["graphs"]:
             self.assertTrue((folder / g["file"]).is_dir())
         self.assertEqual({g["kind"] for g in found["graphs"]}, {"product", "experts"})
-        self.assertEqual((doc["version"], doc["context_ms"], found["context_ms"]), (3, 0.0, 0.0))
+        self.assertEqual((doc["version"], doc["context_ms"], found["context_ms"]), (4, 0.0, 0.0))
+
+
+class Graph(unittest.TestCase):
+    def test_blocks_are_one_matrix_below_the_other(self):
+        whole = c.weightless.product_shapes(2560, 9216, 256)
+        self.assertEqual(whole["w"], (1, 1, 2560, 9216))
+        self.assertEqual((whole["x"], whole["y"]), ((1, 1, 9216, 256), (1, 1, 2560, 256)))
+        cut = c.weightless.product_shapes(18432, 2560, 512, 2)
+        self.assertEqual(cut["w"], (1, 2, 9216, 2560))
+        self.assertEqual(cut["w_scale"], (1, 2, 9216, 1))
+        self.assertEqual((cut["x"], cut["y"]), ((1, 2, 2560, 512), (1, 2, 9216, 512)))
+        self.assertEqual(c.weightless.product_shapes(16385, 64, 64, 2)["y"], (1, 2, 8193, 64))
+
+
+class Dense(unittest.TestCase):
+    def test_a_model_without_experts_has_graphs_for_matrices_only(self):
+        run = calibration()
+        run.shapes = DENSE
+        folder = run.artifact("x", [Variant(256, 0, 0, 2)]) / "ane" / "q4" / "coreml-8bit"
+        doc = json.loads((folder / "products.json").read_text())
+        found = doc["sets"][0]
+        self.assertEqual({g["kind"] for g in found["graphs"]}, {"product"})
+        self.assertEqual((found["experts_head"], doc["version"]), (0, 4))
+
+    def test_only_the_matrices_are_measured(self):
+        run, timed = calibration(), []
+        run.shapes = DENSE
+        run.alone_runs, run.engine = [], SimpleNamespace(seconds=lambda *_: [{}])
+        run.time = timed.extend
+        run.choose = lambda *_: [c.Timed(Variant(512, 0, 0, 2), {512: 1.0})]
+        run.measure([512], [512], 0)
+        self.assertEqual({(v.calls, v.head) for v in timed}, {(0, 0)})
+        self.assertEqual({v.products for v in timed}, {1, 2})
+
+    def test_a_model_with_nothing_to_hand_over_is_refused(self):
+        with self.assertRaises(SystemExit):
+            c.Shapes(fake_sdx.sdx(64, [{"mixer": {"kind": "gqa"}}], []))
 
 
 class Verdict(unittest.TestCase):

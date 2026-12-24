@@ -17,9 +17,10 @@ Curve = dict[int, float]  # tokens -> ms
 
 @dataclass(frozen=True)
 class Variant:
-    """What a set of graphs hands over: chunks of up to `tokens`, the busiest experts in `calls`
-    calls, `head` eighths of the others' first product before the GPU turns to the other chunk, and
-    the `products` largest of the mixers' matrices."""
+    """What a set of graphs hands over: chunks of up to `tokens`, the `products` largest matrices
+    of the Blocks and, for a mixture of experts, the busiest experts in `calls` calls and `head`
+    eighths of the others' first product before the GPU turns to the other chunk (a model without
+    experts has 0 of both)."""
 
     tokens: int
     calls: int

@@ -1,7 +1,9 @@
-"""Calibrates what prefill hands to the Neural Engine, for one model on this Mac (ADR-010).
+"""Calibrates what prefill hands to the Neural Engine, for one model on this Mac.
 
-A mixture of experts gets graphs without weights instead (calibrate_products.py), unless
---stored-experts asks for what follows.
+Every model gets graphs without weights (calibrate_products.py, ADR-015): they need nothing from
+the architecture but the shapes of the matrices in the .sdx header. What follows, graphs with the
+weights baked in (ADR-010, ADR-014), is still made with --baked-in, for models in which every layer
+has a mixer and an FFN; the engine reads what it made before.
 
   1. Candidates. Every layer's QKV projection. Of dense FFNs the share of units that the roofline
      model finds fastest (split_model.py); of mixtures the experts that real text is sent to most.
@@ -16,9 +18,11 @@ A mixture of experts gets graphs without weights instead (calibrate_products.py)
      with which all texts are still accurate enough (tools/eval/quality.py).
   4. The whole is timed again, and installed if it is faster than the GPU alone.
 
-Usage: scripts/dev ane-calibrate <model-id>[:<quant>] [--memory MIB] [--weights int8|int4]
+Usage: scripts/dev ane-calibrate <model-id>[:<quant>] [--memory MIB] [--sizes 256,512]
+       scripts/dev ane-calibrate <model-id>[:<quant>] --baked-in [--weights int8|int4]
                                      [--framework coreml|coreai]
-Needs $SYDRIX_HOME/calib/<chip-id>/roofline.json (scripts/dev roofline) for a dense model.
+--baked-in needs $SYDRIX_HOME/calib/<chip-id>/roofline.json (scripts/dev roofline) for a dense
+model.
 Writes under $SYDRIX_HOME/calib/<chip-id>/<model-id>/ane/<quant>/:
   <framework>-<bits>bit/  the chosen graphs, instead of any other framework's; none if the GPU
                           alone is as fast
@@ -451,11 +455,12 @@ def main() -> None:
     parser.add_argument("--like-decode", action="store_true",
                         help="also accept what is as close to the GPU's prefill as the GPU's own\n"
                              "decode, instead of ADR-010's 99%% close tokens")  # fmt: skip
-    parser.add_argument("--stored-experts", action="store_true",
-                        help="mixtures: graphs with weights, of the busiest experts")  # fmt: skip
+    parser.add_argument("--baked-in", action="store_true",
+                        help="graphs with the weights in them (ADR-010, ADR-014) instead of\n"
+                             "graphs without; --weights, --framework: for these only")  # fmt: skip
     parser.add_argument("--sizes", type=lambda s: [int(n) for n in s.split(",")],
                         default=calibrate_products.SIZES,
-                        help="mixtures: tokens of the chunks to try")  # fmt: skip
+                        help="tokens of the chunks to try")  # fmt: skip
     parser.add_argument("--keep", type=Path, help="write the graphs here instead of installing")
     args = parser.parse_args()
 
@@ -467,10 +472,15 @@ def main() -> None:
     chip_dir = sydrix_home() / "calib" / chip_id()
     calib_dir = args.keep or chip_dir / Sdx(sdx_path).header["model_id"]
     calib_dir.mkdir(parents=True, exist_ok=True)
-    if Sdx(sdx_path).mixture() is not None and not args.stored_experts:
+    if not args.baked_in:
         memory = args.memory * 2**20 if args.memory else None
         calibrate_products.calibrate(sdx_path, calib_dir, memory, args.sizes)
         return
+    sdx = Sdx(sdx_path)
+    if any(not (sdx.layer(i).get("mixer") and sdx.layer(i).get("ffn"))
+           for i in range(sdx.arch["n_layers"])):  # fmt: skip
+        sys.exit("graphs with weights in them need a mixer and an FFN in every layer: "
+                 "calibrate without --baked-in")  # fmt: skip
     # Candidates live beside their final place, where the engine does not look.
     with tempfile.TemporaryDirectory(dir=calib_dir, prefix=".calibrating-") as tmp:
         run = Calibration(args, sdx_path, Path(tmp))

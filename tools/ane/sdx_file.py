@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import struct
 from pathlib import Path
 
@@ -34,7 +35,7 @@ class Sdx:
         return self.header["arch"]
 
     def layer(self, i: int) -> dict:
-        """The {mixer, ffn} description of a layer; a missing or null part is one it does not have."""
+        """The {mixer, ffn} description of a layer; a missing or null part is one it lacks."""
         layers = self.arch["layers"]  # all of them, or a pattern that repeats
         pattern = layers["pattern"] if isinstance(layers, dict) else layers
         return pattern[i % len(pattern)]
@@ -43,6 +44,25 @@ class Sdx:
         """The description of the mixture-of-experts FFN, which need not be in every layer."""
         ffns = (self.layer(i).get("ffn") for i in range(self.arch["n_layers"]))  # null: none
         return next((f for f in ffns if f and f["kind"] == "moe"), None)
+
+    def products(self) -> dict[str, tuple[int, int]]:
+        """[rows, cols] of every quantized matrix that a Block hands to another compute unit
+        (ADR-015), by its name without row parts: the mixers' (`layers.<i>.attn.*`) and those of a
+        layer's FFN unless it is a mixture of experts (`layers.<i>.ffn.*`), whose experts are
+        stacked in matrices of their own kind. Which tensors there are comes from the header alone,
+        so it is the same for every model; a layer may lack a mixer or an FFN."""
+        found: dict[str, tuple[int, int]] = {}
+        for t in self.header["tensors"]:
+            m = re.fullmatch(r"layers\.(\d+)\.(attn|ffn)\.(.+?)(\.part\d+)?", t["name"])
+            if not m or len(t["shape"]) != 2 or t["dtype"] not in PLANES:
+                continue
+            layer, role = int(m[1]), m[2]
+            if role == "ffn" and (self.layer(layer).get("ffn") or {}).get("kind") == "moe":
+                continue
+            whole = f"layers.{layer}.{role}.{m[3]}"
+            rows, cols = t["shape"]
+            found[whole] = (found.get(whole, (0, 0))[0] + rows, cols)
+        return found
 
     def parts(self, name: str) -> list[dict]:
         """The tensor itself, or its row parts."""

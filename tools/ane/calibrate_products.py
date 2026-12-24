@@ -1,9 +1,11 @@
-"""Calibrates which matrix products of prefill the Neural Engine takes, for a mixture of experts on
-this Mac (ADR-014, ADR-015).
+"""Calibrates which matrix products of prefill the Neural Engine takes, for any model on this Mac
+(ADR-014, ADR-015).
 
-  1. Candidates: graphs without weights for chunks of several sizes. Everything but the size is
-     tried out in the engine on real text: how many calls the busiest experts get, and how much of
-     the other experts the GPU computes before it turns to the second chunk.
+  1. Candidates: graphs without weights for chunks of several sizes, for the largest matrices that
+     the model's Blocks hand over (found in the .sdx header, whatever the architecture) and, for a
+     mixture of experts, for its busiest experts. Everything but the size is tried out in the
+     engine on real text: how many calls the busiest experts get, and how much of the other experts
+     the GPU computes before it turns to the second chunk.
   2. Every candidate is timed on the prompts it is for, in turn with the GPU alone.
   3. pass_plan.py picks the sets of graphs with which the prompts of the evaluation's conversations
      (tools/eval/scenarios.json) take the least time within the memory.
@@ -15,7 +17,7 @@ this Mac (ADR-014, ADR-015).
 What the engine reads, products.json, holds these measurements: it plans every prefill from them.
 
 Usage: scripts/dev ane-calibrate <model-id>[:<quant>] [--memory MIB] [--sizes 256,512] [--keep DIR],
-which calls this for every mixture.
+which calls this for every model.
 Writes under $SYDRIX_HOME/calib/<chip-id>/<model-id>/ane/<quant>/:
   coreml-8bit/products.json, *.mlmodelc   the chosen sets; none if the GPU alone is as fast
   plan-products.json                      every measurement and the choice
@@ -50,7 +52,9 @@ from common import REPO_ROOT  # noqa: E402
 Json = dict
 
 SIZES = (128, 192, 256, 384, 512, 640, 768, 1024)  # tokens of a chunk
-CALLS = (1, 2, 3)
+CALLS = (1, 2, 3)  # of the experts; a model without a mixture has none (Variant.calls = 0)
+# Channels in one tensor of the Neural Engine. A matrix with more rows is cut into blocks.
+MAX_CHANNELS = 16384
 HEAD = 6  # eighths
 OTHER_HEADS = (4, 8)
 EXPERTS = 4  # in one call
@@ -75,11 +79,14 @@ class Shapes:
     """Of the matrices that the graphs are for."""
 
     def __init__(self, sdx: Sdx) -> None:
+        self.hidden = sdx.arch["hidden"]
         ffn = sdx.mixture()
-        if ffn is None:
-            raise SystemExit("the graphs without weights are for mixtures of experts")
-        self.hidden, self.inter = sdx.arch["hidden"], ffn["expert_intermediate"]
-        self.products = big_products(sdx.tensors.values())
+        # (hidden, intermediate units of one expert), or None: no experts' graph.
+        self.experts = (self.hidden, ffn["expert_intermediate"]) if ffn else None
+        self.calls = CALLS if self.experts else (0,)
+        self.products = big_products(sdx)
+        if not self.products and not self.experts:
+            raise SystemExit("no matrix of this model is large enough for a graph")
         # What learn() finds:
         self.busiest: dict[int, list[float]] = {}  # by tokens of a chunk: shares of the experts
         self.side: dict[int, int] = {}  # bytes for a second chunk, by its tokens
@@ -100,37 +107,42 @@ def expert_rows(busiest: dict[int, list[float]], tokens: int, experts: int) -> i
     return min(tokens, max(1, round(mean / ROWS_STEP)) * ROWS_STEP)
 
 
-def big_products(tensors: Iterable[Json]) -> list[tuple[int, int]]:
-    """[rows, cols] of the mixers' matrices that are worth a graph, the most work first. Which
-    matrices a mixer has is up to its kind, so they are found by their size: a prefill multiplies
-    every token with each of them once."""
-    matrices: dict[str, tuple[int, int]] = {}
-    for t in tensors:
-        layer, _, name = t["name"].partition(".attn.")
-        if name and len(t["shape"]) == 2 and t["dtype"] not in ("f16", "f32"):
-            whole = f"{layer}.{name.partition('.part')[0]}"
-            rows, cols = t["shape"]
-            matrices[whole] = (matrices.get(whole, (0, 0))[0] + rows, cols)
+def groups_of(rows: int) -> int:
+    """The blocks that a matrix of `rows` rows is cut into: a graph has no tensor with more rows
+    than the Neural Engine has channels."""
+    return -(-rows // MAX_CHANNELS)
+
+
+def big_products(sdx: Sdx) -> list[tuple[int, int]]:
+    """[rows, cols] of the matrices that are worth a graph, the most work first. Which matrices a
+    Block has is up to its kind, so they are found by their size (Sdx.products): a prefill
+    multiplies every token with each of them once. One graph serves all matrices of a shape."""
     work: dict[tuple[int, int], int] = {}
-    for rows, cols in matrices.values():
-        work[rows, cols] = work.get((rows, cols), 0) + rows * cols
+    for rows, cols in sdx.products().values():
+        if cols <= MAX_CHANNELS:  # the columns are the channels of x
+            work[rows, cols] = work.get((rows, cols), 0) + rows * cols
     least = PRODUCT_SHARE * sum(work.values())
     return sorted((s for s, w in work.items() if w >= least), key=lambda s: -work[s])
 
 
 def graphs_of(v: Variant, shapes: Shapes, graph_bytes: int = GRAPH_BYTES) -> list[Json]:
     """The manifest's entries for a set of graphs."""
-    out: list[Json] = [
-        {"kind": "product", "rows": rows, "cols": cols, "tokens": v.tokens, "bytes": graph_bytes,
-         "file": f"product-{rows}x{cols}x{v.tokens}.mlmodelc"}
-        for rows, cols in shapes.products[: v.products]
-    ]  # fmt: skip
-    tokens = expert_rows(shapes.busiest, v.tokens, EXPERTS * v.calls)
-    out.append(
-        {"kind": "experts", "experts": EXPERTS, "hidden": shapes.hidden, "inter": shapes.inter,
-         "tokens": tokens, "calls": v.calls, "shrink": shapes.shrink, "bytes": graph_bytes,
-         "file": f"experts-{EXPERTS}x{shapes.hidden}x{shapes.inter}x{tokens}.mlmodelc"}
-    )  # fmt: skip
+    out: list[Json] = []
+    for rows, cols in shapes.products[: v.products]:
+        groups = groups_of(rows)
+        out.append(
+            {"kind": "product", "rows": rows, "cols": cols, "tokens": v.tokens,
+             "bytes": graph_bytes, "file": f"product-{rows}x{cols}x{v.tokens}.mlmodelc",
+             **({"groups": groups} if groups > 1 else {})}
+        )  # fmt: skip
+    if shapes.experts:
+        hidden, inter = shapes.experts
+        tokens = expert_rows(shapes.busiest, v.tokens, EXPERTS * v.calls)
+        out.append(
+            {"kind": "experts", "experts": EXPERTS, "hidden": hidden, "inter": inter,
+             "tokens": tokens, "calls": v.calls, "shrink": shapes.shrink, "bytes": graph_bytes,
+             "file": f"experts-{EXPERTS}x{hidden}x{inter}x{tokens}.mlmodelc"}
+        )  # fmt: skip
     return out
 
 
@@ -143,8 +155,10 @@ def surfaces_of(g: Json) -> tuple[int, int]:
     """Bytes of a graph's weights for one call, and of its other inputs and outputs."""
     t = g["tokens"]
     if g["kind"] == "product":
-        weights = surface(1, g["rows"], g["cols"], 1) + surface(1, g["rows"], 1, 2)
-        return weights, surface(1, g["cols"], t, 2) + surface(1, g["rows"], t, 2)
+        groups = g.get("groups", 1)
+        rows = -(-g["rows"] // groups)  # of a block
+        weights = surface(groups, rows, g["cols"], 1) + surface(groups, rows, 1, 2)
+        return weights, surface(groups, g["cols"], t, 2) + surface(groups, rows, t, 2)
     n, hidden, inter = g["experts"], g["hidden"], g["inter"]
     weights = sum(
         surface(n, rows, cols, 1) + surface(n, rows, 1, 2)
@@ -157,7 +171,7 @@ def manifest(sets: Sequence[Json], alone: dict[int, float], context_ms: float, w
              about: Json) -> Json:  # fmt: skip
     return {
         "format": "sydrix-ane-products",
-        "version": 3,
+        "version": 4,
         "framework": "coreml",
         "about": about,
         "alone_ms": [[n, round(ms, 3)] for n, ms in sorted(alone.items())],
@@ -259,7 +273,7 @@ class Calibration:
         if out.exists():
             return
         if g["kind"] == "product":
-            graph = weightless.product_graph(g["rows"], g["cols"], g["tokens"])
+            graph = weightless.product_graph(g["rows"], g["cols"], g["tokens"], g.get("groups", 1))
         else:
             graph = weightless.experts_graph(g["experts"], g["hidden"], g["inter"], g["tokens"],
                                              g["shrink"])  # fmt: skip
@@ -293,6 +307,8 @@ class Calibration:
         seen = self.engine.run(["--routes", str(path)], None)["routes"]
         self.shapes.learn(seen)
         self.record["seen"] = {k: seen[k] for k in ("busiest", "largest")}
+        if not self.shapes.experts:
+            return
         rows = {n: expert_rows(self.shapes.busiest, n, 2 * EXPERTS) for n in self.shapes.busiest}
         self.say(f"the {2 * EXPERTS} busiest experts get {rows} tokens each; results of up to "
                  f"{seen['largest']:.3g} are divided by {self.shapes.shrink}")  # fmt: skip
@@ -351,7 +367,8 @@ class Calibration:
             ratios = {n: paired(alone[n]["all_s"], shared[n]["all_s"]) for n in prompts}
             self.ratios[v] = ratios
             self.record["timed"].append({"variant": asdict(v), "alone": alone, "shared": shared})
-            self.say(f"{size} tokens, {v.products} matrices, {v.calls} calls, head {v.head}: "
+            experts = f", {v.calls} calls, head {v.head}" if self.shapes.experts else ""
+            self.say(f"{size} tokens, {v.products} matrices{experts}: "
                      + ", ".join(f"{n}: {alone[n]['s'] * 1e3:.0f} -> {alone[n]['s'] * r * 1e3:.0f}"
                                  for n, r in ratios.items()) + " ms")  # fmt: skip
 
@@ -377,14 +394,17 @@ class Calibration:
     def measure(self, sizes: Sequence[int], prompts: list[int], memory: int) -> list[Timed]:
         long = 2 * max(sizes)
         self.alone_runs.append(self.engine.seconds([*SHORT, long, 2 * long], [[]], None, ROUNDS)[0])
+        head = HEAD if self.shapes.experts else 0
         for size in sizes:
-            self.time([Variant(size, calls, HEAD, len(self.shapes.products)) for calls in CALLS])
+            self.time([Variant(size, calls, head, len(self.shapes.products))
+                       for calls in self.shapes.calls])  # fmt: skip
         # Once the Neural Engine is what the GPU waits for, a smaller matrix is better off with it.
         for s in self.choose(prompts, memory):
             if fewer := [replace(s.variant, products=n) for n in range(1, s.variant.products)]:
                 self.time(fewer)
-        for s in self.choose(prompts, memory):
-            self.time([replace(s.variant, head=head) for head in OTHER_HEADS])
+        if self.shapes.experts:
+            for s in self.choose(prompts, memory):
+                self.time([replace(s.variant, head=other) for other in OTHER_HEADS])
         return self.choose(prompts, memory)
 
     def lock(self, chosen: list[Timed], memory: int) -> bool:
