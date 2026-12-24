@@ -14,8 +14,12 @@
 
 namespace sydrix::runtime {
 
+// A layer is a mixer, an FFN or both, in that order, each behind a pre-norm of its own. What the
+// layer lacks is null, and so is its norm: every use of the Blocks below goes through
+// each_block() or tests the pointer.
 struct LayerPlan {
-  format::WeightRef attn_norm, ffn_norm;  // pre-norms, applied by the layer loop
+  format::WeightRef attn_norm, ffn_norm;  // pre-norms, applied by the layer loop; bound iff the
+                                          // mixer / the FFN is there
   std::unique_ptr<blocks::Block> mixer;
   std::unique_ptr<blocks::Block> ffn;
   // What the Neural Engine can take over of `ffn`, if anything, and what is left to the GPU then;
@@ -25,6 +29,17 @@ struct LayerPlan {
   bool mixer_projected = false;           // the Neural Engine can do the mixer's input_projection()
   uint64_t state_bytes_per_position = 0;  // mixer state, then ffn state
   uint32_t rope_offset = 0;               // where the mixer's table starts in rope_inv_freq()
+
+  // `fn(const Block&)` for each Block of the layer, the mixer first.
+  template <typename Fn>
+  void each_block(Fn&& fn) const {
+    if (mixer != nullptr) {
+      fn(*mixer);
+    }
+    if (ffn != nullptr) {
+      fn(*ffn);
+    }
+  }
 };
 
 // Chunks of 512 tokens fill the tiles of any dense matrix. Longer ones only cost memory unless a

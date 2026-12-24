@@ -853,6 +853,10 @@ class FfnTap final : public sydrix::runtime::ForwardTap {
     if (name == "embd" || name.ends_with(".out")) {
       x_.assign(data, data + size_t{rows} * width);
       layer_ = name == "embd" ? 0 : layer_ + 1;
+      // A layer without a mixer sends x itself into its FFN.
+      if (!first_.empty() && layer_ < arch_.layers.size() && !arch_.layers[layer_].mixer.present()) {
+        keep_first(x_, {}, width);
+      }
       return;
     }
     if (name.ends_with(".ffn_out")) {
@@ -863,11 +867,7 @@ class FfnTap final : public sydrix::runtime::ForwardTap {
     if (!name.ends_with(".attn_out") || first_.empty()) {
       return;
     }
-    auto& first = first_[layer_];
-    const size_t missing = size_t{kStateTokens} * width - first.size();
-    for (size_t i = 0; i < std::min(missing, x_.size()); ++i) {
-      first.push_back(x_[i] + data[i]);
-    }
+    keep_first(x_, {data, size_t{rows} * width}, width);
   }
 
   void on_routes(std::span<const uint32_t> chosen, uint32_t per_token, uint32_t experts) override {
@@ -878,6 +878,15 @@ class FfnTap final : public sydrix::runtime::ForwardTap {
   }
 
  private:
+  // The first tokens of x + `delta` (x alone without one), of the layer at hand.
+  void keep_first(const std::vector<float>& x, std::span<const float> delta, uint32_t width) {
+    auto& first = first_[layer_];
+    const size_t missing = size_t{kStateTokens} * width - first.size();
+    for (size_t i = 0; i < std::min(missing, x.size()); ++i) {
+      first.push_back(delta.empty() ? x[i] : x[i] + delta[i]);
+    }
+  }
+
   const sydrix::core::ArchDescriptor& arch_;
   std::ofstream states_;
   std::vector<std::vector<float>> first_;  // by layer, of the text at hand

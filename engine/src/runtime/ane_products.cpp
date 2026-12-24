@@ -143,7 +143,7 @@ uint32_t most_tokens(const format::AneProducts& m) {
   return most;
 }
 
-// Of xn, and of mix_out.
+// Of xn.
 uint64_t residual_bytes(const ExecutionPlan& plan, uint32_t rows) {
   return uint64_t{rows} * plan.arch.hidden * sizeof(float);
 }
@@ -173,7 +173,7 @@ std::optional<ProductsArtifact> find_products(
 }
 
 uint64_t AneProducts::side_bytes(const ExecutionPlan& plan, uint32_t rows) {
-  return 2 * residual_bytes(plan, rows) + plan.scratch_bytes(rows);
+  return residual_bytes(plan, rows) + plan.scratch_bytes(rows);
 }
 
 uint64_t AneProducts::bytes_of(const ProductsArtifact& artifact, const ExecutionPlan& plan) {
@@ -243,7 +243,6 @@ Status AneProducts::load(backends::metal::MetalDevice& gpu, const ExecutionPlan&
                          const ProductsArtifact& artifact) {
   const uint32_t rows = most_tokens(artifact.manifest);
   for (const auto& [buffer, bytes] : {std::pair{&side_.xn, residual_bytes(plan, rows)},
-                                      {&side_.mix_out, residual_bytes(plan, rows)},
                                       {&side_.scratch, plan.scratch_bytes(rows)}}) {
     auto allocated = gpu.new_buffer(bytes);
     if (!allocated.is_ok()) {

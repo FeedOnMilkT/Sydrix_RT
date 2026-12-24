@@ -40,10 +40,10 @@ std::optional<ProductsArtifact> find_products(const std::filesystem::path& root,
                                               std::span<const backends::ane::Framework> frameworks);
 
 // What the second chunk of a pass works in, next to the first one in the buffers of the session
-// (GpuState): xn and mix_out [rows, hidden], and Block scratch.
+// (GpuState): xn [rows, hidden], and Block scratch. What the Blocks leave behind goes to rows of
+// the session's own block_out, which has room for both chunks.
 struct SideBuffers {
   NS::SharedPtr<MTL::Buffer> xn;
-  NS::SharedPtr<MTL::Buffer> mix_out;
   NS::SharedPtr<MTL::Buffer> scratch;
 };
 

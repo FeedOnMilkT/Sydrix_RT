@@ -37,8 +37,13 @@ uint32_t position_capacity(uint32_t max_ctx) { return (max_ctx + 7) / 8 * 8; }
 
 LayerStateLayout state_layout(const LayerPlan& layer, const StateShape& shape) {
   LayerStateLayout out;
-  out.mixer = block_state(layer.mixer->footprint(), shape);
-  out.ffn = block_state(layer.ffn->footprint(), shape);
+  // A Block that the layer lacks keeps nothing: all zeros, and a layer without state has no buffer.
+  if (layer.mixer != nullptr) {
+    out.mixer = block_state(layer.mixer->footprint(), shape);
+  }
+  if (layer.ffn != nullptr) {
+    out.ffn = block_state(layer.ffn->footprint(), shape);
+  }
   out.ffn.offset = out.mixer.bytes_per_position * out.mixer.capacity;
   out.ffn.carry_offset = out.mixer.carry_bytes;
   out.carry_offset = out.ffn.offset + out.ffn.bytes_per_position * out.ffn.capacity;

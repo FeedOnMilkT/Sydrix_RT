@@ -20,7 +20,8 @@ namespace sydrix::runtime {
 
 // Debug/test hook: receives intermediate activations (f32, row-major) after the GPU has finished
 // them. Names follow the golden dumps: "embd", "layers.{i}.attn_out", "layers.{i}.ffn_out",
-// "layers.{i}.out", "output_norm". Every tap point ends the command buffer and waits for it.
+// "layers.{i}.out", "output_norm"; a layer without a mixer or without an FFN has no "attn_out" or
+// "ffn_out". Every tap point ends the command buffer and waits for it.
 class ForwardTap {
  public:
   virtual ~ForwardTap() = default;
@@ -59,8 +60,10 @@ struct GpuState {
   MTL::Buffer* tokens = nullptr;            // int32 [pass_rows]
   MTL::Buffer* x = nullptr;                 // residual [pass_rows, hidden]
   MTL::Buffer* xn = nullptr;                // normed [max_rows, hidden]
-  MTL::Buffer* mix_out = nullptr;           // mixer output [max_rows, hidden]
-  MTL::Buffer* ffn_out = nullptr;           // ffn output [pass_rows, hidden]
+  // Output of the Block that ran last, which the next norm adds to x. It holds the rows of the
+  // whole pass because the chunks of a pass take turns: what one of them has not added yet must
+  // survive the turn of the other.
+  MTL::Buffer* block_out = nullptr;  // [pass_rows, hidden]
   MTL::Buffer* scratch = nullptr;           // Block scratch, what the plan asks for
   MTL::Buffer* logits = nullptr;            // [max_logit_rows, vocab]
   MTL::Buffer* logits_alt = nullptr;        // [vocab]: generate() alternates with logits row 0
@@ -103,9 +106,10 @@ struct SampledStep {
   CarrySlots carry;
 };
 
-// Runs the ExecutionPlan on the GPU: embedding, then per layer
-// { norm; mixer; add; norm; ffn; add }, then the output head. Model structure lives in the Blocks,
-// kernels and launch geometry in MetalOps. Immutable after creation, so sessions share it.
+// Runs the ExecutionPlan on the GPU: embedding, then per layer its mixer and its FFN, whichever it
+// has, each as { x += what the Block before left; norm; Block }, then the output head. Model
+// structure lives in the Blocks, kernels and launch geometry in MetalOps. Immutable after
+// creation, so sessions share it.
 class GpuForward {
  public:
   static Result<std::unique_ptr<GpuForward>> create(backends::metal::MetalDevice& gpu,

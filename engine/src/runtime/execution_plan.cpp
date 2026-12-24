@@ -227,47 +227,56 @@ class Binder final : public blocks::WeightBinder {
   uint64_t end_ = 0;
 };
 
-// Pre-norms bound here, mixer and FFN created by the registry and binding their own weights.
+// Pre-norms bound here, mixer and FFN created by the registry and binding their own weights. A
+// sub-block that the descriptor does not have gets neither a Block nor a norm.
 Result<LayerPlan> build_layer(const core::ArchDescriptor& a, const core::LayerDesc& desc,
                               const std::string& prefix, Binder& binder) {
   if (desc.post_mixer_norm || desc.post_ffn_norm) {
     return Status(Code::kUnsupported, "post_mixer_norm / post_ffn_norm are not implemented yet");
   }
   LayerPlan L;
-  auto mixer = blocks::make_mixer(desc.mixer, a);
-  if (!mixer.is_ok()) {
-    return mixer.status();
+  if (desc.mixer.present()) {
+    auto mixer = blocks::make_mixer(desc.mixer, a);
+    if (!mixer.is_ok()) {
+      return mixer.status();
+    }
+    L.mixer = std::move(mixer.value());
+    if (auto st = binder.vector(prefix + "attn_norm", a.hidden, L.attn_norm); !st.is_ok()) {
+      return st;
+    }
+    if (auto st = L.mixer->bind(binder, prefix); !st.is_ok()) {
+      return st;
+    }
   }
-  L.mixer = std::move(mixer.value());
-  auto ffn = blocks::make_ffn(desc.ffn, a);
-  if (!ffn.is_ok()) {
-    return ffn.status();
+  if (desc.ffn.present()) {
+    auto ffn = blocks::make_ffn(desc.ffn, a);
+    if (!ffn.is_ok()) {
+      return ffn.status();
+    }
+    L.ffn = std::move(ffn.value());
+    if (auto st = binder.vector(prefix + "ffn_norm", a.hidden, L.ffn_norm); !st.is_ok()) {
+      return st;
+    }
+    if (auto st = L.ffn->bind(binder, prefix); !st.is_ok()) {
+      return st;
+    }
   }
-  L.ffn = std::move(ffn.value());
-  if (auto st = binder.vector(prefix + "attn_norm", a.hidden, L.attn_norm); !st.is_ok()) {
-    return st;
-  }
-  if (auto st = L.mixer->bind(binder, prefix); !st.is_ok()) {
-    return st;
-  }
-  if (auto st = binder.vector(prefix + "ffn_norm", a.hidden, L.ffn_norm); !st.is_ok()) {
-    return st;
-  }
-  if (auto st = L.ffn->bind(binder, prefix); !st.is_ok()) {
-    return st;
-  }
-  L.state_bytes_per_position =
-      L.mixer->footprint().state_bytes_per_position + L.ffn->footprint().state_bytes_per_position;
+  L.each_block([&](const blocks::Block& b) {
+    L.state_bytes_per_position += b.footprint().state_bytes_per_position;
+  });
   return L;
 }
 
 // Adds what the layer's Blocks need to the plan's sums and maxima.
 void account(LayerPlan& L, ExecutionPlan& plan) {
   plan.state_bytes_per_position += L.state_bytes_per_position;
-  for (const auto* b : {L.mixer.get(), L.ffn.get()}) {
-    const auto fp = b->footprint();
+  L.each_block([&](const blocks::Block& b) {
+    const auto fp = b.footprint();
     plan.carry_bytes += fp.carry_bytes;
     plan.prefill_rows = std::max(plan.prefill_rows, std::min(fp.full_speed_rows, kMaxPrefillRows));
+  });
+  if (L.mixer == nullptr) {
+    return;
   }
   const auto rope = L.mixer->footprint().rope;
   if (rope.rotary_dim == 0) {
@@ -289,7 +298,12 @@ Status split_layers(const format::AneManifest& split, ExecutionPlan& plan, Binde
     }
     auto& L = plan.layers[graph.layer];
     const auto& share = split.shares[graph.share];
-    if (share.part == format::AnePart::kQkv) {
+    const bool for_mixer = share.part == format::AnePart::kQkv;
+    if ((for_mixer ? L.mixer : L.ffn) == nullptr) {
+      return {Code::kFormat, "the graphs are for a part that layer " + std::to_string(graph.layer) +
+                                 " does not have"};
+    }
+    if (for_mixer) {
       if (L.mixer->input_projection() != share.outputs) {
         return {Code::kFormat, "the graphs compute another projection than the mixer's"};
       }
@@ -399,9 +413,8 @@ std::vector<float> rope_inv_freq(const ExecutionPlan& plan) {
 uint64_t ExecutionPlan::scratch_bytes(uint32_t rows) const {
   uint64_t most = 0;
   for (const auto& layer : layers) {
-    for (const auto* block : {layer.mixer.get(), layer.ffn.get()}) {
-      most = std::max(most, block->scratch_bytes(rows));
-    }
+    layer.each_block(
+        [&](const blocks::Block& block) { most = std::max(most, block.scratch_bytes(rows)); });
   }
   return most;
 }

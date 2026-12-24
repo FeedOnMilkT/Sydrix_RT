@@ -25,8 +25,7 @@ std::vector<std::pair<uint64_t, MTL::Buffer**>> activation_buffers(const Executi
       {uint64_t{kPassChunks} * rows * sizeof(int32_t), &st.tokens},
       {pass_residual, &st.x},
       {residual, &st.xn},
-      {residual, &st.mix_out},
-      {pass_residual, &st.ffn_out},
+      {pass_residual, &st.block_out},
       {plan.scratch_bytes(rows), &st.scratch},
       {static_cast<uint64_t>(s.max_logit_rows) * plan.arch.vocab_size * sizeof(float), &st.logits},
       // generate(): a second logits row, the token slots, the GPU sampler's candidate lists

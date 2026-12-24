@@ -69,13 +69,13 @@ Result<Session::StateInfo> Session::state_info() const {
   uint64_t id = mix(0xCBF29CE484222325ULL, kStateLayoutVersion);
   uint32_t window = 0;
   for (const auto& layer : plan.layers) {
-    for (const auto* block : {layer.mixer.get(), layer.ffn.get()}) {
-      const auto fp = block->footprint();
-      id = mix(mix(mix(id, static_cast<uint64_t>(block->kind())), fp.state_bytes_per_position),
+    layer.each_block([&](const blocks::Block& block) {
+      const auto fp = block.footprint();
+      id = mix(mix(mix(id, static_cast<uint64_t>(block.kind())), fp.state_bytes_per_position),
                fp.state_run_bytes);
       id = mix(id, fp.state_window);
       window = std::max(window, fp.state_window);
-    }
+    });
   }
   return StateInfo{plan.state_bytes_per_position, id, window};
 }
