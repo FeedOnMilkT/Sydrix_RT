@@ -23,6 +23,7 @@
 #include "sdx_gemv.h"
 #include "sdx_half_input.h"
 #include "sdx_math.h"
+#include "sdx_params_moe.h"
 #include "sdx_shared.h"
 #include "sdx_specialize.h"
 

@@ -1,21 +1,21 @@
 // Splits the GPU time of one model by kernel: which op costs what, and at which bandwidth.
 //
 //   sydrix_kernel_profile <model.sdx> [--depth D] [--tokens N] [--prefill P] [--reps R]
-//                         [--text <file>] [--rows R] [--chunk C]
-//                         [--gemv <dtype>=<rows_per_sg>x<sgs_per_tg>]...
-//                         [--gemm-min-rows <dtype>=<rows>]... [--attn-sgs S] [--attn-keys-per-sg K]
-//                         [--attn-matrix-min-keys K] [--attn-matrix-sgs S]
-//                         [--attn-prefill-min-rows R] [--moe-sort-min-rows R]
+//                         [--first F] [--text <file>] [--rows R] [--chunk C]
+//                         [--schedule <file>] [--write-schedule <file>]
+//                         [--min-headroom-mib N]
 //
 // --text: int32 token ids to run instead of made-up ones. Which experts a token uses, and so what a
 // MoE model costs, depends on the text. --rows feeds the N tokens after the first D in passes of R
 // with logits for each (what verifies drafted tokens) instead of decoding. --chunk: tokens per
-// prefill chunk.
+// prefill chunk. --first: also times the first prefill of each of F new sessions, which know no
+// more about the size of their chunks than the schedule says.
 //
 // Every phase runs twice: without the profiler for the true speed, then with it for the split.
-// --gemv, --gemm-min-rows, --moe-sort-min-rows and --attn-* override entries of this chip's
-// ChipProfile, to tune launch shapes and kernel thresholds without rebuilding (tune_gpu.py drives
-// them).
+// --schedule takes the place of the model's own (docs/specs/schedule.md), to try launch shapes and
+// kernel thresholds; --write-schedule: the sections that the model runs with, every default
+// included, and the trials that its modules declare. tune_gpu.py drives both.
+// --min-headroom-mib: what to leave to the system, as the model's card says.
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -24,6 +24,7 @@
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -45,14 +46,15 @@ struct Args {
   uint32_t depth = 0;
   uint32_t tokens = 32;
   uint32_t prefill = 0;
+  uint32_t first = 0;
   uint32_t reps = 3;
   uint32_t rows = 0;
-  uint32_t chunk = 0;  // what suits the model
+  uint32_t chunk = 0;             // what suits the model
+  uint32_t min_headroom_mib = 0;  // the profile's
   std::vector<int32_t> text;
   std::string chip_id = sydrix::backends::metal::current_chip_id();
-  sydrix::backends::metal::ChipProfileMatch tuned =
-      sydrix::backends::metal::find_chip_profile(chip_id);
-  sydrix::backends::metal::ChipProfile chip = tuned.profile;
+  std::optional<sydrix::format::Schedule> schedule;
+  std::string write_schedule;
 };
 
 [[noreturn]] void die(const std::string& message) {
@@ -94,51 +96,27 @@ Args parse(int argc, char** argv) {
       a.tokens = number;
     } else if (arg == "--prefill") {
       a.prefill = number;
+    } else if (arg == "--first") {
+      a.first = number;
     } else if (arg == "--reps") {
       a.reps = std::max(1U, number);
     } else if (arg == "--rows") {
       a.rows = number;
     } else if (arg == "--chunk") {
       a.chunk = number;
+    } else if (arg == "--min-headroom-mib") {
+      a.min_headroom_mib = number;
     } else if (arg == "--text") {
       a.text = read_text(value);
       if (a.text.empty()) {
         die("no token ids in " + value);
       }
-    } else if (arg == "--gemv") {
-      const auto eq = value.find('=');
-      const auto dtype = sydrix::format::parse_dtype(value.substr(0, eq));
-      unsigned rows = 0;
-      unsigned sgs = 0;
-      if (eq == std::string::npos || !dtype ||
-          std::sscanf(value.c_str() + eq + 1, "%ux%u", &rows, &sgs) != 2) {
-        die("--gemv expects <dtype>=<rows_per_sg>x<sgs_per_tg>");
-      }
-      a.chip.gemv[sydrix::format::index_of(*dtype)] = {rows, sgs, rows};
-    } else if (arg == "--attn-sgs") {
-      a.chip.attention_decode_min_sgs = number;
-      a.chip.attention_decode_max_sgs = number;
-    } else if (arg == "--attn-prefill-min-rows") {
-      a.chip.attention_prefill_min_rows = number;
-    } else if (arg == "--attn-keys-per-sg") {
-      a.chip.attention_decode_keys_per_sg = std::max(1U, number);
-    } else if (arg == "--attn-matrix-min-keys") {
-      a.chip.attention_matrix_min_keys = number;
-    } else if (arg == "--attn-matrix-sgs") {
-      a.chip.attention_matrix_sgs = std::max(1U, number);
-    } else if (arg == "--moe-sort-min-rows") {
-      a.chip.moe_sort_min_rows = number;
-    } else if (arg == "--gemm-min-rows") {
-      const auto eq = value.find('=');
-      const auto dtype = sydrix::format::parse_dtype(value.substr(0, eq));
-      char* end = nullptr;
-      const unsigned long rows =
-          eq == std::string::npos ? 0 : std::strtoul(value.c_str() + eq + 1, &end, 10);
-      if (!dtype || eq == std::string::npos || end == value.c_str() + eq + 1 || *end != '\0' ||
-          rows == 0) {
-        die("--gemm-min-rows expects <dtype>=<rows>");
-      }
-      a.chip.gemm_min_rows[sydrix::format::index_of(*dtype)] = static_cast<uint32_t>(rows);
+    } else if (arg == "--schedule") {
+      auto schedule = sydrix::format::Schedule::read(value);
+      check(schedule.status());
+      a.schedule = std::move(schedule.value());
+    } else if (arg == "--write-schedule") {
+      a.write_schedule = value;
     } else {
       die("unknown option " + arg);
     }
@@ -201,11 +179,11 @@ int main(int argc, char** argv) {
   sydrix::runtime::RuntimeConfig config;
   config.metallib_path = SYDRIX_METALLIB_PATH;
   config.memory_wait_seconds = 600;
-  config.chip = a.chip;
+  config.min_headroom_mib = a.min_headroom_mib;
   auto runtime = sydrix::runtime::Runtime::create(config);
   check(runtime.is_ok() ? Status::ok() : runtime.status());
   auto& rt = *runtime.value();
-  auto model = sydrix::runtime::Model::load(rt, a.model, {});
+  auto model = sydrix::runtime::Model::load(rt, a.model, {.schedule = a.schedule});
   check(model.is_ok() ? Status::ok() : model.status());
   sydrix::runtime::SessionOptions options;
   options.max_context = std::max(a.depth + a.tokens + 2, a.prefill) + 1;
@@ -218,8 +196,13 @@ int main(int argc, char** argv) {
   check(profiler.is_ok() ? Status::ok() : profiler.status());
   auto& prof = *profiler.value();
   const uint32_t vocab = model.value()->plan().arch.vocab_size;
-  std::printf("chip %s, parameters of %.*s\n", a.chip_id.c_str(),
-              static_cast<int>(a.tuned.tuned_on.size()), a.tuned.tuned_on.data());
+  std::printf("chip %s\n", a.chip_id.c_str());
+  if (!a.write_schedule.empty()) {
+    const auto& forward = model.value()->forward();
+    std::ofstream(a.write_schedule) << nlohmann::json{
+        {"sections", forward.schedule().sections()},
+        {"trials", forward.trials()}}.dump(1);
+  }
 
   if (a.prefill != 0) {
     const auto tokens = prompt(a, a.prefill, vocab);
@@ -227,10 +210,24 @@ int main(int argc, char** argv) {
     for (uint32_t r = 0; r <= a.reps; ++r) {  // the first pass calibrates chunk sizes
       check(session.truncate(0).status());
       const double s = seconds([&] { check(session.prefill(tokens)); });
-      best = r == 0 ? best : std::min(best, s);
+      if (r == 0) {  // may have to read the weights first
+        std::printf("after loading: %.1f ms, longest command buffer %.1f ms\n", 1e3 * s,
+                    1e3 * rt.stats().max_cb_gpu_seconds);
+        continue;
+      }
+      best = std::min(best, s);
     }
     std::printf("prefill %u tokens: %.1f tok/s (best of %u)\n", a.prefill, a.prefill / best,
                 a.reps);
+    if (a.first != 0) {  // by sessions that have not learned yet how large their chunks may be
+      double fastest = 1e30;
+      for (uint32_t r = 0; r < a.first; ++r) {
+        auto fresh = sydrix::runtime::Session::create(*model.value(), options);
+        check(fresh.is_ok() ? Status::ok() : fresh.status());
+        fastest = std::min(fastest, seconds([&] { check(fresh.value()->prefill(tokens)); }));
+      }
+      std::printf("first prefill of a session: %.1f ms (best of %u)\n", 1e3 * fastest, a.first);
+    }
     session.set_profiler(&prof);
     check(session.truncate(0).status());
     check(session.prefill(tokens));

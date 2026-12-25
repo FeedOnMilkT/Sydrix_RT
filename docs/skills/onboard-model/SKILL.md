@@ -103,6 +103,7 @@ sydrix check .scratch/gguf-head/<id>/<文件名>.gguf --tokenizer-from <原模�
 ## 第 4 步：让它快
 
 ```bash
+scripts/dev tune-gpu ~/.sydrix/models/<id>/<quant>.sdx   # 先做：量出这个模型在 GPU 上怎样跑最快
 scripts/dev ane-calibrate <id>     # 找出最快的 GPU / ANE 分工，不够快就什么也不装
 scripts/dev bench <id>             # 和 llama.cpp 跑同一个文件
 scripts/dev eval --models <id>     # 整段对话，这才是评判标准

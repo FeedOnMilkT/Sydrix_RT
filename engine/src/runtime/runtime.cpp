@@ -7,20 +7,6 @@
 
 namespace sydrix::runtime {
 
-namespace {
-
-backends::metal::ChipProfile tuned_profile() {
-  const std::string id = chip_id();
-  const auto match = backends::metal::find_chip_profile(id);
-  if (!match.exact) {
-    log::info("GPU kernels are not tuned for " + id + "; using the parameters of " +
-              std::string(match.tuned_on) + " (scripts/dev tune-gpu measures better ones)");
-  }
-  return match.profile;
-}
-
-}  // namespace
-
 std::string chip_id() { return backends::metal::current_chip_id(); }
 
 Result<std::unique_ptr<Runtime>> Runtime::create(const RuntimeConfig& config) {
@@ -41,7 +27,6 @@ Result<std::unique_ptr<Runtime>> Runtime::create(const RuntimeConfig& config) {
     rt->gpu_.reset(gpu.value());
     rt->info_.gpu_name = rt->gpu_->name();
     rt->info_.gpu_recommended_working_set_bytes = rt->gpu_->recommended_working_set_bytes();
-    rt->chip_ = config.chip ? *config.chip : tuned_profile();
     present |= kUnitGpu;
   }
 

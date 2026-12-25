@@ -11,6 +11,7 @@
 // Cache layout [n_kv_heads, capacity, head_dim], position p in slot p % capacity.
 #include <metal_stdlib>
 
+#include "sdx_params_attention.h"
 #include "sdx_shared.h"
 
 using namespace metal;

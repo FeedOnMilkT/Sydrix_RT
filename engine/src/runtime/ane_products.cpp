@@ -167,16 +167,22 @@ format::MatrixRef rows_of(const format::MatrixRef& w, uint32_t cols, uint32_t fi
 }  // namespace
 
 std::optional<ProductsArtifact> find_products(
-    const std::filesystem::path& root, uint32_t weight_bits,
+    const nlohmann::json& plan, const std::filesystem::path& root, uint32_t weight_bits,
     std::span<const backends::ane::Framework> frameworks) {
+  if (!plan.is_null() && plan.value("weight_bits", nlohmann::json()) != weight_bits) {
+    return std::nullopt;
+  }
   for (const auto& fw : frameworks) {
     const auto dir = root / (std::string(fw.name) + "-" + std::to_string(weight_bits) + "bit");
-    const auto path = dir / "products.json";
+    const auto old = dir / "products.json";
     std::error_code ec;
-    if (fw.load_product == nullptr || !std::filesystem::exists(path, ec) || !fw.available()) {
+    const bool there = plan.is_null() ? std::filesystem::exists(old, ec)
+                                      : plan.value("framework", nlohmann::json()) == fw.name;
+    if (fw.load_product == nullptr || !there || !fw.available()) {
       continue;
     }
-    auto manifest = format::read_ane_products(path);
+    auto manifest = plan.is_null() ? format::read_ane_products(old)
+                                   : format::read_ane_products(plan, "the schedule, neural_engine");
     if (manifest.is_ok() && manifest.value().framework == fw.name) {
       return ProductsArtifact{&fw, dir, std::move(manifest.value())};
     }
@@ -486,9 +492,9 @@ class AneProducts::Pass::Lane final : public blocks::ProductUnit {
                           {s.in[kDownScale].get()},
                           s.in_stride[kDown],
                           s.in_stride[kDownScale]});
-      ops.moe_gather(in, r,
-                     {{s.in[kExpertsX].get()}, s.in_stride[kExpertsX], g.spec.experts, first}, spec,
-                     rows);
+      moe_gather(ops, in, r,
+                 {{s.in[kExpertsX].get()}, s.in_stride[kExpertsX], g.spec.experts, first}, spec,
+                 rows);
       const auto* tiles = static_cast<const uint8_t*>(picked.buf->contents());
       add_call({.graph = &g,
                 .instance = instance,
@@ -506,12 +512,13 @@ class AneProducts::Pass::Lane final : public blocks::ProductUnit {
     for (uint32_t c = 0; c < g.spec.calls; ++c) {
       const Instance& s = g.instances[index_ * g.spec.calls + c];
       collect(first_experts_call_ + c);
-      ops.moe_add_picked({{s.out.get()},
-                          s.out_stride,
-                          g.spec.experts,
-                          c * g.spec.experts,
-                          static_cast<float>(g.spec.shrink)},
-                         r, out, spec, rows);
+      moe_add_picked(ops,
+                     {{s.out.get()},
+                      s.out_stride,
+                      g.spec.experts,
+                      c * g.spec.experts,
+                      static_cast<float>(g.spec.shrink)},
+                     r, out, spec, rows);
     }
   }
 

@@ -32,11 +32,14 @@ def dedicated_profile(model: str) -> dict[str, Any]:
     return {}
 
 
-def headroom_option(sdx: Path) -> list[str]:
-    """What sydrix_eval_probe needs to leave as much memory to the system as `sydrix` does for the
-    model <model>/<quant>.sdx, whose card only the front end reads."""
+def engine_command(binary: Path, sdx: Path, *options: str) -> list[str]:
+    """How to run <model>/<quant>.sdx in an engine tool (sydrix_eval_probe, sydrix_kernel_profile)
+    the way `sydrix` runs it: with the memory that its card leaves to the system. Only the front
+    end reads cards, so every tool starts the engine through this; one that does not refuses models
+    that `sydrix` runs. `options` come last and win."""
     mib = dedicated_profile(sdx.parent.name).get("min_headroom_mib", 0)
-    return ["--min-headroom-mib", str(mib)] if mib else []
+    card = ["--min-headroom-mib", str(mib)] if mib else []
+    return [str(binary), str(sdx), *card, *options]
 
 
 def tool_env() -> dict[str, str]:

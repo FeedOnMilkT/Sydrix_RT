@@ -51,15 +51,16 @@ for tools in ("bench", "ane"):
 import ab  # noqa: E402
 import history  # noqa: E402
 import quality  # noqa: E402
+import schedule_file  # noqa: E402
 import texts  # noqa: E402
 from analyze import UNEXPLAINED_LIMIT, analyze, compare, graphs_used, perfetto  # noqa: E402
 from common import (  # noqa: E402
     REPO_ROOT,
     SYDRIX_BIN,
     build_sydrix,
+    engine_command,
     git_revision,
     gpu_lock,
-    headroom_option,
     sydrix_home,
 )
 from pass_plan import at  # noqa: E402
@@ -151,13 +152,12 @@ def resolve(name: str) -> tuple[str, str, Path]:
 
 def graphs_info(chip: str, model: str, quant: str, framework: str, bits: int) -> Json | None:
     """What the calibration has installed, of the kind that the engine takes first."""
-    folder = sydrix_home() / "calib" / chip / model / "ane" / quant / f"{framework}-{bits}bit"
-    if (path := folder / "products.json").is_file():
-        doc = json.loads(path.read_text())
+    calib_dir = sydrix_home() / "calib" / chip / model
+    folder = calib_dir / "ane" / quant / f"{framework}-{bits}bit"
+    if (doc := schedule_file.neural_engine(calib_dir, quant, framework, bits)) is not None:
         return {
             "route": "products",
             "framework": doc["framework"],
-            "version": doc["version"],
             "sets": [
                 {"tokens": s["tokens"], "experts_head": s.get("experts_head"),
                  "calls": max((g.get("calls", 1) for g in s["graphs"]), default=1),
@@ -302,8 +302,8 @@ def evaluate(name: str, args: argparse.Namespace, roofline: Json, macos: str, ou
 
     def run_probe(what: str, options: list[str]) -> Json:
         file = out / f"{tag}-{what}.json"
-        cmd = [str(PROBE), str(path), "--out", str(file), "--ane-bits", str(args.ane_bits)]
-        cmd += [*headroom_option(path), *options, *shlex.split(args.probe_args)]
+        cmd = engine_command(PROBE, path, "--out", str(file), "--ane-bits", str(args.ane_bits))
+        cmd += [*options, *shlex.split(args.probe_args)]
         if args.framework:
             cmd += ["--framework", args.framework]
         run(cmd, out / f"{tag}-{what}.log")
@@ -742,7 +742,7 @@ def main() -> int:
         (out / "ab.json").write_text(json.dumps(result, indent=1) + "\n")
         (out / "summary.md").write_text(text + "\n")
         print(f"\n{text}\nwrote {out}")
-        return int(result["result"]["all"]["verdict"] == "slower")
+        return int(ab.slower(result["result"]))
 
     against = None
     if args.against:

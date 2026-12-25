@@ -2,7 +2,9 @@
 
 #include <cstdint>
 #include <memory>
+#include <string_view>
 
+#include "backends/metal/ops_delta_net.hpp"
 #include "blocks/block.hpp"
 #include "blocks/regions.hpp"
 #include "core/arch_descriptor.hpp"
@@ -43,11 +45,11 @@ Result<DeltaNetParams> parse_delta_net(const core::SubBlockDesc& mixer);
 
 class DeltaNetBlock final : public Block {
  public:
-  static constexpr BlockKind kKind = BlockKind::kDeltaNet;
+  static constexpr std::string_view kKind = "delta_net";
   static Result<std::unique_ptr<Block>> create(const core::SubBlockDesc& desc,
                                                const core::ArchDescriptor& arch);
 
-  [[nodiscard]] BlockKind kind() const override { return kKind; }
+  [[nodiscard]] std::string_view kind() const override { return kKind; }
   [[nodiscard]] BlockFootprint footprint() const override;
   Status bind(WeightBinder& binder, const std::string& layer) override;
   void encode(backends::metal::MetalOps& ops, const BlockIo& io) const override;

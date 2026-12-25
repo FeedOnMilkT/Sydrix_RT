@@ -97,7 +97,7 @@ class AneOffload {
       o_.calls_.clear();
     }
 
-    // For CommandStream::time_waits(); null when the GPU cannot sample times, and the waits then
+    // For StreamOptions::samples; null when the GPU cannot sample times, and the waits then
     // count as GPU work.
     [[nodiscard]] MTL::CounterSampleBuffer* encoder_samples() const {
       return o_.encoder_samples_.get();

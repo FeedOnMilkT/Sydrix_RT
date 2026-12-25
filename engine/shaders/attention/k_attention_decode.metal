@@ -11,6 +11,7 @@
 #include <metal_stdlib>
 
 #include "sdx_half_input.h"
+#include "sdx_params_attention.h"
 #include "sdx_shared.h"
 
 using namespace metal;

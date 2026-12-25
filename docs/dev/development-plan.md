@@ -54,7 +54,7 @@ BaseRT 只开源了**格式规范、Rust CLI、C API 头文件和语言绑定**�
 | 架构描述符：引擎**从不按模型名分支** | `.sdx` 头部内嵌 ArchDescriptor，Block Registry 组装执行计划（§4） |
 | 零分配解码循环 | StatePool 加载期一次性分配，热路径零分配，有测试守护 |
 | 每种量化格式各一个 GEMV（M=1）和 GEMM（M>1）内核，反量化在寄存器内完成 | `shaders/gemv/`、`shaders/gemm/` 按格式分文件 |
-| 按芯片自适应的内核参数 | `backends/metal/chip_profile.hpp`：M2 Pro 参数表 |
+| 按芯片自适应的内核参数 | 每个模型、每款芯片一份[调度描述符](../specs/schedule.md) |
 | 分块 Prefill、FlashAttention 式注意力、多 token 摊薄同步 | P2 实现 |
 | `.base` 格式：JSON 头 + 64 KiB 对齐，转换期完成融合和重排 | 自有 `.sdx`，结构参考 `.base` v1 |
 | Rust CLI，新架构只需加一个映射文件 | `crates/sydrix-convert/src/arch/<family>.rs` |
@@ -96,7 +96,7 @@ BaseRT 自己承认的短板，正好是我们要用其他论文补的：**Prefi
 │ blocks/   : BlockRegistry —— attention / linear_attn / ssm / ffn / moe / mtp│
 │ hetero/   : RooflineModel、CostTable、Planner（放置搜索）、PlacementPlan     │
 │ runtime/  : StatePool、ExecutionPlan、Scheduler（跨单元依赖与同步）、        │
-│             ResourceGovernor、ChipProfile                                   │
+│             ResourceGovernor；每个模型的调度描述符（ADR-024）               │
 │ backends/                                                                  │
 │   metal/  : Device、PipelineCache、CommandBuffer 编码                       │
 │   ane/    : Core ML 子图加载与执行（Objective-C++，唯一允许 .mm 的地方）     │
@@ -399,7 +399,7 @@ P0 已经为此留好接口，不需要返工：
 MVP 之后要做的：
 
 1. **`sydrix calibrate --hardware`**：把 `tools/bench/roofline/` 的流程搬进 CLI（C++ 部分已在引擎侧；ANE 部分改用 Objective-C++ 直接调 Core ML，去掉 Python 依赖），首次启动时没有 `roofline.json` 就提示运行，或者跑一个 30 秒左右的快速版。
-2. **ChipProfile 只读 `roofline.json`**：Planner、ResourceGovernor 的所有阈值（带宽上限、各单元峰值、同步开销、companion 的内存预算比例）都从这里来；没有校准文件时用按芯片家族给的保守默认值，并在日志里提示。
+2. **硬件的上限只来自 `roofline.json`**（内核怎样派发由每个模型的调度描述符决定，[ADR-024](../kb/decisions/adr-024-schedule-descriptor.md)）：Planner、ResourceGovernor 的所有阈值（带宽上限、各单元峰值、同步开销、companion 的内存预算比例）都从这里来；没有校准文件时用按芯片家族给的保守默认值，并在日志里提示。
 3. **代价表按芯片隔离**：`calib/<chip-id>/<model-id>/` 已经是这个结构；换机器后只重跑校准，不复用别的芯片的代价表。
 4. **多芯片验证**：至少在一台基础款（GPU 核少、带宽 100 GB/s 级）和一台 Max/Ultra（带宽 400–800 GB/s、Ultra 是双 die）上跑通；M5 起 GPU 带神经加速器（BaseRT M5 论文 2607.19438），roofline 要多测一项 GPU 矩阵单元峰值。
 5. **漂移检测**：系统升级或温度/电源模式变化会让实测偏离，`roofline.json` 记录 OS 版本和电源状态，差异大时提示重新校准。

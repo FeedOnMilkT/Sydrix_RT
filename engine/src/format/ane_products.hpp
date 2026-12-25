@@ -6,10 +6,11 @@
 #include <vector>
 
 #include "core/status.hpp"
+#include "format/pass_time.hpp"
 
 namespace sydrix::format {
 
-// 4: kProduct has `groups`; 5: and `of`. Older manifests are read as they are.
+// Of products.json. 4: kProduct has `groups`; 5: and `of`. Older ones are read as they are.
 inline constexpr uint32_t kAneProductsVersion = 5;
 inline constexpr uint32_t kOldestAneProductsVersion = 3;
 
@@ -33,14 +34,6 @@ struct AneProduct {
   std::string file;    // compiled, relative to the manifest
 };
 
-// How long a pass over so many tokens takes at the start of a context, as the calibration has
-// measured it. Behind other tokens it takes `context_ms` longer per 1000 of its own and 1000 of
-// those: only the attention grows, and the GPU has all of that.
-struct PassTime {
-  uint32_t tokens = 0;
-  double ms = 0.0;
-};
-
 // One way to share a pass with the Neural Engine: two chunks of up to `tokens` tokens side by side.
 // Several sets may be for chunks of the same size and differ in what they hand over.
 struct AneProductSet {
@@ -49,12 +42,15 @@ struct AneProductSet {
   // chunk.
   uint32_t experts_head = 0;
   std::vector<PassTime> times;  // by increasing tokens; it is not used for shorter passes
+  // Behind other tokens a pass takes this much longer per 1000 of its own and 1000 of those: only
+  // the attention grows, and the GPU has all of that.
   double context_ms = 0.0;
   std::vector<AneProduct> graphs;
 };
 
-// products.json: the graphs that take matrix products of a prefill off the GPU, and what the
-// calibration has measured, from which the engine plans every prefill (ADR-014).
+// The graphs that take matrix products of a prefill off the GPU, and what the calibration has
+// measured, from which the engine plans every prefill (ADR-014): what a model's schedule says under
+// "neural_engine" (docs/specs/schedule.md).
 struct AneProducts {
   std::string framework;
   std::vector<PassTime> alone;      // the GPU without them, by increasing tokens
@@ -64,6 +60,9 @@ struct AneProducts {
   std::vector<AneProductSet> sets;  // by tokens
 };
 
+// `where`: for messages.
+Result<AneProducts> read_ane_products(const nlohmann::json& plan, const std::string& where);
+// products.json, where calibration wrote this before a schedule had room for it.
 Result<AneProducts> read_ane_products(const std::filesystem::path& path);
 
 }  // namespace sydrix::format

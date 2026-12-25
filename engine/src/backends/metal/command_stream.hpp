@@ -5,7 +5,9 @@
 #include <utility>
 #include <vector>
 
+#include "backends/metal/command_log.hpp"
 #include "backends/metal/metal_device.hpp"
+#include "backends/metal/op_encoder.hpp"
 #include "backends/metal/op_profiler.hpp"
 #include "core/status.hpp"
 #include "core/trace.hpp"
@@ -86,44 +88,73 @@ class Interleaver {
   uint32_t places_ = 0;
 };
 
+// How the ops of a pass become encoders. What the pass is decides it, never what an op would like:
+// it is chosen where the pass is started (GpuForward) and holds for all of its ops. The one thing
+// about it that models differ in, StreamOptions::side_by_side, is in the schedule of each, so what
+// one model needs cannot change how another one runs (ADR-024).
+enum class Encoding : uint8_t {
+  // The ops of a command buffer share an encoder. For passes of a few tokens: an encoder per op
+  // costs a few microseconds, 6% of a step of one token.
+  kJoined,
+  // Every op has an encoder of its own. Otherwise the driver runs a command buffer as one, for
+  // which
+  // it locks memory that no account of the process shows: for Mellum2.1-12B 150 MiB, and 900 MiB
+  // with two streams (macOS 27.3, ADR-016). It also joins encoders that are not timed.
+  kApart,
+  // As kApart, and the dispatches of an op run one after the other. For passes that the Neural
+  // Engine has a part in: it waits for short work of the GPU (unpacked weights), which only gets in
+  // when a large op leaves a gap. Without gaps Mellum2.1-12B took 5% longer for a conversation.
+  kShared,
+};
+
+struct StreamOptions {
+  Encoding encoding = Encoding::kJoined;
+  // For kJoined: ops that may run `beside` each other do, which takes a barrier before all others.
+  // Otherwise the GPU does one after the other by itself, which costs less than the barriers.
+  bool side_by_side = false;
+  uint32_t layers_per_cb =
+      0;  // commit a command buffer after every N split_point() calls, 0: never
+  // Every encoder writes its start and end here, two samples each; null if the GPU cannot time
+  // encoders, and kApart is then kJoined. With kApart the times are of no use and written over and
+  // over. Otherwise sync() fills GpuTiming::event_wait_seconds from them: the time of the command
+  // buffers in which no encoder ran. A profiler, which times every op, wins over it.
+  MTL::CounterSampleBuffer* samples = nullptr;
+  OpProfiler* profiler = nullptr;
+  // Stream number `index` of two that take turns.
+  Interleaver* order = nullptr;
+  uint32_t index = 0;
+  CommandLog* log = nullptr;  // is told everything that is encoded
+};
+
 // The command buffers of one forward pass: opens them lazily, splits the pass at layer boundaries
 // and ends it by waiting (sync) or not (submit). Lives on the stack for one pass, inside an
 // AutoreleaseScope, because Metal hands out autoreleased command buffers.
 class CommandStream {
  public:
-  // `layers_per_cb`: commit a command buffer after every N split_point() calls (0 = never).
-  explicit CommandStream(MTL::CommandQueue* queue, uint32_t layers_per_cb = 0,
-                         OpProfiler* profiler = nullptr)
-      : queue_(queue), layers_per_cb_(layers_per_cb), profiler_(profiler) {}
-  // Stream number `index` of two. Every op gets an encoder of its own, as after keep_apart(); call
-  // that or time_waits() too.
-  CommandStream(MTL::CommandQueue* queue, Interleaver* order, uint32_t index, OpProfiler* profiler)
-      : queue_(queue),
-        layers_per_cb_(0),
-        profiler_(profiler),
-        order_(order),
-        index_(index),
-        encoder_per_op_(true) {}
+  explicit CommandStream(MTL::CommandQueue* queue, const StreamOptions& options = {});
   ~CommandStream();
   CommandStream(const CommandStream&) = delete;
   CommandStream& operator=(const CommandStream&) = delete;
 
   // Encoder for the next op, valid until the next call on this object. `bytes`: weights / state
   // the op reads, `flops`: of a matrix product; both for the profiler. The op starts when those
-  // before it have finished, unless it runs `beside` the last one because neither reads what the
-  // other writes. The dispatches of one op run in any order, and at the same time.
-  MTL::ComputeCommandEncoder* begin(const char* op, uint64_t bytes = 0, uint64_t flops = 0,
-                                    bool beside = false);
+  // before it have finished, unless it may run `beside` the last one because neither reads what the
+  // other writes. The dispatches of one op must not depend on each other: whether they overlap is
+  // up to the Encoding.
+  OpEncoder* begin(const char* op, uint64_t bytes = 0, uint64_t flops = 0, bool beside = false);
 
   // Layer-boundary split hook (ADR-007 ⑤): commits the current command buffer without waiting
-  // once `layers_per_cb` layers have been encoded, so the GPU can interleave WindowServer work.
+  // once StreamOptions::layers_per_cb layers have been encoded, so the GPU can interleave
+  // WindowServer work.
   void split_point();
 
   // Of two streams: ends the turn. The other one's next commands go before what follows.
   void yield();
   // Of two streams: the place of the current turn in their common order, and a condition for what
   // follows: to come after the other one's turn at `place`.
-  [[nodiscard]] uint32_t place() const { return order_ != nullptr ? order_->place(index_) : 0; }
+  [[nodiscard]] uint32_t place() const {
+    return o_.order != nullptr ? o_.order->place(o_.index) : 0;
+  }
   void start_after(uint32_t place);
 
   // Hand-overs to the CPU inside a pass, which must commit() before it serves them. signal() sets
@@ -132,23 +163,6 @@ class CommandStream {
   // CPU sees a signal from the middle of one only when the work after it is done too.
   void signal(const MTL::Event* event, uint64_t value);
   void wait_for(const MTL::Event* event, uint64_t value);
-  // Has sync() fill GpuTiming::event_wait_seconds: the time of the command buffers in which no
-  // encoder ran. Every encoder writes its start and end to `samples`, two per encoder; call it
-  // before the first one. A profiler, which times every op, wins over it.
-  void time_waits(MTL::CounterSampleBuffer* samples) {
-    samples_ = samples;
-    waits_ = samples != nullptr;
-  }
-  // Stops the driver from running the ops of a command buffer as one, for which it locks memory
-  // that no account of the process shows: for Mellum2.1-12B 150 MiB, and 900 MiB with two streams
-  // (macOS 27.3, ADR-016). Every op gets an encoder of its own, and is timed, because the driver
-  // joins encoders that are not; the times are of no use, `samples` is written over and over. For
-  // passes of many tokens: it costs a few microseconds per op, 6% of a step of one token. Call it
-  // before the first op.
-  void keep_apart(MTL::CounterSampleBuffer* samples) {
-    samples_ = samples;
-    encoder_per_op_ = samples != nullptr;
-  }
   // Commits what is encoded without waiting; sync() still waits for it.
   void commit() { commit_current(); }
 
@@ -163,7 +177,7 @@ class CommandStream {
   // buffer.
   static Status wait(PendingCbs& pending, GpuTiming& timing, core::Trace* trace = nullptr);
 
-  // Appends when each encoder ran (GPU clock, ns), after sync(), if time_waits() was called.
+  // Appends when each encoder ran (GPU clock, ns), after sync(), if they were timed.
   void busy_intervals(std::vector<std::pair<uint64_t, uint64_t>>& out) const;
   // Every command buffer synced so far.
   [[nodiscard]] const GpuTiming& timing() const { return timing_; }
@@ -171,25 +185,30 @@ class CommandStream {
  private:
   MTL::CommandBuffer* open();
   void end_encoder();
-  MTL::ComputeCommandEncoder* new_encoder(MTL::ComputePassDescriptor* pass);
+  void new_encoder(MTL::ComputePassDescriptor* pass);
+  // The pass descriptor of an encoder that is timed in samples_, or null.
+  MTL::ComputePassDescriptor* timed();
   void commit_current();
+  void note(const char* event) const {
+    if (o_.log != nullptr) {
+      o_.log->event(o_.index, event);
+    }
+  }
   [[nodiscard]] double encoder_seconds() const;
 
   MTL::CommandQueue* queue_;
-  uint32_t layers_per_cb_;
-  OpProfiler* profiler_;
-  Interleaver* order_ = nullptr;
-  uint32_t index_ = 0;
-  bool encoder_per_op_ = false;
+  const StreamOptions o_;
+  const bool overlaps_;  // dispatches of an encoder, unless there is a barrier between them
+  const bool apart_;     // an encoder for each op
+  const bool waits_;     // the samples count for GpuTiming::event_wait_seconds
   uint32_t layers_in_cb_ = 0;
   MTL::CommandBuffer* cmd_ = nullptr;  // autoreleased; the caller holds an AutoreleaseScope
   MTL::ComputeCommandEncoder* enc_ = nullptr;
+  OpEncoder op_;  // writes to enc_
   MTL::CommandBuffer* committed_[kMaxPassCbs] = {};
   uint32_t committed_count_ = 0;
   GpuTiming timing_;
-  MTL::CounterSampleBuffer* samples_ = nullptr;
-  bool waits_ = false;     // samples_ also count for GpuTiming::event_wait_seconds
-  uint32_t encoders_ = 0;  // timed in samples_
+  uint32_t encoders_ = 0;  // timed in the samples
 };
 
 }  // namespace sydrix::backends::metal

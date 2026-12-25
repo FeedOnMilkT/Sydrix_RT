@@ -5,6 +5,7 @@
 #include <optional>
 #include <vector>
 
+#include "backends/metal/kernels.hpp"
 #include "blocks/block.hpp"
 #include "core/arch_descriptor.hpp"
 #include "core/status.hpp"
@@ -57,11 +58,7 @@ struct ExecutionPlan {
   format::WeightRef output_norm;  // present iff arch.final_norm
   format::MatrixRef lm_head;      // one part == tok_embd when arch.tie_embeddings
   std::vector<LayerPlan> layers;
-  // Distinct shapes of every matrix above and in the Blocks; the backend compiles kernels for each.
-  std::vector<format::MatrixShape> matrix_shapes;
-  // Distinct attention head geometries of the mixers, likewise.
-  std::vector<format::HeadShape> head_shapes;
-  backends::metal::OpSets op_sets = 0;  // that the Blocks use
+  backends::metal::KernelNeeds kernels;  // of the matrices above and of the Blocks
 
   // Where in the file the last tensor of the plan ends. What follows, such as the weights of an MTP
   // head (arch-descriptor.md §4.1), is neither mapped nor counted.

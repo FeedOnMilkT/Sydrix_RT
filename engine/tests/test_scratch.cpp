@@ -21,11 +21,13 @@
 #include "backends/metal/kernels.hpp"
 #include "backends/metal/ops.hpp"
 #include "blocks/attention/gated_mla.hpp"
+#include "blocks/ffn/moe.hpp"
 #include "blocks/registry.hpp"
 #include "core/arch_descriptor.hpp"
 #include "format/sdx_file.hpp"
 #include "runtime/execution_plan.hpp"
 #include "support/engine_fixture.hpp"
+#include "support/tiny_configs.hpp"
 #include "support/tiny_model.hpp"
 #include "test_harness.hpp"
 
@@ -34,122 +36,24 @@ namespace {
 using nlohmann::json;
 using sydrix::backends::metal::AutoreleaseScope;
 using sydrix::backends::metal::BufView;
-using sydrix::backends::metal::ChipProfile;
 using sydrix::backends::metal::CommandStream;
 using sydrix::backends::metal::Kernels;
 using sydrix::backends::metal::LatentSpec;
 using sydrix::backends::metal::MetalOps;
 using sydrix::blocks::Block;
-using sydrix::blocks::BlockKind;
+using sydrix::format::Schedule;
 using sydrix::format::SdxDtype;
+using sydrix::test::gated_tiny;
+using sydrix::test::hybrid_tiny;
 using sydrix::test::make_runtime;
+using sydrix::test::partial_tiny;
+using sydrix::test::softmax_moe_tiny;
+using sydrix::test::tiny_configs;
 using sydrix::test::TinyConfig;
+using sydrix::test::wide_tiny;
 
 constexpr uint32_t kMaxRows = 1024;  // of a chunk: runtime::kMaxPrefillRows
 constexpr uint32_t kNever = std::numeric_limits<uint32_t>::max();
-
-const char* name_of(BlockKind kind) {
-  switch (kind) {
-    case BlockKind::kGqa:
-      return "gqa";
-    case BlockKind::kDenseSwiglu:
-      return "dense_swiglu";
-    case BlockKind::kMoe:
-      return "moe";
-    case BlockKind::kDense:
-      return "dense";
-    case BlockKind::kDeltaNet:
-      return "delta_net";
-    case BlockKind::kMamba2:
-      return "mamba2";
-    case BlockKind::kGatedMla:
-      return "gated_mla";
-  }
-  return "?";
-}
-
-// What the tests of the forward pass use: the sizes of k_quant_config() in test_forward.cpp.
-TinyConfig wide_tiny() {
-  TinyConfig c;
-  c.hidden = 256;
-  c.n_heads = 4;
-  c.n_kv_heads = 2;
-  c.head_dim = 64;
-  c.intermediate = 512;
-  c.rotary_dim = 64;
-  return c;
-}
-
-// Kimi delta attention, gated latent attention and ordinary attention in turn, with a mixture of
-// experts of which one is shared.
-TinyConfig hybrid_tiny() {
-  TinyConfig c = wide_tiny();
-  c.matrix_dtype = SdxDtype::kQ4K;
-  c.mixers = {"kda", "gated_mla", "gqa"};
-  c.n_layers = 4;
-  c.n_experts = 16;
-  c.top_k = 4;
-  c.expert_groups = 4;
-  c.n_shared = 1;
-  c.intermediate = 256;
-  c.context_length = 1024;
-  return c;
-}
-
-// Two kinds of recurrent mixers and attention with an output gate, with FFNs that have no gate.
-TinyConfig gated_tiny() {
-  TinyConfig c = wide_tiny();
-  c.matrix_dtype = SdxDtype::kQ5K;
-  c.mixers = {"gated_delta_net", "mamba2", "gqa"};
-  c.n_layers = 3;
-  c.output_gate = true;
-  c.ffn_gate = false;
-  c.context_length = 1024;
-  return c;
-}
-
-// Mixtures that route by softmax, without groups.
-TinyConfig softmax_moe_tiny() {
-  TinyConfig c;
-  c.n_experts = 8;
-  c.top_k = 2;
-  return c;
-}
-
-// Layers with a mixer only, with an FFN only, and with both.
-TinyConfig partial_tiny() {
-  TinyConfig c = hybrid_tiny();
-  c.n_layers = 5;
-  c.layer_parts = {"mixer", "ffn", "mixer", "mixer", "both"};
-  return c;
-}
-
-// Every kind of Block, with the shapes of the tiny models of the tests.
-std::vector<std::pair<std::string, TinyConfig>> tiny_configs() {
-  std::vector<std::pair<std::string, TinyConfig>> out;
-  out.emplace_back("tiny gqa and dense", TinyConfig{});
-  TinyConfig kda;
-  kda.mixers = {"kda"};
-  out.emplace_back("tiny kda", kda);
-  TinyConfig mla16 = wide_tiny();
-  mla16.mixers = {"gated_mla"};
-  mla16.n_heads = 16;
-  mla16.context_length = 4096;
-  out.emplace_back("tiny gated_mla, 16 heads", mla16);
-  TinyConfig mla4 = mla16;
-  mla4.n_heads = 4;
-  out.emplace_back("tiny gated_mla, 4 heads", mla4);
-  TinyConfig window = wide_tiny();
-  window.n_layers = 3;
-  window.window = 16;
-  window.rope = "neox";
-  out.emplace_back("tiny swa, yarn", window);
-  out.emplace_back("tiny hybrid with experts", hybrid_tiny());
-  out.emplace_back("tiny gated mixers, dense", gated_tiny());
-  out.emplace_back("tiny softmax experts", softmax_moe_tiny());
-  out.emplace_back("tiny layers with one Block", partial_tiny());
-  return out;
-}
 
 // The shapes of Ling-3.0-tiny, Qwen3.5-4B and Nemotron-3-Nano-4B (one layer of each kind, as in the
 // headers of their .sdx), and of a model with wide ordinary attention.
@@ -299,7 +203,8 @@ TEST_CASE("scratch: what a Block asks for never shrinks as the chunk grows") {
       const uint64_t bytes = block->scratch_bytes(rows);
       if (bytes < before) {
         std::fprintf(stderr, "  %s (%s): %u rows ask for %llu, one less for %llu\n", name.c_str(),
-                     name_of(block->kind()), rows, static_cast<unsigned long long>(bytes),
+                     std::string(block->kind()).c_str(), rows,
+                     static_cast<unsigned long long>(bytes),
                      static_cast<unsigned long long>(before));
         CHECK(bytes >= before);
         break;
@@ -312,7 +217,7 @@ TEST_CASE("scratch: what a Block asks for never shrinks as the chunk grows") {
 TEST_CASE("scratch: a Block without the experts of another unit needs no more than the whole") {
   size_t checked = 0;
   for (const auto& [name, block] : all_blocks()) {
-    if (block->kind() != BlockKind::kMoe) {
+    if (block->kind() != sydrix::blocks::MoeBlock::kKind) {
       continue;
     }
     const std::array<uint32_t, 3> missing = {0, 3, 7};
@@ -337,7 +242,7 @@ TEST_CASE("scratch: latent attention goes the unfolded way for every chunk above
   // scratch_bytes() relies on it: it counts the folded way for no more tokens than that.
   size_t unfolding = 0;
   for (const auto& [name, block] : all_blocks()) {
-    if (block->kind() != BlockKind::kGatedMla) {
+    if (block->kind() != sydrix::blocks::GatedMlaBlock::kKind) {
       continue;
     }
     const auto spec =
@@ -400,7 +305,6 @@ constexpr uint8_t kGuardByte = 0xA5;
 // A tiny model whose weights the Blocks of its plan read, and what it takes to encode one Block.
 struct Rig {
   std::unique_ptr<sydrix::runtime::Runtime> runtime;
-  ChipProfile chip;
   sydrix::runtime::ExecutionPlan plan;
   NS::SharedPtr<MTL::Buffer> weights;
   NS::SharedPtr<MTL::Buffer> rope;
@@ -408,10 +312,9 @@ struct Rig {
 };
 
 std::unique_ptr<Rig> make_rig(const TinyConfig& c, const std::string& file_name,
-                              const ChipProfile& chip) {
+                              const Schedule& schedule) {
   auto rig = std::make_unique<Rig>();
-  rig->chip = chip;
-  rig->runtime = make_runtime(rig->chip);
+  rig->runtime = make_runtime();
   if (!rig->runtime || rig->runtime->gpu() == nullptr) {
     return nullptr;
   }
@@ -433,8 +336,7 @@ std::unique_ptr<Rig> make_rig(const TinyConfig& c, const std::string& file_name,
   const std::vector<char> file((std::istreambuf_iterator<char>(in)),
                                std::istreambuf_iterator<char>());
   auto weights = gpu->new_buffer(file.size());
-  auto kernels = Kernels::load(*gpu, rig->chip, rig->plan.matrix_shapes, rig->plan.head_shapes,
-                               rig->plan.op_sets);
+  auto kernels = Kernels::load(*gpu, rig->plan.kernels, schedule);
   CHECK(weights.is_ok());
   CHECK(kernels.is_ok());
   if (!weights.is_ok() || !kernels.is_ok()) {
@@ -511,8 +413,7 @@ bool canary(Rig& rig, size_t layer, bool ffn, const Chunk& chunk) {
   };
   CommandStream stream(gpu->queue());
   // As in a forward pass, where one or two tokens take kernels of their own.
-  MetalOps ops(stream, *rig.kernels, rig.weights.get(), rig.chip,
-               chunk.rows <= MetalOps::kHalfInputRows);
+  MetalOps ops(stream, *rig.kernels, rig.weights.get(), chunk.rows <= MetalOps::kHalfInputRows);
   block.encode(ops, io);
   const auto st = stream.sync();
   CHECK(st.is_ok());
@@ -530,8 +431,8 @@ bool canary(Rig& rig, size_t layer, bool ffn, const Chunk& chunk) {
     std::fprintf(stderr,
                  "  layer %zu %s (%s): %u rows at %u, scratch for %u rows (%llu bytes): %llu "
                  "bytes of the guard written, the first %llu behind the end\n",
-                 layer, ffn ? "ffn" : "mixer", name_of(block.kind()), chunk.rows, chunk.pos0,
-                 chunk.sized_for, static_cast<unsigned long long>(asked),
+                 layer, ffn ? "ffn" : "mixer", std::string(block.kind()).c_str(), chunk.rows,
+                 chunk.pos0, chunk.sized_for, static_cast<unsigned long long>(asked),
                  static_cast<unsigned long long>(hit), static_cast<unsigned long long>(first));
   }
   CHECK(hit == 0);
@@ -559,8 +460,8 @@ std::vector<Chunk> common_chunks() {
 }
 
 void canary_model(const TinyConfig& c, const std::string& file_name,
-                  const std::vector<Chunk>& extra = {}, const ChipProfile& chip = {}) {
-  auto rig = make_rig(c, file_name, chip);
+                  const std::vector<Chunk>& extra = {}, const Schedule& schedule = {}) {
+  auto rig = make_rig(c, file_name, schedule);
   if (!rig) {
     SKIP("GPU runtime / metallib unavailable");
   }
@@ -582,8 +483,9 @@ void canary_model(const TinyConfig& c, const std::string& file_name,
 std::vector<Chunk> latent_chunks(const TinyConfig& c) {
   std::vector<Chunk> out;
   const auto blocks = blocks_of("mla", sydrix::test::tiny_arch(c));
-  const auto mla = std::ranges::find_if(
-      blocks, [](const Named& b) { return b.block->kind() == BlockKind::kGatedMla; });
+  const auto mla = std::ranges::find_if(blocks, [](const Named& b) {
+    return b.block->kind() == sydrix::blocks::GatedMlaBlock::kKind;
+  });
   CHECK(mla != blocks.end());
   if (mla == blocks.end()) {
     return out;
@@ -629,8 +531,8 @@ TEST_CASE("scratch canary: ordinary attention and a dense FFN, one token and man
 
 TEST_CASE("scratch canary: a single token that attends a long context") {
   // As many simdgroups as k_attention_token_matrix takes, for 5 and 9 query heads per KV head.
-  ChipProfile chip;
-  chip.attention_matrix_sgs = 100000;
+  Schedule schedule;
+  schedule.set("attention", "matrix_sgs", 100000);
   for (const uint32_t heads : {5U, 9U}) {
     TinyConfig c = wide_tiny();
     c.head_dim = 128;
@@ -638,7 +540,7 @@ TEST_CASE("scratch canary: a single token that attends a long context") {
     c.n_kv_heads = 1;
     c.context_length = 4096;
     canary_model(c, "scratch_long" + std::to_string(heads) + ".sdx",
-                 {{1, 1599, 1}, {1, 2399, 1}, {1, 2399, kMaxRows}}, chip);
+                 {{1, 1599, 1}, {1, 2399, 1}, {1, 2399, kMaxRows}}, schedule);
   }
 }
 
@@ -657,19 +559,21 @@ TEST_CASE("scratch canary: attention with an output gate, FFNs without a gate") 
   canary_model(gated_tiny(), "scratch_gated.sdx");
 }
 
-TEST_CASE("scratch canary: mixture of experts, on both sides of moe_sort_min_rows") {
+TEST_CASE("scratch canary: mixture of experts, sorted and entry by entry") {
   TinyConfig c = hybrid_tiny();
   c.mixers = {"gqa"};
   c.n_layers = 2;
-  const uint32_t at = ChipProfile{}.moe_sort_min_rows;
+  const uint32_t at = 16;
+  Schedule schedule;
+  schedule.set("moe", "sort_min_rows", at);
   std::vector<Chunk> around;
   for (const uint32_t rows : {at - 1, at, at + 1}) {
     around.push_back({rows, 0, rows});
     around.push_back({rows, 0, at + 1});
     around.push_back({rows, 0, kMaxRows});
   }
-  canary_model(c, "scratch_moe.sdx", around);
-  canary_model(softmax_moe_tiny(), "scratch_moe_softmax.sdx", around);
+  canary_model(c, "scratch_moe.sdx", around, schedule);
+  canary_model(softmax_moe_tiny(), "scratch_moe_softmax.sdx", around, schedule);
 }
 
 TEST_CASE("scratch canary: gated latent attention, folded and unfolded") {

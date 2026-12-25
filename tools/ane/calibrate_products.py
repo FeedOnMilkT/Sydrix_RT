@@ -14,13 +14,16 @@
   5. The verdict: whole conversations, prefill and decode, with the graphs and by the GPU alone in
      turn. Only what makes them faster is installed; no figure above decides that.
 
-What the engine reads, products.json, holds these measurements: it plans every prefill from them.
+What the engine reads, "neural_engine" in the model's schedule (docs/specs/schedule.md), holds these
+measurements: it plans every prefill from them. The rest of the schedule, how the GPU works, is
+tune_gpu.py's; everything here is measured with it, so that comes first.
 
 Usage: scripts/dev ane-calibrate <model-id>[:<quant>] [--memory MIB] [--sizes 256,512] [--keep DIR],
 which calls this for every model.
-Writes under $SYDRIX_HOME/calib/<chip-id>/<model-id>/ane/<quant>/:
-  coreml-8bit/products.json, *.mlmodelc   the chosen sets; none if the GPU alone is as fast
-  plan-products.json                      every measurement and the choice
+Writes under $SYDRIX_HOME/calib/<chip-id>/<model-id>/:
+  <quant>.schedule.json                   the chosen sets, unless the GPU alone is as fast
+  ane/<quant>/coreml-8bit/*.mlmodelc      their graphs
+  ane/<quant>/plan-products.json          every measurement and the choice
 """
 
 from __future__ import annotations
@@ -46,8 +49,9 @@ from sdx_file import Sdx
 for tools in ("bench", "eval"):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / tools))
 import quality  # noqa: E402
+import schedule_file  # noqa: E402
 import texts  # noqa: E402
-from common import REPO_ROOT  # noqa: E402
+from common import REPO_ROOT, sydrix_home  # noqa: E402
 
 Json = dict
 
@@ -179,9 +183,8 @@ def surfaces_of(g: Json) -> tuple[int, int]:
 def manifest(sets: Sequence[Json], alone: dict[int, float], context_ms: float, wake_ms: float,
              about: Json) -> Json:  # fmt: skip
     return {
-        "format": "sydrix-ane-products",
-        "version": 5,
         "framework": "coreml",
+        "weight_bits": 8,
         "about": about,
         "alone_ms": [[n, round(ms, 3)] for n, ms in sorted(alone.items())],
         "context_ms": round(context_ms, 3),
@@ -273,6 +276,7 @@ class Calibration:
         self.graphs = scratch / "graphs"
         self.graphs.mkdir()
         self.graph_bytes = GRAPH_BYTES
+        self.sections: Json = {}  # of the model's schedule: how the GPU works
         self.record: Json = {"model": self.sdx.header["model_id"], "timed": []}
         self.alone_runs: list[dict[int, dict]] = []
         self.ratios: dict[Variant, dict[int, float]] = {}  # shared / alone by tokens
@@ -346,8 +350,9 @@ class Calibration:
                 if not link.exists():
                     link.symlink_to(self.graphs / g["file"])
             entries.append(set_entry(timed, graphs))
-        doc = manifest(entries, alone or {1: 1e4, 2: 2e4}, context_ms, wake_ms, self.about())
-        (target / "products.json").write_text(json.dumps(doc, indent=1))
+        plan = manifest(entries, alone or {1: 1e4, 2: 2e4}, context_ms, wake_ms, self.about())
+        schedule_file.write(schedule_file.path_of(folder, self.sdx_path.stem),
+                            {"sections": self.sections, "neural_engine": plan})  # fmt: skip
         return folder
 
     def about(self) -> Json:
@@ -564,6 +569,13 @@ def calibrate(sdx_path: Path, calib_dir: Path, memory: int | None, sizes: Sequen
     with tempfile.TemporaryDirectory(dir=calib_dir, prefix=".calibrating-") as tmp:
         run = Calibration(sdx_path, Path(tmp))
         run.record["chip"] = chip
+        # The one that the engine finds by itself, also if the graphs go elsewhere: the GPU alone,
+        # which they are compared with, runs by it.
+        used = sydrix_home() / "calib" / chip / run.record["model"]
+        run.sections = schedule_file.read(schedule_file.path_of(used, sdx_path.stem))["sections"]
+        if not run.sections:
+            run.say("the GPU works by the engine's defaults: scripts/dev tune-gpu comes first")
+        schedule = schedule_file.path_of(calib_dir, sdx_path.stem)
         installed = calib_dir / "ane" / sdx_path.stem / "coreml-8bit"
         installed.parent.mkdir(parents=True, exist_ok=True)
         found: Json = {"faster": False}
@@ -596,6 +608,8 @@ def calibrate(sdx_path: Path, calib_dir: Path, memory: int | None, sizes: Sequen
             plan = installed.parent / "plan-products.json"
             plan.write_text(json.dumps(run.record | {"about": run.about()}, indent=1))
             shutil.rmtree(CORE_ML_CACHE, ignore_errors=True)
+        if schedule.exists():
+            schedule_file.write(schedule, {"neural_engine": None})
         if installed.exists():
             for old in [installed / "products.json", *installed.glob("*x*.mlmodelc")]:
                 shutil.rmtree(old) if old.is_dir() else old.unlink(missing_ok=True)
@@ -613,10 +627,10 @@ def calibrate(sdx_path: Path, calib_dir: Path, memory: int | None, sizes: Sequen
         for link in source.glob("*.mlmodelc"):
             shutil.move(link.resolve(), installed / link.name)
         # By this the evaluation sees whether the measurements still hold.
-        installed_doc = json.loads((source / "products.json").read_text())
-        installed_doc["about"]["prefill_s"] = {
+        plan = schedule_file.read(schedule_file.path_of(root, sdx_path.stem))["neural_engine"]
+        plan["about"]["prefill_s"] = {
             name: c["prefill_s"]["shared"] for name, c in found["conversations"].items()
         }
         # Last: it is what the engine looks for.
-        (installed / "products.json").write_text(json.dumps(installed_doc, indent=1))
+        schedule_file.write(schedule, {"sections": run.sections, "neural_engine": plan})
         run.say(f"installed in {installed}: whole conversations take {found['saved']:.1%} less")

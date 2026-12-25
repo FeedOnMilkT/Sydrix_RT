@@ -9,7 +9,7 @@
 #include <string_view>
 #include <vector>
 
-#include "backends/metal/chip_profile.hpp"
+#include "format/schedule.hpp"
 #include "runtime/model.hpp"
 #include "runtime/runtime.hpp"
 #include "runtime/session.hpp"
@@ -24,7 +24,7 @@ inline constexpr uint64_t kGiB = 1ULL << 30;
 resource::SystemMemorySnapshot healthy_memory();
 
 // Runtime that sees healthy_memory() instead of the host; nullptr without GPU or metallib.
-std::unique_ptr<runtime::Runtime> make_runtime(const backends::metal::ChipProfile& chip = {});
+std::unique_ptr<runtime::Runtime> make_runtime();
 
 struct EngineFixture {
   std::unique_ptr<runtime::Runtime> runtime;
@@ -35,7 +35,7 @@ struct EngineFixture {
 // Writes the tiny model `c` as `file_name` and loads it. nullptr without GPU or metallib; a model
 // that does not load is a bug and fails the running test.
 std::unique_ptr<EngineFixture> load_tiny(const TinyConfig& c, const std::string& file_name,
-                                         const backends::metal::ChipProfile& chip = {});
+                                         const format::Schedule& schedule = {});
 
 // nullptr when the session cannot be created (the reason goes to stderr).
 std::unique_ptr<runtime::Session> make_session(runtime::Model& model, uint32_t max_context,

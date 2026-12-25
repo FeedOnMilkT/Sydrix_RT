@@ -118,17 +118,29 @@ Result<std::unique_ptr<Model>> Model::load(Runtime& runtime, const std::filesyst
   if (!weights.is_ok()) {
     return weights.status();
   }
+  const format::Schedule schedule = std::move(source.schedule);
+  const auto schedule_file = source.schedule_file;
+  bool defaults = schedule.sections().empty();
   std::unique_ptr<Model> model(
       new Model(runtime, std::move(slot.value()), std::move(source), reclaimed_by));
   model->weights_ = std::move(weights.value());
-  auto forward = runtime::GpuForward::create(*gpu, model->plan_, model->weights_->views(),
-                                             runtime.chip_profile());
+  auto forward =
+      runtime::GpuForward::create(*gpu, model->plan_, model->weights_->views(), schedule);
+  if (!forward.is_ok() && !schedule_file.empty()) {
+    // Made for an engine with other parameters, or for more than this GPU can do. It is about speed
+    // only, so the model loads without it.
+    log::warn("ignoring " + schedule_file.string() + ": " + forward.status().message() +
+              " (scripts/dev tune-gpu makes a new one)");
+    forward = runtime::GpuForward::create(*gpu, model->plan_, model->weights_->views(), {});
+    defaults = true;
+  }
   if (!forward.is_ok()) {
     return forward.status();
   }
   model->forward_ = std::move(forward.value());
   log::info("loaded " + model->model_id_ + " (" + std::to_string(model->plan_.layers.size()) +
-            " layers, " + std::to_string(weight_bytes >> 20) + " MiB)");
+            " layers, " + std::to_string(weight_bytes >> 20) + " MiB" +
+            (defaults ? ", default schedule)" : ")"));
   return model;
 }
 

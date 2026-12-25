@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "blocks/block.hpp"
+#include "blocks/ffn/moe.hpp"
 #include "core/clock.hpp"
 #include "reference/ref_forward.hpp"
 #include "support/compare.hpp"
@@ -252,7 +253,7 @@ void check_prefill_case(const Variant& v, const std::string& name) {
     std::vector<double> margins(T, 1.0);
     const bool has_mixer = layers[li].mixer != nullptr;
     const bool has_ffn = layers[li].ffn != nullptr;
-    if (has_ffn && layers[li].ffn->kind() == sydrix::blocks::BlockKind::kMoe) {
+    if (has_ffn && layers[li].ffn->kind() == sydrix::blocks::MoeBlock::kKind) {
       const auto x = npz->at(before).f32();
       std::vector<float> sum(x.begin(), x.end());
       if (has_mixer) {
@@ -593,7 +594,7 @@ void check_split(const Variant& v, uint32_t weight_bits) {
 // TEST_CASE names functions by __LINE__, so the per-variant cases are registered here.
 const bool kRegistered = [] {
   static const std::vector<Variant> variants = discover();  // the cases keep references into it
-  static std::deque<std::string> names;                    // registry() keeps const char*
+  static std::deque<std::string> names;                     // registry() keeps const char*
   const auto add = [](const Variant& v, const std::string& what, std::function<void()> fn) {
     names.push_back("golden " + tag(v) + ": " + what);
     sydrix::test::registry().push_back({names.back().c_str(), std::move(fn)});

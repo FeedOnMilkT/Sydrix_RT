@@ -1,6 +1,7 @@
 #include "runtime/model_source.hpp"
 
 #include <algorithm>
+#include <tuple>
 #include <utility>
 
 #include "core/home.hpp"
@@ -15,21 +16,29 @@ uint64_t ModelSource::essential_bytes() const {
 
 namespace {
 
-// Where the Neural Engine graphs that `options` asks for would be; empty: nowhere.
-std::filesystem::path ane_dir(const Runtime& runtime, const std::filesystem::path& path,
-                              const format::SdxHeader& header, const LoadOptions& options) {
-  if (options.ane_weight_bits == 0 || (runtime.device_info().available_units & kUnitAne) == 0) {
+// Where calibration leaves what it found out about a model; empty: nowhere.
+std::filesystem::path calib_dir(const format::SdxHeader& header, const LoadOptions& options) {
+  if (!options.calib_dir.empty()) {
+    return options.calib_dir;
+  }
+  const auto home = core::sydrix_home();
+  return home.empty() ? home : home / "calib" / chip_id() / header.model_id;
+}
+
+// Empty, with an empty path, if there is none for the file, or none that can be read.
+std::pair<format::Schedule, std::filesystem::path> find_schedule(const std::filesystem::path& calib,
+                                                                 const std::filesystem::path& sdx) {
+  const auto file = calib / (sdx.stem().string() + ".schedule.json");
+  std::error_code ec;
+  if (calib.empty() || !std::filesystem::exists(file, ec)) {
     return {};
   }
-  auto dir = options.calib_dir;
-  if (dir.empty()) {
-    const auto home = core::sydrix_home();
-    if (home.empty()) {
-      return {};
-    }
-    dir = home / "calib" / chip_id() / header.model_id;
+  auto schedule = format::Schedule::read(file);
+  if (!schedule.is_ok()) {
+    log::warn("ignoring a schedule: " + schedule.status().message());
+    return {};
   }
-  return dir / "ane" / path.stem();
+  return {std::move(schedule.value()), file};
 }
 
 }  // namespace
@@ -43,13 +52,21 @@ Result<ModelSource> find_model(const Runtime& runtime, const std::filesystem::pa
   ModelSource source;
   source.path = path;
   source.header = std::move(header.value());
-  const auto graphs = ane_dir(runtime, path, source.header, options);
-  if (!graphs.empty()) {
-    source.products = find_products(graphs, options.ane_weight_bits, options.ane_frameworks);
+  const auto calib = calib_dir(source.header, options);
+  std::tie(source.schedule, source.schedule_file) = find_schedule(calib, path);
+  if (!calib.empty() && options.ane_weight_bits != 0 &&
+      (runtime.device_info().available_units & kUnitAne) != 0) {
+    const auto graphs = calib / "ane" / path.stem();
+    source.products = find_products(source.schedule.neural_engine(), graphs,
+                                    options.ane_weight_bits, options.ane_frameworks);
     if (!source.products) {
       source.split =
           find_offload(graphs, options.ane_weight_bits, source.header, options.ane_frameworks);
     }
+  }
+  if (options.schedule) {
+    source.schedule = *options.schedule;
+    source.schedule_file.clear();
   }
   auto plan = build_execution_plan(source.header, source.split ? &source.split->manifest : nullptr);
   if (!plan.is_ok() && source.split) {

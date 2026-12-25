@@ -1,22 +1,20 @@
 #include "backends/metal/kernels.hpp"
 
 #include <algorithm>
+#include <array>
 #include <string>
-#include <tuple>
 #include <utility>
 #include <vector>
 
+#include "backends/metal/encode.hpp"
 #include "common/sdx_shared.h"
 
 namespace sydrix::backends::metal {
 
 namespace {
 
-constexpr uint32_t kSimdWidth = 32;
 constexpr uint32_t kChannelRowsThreads = SDX_CHANNEL_ROWS_SIDE * SDX_CHANNEL_ROWS_SIDE;
 
-// The kernels are written for 32-wide simdgroups and fixed or ChipProfile threadgroups; a GPU that
-// cannot run them that way must be refused at load, not compute garbage.
 Status check_fits(const MTL::ComputePipelineState* pso, const std::string& name,
                   uint32_t threads_per_tg) {
   if (pso->threadExecutionWidth() != kSimdWidth) {
@@ -31,13 +29,96 @@ Status check_fits(const MTL::ComputePipelineState* pso, const std::string& name,
   return Status::ok();
 }
 
-// The matmul kernels of one dtype, compiled for `shape` when given.
-Result<MatmulKernels> load_matmul(MetalDevice& gpu, const backends::metal::ChipProfile& profile,
-                                  format::SdxDtype dtype, const format::MatrixShape* shape) {
+void add_once(std::vector<format::SdxDtype>& to, format::SdxDtype dtype) {
+  if (std::ranges::find(to, dtype) == to.end()) {
+    to.push_back(dtype);
+  }
+}
+
+// How the products with one matrix are launched: a schedule names it for each of them, in the
+// section "matmul".
+struct MatmulTuning {
+  // The kernel for one row of x (k_gemv_<dtype>): each simdgroup computes rows_per_sg output rows,
+  // so x is loaded once per rows_per_sg rows; simdgroups of a threadgroup own disjoint rows.
+  uint32_t rows_per_sg;
+  uint32_t sgs_per_tg;
+  // From this many rows of x on the simdgroup_matrix kernel is used (k_gemm_<dtype>), whose cost
+  // hardly depends on the row count up to 32; below, one GEMV per row is faster.
+  uint32_t gemm_min_rows;
+};
+
+// Measured on the M2 Pro with 16 GPU cores (docs/kb/decisions/bench-p2-gpu-m2pro.md), indexed by
+// format::index_of(dtype): f32, f16 (not tuned), q8_0, q4_k, q6_k, q5_0, q5_k.
+constexpr std::array<MatmulTuning, format::kDtypeCount> kMatmulDefaults = {
+    {{4, 2, 3}, {4, 2, 3}, {4, 2, 4}, {2, 2, 7}, {2, 2, 7}, {2, 2, 4}, {2, 2, 7}}};
+
+void declare(format::Params& tuning, const format::MatrixShape* shape, MatmulTuning& t) {
+  tuning.number("rows_per_sg", t.rows_per_sg, 1, SDX_GEMV_MAX_ROWS);
+  tuning.number("sgs_per_tg", t.sgs_per_tg);
+  tuning.number("gemm_min_rows", t.gemm_min_rows);
+  if (shape == nullptr) {
+    return;  // only products that the Neural Engine shares use these kernels
+  }
+  tuning.try_each({"rows_per_sg", "sgs_per_tg"},
+                  {{2, 1}, {2, 2}, {2, 4}, {4, 1}, {4, 2}, {4, 4}, {8, 1}, {8, 2}},
+                  format::Params::kNoContext);
+  if (shape->use == format::MatrixUse::kDense) {  // see MatmulKernels
+    tuning.try_from("gemm_min_rows", {2, 3, 4, 5, 6, 7, 8}, format::Params::Size::kRows);
+  }
+}
+
+// What a schedule calls a matrix. The rows that the Neural Engine leaves of one are not known when
+// kernels are loaded: they go by their dtype alone, as a matrix of 0 x 0.
+nlohmann::json matrix_key(format::SdxDtype dtype, const format::MatrixShape* shape) {
+  const auto use = shape == nullptr ? format::MatrixUse::kDense : shape->use;
+  return {{"dtype", format::traits(dtype).name},
+          {"rows", shape == nullptr ? 0 : shape->rows},
+          {"cols", shape == nullptr ? 0 : shape->cols},
+          {"groups", shape == nullptr ? 1 : shape->groups},
+          {"use", use == format::MatrixUse::kDense          ? "dense"
+                  : use == format::MatrixUse::kExpertGateUp ? "expert_gate_up"
+                                                            : "expert_down"}};
+}
+
+}  // namespace
+
+KernelLoader::KernelLoader(MetalDevice& gpu, format::ScheduleReader& schedule,
+                           std::span<const format::HeadShape> heads,
+                           std::vector<format::SdxDtype> dtypes)
+    : gpu_(gpu), schedule_(schedule), heads_(heads), dtypes_(std::move(dtypes)) {
+  schedule_.read("elementwise",
+                 [this](format::Params& tuning) { tuning.number("threads", line_threads_); });
+}
+
+void KernelLoader::get(const std::string& name, uint32_t threads, MTL::ComputePipelineState*& slot,
+                       const Constants& constants) {
+  if (!status_.is_ok()) {
+    return;
+  }
+  auto pso = gpu_.pipeline(name, constants);
+  status_ = pso.is_ok() ? check_fits(pso.value(), name, threads) : pso.status();
+  if (status_.is_ok()) {
+    slot = pso.value();
+  }
+}
+
+void KernelLoader::get(const std::string& name, uint32_t threads, InputKernel& slot,
+                       Constants constants) {
+  get(name, threads, slot.f32, constants);
+  constants.push_back({SDX_FC_HALF_INPUT, 1});
+  get(name, threads, slot.half, constants);
+}
+
+void KernelLoader::get_matmul(format::SdxDtype dtype, const format::MatrixShape* shape,
+                              MatmulKernels& k) {
   const auto i = format::index_of(dtype);
   const std::string name(format::kDtypes[i].name);
-  const auto& g = profile.gemv[i];
-  uint32_t gemv_rows = shape != nullptr ? g.rows_for(shape->cols) : g.rows_per_sg;
+  MatmulTuning t = kMatmulDefaults[i];
+  // How much work a row is decides between the launch shapes, so matrices that differ in their
+  // rows are measured together.
+  schedule_.read("matmul", matrix_key(dtype, shape), {"dtype", "cols"},
+                 [&](format::Params& tuning) { declare(tuning, shape, t); });
+  uint32_t gemv_rows = t.rows_per_sg;
   std::string gemv = "k_gemv_";
   std::string gemm = "k_gemm_";
   if (shape != nullptr && shape->use != format::MatrixUse::kDense) {
@@ -48,13 +129,12 @@ Result<MatmulKernels> load_matmul(MetalDevice& gpu, const backends::metal::ChipP
       gemv_rows += gemv_rows % 2;  // the gate and the up row of each unit
     }
   }
-  MatmulKernels k;
-  k.gemm_min_rows = profile.gemm_min_rows[i];
-  k.gemv = {nullptr, gemv + name, gemv_rows * g.sgs_per_tg, g.sgs_per_tg * kSimdWidth};
+  k.gemm_min_rows = t.gemm_min_rows;
+  k.gemv = {nullptr, gemv + name, gemv_rows * t.sgs_per_tg, t.sgs_per_tg * kSimdWidth};
   k.gemv_half[0] = k.gemv;
   k.gemv_half[1] = k.gemv;
   k.gemv_half[1].name += "_x2";
-  std::vector<MetalDevice::Constant> constants;
+  Constants constants;
   if (shape != nullptr) {
     constants = {{SDX_FC_MATMUL_N, shape->rows},
                  {SDX_FC_MATMUL_K, shape->cols},
@@ -69,221 +149,113 @@ Result<MatmulKernels> load_matmul(MetalDevice& gpu, const backends::metal::ChipP
   half_constants.push_back({SDX_FC_HALF_INPUT, 1});
   auto two_constants = half_constants;
   two_constants.push_back({SDX_FC_GEMV_TOKENS, 2});
-  const auto compile = [&gpu](MatmulKernel& kernel, const std::string& function,
-                              const std::vector<MetalDevice::Constant>& values) {
-    auto pso = gpu.pipeline(function, values);
-    if (!pso.is_ok()) {
-      return pso.status();
-    }
-    kernel.pso = pso.value();
-    return check_fits(kernel.pso, kernel.name, kernel.threads_per_tg);
+  const auto compile = [this](MatmulKernel& kernel, const std::string& function,
+                              const Constants& values) {
+    get(function, kernel.threads_per_tg, kernel.pso, values);
   };
   gemv += name;
   gemm += name;
   for (const auto& [kernel, values] :
        {std::pair{&k.gemv, &gemv_constants}, std::pair{&k.gemv_half[0], &half_constants},
         std::pair{&k.gemv_half[1], &two_constants}}) {
-    if (auto s = compile(*kernel, gemv, *values); !s.is_ok()) {
-      return s;
-    }
+    compile(*kernel, gemv, *values);
   }
   constants.push_back({SDX_FC_GEMM_SHAPE, 0});
   for (uint32_t i = 0; i < SDX_GEMM_SHAPES; ++i) {
     constants.back().value = i;
     k.gemm[i] = {nullptr, gemm, SDX_GEMM_ROWS(i), SDX_GEMM_THREADS, SDX_GEMM_SHMEM_BYTES(i)};
-    if (auto s = compile(k.gemm[i], gemm, constants); !s.is_ok()) {
-      return s;
-    }
+    compile(k.gemm[i], gemm, constants);
   }
-  return k;
 }
 
-}  // namespace
+std::shared_ptr<const void> KernelLoader::get_family(const OpFamily& family) {
+  std::shared_ptr<const void> kernels;
+  schedule_.read(family.name,
+                 [&](format::Params& tuning) { kernels = family.load(*this, tuning); });
+  return kernels;
+}
 
-Result<Kernels> Kernels::load(MetalDevice& gpu, const backends::metal::ChipProfile& profile,
-                              std::span<const format::MatrixShape> shapes,
-                              std::span<const format::HeadShape> head_shapes, OpSets op_sets) {
-  if (auto s = validate(profile); !s.is_ok()) {
-    return s;
+void KernelNeeds::add(const OpFamily& family) {
+  if (std::ranges::find(families, &family) == families.end()) {
+    families.push_back(&family);
   }
+}
+
+const void* Kernels::of(const OpFamily& family) const {
+  for (const auto& [loaded, kernels] : families_) {
+    if (loaded == &family) {
+      return kernels.get();
+    }
+  }
+  return nullptr;
+}
+
+Result<Kernels> Kernels::load(MetalDevice& gpu, const KernelNeeds& needs,
+                              format::ScheduleReader& schedule) {
   if (!gpu.device()->supportsFamily(MTL::GPUFamilyApple7)) {
     return Status(Code::kUnsupported,
                   gpu.name() + " has no simdgroup matrices; an Apple M1 or newer is required");
   }
-  Kernels k;
-  struct Wanted {
-    std::string name;
-    MTL::ComputePipelineState** slot;
-    uint32_t threads_per_tg;
-  };
-  const uint32_t line = profile.elementwise_threads;
-  std::vector<Wanted> wanted = {
-      {"k_add_bias_f32", &k.bias, line},
-      {"k_qk_prep", &k.qk_prep, kSimdWidth},
-      {"k_attention", &k.attention, kSimdWidth},
-      {"k_attention_prefill_128", &k.attention_prefill[0], SDX_ATTN_MMA_THREADS},
-      {"k_attention_prefill_256", &k.attention_prefill[1], SDX_ATTN_MMA_THREADS},
-      {"k_add_inplace_f32", &k.add, line},
-      {"k_to_channel_rows", &k.to_channel_rows, kChannelRowsThreads},
-      {"k_from_channel_rows", &k.from_channel_rows, kChannelRowsThreads},
-      {"k_add_channel_rows", &k.add_channel_rows, kChannelRowsThreads},
-      {"k_sample_topk", &k.sample_topk, SDX_SAMPLE_THREADS},
-      {"k_sample_merge", &k.sample_merge, SDX_SAMPLE_THREADS}};
-  for (const auto& t : format::kDtypes) {  // matrix kernels per dtype (ADR-005 A)
-    if (t.matrix_kernels) {
-      wanted.push_back({"k_embed_" + std::string(t.name), &k.embed[format::index_of(t.id)], line});
-    }
-    if (t.matrix_kernels && format::planes_of(t.id).count != 0) {
-      wanted.push_back(
-          {"k_unpack_" + std::string(t.name), &k.unpack[format::index_of(t.id)], kSimdWidth});
-    }
+  std::vector<format::SdxDtype> dtypes;
+  for (const auto& shape : needs.matrix_shapes) {
+    add_once(dtypes, shape.dtype);
   }
-  const auto has = [op_sets](OpSet set) { return (op_sets & bit(set)) != 0; };
-  if (has(OpSet::kMamba2)) {
-    wanted.push_back({"k_mamba2_conv", &k.mamba2_conv, kSimdWidth});
-    wanted.push_back({"k_mamba2_step", &k.mamba2_step,
-                      SDX_MAMBA_MAX_HEAD_DIM / SDX_MAMBA_STEP_DIMS * kSimdWidth});
-    wanted.push_back({"k_mamba2_mix", &k.mamba2_mix, kSimdWidth});
-    wanted.push_back({"k_mamba2_recur", &k.mamba2_recur, kSimdWidth});
-  }
-  if (has(OpSet::kLatentAttention)) {
-    wanted.push_back({"k_latent_queries", &k.latent_queries, line});
-    constexpr uint32_t kThreads = SDX_LATENT_SGS * kSimdWidth;
-    wanted.push_back({"k_latent_attention_16", &k.latent_attention[0], kThreads});
-    wanted.push_back({"k_latent_attention_32", &k.latent_attention[1], kThreads});
-    wanted.push_back({"k_latent_attention_few_16", &k.latent_attention_few[0], kThreads});
-    wanted.push_back({"k_latent_attention_few_32", &k.latent_attention_few[1], kThreads});
-    wanted.push_back({"k_latent_unfolded_queries", &k.latent_unfolded_queries, line});
-    wanted.push_back({"k_latent_unfold", &k.latent_unfold, kSimdWidth});
-    wanted.push_back({"k_latent_unfolded_attention", &k.latent_unfolded_attention, kThreads});
+  if (needs.any_dtype) {
     for (const auto& t : format::kDtypes) {
-      if (t.matrix_kernels) {
-        wanted.push_back({"k_latent_weights_" + std::string(t.name),
-                          &k.latent_weights[format::index_of(t.id)], kSimdWidth});
+      if (t.matrix_kernels) {  // ADR-005 A
+        add_once(dtypes, t.id);
       }
     }
   }
-  if (has(OpSet::kMoe)) {
-    wanted.push_back({"k_moe_topk", &k.moe_topk, kMoeTopkMaxSgs * kSimdWidth});
-    wanted.push_back({"k_moe_logits_tiles", &k.moe_logits_tiles, kSimdWidth});
-    wanted.push_back({"k_moe_sort", &k.moe_sort, SDX_MOE_MAX_EXPERTS});
-    wanted.push_back({"k_moe_sum", &k.moe_sum, line});
-    wanted.push_back({"k_moe_channel_rows", &k.moe_channel_rows, line});
-    wanted.push_back({"k_moe_gather", &k.moe_gather, kChannelRowsThreads});
-    wanted.push_back({"k_moe_add_picked", &k.moe_add_picked, line});
+  KernelLoader loader(gpu, schedule, needs.head_shapes, dtypes);
+  const uint32_t line = loader.line_threads();
+  Kernels k;
+  k.line_threads = line;
+  loader.get("k_rmsnorm", SDX_NORM_THREADS, k.rmsnorm);
+  loader.get("k_add_rmsnorm", SDX_NORM_THREADS, k.add_rmsnorm);
+  loader.get("k_add_bias_f32", line, k.bias);
+  loader.get("k_add_inplace_f32", line, k.add);
+  loader.get("k_swiglu_f32", line, k.swiglu);
+  loader.get("k_relu2", line, k.relu2);
+  loader.get("k_sigmoid_gate", line, k.sigmoid_gate);
+  loader.get("k_to_channel_rows", kChannelRowsThreads, k.to_channel_rows);
+  loader.get("k_from_channel_rows", kChannelRowsThreads, k.from_channel_rows);
+  loader.get("k_add_channel_rows", kChannelRowsThreads, k.add_channel_rows);
+  loader.get("k_sample_topk", SDX_SAMPLE_THREADS, k.sample_topk);
+  loader.get("k_sample_merge", SDX_SAMPLE_THREADS, k.sample_merge);
+  for (const auto dtype : needs.tables) {
+    loader.get("k_embed_" + std::string(format::traits(dtype).name), line,
+               k.embed[format::index_of(dtype)]);
   }
-  const auto get = [&](const std::string& name, std::span<const MetalDevice::Constant> constants,
-                       uint32_t threads, MTL::ComputePipelineState*& slot) {
-    auto pso = gpu.pipeline(name, constants);
-    if (!pso.is_ok()) {
-      return pso.status();
-    }
-    slot = pso.value();
-    return check_fits(slot, name, threads);
-  };
-  const auto get_input_kernel = [&](const std::string& name,
-                                    std::vector<MetalDevice::Constant> constants, uint32_t threads,
-                                    InputKernel& slot) {
-    if (auto s = get(name, constants, threads, slot.f32); !s.is_ok()) {
-      return s;
-    }
-    constants.push_back({SDX_FC_HALF_INPUT, 1});
-    return get(name, constants, threads, slot.half);
-  };
-  for (const auto& [name, slot, threads] : wanted) {
-    if (auto s = get(name, {}, threads, *slot); !s.is_ok()) {
-      return s;
+  for (const auto dtype : dtypes) {
+    if (format::planes_of(dtype).count != 0) {
+      loader.get("k_unpack_" + std::string(format::traits(dtype).name), kSimdWidth,
+                 k.unpack[format::index_of(dtype)]);
     }
   }
-  struct WantedInput {
-    const char* name;
-    InputKernel* slot;
-    uint32_t threads_per_tg;
-  };
-  std::vector<WantedInput> inputs = {{"k_rmsnorm", &k.rmsnorm, SDX_NORM_THREADS},
-                                     {"k_add_rmsnorm", &k.add_rmsnorm, SDX_NORM_THREADS},
-                                     {"k_swiglu_f32", &k.swiglu, line},
-                                     {"k_relu2", &k.relu2, line},
-                                     {"k_sigmoid_gate", &k.sigmoid_gate, line}};
-  if (has(OpSet::kMoe)) {
-    inputs.push_back({"k_moe_logits", &k.moe_logits, SDX_MOE_ROUTE_SGS * kSimdWidth});
+  for (const auto dtype : dtypes) {
+    loader.get_matmul(dtype, nullptr, k.generic[format::index_of(dtype)]);
   }
-  if (has(OpSet::kMamba2)) {
-    inputs.push_back({"k_mamba2_out", &k.mamba2_out, kSimdWidth});
+  for (const auto& shape : needs.matrix_shapes) {
+    loader.get_matmul(shape.dtype, &shape, k.shaped.emplace_back());
   }
-  if (has(OpSet::kLatentAttention)) {
-    inputs.push_back({"k_latent_prep", &k.latent_prep, kSimdWidth});
-    inputs.push_back({"k_latent_merge", &k.latent_merge, kSimdWidth});
+  for (const auto* family : needs.families) {
+    k.families_.emplace_back(family, loader.get_family(*family));
   }
-  for (const auto& [name, slot, threads] : inputs) {
-    if (auto s = get_input_kernel(name, {}, threads, *slot); !s.is_ok()) {
-      return s;
-    }
-  }
-  for (const uint32_t gated : {0U, 1U}) {
-    if (!has(gated != 0 ? OpSet::kGatedDeltaNet : OpSet::kKda)) {
-      continue;
-    }
-    const std::vector<MetalDevice::Constant> kind = {{SDX_FC_DELTA_GATED, gated}};
-    auto& set = k.delta_net[gated];
-    if (auto s = get_input_kernel("k_delta_net", kind,
-                                  SDX_DELTA_HEAD_DIM / SDX_DELTA_COLUMNS * kSimdWidth, set.few);
-        !s.is_ok()) {
-      return s;
-    }
-    for (const auto& [name, slot, threads] :
-         {std::tuple{"k_delta_blocks", &set.blocks, SDX_DELTA_BLOCK * kSimdWidth},
-          std::tuple{"k_delta_recur", &set.recur, kSimdWidth},
-          std::tuple{"k_delta_out", &set.out, kSimdWidth}}) {
-      if (auto s = get(name, kind, threads, *slot); !s.is_ok()) {
-        return s;
-      }
-    }
-  }
-  for (const auto& t : format::kDtypes) {
-    if (t.matrix_kernels) {
-      auto set = load_matmul(gpu, profile, t.id, nullptr);
-      if (!set.is_ok()) {
-        return set.status();
-      }
-      k.generic[format::index_of(t.id)] = std::move(set.value());
-    }
-  }
-  for (const auto& shape : shapes) {
-    auto set = load_matmul(gpu, profile, shape.dtype, &shape);
-    if (!set.is_ok()) {
-      return set.status();
-    }
-    k.shaped.push_back(std::move(set.value()));
-  }
-  for (const auto& h : head_shapes) {
-    // Its width is capped by the pipeline's limit at dispatch, so one simdgroup is enough here.
-    if (auto s = get_input_kernel("k_attention_decode",
-                                  {{SDX_FC_ATTN_HEADS, h.n_heads},
-                                   {SDX_FC_ATTN_KV_HEADS, h.n_kv_heads},
-                                   {SDX_FC_ATTN_HEAD_DIM, h.head_dim}},
-                                  kSimdWidth, k.attention_decode.emplace_back());
-        !s.is_ok()) {
-      return s;
-    }
-    auto& token = k.attention_token.emplace_back();
-    if (!has_token_attention(h.head_dim)) {
-      continue;
-    }
-    const std::vector<MetalDevice::Constant> heads = {{SDX_FC_ATTN_HEADS, h.n_heads},
-                                                      {SDX_FC_ATTN_KV_HEADS, h.n_kv_heads},
-                                                      {SDX_FC_ATTN_HEAD_DIM, h.head_dim},
-                                                      {SDX_FC_HALF_INPUT, 1}};
-    const std::string matrix = "k_attention_token_matrix_" + std::to_string(h.head_dim);
-    for (const auto& [name, pso] :
-         {std::pair{"k_attention_token", &token.direct}, std::pair{matrix.c_str(), &token.matrix},
-          std::pair{"k_attention_token_merge", &token.merge}}) {
-      if (auto s = get(name, heads, kSimdWidth, *pso); !s.is_ok()) {
-        return s;
-      }
-    }
+  if (!loader.status().is_ok()) {
+    return loader.status();
   }
   return k;
+}
+
+Result<Kernels> Kernels::load(MetalDevice& gpu, const KernelNeeds& needs,
+                              const format::Schedule& schedule) {
+  format::ScheduleReader reader(schedule);
+  auto kernels = load(gpu, needs, reader);
+  if (auto st = reader.status(); !st.is_ok()) {
+    return st;
+  }
+  return kernels;
 }
 
 }  // namespace sydrix::backends::metal

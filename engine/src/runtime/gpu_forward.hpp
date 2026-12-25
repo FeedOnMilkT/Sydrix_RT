@@ -4,8 +4,8 @@
 #include <memory>
 #include <span>
 #include <string_view>
+#include <vector>
 
-#include "backends/metal/chip_profile.hpp"
 #include "backends/metal/command_stream.hpp"
 #include "backends/metal/kernels.hpp"
 #include "backends/metal/metal_device.hpp"
@@ -116,7 +116,7 @@ class GpuForward {
   static Result<std::unique_ptr<GpuForward>> create(backends::metal::MetalDevice& gpu,
                                                     const ExecutionPlan& plan,
                                                     backends::metal::WeightSource weights,
-                                                    const backends::metal::ChipProfile& profile);
+                                                    const format::Schedule& schedule);
 
   // Runs `rows` tokens (already written to state.tokens) at positions pos0 ... and writes the
   // wanted logits to state.logits: of the last token to row 0, or of every token (rows must then
@@ -131,11 +131,17 @@ class GpuForward {
   Status submit_sampled(const GpuState& state, const SampledStep& step, uint32_t pos0,
                         uint32_t layers_per_cb, backends::metal::PendingCbs& out) const;
 
+  // What it runs with: the given schedule, completed by the defaults.
+  [[nodiscard]] const format::Schedule& schedule() const { return schedule_; }
+  // How long passes of one chunk take; empty if calibration has not measured it.
+  [[nodiscard]] std::span<const format::PassTime> prefill_times() const { return prefill_times_; }
+  // What calibration can try for this model (format::ScheduleReader::trials()).
+  [[nodiscard]] const nlohmann::json& trials() const { return trials_; }
+
  private:
   GpuForward(backends::metal::MetalDevice& gpu, const ExecutionPlan& plan,
-             backends::metal::WeightSource weights, const backends::metal::Kernels& kernels,
-             const backends::metal::ChipProfile& profile)
-      : gpu_(gpu), plan_(plan), weights_(weights), kernels_(kernels), profile_(profile) {}
+             backends::metal::WeightSource weights, const backends::metal::Kernels& kernels)
+      : gpu_(gpu), plan_(plan), weights_(weights), kernels_(kernels) {}
 
   // run() with RunOptions::products: every chunk on a queue of its own.
   Status run_lanes(const GpuState& s, uint32_t rows, uint32_t pos0, const RunOptions& options,
@@ -159,8 +165,11 @@ class GpuForward {
   const ExecutionPlan& plan_;
   backends::metal::WeightSource weights_;
   backends::metal::Kernels kernels_;
-  backends::metal::ChipProfile profile_;
-  // For CommandStream::keep_apart(); null when the GPU cannot time encoders. Nobody reads it, so
+  uint32_t side_by_side_ = 0;  // StreamOptions::side_by_side
+  std::vector<format::PassTime> prefill_times_;
+  format::Schedule schedule_;
+  nlohmann::json trials_;
+  // For passes that are encoded apart; null when the GPU cannot time encoders. Nobody reads it, so
   // sessions can share it.
   NS::SharedPtr<MTL::CounterSampleBuffer> encoder_samples_;
 };

@@ -1,0 +1,352 @@
+# Apple M2 Pro
+
+## 40 tokens
+0 concurrent timed encoder: embed
+    k_embed_q8_0 16x40x1 threads by 16x1x1
+0 concurrent timed encoder: rmsnorm
+    k_rmsnorm 40x1x1 groups by 64x1x1
+0 concurrent timed encoder: k_gemm_q8_0
+    k_gemm_q8_0:1=512:2=256:3=512:7=256:11=256:12=1:10=1 2x8x1 groups by 128x1x1
+0 concurrent timed encoder: add_bias
+    k_add_bias_f32 512x40x1 threads by 256x1x1
+0 concurrent timed encoder: qk_prep
+    k_qk_prep 6x40x1 groups by 32x1x1
+0 concurrent timed encoder: k_attention
+    k_attention 4x40x1 groups by 32x1x1
+0 concurrent timed encoder: k_gemm_q8_0
+    k_gemm_q8_0:1=256:2=256:3=256:7=256:11=256:12=1:10=1 2x4x1 groups by 128x1x1
+0 concurrent timed encoder: add_rmsnorm
+    k_add_rmsnorm 40x1x1 groups by 64x1x1
+0 concurrent timed encoder: k_gemm_q8_0
+    k_gemm_q8_0:1=1024:2=256:3=1024:7=256:11=256:12=1:10=1 2x16x1 groups by 128x1x1
+0 concurrent timed encoder: swiglu
+    k_swiglu_f32 512x40x1 threads by 256x1x1
+0 concurrent timed encoder: k_gemm_q8_0
+    k_gemm_q8_0:1=256:2=512:3=256:7=512:11=512:12=1:10=1 2x4x1 groups by 128x1x1
+0 concurrent timed encoder: add_rmsnorm
+    k_add_rmsnorm 40x1x1 groups by 64x1x1
+0 concurrent timed encoder: k_gemm_q8_0
+    k_gemm_q8_0:1=512:2=256:3=512:7=256:11=256:12=1:10=1 2x8x1 groups by 128x1x1
+0 concurrent timed encoder: add_bias
+    k_add_bias_f32 512x40x1 threads by 256x1x1
+0 concurrent timed encoder: qk_prep
+    k_qk_prep 6x40x1 groups by 32x1x1
+0 concurrent timed encoder: k_attention
+    k_attention 4x40x1 groups by 32x1x1
+0 concurrent timed encoder: k_gemm_q8_0
+    k_gemm_q8_0:1=256:2=256:3=256:7=256:11=256:12=1:10=1 2x4x1 groups by 128x1x1
+0 concurrent timed encoder: add_rmsnorm
+    k_add_rmsnorm 40x1x1 groups by 64x1x1
+0 concurrent timed encoder: k_gemm_q8_0
+    k_gemm_q8_0:1=1024:2=256:3=1024:7=256:11=256:12=1:10=1 2x16x1 groups by 128x1x1
+0 concurrent timed encoder: swiglu
+    k_swiglu_f32 512x40x1 threads by 256x1x1
+0 concurrent timed encoder: k_gemm_q8_0
+    k_gemm_q8_0:1=256:2=512:3=256:7=512:11=512:12=1:10=1 2x4x1 groups by 128x1x1
+0 concurrent timed encoder: add_rmsnorm
+    k_add_rmsnorm 40x1x1 groups by 64x1x1
+0 concurrent timed encoder: k_gemm_q8_0
+    k_gemm_q8_0:1=512:2=256:3=512:7=256:11=256:12=1:10=1 2x8x1 groups by 128x1x1
+0 concurrent timed encoder: add_bias
+    k_add_bias_f32 512x40x1 threads by 256x1x1
+0 concurrent timed encoder: qk_prep
+    k_qk_prep 6x40x1 groups by 32x1x1
+0 concurrent timed encoder: k_attention
+    k_attention 4x40x1 groups by 32x1x1
+0 concurrent timed encoder: k_gemm_q8_0
+    k_gemm_q8_0:1=256:2=256:3=256:7=256:11=256:12=1:10=1 2x4x1 groups by 128x1x1
+0 concurrent timed encoder: add_rmsnorm
+    k_add_rmsnorm 1x1x1 groups by 64x1x1
+0 concurrent timed encoder: k_gemv_q8_0
+    k_gemv_q8_0:1=1024:2=256:3=1024:7=256:11=256:12=1:0=4 128x1x1 groups by 64x1x1
+0 concurrent timed encoder: swiglu
+    k_swiglu_f32 512x1x1 threads by 256x1x1
+0 concurrent timed encoder: k_gemv_q8_0
+    k_gemv_q8_0:1=256:2=512:3=256:7=512:11=512:12=1:0=4 32x1x1 groups by 64x1x1
+0 concurrent timed encoder: add_rmsnorm
+    k_add_rmsnorm 1x1x1 groups by 64x1x1
+0 concurrent timed encoder: k_gemv_q8_0
+    k_gemv_q8_0:1=96:2=256:3=96:7=256:11=256:12=1:0=4 12x1x1 groups by 64x1x1
+0 -- commit
+
+## 5 more
+0 concurrent timed encoder: embed
+    k_embed_q8_0 16x5x1 threads by 16x1x1
+0 concurrent timed encoder: rmsnorm
+    k_rmsnorm 5x1x1 groups by 64x1x1
+0 concurrent timed encoder: k_gemm_q8_0
+    k_gemm_q8_0:1=512:2=256:3=512:7=256:11=256:12=1:10=1 1x8x1 groups by 128x1x1
+0 concurrent timed encoder: add_bias
+    k_add_bias_f32 512x5x1 threads by 256x1x1
+0 concurrent timed encoder: qk_prep
+    k_qk_prep 6x5x1 groups by 32x1x1
+0 concurrent timed encoder: k_attention_decode
+    k_attention_decode:4=4:5=2:6=64 4x5x1 groups by 256x1x1
+0 concurrent timed encoder: k_gemm_q8_0
+    k_gemm_q8_0:1=256:2=256:3=256:7=256:11=256:12=1:10=1 1x4x1 groups by 128x1x1
+0 concurrent timed encoder: add_rmsnorm
+    k_add_rmsnorm 5x1x1 groups by 64x1x1
+0 concurrent timed encoder: k_gemm_q8_0
+    k_gemm_q8_0:1=1024:2=256:3=1024:7=256:11=256:12=1:10=1 1x16x1 groups by 128x1x1
+0 concurrent timed encoder: swiglu
+    k_swiglu_f32 512x5x1 threads by 256x1x1
+0 concurrent timed encoder: k_gemm_q8_0
+    k_gemm_q8_0:1=256:2=512:3=256:7=512:11=512:12=1:10=1 1x4x1 groups by 128x1x1
+0 concurrent timed encoder: add_rmsnorm
+    k_add_rmsnorm 5x1x1 groups by 64x1x1
+0 concurrent timed encoder: k_gemm_q8_0
+    k_gemm_q8_0:1=512:2=256:3=512:7=256:11=256:12=1:10=1 1x8x1 groups by 128x1x1
+0 concurrent timed encoder: add_bias
+    k_add_bias_f32 512x5x1 threads by 256x1x1
+0 concurrent timed encoder: qk_prep
+    k_qk_prep 6x5x1 groups by 32x1x1
+0 concurrent timed encoder: k_attention_decode
+    k_attention_decode:4=4:5=2:6=64 4x5x1 groups by 256x1x1
+0 concurrent timed encoder: k_gemm_q8_0
+    k_gemm_q8_0:1=256:2=256:3=256:7=256:11=256:12=1:10=1 1x4x1 groups by 128x1x1
+0 concurrent timed encoder: add_rmsnorm
+    k_add_rmsnorm 5x1x1 groups by 64x1x1
+0 concurrent timed encoder: k_gemm_q8_0
+    k_gemm_q8_0:1=1024:2=256:3=1024:7=256:11=256:12=1:10=1 1x16x1 groups by 128x1x1
+0 concurrent timed encoder: swiglu
+    k_swiglu_f32 512x5x1 threads by 256x1x1
+0 concurrent timed encoder: k_gemm_q8_0
+    k_gemm_q8_0:1=256:2=512:3=256:7=512:11=512:12=1:10=1 1x4x1 groups by 128x1x1
+0 concurrent timed encoder: add_rmsnorm
+    k_add_rmsnorm 5x1x1 groups by 64x1x1
+0 concurrent timed encoder: k_gemm_q8_0
+    k_gemm_q8_0:1=512:2=256:3=512:7=256:11=256:12=1:10=1 1x8x1 groups by 128x1x1
+0 concurrent timed encoder: add_bias
+    k_add_bias_f32 512x5x1 threads by 256x1x1
+0 concurrent timed encoder: qk_prep
+    k_qk_prep 6x5x1 groups by 32x1x1
+0 concurrent timed encoder: k_attention_decode
+    k_attention_decode:4=4:5=2:6=64 4x5x1 groups by 256x1x1
+0 concurrent timed encoder: k_gemm_q8_0
+    k_gemm_q8_0:1=256:2=256:3=256:7=256:11=256:12=1:10=1 1x4x1 groups by 128x1x1
+0 concurrent timed encoder: add_rmsnorm
+    k_add_rmsnorm 1x1x1 groups by 64x1x1
+0 concurrent timed encoder: k_gemv_q8_0
+    k_gemv_q8_0:1=1024:2=256:3=1024:7=256:11=256:12=1:0=4 128x1x1 groups by 64x1x1
+0 concurrent timed encoder: swiglu
+    k_swiglu_f32 512x1x1 threads by 256x1x1
+0 concurrent timed encoder: k_gemv_q8_0
+    k_gemv_q8_0:1=256:2=512:3=256:7=512:11=512:12=1:0=4 32x1x1 groups by 64x1x1
+0 concurrent timed encoder: add_rmsnorm
+    k_add_rmsnorm 1x1x1 groups by 64x1x1
+0 concurrent timed encoder: k_gemv_q8_0
+    k_gemv_q8_0:1=96:2=256:3=96:7=256:11=256:12=1:0=4 12x1x1 groups by 64x1x1
+0 -- commit
+
+## 1 more
+0 serial encoder: embed
+    k_embed_q8_0 16x1x1 threads by 16x1x1
+0 then: rmsnorm
+    k_rmsnorm:8=1 1x1x1 groups by 64x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=512:2=256:3=512:7=256:11=256:12=1:0=4:8=1 64x1x1 groups by 64x1x1
+0 then: add_bias
+    k_add_bias_f32 512x1x1 threads by 256x1x1
+0 then: qk_prep
+    k_qk_prep 6x1x1 groups by 32x1x1
+0 then: k_attention_decode
+    k_attention_decode:4=4:5=2:6=64:8=1 4x1x1 groups by 256x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=256:2=256:3=256:7=256:11=256:12=1:0=4:8=1 32x1x1 groups by 64x1x1
+0 then: add_rmsnorm
+    k_add_rmsnorm:8=1 1x1x1 groups by 64x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=1024:2=256:3=1024:7=256:11=256:12=1:0=4:8=1 128x1x1 groups by 64x1x1
+0 then: swiglu
+    k_swiglu_f32:8=1 512x1x1 threads by 256x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=256:2=512:3=256:7=512:11=512:12=1:0=4:8=1 32x1x1 groups by 64x1x1
+0 then: add_rmsnorm
+    k_add_rmsnorm:8=1 1x1x1 groups by 64x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=512:2=256:3=512:7=256:11=256:12=1:0=4:8=1 64x1x1 groups by 64x1x1
+0 then: add_bias
+    k_add_bias_f32 512x1x1 threads by 256x1x1
+0 then: qk_prep
+    k_qk_prep 6x1x1 groups by 32x1x1
+0 then: k_attention_decode
+    k_attention_decode:4=4:5=2:6=64:8=1 4x1x1 groups by 256x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=256:2=256:3=256:7=256:11=256:12=1:0=4:8=1 32x1x1 groups by 64x1x1
+0 then: add_rmsnorm
+    k_add_rmsnorm:8=1 1x1x1 groups by 64x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=1024:2=256:3=1024:7=256:11=256:12=1:0=4:8=1 128x1x1 groups by 64x1x1
+0 then: swiglu
+    k_swiglu_f32:8=1 512x1x1 threads by 256x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=256:2=512:3=256:7=512:11=512:12=1:0=4:8=1 32x1x1 groups by 64x1x1
+0 then: add_rmsnorm
+    k_add_rmsnorm:8=1 1x1x1 groups by 64x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=512:2=256:3=512:7=256:11=256:12=1:0=4:8=1 64x1x1 groups by 64x1x1
+0 then: add_bias
+    k_add_bias_f32 512x1x1 threads by 256x1x1
+0 then: qk_prep
+    k_qk_prep 6x1x1 groups by 32x1x1
+0 then: k_attention_decode
+    k_attention_decode:4=4:5=2:6=64:8=1 4x1x1 groups by 256x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=256:2=256:3=256:7=256:11=256:12=1:0=4:8=1 32x1x1 groups by 64x1x1
+0 then: add_rmsnorm
+    k_add_rmsnorm:8=1 1x1x1 groups by 64x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=1024:2=256:3=1024:7=256:11=256:12=1:0=4:8=1 128x1x1 groups by 64x1x1
+0 then: swiglu
+    k_swiglu_f32:8=1 512x1x1 threads by 256x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=256:2=512:3=256:7=512:11=512:12=1:0=4:8=1 32x1x1 groups by 64x1x1
+0 then: add_rmsnorm
+    k_add_rmsnorm:8=1 1x1x1 groups by 64x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=96:2=256:3=96:7=256:11=256:12=1:0=4:8=1 12x1x1 groups by 64x1x1
+0 -- commit
+
+## 2 drawn on the GPU
+0 serial encoder: sample_topk
+    k_sample_topk 64x1x1 groups by 256x1x1
+0 then: sample_merge
+    k_sample_merge 1x1x1 groups by 256x1x1
+0 then: embed
+    k_embed_q8_0 16x1x1 threads by 16x1x1
+0 then: rmsnorm
+    k_rmsnorm:8=1 1x1x1 groups by 64x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=512:2=256:3=512:7=256:11=256:12=1:0=4:8=1 64x1x1 groups by 64x1x1
+0 then: add_bias
+    k_add_bias_f32 512x1x1 threads by 256x1x1
+0 then: qk_prep
+    k_qk_prep 6x1x1 groups by 32x1x1
+0 then: k_attention_decode
+    k_attention_decode:4=4:5=2:6=64:8=1 4x1x1 groups by 256x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=256:2=256:3=256:7=256:11=256:12=1:0=4:8=1 32x1x1 groups by 64x1x1
+0 then: add_rmsnorm
+    k_add_rmsnorm:8=1 1x1x1 groups by 64x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=1024:2=256:3=1024:7=256:11=256:12=1:0=4:8=1 128x1x1 groups by 64x1x1
+0 then: swiglu
+    k_swiglu_f32:8=1 512x1x1 threads by 256x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=256:2=512:3=256:7=512:11=512:12=1:0=4:8=1 32x1x1 groups by 64x1x1
+0 then: add_rmsnorm
+    k_add_rmsnorm:8=1 1x1x1 groups by 64x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=512:2=256:3=512:7=256:11=256:12=1:0=4:8=1 64x1x1 groups by 64x1x1
+0 then: add_bias
+    k_add_bias_f32 512x1x1 threads by 256x1x1
+0 then: qk_prep
+    k_qk_prep 6x1x1 groups by 32x1x1
+0 then: k_attention_decode
+    k_attention_decode:4=4:5=2:6=64:8=1 4x1x1 groups by 256x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=256:2=256:3=256:7=256:11=256:12=1:0=4:8=1 32x1x1 groups by 64x1x1
+0 then: add_rmsnorm
+    k_add_rmsnorm:8=1 1x1x1 groups by 64x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=1024:2=256:3=1024:7=256:11=256:12=1:0=4:8=1 128x1x1 groups by 64x1x1
+0 then: swiglu
+    k_swiglu_f32:8=1 512x1x1 threads by 256x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=256:2=512:3=256:7=512:11=512:12=1:0=4:8=1 32x1x1 groups by 64x1x1
+0 then: add_rmsnorm
+    k_add_rmsnorm:8=1 1x1x1 groups by 64x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=512:2=256:3=512:7=256:11=256:12=1:0=4:8=1 64x1x1 groups by 64x1x1
+0 then: add_bias
+    k_add_bias_f32 512x1x1 threads by 256x1x1
+0 then: qk_prep
+    k_qk_prep 6x1x1 groups by 32x1x1
+0 then: k_attention_decode
+    k_attention_decode:4=4:5=2:6=64:8=1 4x1x1 groups by 256x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=256:2=256:3=256:7=256:11=256:12=1:0=4:8=1 32x1x1 groups by 64x1x1
+0 then: add_rmsnorm
+    k_add_rmsnorm:8=1 1x1x1 groups by 64x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=1024:2=256:3=1024:7=256:11=256:12=1:0=4:8=1 128x1x1 groups by 64x1x1
+0 then: swiglu
+    k_swiglu_f32:8=1 512x1x1 threads by 256x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=256:2=512:3=256:7=512:11=512:12=1:0=4:8=1 32x1x1 groups by 64x1x1
+0 then: add_rmsnorm
+    k_add_rmsnorm:8=1 1x1x1 groups by 64x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=96:2=256:3=96:7=256:11=256:12=1:0=4:8=1 12x1x1 groups by 64x1x1
+0 -- commit
+0 serial encoder: sample_topk
+    k_sample_topk 64x1x1 groups by 256x1x1
+0 then: sample_merge
+    k_sample_merge 1x1x1 groups by 256x1x1
+0 then: embed
+    k_embed_q8_0 16x1x1 threads by 16x1x1
+0 then: rmsnorm
+    k_rmsnorm:8=1 1x1x1 groups by 64x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=512:2=256:3=512:7=256:11=256:12=1:0=4:8=1 64x1x1 groups by 64x1x1
+0 then: add_bias
+    k_add_bias_f32 512x1x1 threads by 256x1x1
+0 then: qk_prep
+    k_qk_prep 6x1x1 groups by 32x1x1
+0 then: k_attention_decode
+    k_attention_decode:4=4:5=2:6=64:8=1 4x1x1 groups by 256x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=256:2=256:3=256:7=256:11=256:12=1:0=4:8=1 32x1x1 groups by 64x1x1
+0 then: add_rmsnorm
+    k_add_rmsnorm:8=1 1x1x1 groups by 64x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=1024:2=256:3=1024:7=256:11=256:12=1:0=4:8=1 128x1x1 groups by 64x1x1
+0 then: swiglu
+    k_swiglu_f32:8=1 512x1x1 threads by 256x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=256:2=512:3=256:7=512:11=512:12=1:0=4:8=1 32x1x1 groups by 64x1x1
+0 then: add_rmsnorm
+    k_add_rmsnorm:8=1 1x1x1 groups by 64x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=512:2=256:3=512:7=256:11=256:12=1:0=4:8=1 64x1x1 groups by 64x1x1
+0 then: add_bias
+    k_add_bias_f32 512x1x1 threads by 256x1x1
+0 then: qk_prep
+    k_qk_prep 6x1x1 groups by 32x1x1
+0 then: k_attention_decode
+    k_attention_decode:4=4:5=2:6=64:8=1 4x1x1 groups by 256x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=256:2=256:3=256:7=256:11=256:12=1:0=4:8=1 32x1x1 groups by 64x1x1
+0 then: add_rmsnorm
+    k_add_rmsnorm:8=1 1x1x1 groups by 64x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=1024:2=256:3=1024:7=256:11=256:12=1:0=4:8=1 128x1x1 groups by 64x1x1
+0 then: swiglu
+    k_swiglu_f32:8=1 512x1x1 threads by 256x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=256:2=512:3=256:7=512:11=512:12=1:0=4:8=1 32x1x1 groups by 64x1x1
+0 then: add_rmsnorm
+    k_add_rmsnorm:8=1 1x1x1 groups by 64x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=512:2=256:3=512:7=256:11=256:12=1:0=4:8=1 64x1x1 groups by 64x1x1
+0 then: add_bias
+    k_add_bias_f32 512x1x1 threads by 256x1x1
+0 then: qk_prep
+    k_qk_prep 6x1x1 groups by 32x1x1
+0 then: k_attention_decode
+    k_attention_decode:4=4:5=2:6=64:8=1 4x1x1 groups by 256x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=256:2=256:3=256:7=256:11=256:12=1:0=4:8=1 32x1x1 groups by 64x1x1
+0 then: add_rmsnorm
+    k_add_rmsnorm:8=1 1x1x1 groups by 64x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=1024:2=256:3=1024:7=256:11=256:12=1:0=4:8=1 128x1x1 groups by 64x1x1
+0 then: swiglu
+    k_swiglu_f32:8=1 512x1x1 threads by 256x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=256:2=512:3=256:7=512:11=512:12=1:0=4:8=1 32x1x1 groups by 64x1x1
+0 then: add_rmsnorm
+    k_add_rmsnorm:8=1 1x1x1 groups by 64x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=96:2=256:3=96:7=256:11=256:12=1:0=4:8=1 12x1x1 groups by 64x1x1
+0 -- commit

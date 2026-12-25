@@ -60,33 +60,9 @@ bool read_graph(const json& j, AneProduct& g) {
          read_size(j, "calls", g.calls) && read_size(j, "shrink", g.shrink);
 }
 
-bool read_time(const json& j, double& out) {
-  if (!j.is_number() || !(j.get<double>() >= 0.0) || j.get<double>() > 1e6) {
-    return false;
-  }
-  out = j.get<double>();
-  return true;
-}
-
-// [[tokens, ms], ...]
 bool read_times(const json& j, const char* key, std::vector<PassTime>& out) {
   const auto it = j.find(key);
-  if (it == j.end() || !it->is_array() || it->empty()) {
-    return false;
-  }
-  for (const auto& entry : *it) {
-    const uint32_t smaller = out.empty() ? 0 : out.back().tokens;
-    PassTime& t = out.emplace_back();
-    if (!entry.is_array() || entry.size() != 2 || !entry[0].is_number_unsigned() ||
-        entry[0].get<uint64_t>() > (1U << 20) || !read_time(entry[1], t.ms)) {
-      return false;
-    }
-    t.tokens = entry[0].get<uint32_t>();
-    if (t.tokens <= smaller) {
-      return false;
-    }
-  }
-  return true;
+  return it != j.end() && read_pass_times(*it, out);
 }
 
 bool read_set(const json& j, AneProductSet& s) {
@@ -95,7 +71,7 @@ bool read_set(const json& j, AneProductSet& s) {
     return false;
   }
   const auto context = j.find("context_ms");
-  if (context == j.end() || !read_time(*context, s.context_ms)) {
+  if (context == j.end() || !read_milliseconds(*context, s.context_ms)) {
     return false;
   }
   const auto head = j.find("experts_head");
@@ -118,6 +94,30 @@ bool read_set(const json& j, AneProductSet& s) {
 
 }  // namespace
 
+Result<AneProducts> read_ane_products(const json& plan, const std::string& where) {
+  AneProducts m;
+  const auto sets = plan.find("sets");
+  const auto wake = plan.find("wake_ms");
+  const auto context = plan.find("context_ms");
+  const auto first = plan.find("exact_first_tokens");
+  if (!plan.is_object() || !read_string(plan, "framework", m.framework) ||
+      !read_times(plan, "alone_ms", m.alone) || wake == plan.end() ||
+      !read_milliseconds(*wake, m.wake_ms) || context == plan.end() ||
+      !read_milliseconds(*context, m.context_ms) || first == plan.end() ||
+      !first->is_number_unsigned() || first->get<uint64_t>() > (1U << 20) || sets == plan.end() ||
+      !sets->is_array() || sets->empty()) {
+    return Status(Code::kFormat, where + ": missing or invalid field");
+  }
+  m.exact_first_tokens = first->get<uint32_t>();
+  for (const auto& entry : *sets) {
+    const uint32_t smaller = m.sets.empty() ? 0 : m.sets.back().tokens;
+    if (!read_set(entry, m.sets.emplace_back()) || m.sets.back().tokens < smaller) {
+      return Status(Code::kFormat, where + ": invalid set of graphs");
+    }
+  }
+  return m;
+}
+
 Result<AneProducts> read_ane_products(const std::filesystem::path& path) {
   std::ifstream in(path, std::ios::binary);
   if (!in) {
@@ -134,26 +134,7 @@ Result<AneProducts> read_ane_products(const std::filesystem::path& path) {
                                      std::to_string(kAneProductsVersion) +
                                      " (scripts/dev ane-calibrate makes one)");
   }
-  AneProducts m;
-  const auto sets = j.find("sets");
-  const auto wake = j.find("wake_ms");
-  const auto context = j.find("context_ms");
-  const auto first = j.find("exact_first_tokens");
-  if (!read_string(j, "framework", m.framework) || !read_times(j, "alone_ms", m.alone) ||
-      wake == j.end() || !read_time(*wake, m.wake_ms) || context == j.end() ||
-      !read_time(*context, m.context_ms) || first == j.end() || !first->is_number_unsigned() ||
-      first->get<uint64_t>() > (1U << 20) || sets == j.end() || !sets->is_array() ||
-      sets->empty()) {
-    return Status(Code::kFormat, path.string() + ": missing or invalid field");
-  }
-  m.exact_first_tokens = first->get<uint32_t>();
-  for (const auto& entry : *sets) {
-    const uint32_t smaller = m.sets.empty() ? 0 : m.sets.back().tokens;
-    if (!read_set(entry, m.sets.emplace_back()) || m.sets.back().tokens < smaller) {
-      return Status(Code::kFormat, path.string() + ": invalid set of graphs");
-    }
-  }
-  return m;
+  return read_ane_products(j, path.string());
 }
 
 }  // namespace sydrix::format

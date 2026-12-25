@@ -12,7 +12,7 @@ namespace sydrix::runtime {
 namespace {
 
 // Raise when the exported bytes change without the footprints doing so (e.g. another dtype).
-constexpr uint64_t kStateLayoutVersion = 2;
+constexpr uint64_t kStateLayoutVersion = 3;
 
 uint64_t mix(uint64_t hash, uint64_t value) {  // FNV-1a over 8 bytes
   for (int i = 0; i < 8; ++i) {
@@ -71,8 +71,13 @@ Result<Session::StateInfo> Session::state_info() const {
   for (const auto& layer : plan.layers) {
     layer.each_block([&](const blocks::Block& block) {
       const auto fp = block.footprint();
-      id = mix(mix(mix(id, static_cast<uint64_t>(block.kind())), fp.state_bytes_per_position),
-               fp.state_run_bytes);
+      if (fp.state_bytes_per_position == 0) {
+        return;
+      }
+      for (const char c : block.kind()) {
+        id = mix(id, static_cast<uint8_t>(c));
+      }
+      id = mix(mix(id, fp.state_bytes_per_position), fp.state_run_bytes);
       id = mix(id, fp.state_window);
       window = std::max(window, fp.state_window);
     });

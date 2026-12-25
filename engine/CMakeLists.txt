@@ -39,66 +39,11 @@ else()
   set(sydrix_coreai src/backends/ane/coreai_stub.cpp)
 endif()
 
-add_library(sydrix STATIC
-  ${sydrix_coreai}
-  src/backends/ane/ane_probe.mm
-  src/backends/ane/coreai_graph_set.cpp
-  src/backends/ane/coreml_graph_set.mm
-  src/backends/ane/frameworks.cpp
-  src/backends/cpu/cpu_info.cpp
-  src/backends/metal/command_stream.cpp
-  src/backends/metal/kernels.cpp
-  src/backends/metal/chip_id.cpp
-  src/backends/metal/chip_profile.cpp
-  src/backends/metal/metal_device.cpp
-  src/backends/metal/metal_impl.cpp
-  src/backends/metal/op_profiler.cpp
-  src/backends/metal/ops.cpp
-  src/backends/metal/ops_latent.cpp
-  src/backends/metal/ops_recurrent.cpp
-  src/backends/metal/residency.cpp
-  src/backends/metal/weight_views.cpp
-  src/blocks/attention/gated_mla.cpp
-  src/blocks/attention/gqa.cpp
-  src/blocks/ffn/dense.cpp
-  src/blocks/ffn/dense_swiglu.cpp
-  src/blocks/ffn/moe.cpp
-  src/blocks/linear_attn/delta_net.cpp
-  src/blocks/linear_attn/mamba2.cpp
-  src/blocks/registry.cpp
-  src/capi/sydrix_capi.cpp
-  src/core/arch_descriptor.cpp
-  src/core/log.cpp
-  src/core/xxh64.cpp
-  src/format/ane_manifest.cpp
-  src/format/ane_products.cpp
-  src/format/mapped_file.cpp
-  src/format/read_ahead.cpp
-  src/format/sdx_file.cpp
-  src/resource/coordinator.cpp
-  src/resource/memory.cpp
-  src/resource/resource_policy.cpp
-  src/resource/squeeze.cpp
-  src/resource/watchdog.cpp
-  src/runtime/carry_book.cpp
-  src/runtime/execution_plan.cpp
-  src/runtime/ane_offload.cpp
-  src/runtime/ane_products.cpp
-  src/runtime/ane_share.cpp
-  src/runtime/gpu_forward.cpp
-  src/runtime/gpu_pacer.cpp
-  src/runtime/memory_estimate.cpp
-  src/runtime/model.cpp
-  src/runtime/model_source.cpp
-  src/runtime/pass_planner.cpp
-  src/runtime/runtime.cpp
-  src/runtime/session.cpp
-  src/runtime/session_generate.cpp
-  src/runtime/session_state.cpp
-  src/runtime/state_layout.cpp
-  src/runtime/state_pool.cpp
-  src/runtime/weight_store.cpp
-  src/sampling/sampler.cpp)
+# Every source file belongs to the engine; a new one needs no entry here.
+file(GLOB_RECURSE SYDRIX_SOURCES CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/*.mm")
+list(FILTER SYDRIX_SOURCES EXCLUDE REGEX "/coreai_stub[.]cpp$")  # only as ${sydrix_coreai}
+add_library(sydrix STATIC ${sydrix_coreai} ${SYDRIX_SOURCES})
 add_dependencies(sydrix sydrix_metallib)
 
 target_include_directories(sydrix
@@ -120,43 +65,9 @@ target_link_libraries(sydrix PRIVATE sydrix_nlohmann_json)
 # Tests
 # ---------------------------------------------------------------------------
 if(SYDRIX_BUILD_TESTS)
-  add_executable(sydrix_engine_tests
-    tests/test_main.cpp
-    tests/test_carry.cpp
-    tests/test_capi.cpp
-    tests/test_compare.cpp
-    tests/test_coordinator.cpp
-    tests/test_ane_offload.cpp
-    tests/test_ane_products.cpp
-    tests/test_forward.cpp
-    tests/test_gemm.cpp
-    tests/test_unpack.cpp
-    tests/test_generate.cpp
-    tests/test_golden.cpp
-    tests/test_gpu_pacer.cpp
-    tests/test_memory.cpp
-    tests/test_pass_planner.cpp
-    tests/test_model_load.cpp
-    tests/test_portability.cpp
-    tests/test_residency.cpp
-    tests/test_ref_ops.cpp
-    tests/test_sampler.cpp
-    tests/test_sampler_gpu.cpp
-    tests/test_scratch.cpp
-    tests/test_sdx_file.cpp
-    tests/test_session_state.cpp
-    tests/test_squeeze.cpp
-    tests/test_state_layout.cpp
-    tests/test_watchdog.cpp
-    tests/test_weight_store.cpp
-    tests/test_weight_views.cpp
-    tests/reference/dtype_codec.cpp
-    tests/reference/ref_forward.cpp
-    tests/reference/ref_ops.cpp
-    tests/support/compare.cpp
-    tests/support/engine_fixture.cpp
-    tests/support/npz.cpp
-    tests/support/tiny_model.cpp)
+  file(GLOB_RECURSE SYDRIX_TEST_SOURCES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cpp")
+  add_executable(sydrix_engine_tests ${SYDRIX_TEST_SOURCES})
   # The CPU side of the comparisons does the bulk of the work (300 M random logits in the sampler
   # test alone), so it is optimised in Debug builds too. The engine under test is not.
   set_source_files_properties(

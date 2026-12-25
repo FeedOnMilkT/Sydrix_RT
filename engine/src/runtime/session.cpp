@@ -105,7 +105,8 @@ Session::Session(Model& model, std::unique_ptr<StatePool> pool, const StatePool:
       carry_(model.plan().carry_bytes != 0 ? shape.carry_slots : 0),
       max_ctx_(shape.max_ctx),
       exact_first_tokens_(options.exact_first_tokens),
-      pacer_(static_cast<uint32_t>(model.plan().layers.size()), shape.max_rows) {
+      pacer_(static_cast<uint32_t>(model.plan().layers.size()), shape.max_rows,
+             model.forward().prefill_times(), model.runtime().max_command_buffer_us() * 1e-6) {
   history_.reserve(max_ctx_);
 }
 

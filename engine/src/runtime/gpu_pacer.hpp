@@ -3,21 +3,27 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
 #include "backends/metal/command_stream.hpp"
+#include "format/pass_time.hpp"
 
 namespace sydrix::runtime {
 
 // Keeps command buffers under the duration limit (ADR-007 ⑤): how many layers go into one, and
-// how many tokens into one prefill chunk. Learns the cost of a layer from finished passes; plain
-// arithmetic, no locks and no allocation, so it costs nothing on the decode path.
+// how many tokens into one prefill chunk. Starts from what calibration measured, if there is any,
+// and learns the cost of a layer from finished passes; plain arithmetic, no locks and no
+// allocation, so it costs nothing on the decode path.
 class GpuPacer {
  public:
   // The cost of a prefill token is learned by chunk size, in powers of two: it falls with the size,
   // steeply with experts, whose matrix tiles only fill up in large chunks.
   static constexpr size_t kSizeClasses = 12;
 
-  GpuPacer(uint32_t n_layers, uint32_t max_rows);
+  // `measured`: how long prefill passes take that are one chunk. Without it the first chunk is a
+  // small one, whose cost says how large the next may be. `budget_s` as below, at the start.
+  GpuPacer(uint32_t n_layers, uint32_t max_rows, std::span<const format::PassTime> measured = {},
+           double budget_s = 0.0);
 
   // What a layer costs the GPU is learned for each kind by itself.
   enum class Kind : uint8_t { kDecode, kPrefill, kShared };  // kShared: with the Neural Engine
@@ -43,11 +49,14 @@ class GpuPacer {
  private:
   [[nodiscard]] double layer_seconds(const Pass& pass) const;
   [[nodiscard]] double prefill_cost(uint32_t chunk) const;  // seconds per layer and token
+  // The tokens of which a layer stays under the limit, by the cost of the present chunk. A small
+  // chunk overrates the cost of large ones, so what it allows is safe at once.
+  [[nodiscard]] uint32_t safe_chunk(double budget_s) const;
   void pause_sharing();
 
   uint32_t n_layers_;
   uint32_t max_rows_;
-  uint32_t prefill_chunk_;     // starts conservative, adapts from GPU timing
+  uint32_t prefill_chunk_;     // adapts from GPU timing
   bool overran_ = false;       // a command buffer did once: from then on chunks at most double
   uint32_t passes_alone_ = 0;  // prefill passes to go until sharing is tried again
   std::array<double, kSizeClasses> prefill_layer_tok_s_{};  // by size_class(chunk), 0 = unknown

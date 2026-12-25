@@ -53,6 +53,7 @@ from split_model import choose as choose_units
 for tools in ("bench", "eval"):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / tools))
 import quality  # noqa: E402
+import schedule_file  # noqa: E402
 import texts  # noqa: E402
 from common import sydrix_home  # noqa: E402
 
@@ -461,6 +462,9 @@ def main() -> None:
     parser.add_argument("--sizes", type=lambda s: [int(n) for n in s.split(",")],
                         default=calibrate_products.SIZES,
                         help="tokens of the chunks to try")  # fmt: skip
+    parser.add_argument("--adopt", action="store_true",
+                        help="measure nothing: move what was calibrated before a schedule had\n"
+                             "room for it (products.json) into the model's schedule")  # fmt: skip
     parser.add_argument("--keep", type=Path, help="write the graphs here instead of installing")
     args = parser.parse_args()
 
@@ -472,6 +476,10 @@ def main() -> None:
     chip_dir = sydrix_home() / "calib" / chip_id()
     calib_dir = args.keep or chip_dir / Sdx(sdx_path).header["model_id"]
     calib_dir.mkdir(parents=True, exist_ok=True)
+    if args.adopt:
+        moved = schedule_file.adopt(calib_dir, sdx_path.stem)
+        print("moved into the schedule" if moved else "nothing to move")
+        return
     if not args.baked_in:
         memory = args.memory * 2**20 if args.memory else None
         calibrate_products.calibrate(sdx_path, calib_dir, memory, args.sizes)

@@ -120,62 +120,78 @@ void Interleaver::close(uint32_t stream) {
   }
 }
 
+CommandStream::CommandStream(MTL::CommandQueue* queue, const StreamOptions& options)
+    : queue_(queue),
+      o_(options),
+      overlaps_(options.encoding == Encoding::kApart ||
+                (options.encoding == Encoding::kJoined && options.side_by_side)),
+      apart_(options.encoding == Encoding::kShared ||
+             (options.encoding == Encoding::kApart && options.samples != nullptr)),
+      waits_(options.encoding != Encoding::kApart && options.samples != nullptr),
+      op_(options.log) {}
+
 CommandStream::~CommandStream() {
   if (enc_ != nullptr) {  // abandoned by an error path: end it so Metal can release it
     enc_->endEncoding();
   }
 }
 
-// Dispatches of an encoder overlap unless a barrier is between them: begin() sets those.
-MTL::ComputeCommandEncoder* CommandStream::new_encoder(MTL::ComputePassDescriptor* pass) {
-  if (pass == nullptr) {
-    return cmd_->computeCommandEncoder(MTL::DispatchTypeConcurrent);
+void CommandStream::new_encoder(MTL::ComputePassDescriptor* pass) {
+  const auto type = overlaps_ ? MTL::DispatchTypeConcurrent : MTL::DispatchTypeSerial;
+  if (pass != nullptr) {
+    pass->setDispatchType(type);
+    enc_ = cmd_->computeCommandEncoder(pass);
+  } else {
+    enc_ = cmd_->computeCommandEncoder(type);
   }
-  pass->setDispatchType(MTL::DispatchTypeConcurrent);
-  return cmd_->computeCommandEncoder(pass);
+  if (o_.log != nullptr) {
+    o_.log->encoder(o_.index, type, pass != nullptr);
+  }
 }
 
-MTL::ComputeCommandEncoder* CommandStream::begin(const char* op, uint64_t bytes, uint64_t flops,
-                                                 bool beside) {
+OpEncoder* CommandStream::begin(const char* op, uint64_t bytes, uint64_t flops, bool beside) {
   if (cmd_ == nullptr) {
     cmd_ = open();
   }
-  if (enc_ != nullptr && (profiler_ != nullptr || (encoder_per_op_ && !beside))) {
+  if (enc_ != nullptr && (o_.profiler != nullptr || (apart_ && !beside))) {
     enc_->endEncoding();
     enc_ = nullptr;
   }
-  if (profiler_ != nullptr) {
-    enc_ = new_encoder(profiler_->begin(op, bytes, flops));
-    return enc_;
+  const bool joins = enc_ != nullptr;
+  if (!joins) {
+    new_encoder(o_.profiler != nullptr ? o_.profiler->begin(op, bytes, flops) : timed());
+  } else if (!beside && overlaps_) {
+    enc_->memoryBarrier(MTL::BarrierScopeBuffers);
   }
-  if (enc_ != nullptr) {
-    if (!beside) {
-      enc_->memoryBarrier(MTL::BarrierScopeBuffers);
-    }
-    return enc_;
+  if (o_.log != nullptr) {
+    o_.log->op(o_.index, op, joins && beside);
   }
-  MTL::ComputePassDescriptor* pass = nullptr;
-  if (samples_ != nullptr) {
-    pass = MTL::ComputePassDescriptor::computePassDescriptor();
-    auto* attachment = pass->sampleBufferAttachments()->object(0);
-    // Past the end of the buffer an encoder goes untimed and counts as waiting.
-    const auto room = static_cast<uint32_t>(samples_->sampleCount() / 2);
-    if (!waits_ && encoders_ == room) {
-      encoders_ = 0;
-    }
-    if (encoders_ < room) {
-      attachment->setSampleBuffer(samples_);
-      attachment->setStartOfEncoderSampleIndex(2 * encoders_);
-      attachment->setEndOfEncoderSampleIndex(2 * encoders_ + 1);
-      ++encoders_;
-    }
+  op_.start(enc_);
+  return &op_;
+}
+
+MTL::ComputePassDescriptor* CommandStream::timed() {
+  if (o_.samples == nullptr) {
+    return nullptr;
   }
-  enc_ = new_encoder(pass);
-  return enc_;
+  auto* pass = MTL::ComputePassDescriptor::computePassDescriptor();
+  auto* attachment = pass->sampleBufferAttachments()->object(0);
+  // Past the end of the buffer an encoder goes untimed and counts as waiting.
+  const auto room = static_cast<uint32_t>(o_.samples->sampleCount() / 2);
+  if (!waits_ && encoders_ == room) {
+    encoders_ = 0;
+  }
+  if (encoders_ < room) {
+    attachment->setSampleBuffer(o_.samples);
+    attachment->setStartOfEncoderSampleIndex(2 * encoders_);
+    attachment->setEndOfEncoderSampleIndex(2 * encoders_ + 1);
+    ++encoders_;
+  }
+  return pass;
 }
 
 MTL::CommandBuffer* CommandStream::open() {
-  return order_ != nullptr ? order_->next(index_) : queue_->commandBuffer();
+  return o_.order != nullptr ? o_.order->next(o_.index) : queue_->commandBuffer();
 }
 
 void CommandStream::end_encoder() {
@@ -189,22 +205,24 @@ void CommandStream::end_encoder() {
 }
 
 void CommandStream::yield() {
-  if (order_ != nullptr) {
+  if (o_.order != nullptr) {
     commit_current();
-    order_->end_turn(index_);
+    o_.order->end_turn(o_.index);
+    note("end of turn");
   }
 }
 
 void CommandStream::start_after(uint32_t place) {
-  if (order_ != nullptr && order_->place(index_) < place) {
+  if (o_.order != nullptr && o_.order->place(o_.index) < place) {
     yield();
-    order_->skip_to(index_, place);
+    o_.order->skip_to(o_.index, place);
   }
 }
 
 void CommandStream::signal(const MTL::Event* event, uint64_t value) {
   end_encoder();
   cmd_->encodeSignalEvent(event, value);
+  note("signal");
   // The last slot stays free, as in split_point(); past that the pass is only slower.
   if (committed_count_ + 1 < kMaxPassCbs) {
     commit_current();
@@ -214,6 +232,7 @@ void CommandStream::signal(const MTL::Event* event, uint64_t value) {
 void CommandStream::wait_for(const MTL::Event* event, uint64_t value) {
   end_encoder();
   cmd_->encodeWait(event, value);
+  note("wait");
 }
 
 void CommandStream::commit_current() {
@@ -225,14 +244,15 @@ void CommandStream::commit_current() {
   committed_[committed_count_++] = cmd_;
   cmd_ = nullptr;
   layers_in_cb_ = 0;
+  note("commit");
 }
 
 void CommandStream::split_point() {
   // The last slot stays free for the command buffer that sync() or submit() ends.
-  if (layers_per_cb_ == 0 || cmd_ == nullptr || committed_count_ + 1 >= kMaxPassCbs) {
+  if (o_.layers_per_cb == 0 || cmd_ == nullptr || committed_count_ + 1 >= kMaxPassCbs) {
     return;
   }
-  if (++layers_in_cb_ >= layers_per_cb_) {
+  if (++layers_in_cb_ >= o_.layers_per_cb) {
     commit_current();
   }
 }
@@ -246,9 +266,9 @@ Status CommandStream::sync() {
   committed_[committed_count_ - 1]->waitUntilCompleted();
   Status status = reap({committed_, committed_count_}, timing_);
   committed_count_ = 0;
-  if (profiler_ != nullptr) {
-    if (order_ == nullptr) {  // else the other stream's ops may still be running
-      profiler_->resolve();
+  if (o_.profiler != nullptr) {
+    if (o_.order == nullptr) {  // else the other stream's ops may still be running
+      o_.profiler->resolve();
     }
   } else if (waits_ && status.is_ok()) {
     timing_.event_wait_seconds = std::max(0.0, timing_.gpu_seconds - encoder_seconds());
@@ -257,8 +277,8 @@ Status CommandStream::sync() {
 }
 
 void CommandStream::busy_intervals(std::vector<std::pair<uint64_t, uint64_t>>& out) const {
-  const auto* data = samples_ != nullptr && encoders_ != 0
-                         ? samples_->resolveCounterRange(NS::Range(0, 2ULL * encoders_))
+  const auto* data = o_.samples != nullptr && encoders_ != 0
+                         ? o_.samples->resolveCounterRange(NS::Range(0, 2ULL * encoders_))
                          : nullptr;
   if (data == nullptr) {
     return;
@@ -275,7 +295,7 @@ void CommandStream::busy_intervals(std::vector<std::pair<uint64_t, uint64_t>>& o
 }
 
 double CommandStream::encoder_seconds() const {
-  const auto* data = samples_->resolveCounterRange(NS::Range(0, 2ULL * encoders_));
+  const auto* data = o_.samples->resolveCounterRange(NS::Range(0, 2ULL * encoders_));
   if (data == nullptr) {
     return timing_.gpu_seconds;  // unknown: no waiting is claimed
   }

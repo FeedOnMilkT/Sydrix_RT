@@ -4,25 +4,19 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 
 #include "backends/metal/ops.hpp"
 #include "core/arch_descriptor.hpp"
 #include "core/status.hpp"
 #include "format/weight_ref.hpp"
 
-namespace sydrix::blocks {
+namespace sydrix::backends::metal {
+struct MoeRouting;
+struct MoeSpec;
+}  // namespace sydrix::backends::metal
 
-// Every Block kind the engine implements; the registry (registry.cpp) maps descriptor kinds to
-// them. A test-side CPU reference may switch on this to reach a Block's parameters.
-enum class BlockKind : uint8_t {
-  kGqa,
-  kDenseSwiglu,
-  kMoe,
-  kDeltaNet,
-  kGatedMla,
-  kDense,
-  kMamba2,
-};
+namespace sydrix::blocks {
 
 // What a Block needs from the rest of the engine, declared once at load (ADR-006 decision 7 ①).
 // StatePool allocates from the sum / max over all Blocks; the Block lays out its own regions.
@@ -70,8 +64,8 @@ class WeightBinder {
   virtual void window(uint64_t rows, uint64_t cols, format::MatrixRef& m) = 0;
   // Files an attention head geometry under its index, so that kernels are compiled for it.
   virtual void heads(format::HeadShape& h) = 0;
-  // The Block needs the kernels of these ops.
-  virtual void uses(backends::metal::OpSet set) = 0;
+  // The Block calls these ops, so their kernels have to be loaded.
+  virtual void uses(const backends::metal::OpFamily& ops) = 0;
 
  protected:
   ~WeightBinder() = default;
@@ -137,7 +131,9 @@ struct Routes {
 class Block {
  public:
   virtual ~Block() = default;
-  [[nodiscard]] virtual BlockKind kind() const = 0;
+  // Its name, one for each class (kKind): part of what identifies a saved state, and how a
+  // test-side CPU reference tells which Block it has.
+  [[nodiscard]] virtual std::string_view kind() const = 0;
   [[nodiscard]] virtual BlockFootprint footprint() const = 0;
   // Binds the Block's weights (called once at load). `layer`: what the names of the layer's tensors
   // start with, "layers.3." for example.

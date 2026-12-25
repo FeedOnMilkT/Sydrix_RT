@@ -11,8 +11,8 @@ namespace sydrix::runtime {
 
 using backends::metal::AutoreleaseScope;
 using backends::metal::BufView;
-using backends::metal::ChipProfile;
 using backends::metal::CommandStream;
+using backends::metal::Encoding;
 using backends::metal::GpuTiming;
 using backends::metal::Interleaver;
 using backends::metal::Kernels;
@@ -20,6 +20,7 @@ using backends::metal::MetalDevice;
 using backends::metal::MetalOps;
 using backends::metal::NormSpec;
 using backends::metal::PendingCbs;
+using backends::metal::StreamOptions;
 
 namespace {
 
@@ -83,12 +84,32 @@ GpuTiming combined(std::span<const CommandStream> streams) {
 
 Result<std::unique_ptr<GpuForward>> GpuForward::create(MetalDevice& gpu, const ExecutionPlan& plan,
                                                        backends::metal::WeightSource weights,
-                                                       const ChipProfile& profile) {
-  auto kernels = Kernels::load(gpu, profile, plan.matrix_shapes, plan.head_shapes, plan.op_sets);
+                                                       const format::Schedule& schedule) {
+  format::ScheduleReader reader(schedule);
+  auto kernels = Kernels::load(gpu, plan.kernels, reader);
+  // Measured on the M2 Pro for a token: the parts of its matrices side by side make Qwen3.5-4B
+  // 1.5% faster. Models with few such matrices lose 0.5 to 1% to the barriers.
+  uint32_t side_by_side = 0;
+  std::vector<format::PassTime> prefill_times;
+  reader.read("passes", [&](format::Params& tuning) {
+    tuning.number("side_by_side", side_by_side, 0, 1);
+    tuning.try_each({"side_by_side"}, {{0}, {1}}, format::Params::kNoContext);
+    tuning.times("prefill_ms", prefill_times);
+    std::vector<uint32_t> tokens = {64, 128, 256, 512};
+    std::erase_if(tokens, [&](uint32_t n) { return n > plan.prefill_rows; });
+    tuning.time_passes("prefill_ms", tokens);
+  });
+  if (auto st = reader.status(); !st.is_ok()) {
+    return st;
+  }
   if (!kernels.is_ok()) {
     return kernels.status();
   }
-  std::unique_ptr<GpuForward> forward(new GpuForward(gpu, plan, weights, kernels.value(), profile));
+  std::unique_ptr<GpuForward> forward(new GpuForward(gpu, plan, weights, kernels.value()));
+  forward->side_by_side_ = side_by_side;
+  forward->prefill_times_ = std::move(prefill_times);
+  forward->schedule_ = reader.used();
+  forward->trials_ = reader.trials();
   if (auto samples = gpu.new_timestamp_buffer(kEncoderSamples); samples.is_ok()) {
     forward->encoder_samples_ = std::move(samples.value());
   }
@@ -111,23 +132,25 @@ Status GpuForward::run(const GpuState& s, uint32_t rows, uint32_t pos0, const Ru
     return run_lanes(s, rows, pos0, options, timing);
   }
   AutoreleaseScope pool;  // outlives `stream`, whose command buffers are autoreleased
-  CommandStream stream(gpu_.queue(), options.tap == nullptr ? options.layers_per_cb : 0,
-                       options.profiler);
-  if (rows > MetalOps::kHalfInputRows && options.offload == nullptr) {
-    stream.keep_apart(encoder_samples_.get());
-  }
-  // A tap reads the matmul inputs, and without a final norm the head's input is the residual.
-  const bool half_inputs = rows <= MetalOps::kHalfInputRows && options.tap == nullptr &&
-                           options.offload == nullptr && plan_.arch.final_norm;
-  MetalOps ops(stream, kernels_, weights_, profile_, half_inputs);
   std::optional<AneOffload::Pass> split;
+  StreamOptions how{.side_by_side = side_by_side_ != 0,
+                    .layers_per_cb = options.tap == nullptr ? options.layers_per_cb : 0,
+                    .profiler = options.profiler,
+                    .log = gpu_.command_log()};
   if (options.offload != nullptr) {
     split.emplace(*options.offload, rows, /*stepwise=*/options.tap != nullptr,
                   options.profiler != nullptr ? options.profiler->trace() : nullptr);
-    if (options.tap == nullptr) {  // a tapped pass never waits on the GPU
-      stream.time_waits(split->encoder_samples());
-    }
+    // A tapped pass never waits on the GPU.
+    how.samples = options.tap == nullptr ? split->encoder_samples() : nullptr;
+  } else if (rows > MetalOps::kHalfInputRows) {
+    how.encoding = Encoding::kApart;
+    how.samples = encoder_samples_.get();
   }
+  CommandStream stream(gpu_.queue(), how);
+  // A tap reads the matmul inputs, and without a final norm the head's input is the residual.
+  const bool half_inputs = rows <= MetalOps::kHalfInputRows && options.tap == nullptr &&
+                           options.offload == nullptr && plan_.arch.final_norm;
+  MetalOps ops(stream, kernels_, weights_, half_inputs);
   Status st = encode(stream, ops, s, rows, {pos0, options.carry, {s.tokens}, {s.logits}}, options,
                      split ? &*split : nullptr);
   if (st.is_ok() && split) {
@@ -401,20 +424,25 @@ Status GpuForward::run_lanes(const GpuState& s, uint32_t rows, uint32_t pos0,
   // Two turns: up to the attention of the first layer, on which the second lane's depends.
   Interleaver order(gpu_.queue(), 2);
   Interleaver* const both = count == 2 ? &order : nullptr;
-  CommandStream streams[kLanes] = {CommandStream(gpu_.queue(), both, 0, options.profiler),
-                                   CommandStream(gpu_.queue(), both, 1, options.profiler)};
+  const auto stream = [&](uint32_t lane) {
+    return CommandStream(gpu_.queue(), {.encoding = Encoding::kShared,
+                                        // A tapped pass never waits on the GPU.
+                                        .samples = tapped ? nullptr : pass.encoder_samples(lane),
+                                        .profiler = options.profiler,
+                                        .order = both,
+                                        .index = lane,
+                                        .log = gpu_.command_log()});
+  };
+  CommandStream streams[kLanes] = {stream(0), stream(1)};
   std::optional<MetalOps> ops[kLanes];
   std::optional<Lane> lanes[kLanes];
   for (uint32_t i = 0; i < count; ++i) {
-    if (!tapped) {
-      streams[i].time_waits(pass.encoder_samples(i));
-    }
     const Lane::Chunk chunk{.index = i,
                             .first = i == 0 ? 0 : first_rows,
                             .rows = i == 0 ? first_rows : rows - first_rows,
                             .side = i == 0 ? nullptr : &options.products->side(),
                             .last = i + 1 == count};
-    ops[i].emplace(streams[i], kernels_, weights_, profile_);
+    ops[i].emplace(streams[i], kernels_, weights_);
     lanes[i].emplace(plan_, s, chunk, PassIo{pos0, options.carry, {s.tokens}, {s.logits}}, options,
                      streams[i], *ops[i], Lane::Helper{.unit = pass.unit(i, streams[i])});
   }
@@ -478,8 +506,10 @@ Status GpuForward::submit_sampled(const GpuState& s, const SampledStep& step, ui
     return {Code::kInternal, "GpuForward::submit_sampled: position exceeds the StatePool"};
   }
   AutoreleaseScope pool;  // the command buffers are autoreleased; `out` retains them
-  CommandStream stream(gpu_.queue(), layers_per_cb);
-  MetalOps ops(stream, kernels_, weights_, profile_, plan_.arch.final_norm);
+  CommandStream stream(gpu_.queue(), {.side_by_side = side_by_side_ != 0,
+                                      .layers_per_cb = layers_per_cb,
+                                      .log = gpu_.command_log()});
+  MetalOps ops(stream, kernels_, weights_, plan_.arch.final_norm);
   ops.sample(step.logits_in, {s.sample_scratch}, step.token_slot, step.sample);
   const Status st =
       encode(stream, ops, s, 1, {pos0, step.carry, step.token_slot, step.logits_out}, {}, nullptr);

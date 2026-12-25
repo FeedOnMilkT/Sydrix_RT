@@ -16,6 +16,7 @@
 #include <metal_stdlib>
 
 #include "sdx_key_scores.h"
+#include "sdx_params_attention.h"
 #include "sdx_shared.h"
 #include "sdx_softmax.h"
 

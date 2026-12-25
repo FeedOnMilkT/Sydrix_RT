@@ -88,6 +88,15 @@ Result<MTL::ComputePipelineState*> MetalDevice::pipeline(const std::string& name
   return raw;
 }
 
+std::string MetalDevice::pipeline_name(const MTL::ComputePipelineState* pso) const {
+  for (const auto& [name, made] : pipelines_) {
+    if (made.get() == pso) {
+      return name;
+    }
+  }
+  return "?";
+}
+
 Result<NS::SharedPtr<MTL::Buffer>> MetalDevice::new_buffer(uint64_t bytes) {
   auto buf =
       NS::TransferPtr(device_->newBuffer(bytes == 0 ? 16 : bytes, MTL::ResourceStorageModeShared));

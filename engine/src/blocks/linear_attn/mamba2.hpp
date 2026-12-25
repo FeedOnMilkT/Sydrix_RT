@@ -2,7 +2,9 @@
 
 #include <cstdint>
 #include <memory>
+#include <string_view>
 
+#include "backends/metal/ops_mamba2.hpp"
 #include "blocks/block.hpp"
 #include "blocks/regions.hpp"
 #include "core/arch_descriptor.hpp"
@@ -40,11 +42,11 @@ Result<Mamba2Params> parse_mamba2(const core::SubBlockDesc& mixer);
 
 class Mamba2Block final : public Block {
  public:
-  static constexpr BlockKind kKind = BlockKind::kMamba2;
+  static constexpr std::string_view kKind = "mamba2";
   static Result<std::unique_ptr<Block>> create(const core::SubBlockDesc& desc,
                                                const core::ArchDescriptor& arch);
 
-  [[nodiscard]] BlockKind kind() const override { return kKind; }
+  [[nodiscard]] std::string_view kind() const override { return kKind; }
   [[nodiscard]] BlockFootprint footprint() const override;
   Status bind(WeightBinder& binder, const std::string& layer) override;
   void encode(backends::metal::MetalOps& ops, const BlockIo& io) const override;

@@ -166,24 +166,52 @@ pub fn golden_item(
     }
 }
 
-/// Where the Neural Engine's calibration of a model is.
-pub fn calibration_dir(home: &Path, chip: &str, model_id: &str, stem: &str) -> PathBuf {
-    home.join("calib")
-        .join(chip)
-        .join(model_id)
-        .join("ane")
-        .join(stem)
+/// Where the calibration of a model is.
+pub fn calibration_dir(home: &Path, chip: &str, model_id: &str) -> PathBuf {
+    home.join("calib").join(chip).join(model_id)
 }
 
-/// Whether the model has graphs for the Neural Engine on this machine: `dir` has a folder for every
-/// framework and width of the weights, such as `coreml-8bit`, and what is in it is in its manifest.
-pub fn calibration_item(dir: &Path, model_id: &str) -> Item {
+/// The schedule of the model's file `stem`.sdx (docs/specs/schedule.md); null if there is none.
+fn schedule_of(calib_dir: &Path, stem: &str) -> (PathBuf, Value) {
+    let file = calib_dir.join(format!("{stem}.schedule.json"));
+    let schedule = std::fs::read(&file)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    (file, schedule.unwrap_or_default())
+}
+
+/// Whether somebody has measured on this machine how the GPU runs the model fastest.
+pub fn schedule_item(calib_dir: &Path, stem: &str, sdx: &Path) -> Item {
+    let (file, schedule) = schedule_of(calib_dir, stem);
+    if schedule["sections"]
+        .as_object()
+        .is_some_and(|s| !s.is_empty())
+    {
+        return Item::ok("GPU schedule", file.display().to_string());
+    }
+    Item::todo(
+        "GPU schedule",
+        "none: the GPU runs the model by the engine's defaults, which suit other models",
+        &[&format!(
+            "scripts/dev tune-gpu {}  (some minutes, before ane-calibrate)",
+            sdx.display()
+        )],
+    )
+}
+
+/// Whether the model has graphs for the Neural Engine on this machine: in its schedule, or as
+/// before that in a folder for every framework and width of the weights, such as `coreml-8bit`.
+pub fn calibration_item(calib_dir: &Path, stem: &str, model_id: &str) -> Item {
+    let (file, schedule) = schedule_of(calib_dir, stem);
+    if schedule["neural_engine"].is_object() {
+        return Item::ok("calibration", format!("graphs by {}", file.display()));
+    }
     let has_graphs = |set: &Path| {
         ["products.json", "manifest.json"]
             .iter()
             .any(|f| set.join(f).is_file())
     };
-    let mut sets: Vec<PathBuf> = std::fs::read_dir(dir)
+    let mut sets: Vec<PathBuf> = std::fs::read_dir(calib_dir.join("ane").join(stem))
         .into_iter()
         .flatten()
         .filter_map(|entry| Some(entry.ok()?.path()))
@@ -259,16 +287,37 @@ mod tests {
     }
 
     #[test]
-    fn calibration_is_there_when_a_manifest_is() -> anyhow::Result<()> {
+    fn calibration_is_in_the_schedule_or_next_to_the_graphs() -> anyhow::Result<()> {
         let home = std::env::temp_dir().join(format!("sydrix-calib-{}", std::process::id()));
-        let dir = calibration_dir(&home, "chip", "m", "q4_k_m");
-        assert_eq!(calibration_item(&dir, "m").level, Level::Todo);
-        let set = dir.join("coreml-8bit"); // where the engine looks: ane_products.hpp
+        let dir = calibration_dir(&home, "chip", "m");
+        let sdx = Path::new("models/m/q4_k_m.sdx");
+        let levels = || {
+            (
+                schedule_item(&dir, "q4_k_m", sdx).level,
+                calibration_item(&dir, "q4_k_m", "m").level,
+            )
+        };
+        assert_eq!(levels(), (Level::Todo, Level::Todo));
+        // Where it was before schedules had room for it.
+        let graphs = dir.join("ane/q4_k_m");
+        let set = graphs.join("coreml-8bit");
         std::fs::create_dir_all(&set)?;
-        std::fs::write(dir.join("plan-products.json"), "{}")?; // of the calibration, no graphs
-        assert_eq!(calibration_item(&dir, "m").level, Level::Todo);
+        std::fs::write(graphs.join("plan-products.json"), "{}")?; // the record, no graphs
+        assert_eq!(levels(), (Level::Todo, Level::Todo));
         std::fs::write(set.join("products.json"), "{}")?;
-        assert_eq!(calibration_item(&dir, "m").level, Level::Ok);
+        assert_eq!(levels(), (Level::Todo, Level::Ok));
+        std::fs::remove_dir_all(graphs)?;
+
+        let schedule = dir.join("q4_k_m.schedule.json");
+        std::fs::write(&schedule, r#"{"sections": {}, "neural_engine": {}}"#)?;
+        assert_eq!(levels(), (Level::Todo, Level::Ok));
+        std::fs::write(
+            &schedule,
+            r#"{"sections": {"passes": {"side_by_side": 0}}}"#,
+        )?;
+        assert_eq!(levels(), (Level::Ok, Level::Todo));
+        std::fs::write(&schedule, "{")?; // the engine ignores it as well
+        assert_eq!(levels(), (Level::Todo, Level::Todo));
         std::fs::remove_dir_all(home)?;
         Ok(())
     }

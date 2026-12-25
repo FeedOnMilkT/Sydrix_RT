@@ -7,6 +7,7 @@
 #include <metal_stdlib>
 
 #include "sdx_gemm.h"
+#include "sdx_params_moe.h"
 #include "sdx_shared.h"
 
 using namespace metal;
@@ -101,8 +102,8 @@ SDX_UNPACK_KERNEL(q5_0, SDX_PLANES_Q5, (UnpackQ5{{qs, qh, scales, p.w_stride}}))
       device const half *dm [[buffer(5)]]
 SDX_UNPACK_KERNEL(q4_k, SDX_PLANES_Q4K, (UnpackQ4K{{qs, scales, dm, p.w_stride}}))
 
-#define SDX_PLANES_Q5K                                                            \
-  device const uchar *qs [[buffer(1)]], device const uchar *qh [[buffer(4)]],     \
+#define SDX_PLANES_Q5K                                                        \
+  device const uchar *qs [[buffer(1)]], device const uchar *qh [[buffer(4)]], \
       device const uchar *scales [[buffer(5)]], device const half *dm [[buffer(6)]]
 SDX_UNPACK_KERNEL(q5_k, SDX_PLANES_Q5K, (UnpackQ5K{{qs, qh, scales, dm, p.w_stride}}))
 

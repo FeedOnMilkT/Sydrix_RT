@@ -46,10 +46,7 @@ struct TensorRequirement {
 class Binder final : public blocks::WeightBinder {
  public:
   Binder(const format::SdxHeader& header, ExecutionPlan& plan)
-      : header_(header),
-        shapes_(plan.matrix_shapes),
-        head_shapes_(plan.head_shapes),
-        op_sets_(plan.op_sets) {
+      : header_(header), needs_(plan.kernels) {
     for (const auto& t : header.tensors) {
       by_name_.emplace(t.name, &t);
     }
@@ -89,10 +86,11 @@ class Binder final : public blocks::WeightBinder {
                       .use = use});
   }
   void file_shape(format::MatrixPart& part, const format::MatrixShape& shape) {
-    const auto it = std::find(shapes_.begin(), shapes_.end(), shape);
-    part.shape = static_cast<uint32_t>(it - shapes_.begin());
-    if (it == shapes_.end()) {
-      shapes_.push_back(shape);
+    auto& shapes = needs_.matrix_shapes;
+    const auto it = std::ranges::find(shapes, shape);
+    part.shape = static_cast<uint32_t>(it - shapes.begin());
+    if (it == shapes.end()) {
+      shapes.push_back(shape);
     }
   }
 
@@ -181,19 +179,20 @@ class Binder final : public blocks::WeightBinder {
                      .groups = g.groups});
     return Status::ok();
   }
-  void uses(backends::metal::OpSet set) override { op_sets_ |= backends::metal::bit(set); }
+  void uses(const backends::metal::OpFamily& ops) override { needs_.add(ops); }
   void window(uint64_t rows, uint64_t cols, format::MatrixRef& m) override {
     for (auto& part : m.parts) {
       assign_shape(part, cols, rows);
     }
   }
   void heads(format::HeadShape& h) override {
-    const auto it = std::find_if(head_shapes_.begin(), head_shapes_.end(), [&](const auto& s) {
+    auto& heads = needs_.head_shapes;
+    const auto it = std::ranges::find_if(heads, [&](const auto& s) {
       return s.n_heads == h.n_heads && s.n_kv_heads == h.n_kv_heads && s.head_dim == h.head_dim;
     });
-    h.shape = static_cast<uint32_t>(it - head_shapes_.begin());
-    if (it == head_shapes_.end()) {
-      head_shapes_.push_back(h);
+    h.shape = static_cast<uint32_t>(it - heads.begin());
+    if (it == heads.end()) {
+      heads.push_back(h);
     }
   }
 
@@ -219,9 +218,7 @@ class Binder final : public blocks::WeightBinder {
 
  private:
   const format::SdxHeader& header_;
-  std::vector<format::MatrixShape>& shapes_;
-  std::vector<format::HeadShape>& head_shapes_;
-  backends::metal::OpSets& op_sets_;
+  backends::metal::KernelNeeds& needs_;
   std::unordered_map<std::string, const format::SdxTensor*> by_name_;
   std::unordered_set<std::string> used_;
   uint64_t end_ = 0;
@@ -345,6 +342,7 @@ Result<ExecutionPlan> build_execution_plan(const format::SdxHeader& header,
   if (auto st = binder.bind({"tok_embd", {a.vocab_size, hidden}}, plan.tok_embd); !st.is_ok()) {
     return st;
   }
+  plan.kernels.tables = {plan.tok_embd.dtype};
   if (a.final_norm) {
     if (auto st = binder.bind({"output_norm", {hidden}}, plan.output_norm); !st.is_ok()) {
       return st;
