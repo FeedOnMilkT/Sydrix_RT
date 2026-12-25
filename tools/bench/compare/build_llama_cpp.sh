@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Clones llama.cpp at one pinned release tag and builds llama-bench with Metal, outside the repo
+# Clones llama.cpp at one pinned release tag and builds llama-bench (scripts/dev bench) and
+# llama-server (scripts/dev agent --llama, scripts/dev tasks) with Metal, outside the repo
 # (development-conventions.md §3: model-side tools live under $SYDRIX_HOME). The comparison
 # numbers in tools/bench/run_bench.py are only meaningful for this exact tag + commit, so both
 # are hard-coded here and checked after cloning. To move the pin: pick the newest release tag
@@ -29,8 +30,8 @@ if [[ "$head_sha" != "$LLAMA_CPP_SHA" ]]; then
   exit 1
 fi
 
-# Only what llama-bench needs: Metal backend, no server/examples/tests, no network at build time
-# (curl and the prebuilt web UI would download during configure), no shared libraries.
+# Only what the two need: Metal backend, no examples/tests, no network at build time (curl and the
+# web UI would download during configure), no shared libraries.
 cmake -S "$SRC_DIR" -B "$BUILD_DIR" \
   -DCMAKE_BUILD_TYPE=Release \
   -DGGML_METAL=ON \
@@ -38,19 +39,23 @@ cmake -S "$SRC_DIR" -B "$BUILD_DIR" \
   -DBUILD_SHARED_LIBS=OFF \
   -DLLAMA_BUILD_TOOLS=ON \
   -DLLAMA_BUILD_EXAMPLES=OFF \
-  -DLLAMA_BUILD_SERVER=OFF \
+  -DLLAMA_BUILD_SERVER=ON \
+  -DLLAMA_BUILD_UI=OFF \
   -DLLAMA_BUILD_TESTS=OFF \
   -DLLAMA_BUILD_APP=OFF \
   -DLLAMA_CURL=OFF \
   -DLLAMA_OPENSSL=OFF \
   -DLLAMA_USE_PREBUILT_UI=OFF \
-  -DLLAMA_SUBPROCESS=OFF
-cmake --build "$BUILD_DIR" --config Release --target llama-bench -j "$(sysctl -n hw.ncpu)"
+  -DLLAMA_SUBPROCESS=ON
+cmake --build "$BUILD_DIR" --config Release --target llama-bench llama-server \
+  -j "$(sysctl -n hw.ncpu)"
 
-bin="$BUILD_DIR/bin/llama-bench"
-if [[ ! -x "$bin" ]]; then
-  echo "error: build finished but $bin is missing" >&2
-  exit 1
-fi
-echo "llama-bench $LLAMA_CPP_TAG ($LLAMA_CPP_SHA)"
-echo "$bin"
+echo "llama.cpp $LLAMA_CPP_TAG ($LLAMA_CPP_SHA)"
+for name in llama-bench llama-server; do
+  bin="$BUILD_DIR/bin/$name"
+  if [[ ! -x "$bin" ]]; then
+    echo "error: build finished but $bin is missing" >&2
+    exit 1
+  fi
+  echo "$bin"
+done
