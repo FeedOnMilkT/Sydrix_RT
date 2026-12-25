@@ -41,6 +41,15 @@ TinyConfig hybrid_parts() {
   return c;
 }
 
+// The recurrent mixers that are not KDA, each beside attention as in the models that have them.
+TinyConfig hybrid_of(const char* mixer, uint64_t seed) {
+  TinyConfig c = hybrid();
+  c.mixers = {mixer, "gqa"};
+  c.n_layers = 4;
+  c.seed = seed;
+  return c;
+}
+
 std::vector<int32_t> generate(Session& s, uint32_t n) {
   std::vector<int32_t> out;
   GenerateResult result;
@@ -174,6 +183,8 @@ static void check_goes_back(const TinyConfig& c, const std::string& file_name) {
 TEST_CASE("carry: a session goes back and continues like one that never went on") {
   check_goes_back(hybrid(), "carry_back.sdx");
   check_goes_back(hybrid_parts(), "carry_back_parts.sdx");
+  check_goes_back(hybrid_of("gated_delta_net", 54), "carry_back_delta.sdx");
+  check_goes_back(hybrid_of("mamba2", 56), "carry_back_mamba.sdx");
 }
 
 TEST_CASE("carry: a session with recurrent state says that it cannot be exported") {
@@ -244,4 +255,6 @@ static void check_early_end(const TinyConfig& c, const std::string& file_name) {
 TEST_CASE("carry: replies that end early leave the state of their last token") {
   check_early_end(hybrid(), "carry_stop.sdx");
   check_early_end(hybrid_parts(), "carry_stop_parts.sdx");
+  check_early_end(hybrid_of("gated_delta_net", 54), "carry_stop_delta.sdx");
+  check_early_end(hybrid_of("mamba2", 56), "carry_stop_mamba.sdx");
 }
