@@ -159,20 +159,24 @@ namespace {
 
 struct Collected {
   std::vector<int32_t> tokens;
-  size_t stop_at = 0;  // 0 = never ask to stop
+  size_t stop_at = 0;    // 0 = never ask to stop
+  size_t refuse_at = 0;  // 0 = never refuse
 };
 
 int collect_token(int32_t token, void* user) {
   auto* c = static_cast<Collected*>(user);
+  if (c->refuse_at == c->tokens.size() + 1) {
+    return SDX_TOKEN_REFUSE;
+  }
   c->tokens.push_back(token);
-  return c->stop_at != 0 && c->tokens.size() >= c->stop_at ? 1 : 0;
+  return c->stop_at != 0 && c->tokens.size() >= c->stop_at ? SDX_TOKEN_STOP : SDX_TOKEN_GO_ON;
 }
 
 }  // namespace
 
 TEST_CASE("generate: C ABI sdx_session_generate") {
   size_t kept = 0;
-  CHECK(SDX_ABI_VERSION == 5);
+  CHECK(SDX_ABI_VERSION == 6);
   TinyConfig c;
   const auto path = sydrix::test::write_tiny_model(c, "gen_capi.sdx");
   sdx_runtime_config cfg;
@@ -261,7 +265,31 @@ TEST_CASE("generate: C ABI sdx_session_generate") {
   CHECK(sdx_session_generate(a, &opts, &n, &why) == SDX_OK);
   CHECK(n == 0 && why == SDX_FINISH_MAX_TOKENS);
 
-  // Context full: 40 positions, 13 used.
+  // A refused token ends generation and is not in the context; the mask rules it out.
+  Collected refusing;
+  refusing.refuse_at = 1;
+  opts.max_tokens = 1000;
+  opts.sampling = nullptr;
+  opts.user = &refusing;
+  CHECK(sdx_session_generate(a, &opts, &n, &why) == SDX_OK);
+  CHECK(n == 0 && why == SDX_FINISH_REFUSED);
+  CHECK(sdx_session_n_tokens(a) == prompt.size() + 3);
+  std::vector<uint32_t> mask((c.vocab + 31) / 32, 0U);
+  mask[1] = 1U << 3;
+  Collected masked;
+  masked.stop_at = 1;
+  opts.user = &masked;
+  opts.first_mask = mask.data();
+  opts.first_mask_words = mask.size();
+  CHECK(sdx_session_generate(a, &opts, &n, &why) == SDX_OK);
+  CHECK(n == 1 && why == SDX_FINISH_CALLBACK);
+  CHECK(masked.tokens == std::vector<int32_t>{35});
+  opts.first_mask_words = 1;
+  CHECK(sdx_session_generate(a, &opts, &n, &why) == SDX_ERR_INVALID_ARGUMENT);
+  opts.first_mask = nullptr;
+  opts.first_mask_words = 0;
+
+  // Context full: 40 positions, 14 used.
   opts.max_tokens = 1000;
   opts.sampling = nullptr;
   opts.on_token = nullptr;

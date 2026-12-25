@@ -2,7 +2,6 @@
 
 use std::any::Any;
 use std::marker::PhantomData;
-use std::ops::ControlFlow;
 use std::os::raw::{c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::ptr::NonNull;
@@ -101,6 +100,29 @@ pub enum FinishReason {
     /// The memory watchdog reached L3 (or already had): the session's state was released and its
     /// token history is gone.
     MemoryPressure,
+    /// The callback refused the last token. It was not accepted: the session is as if it had never
+    /// been drawn.
+    Refused,
+}
+
+/// What the callback of [`Session::generate`] says about a token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    GoOn,
+    /// The token is accepted, and is the last one.
+    Stop,
+    /// The token is not accepted, and generation ends.
+    Refuse,
+}
+
+impl Verdict {
+    fn to_raw(self) -> sys::sdx_token_verdict {
+        match self {
+            Self::GoOn => sys::SDX_TOKEN_GO_ON,
+            Self::Stop => sys::SDX_TOKEN_STOP,
+            Self::Refuse => sys::SDX_TOKEN_REFUSE,
+        }
+    }
 }
 
 impl FinishReason {
@@ -110,6 +132,7 @@ impl FinishReason {
             sys::SDX_FINISH_CONTEXT_FULL => Self::ContextFull,
             sys::SDX_FINISH_CALLBACK => Self::Callback,
             sys::SDX_FINISH_MEMORY_PRESSURE => Self::MemoryPressure,
+            sys::SDX_FINISH_REFUSED => Self::Refused,
             _ => Self::MaxTokens,
         }
     }
@@ -124,6 +147,8 @@ pub struct GenerateOptions<'a> {
     /// Generation ends after one of these tokens is accepted (it is accepted: in the history and
     /// passed to the callback).
     pub stop_tokens: &'a [i32],
+    /// Which tokens may come first, as the mask of [`Session::decode`].
+    pub first_mask: Option<&'a [u32]>,
 }
 
 impl Default for GenerateOptions<'_> {
@@ -132,6 +157,7 @@ impl Default for GenerateOptions<'_> {
             sampling: Sampling::default(),
             max_tokens: u32::MAX,
             stop_tokens: &[],
+            first_mask: None,
         }
     }
 }
@@ -152,7 +178,7 @@ struct Callback<F> {
 
 /// Runs the closure for the C ABI. A panic must not unwind through C: it is caught, kept for
 /// `generate` to resume once the engine has returned, and answered with "stop".
-unsafe extern "C" fn token_trampoline<F: FnMut(i32) -> ControlFlow<()>>(
+unsafe extern "C" fn token_trampoline<F: FnMut(i32) -> Verdict>(
     token: i32,
     user: *mut c_void,
 ) -> c_int {
@@ -160,14 +186,13 @@ unsafe extern "C" fn token_trampoline<F: FnMut(i32) -> ControlFlow<()>>(
     // engine call; the engine calls us on that thread only, one call at a time.
     let state = unsafe { &mut *user.cast::<Callback<F>>() };
     if state.panic.is_some() {
-        return 1;
+        return sys::SDX_TOKEN_STOP;
     }
     match catch_unwind(AssertUnwindSafe(|| (state.f)(token))) {
-        Ok(ControlFlow::Continue(())) => 0,
-        Ok(ControlFlow::Break(())) => 1,
+        Ok(verdict) => verdict.to_raw(),
         Err(payload) => {
             state.panic = Some(payload);
-            1
+            sys::SDX_TOKEN_STOP
         }
     }
 }
@@ -208,18 +233,21 @@ impl Session<'_> {
     }
 
     /// Generates up to `options.max_tokens` tokens in one call: each is drawn from the pending
-    /// logits, appended to the history and handed to `on_token`, which returns
-    /// `ControlFlow::Break(())` to stop. Afterwards the session is exactly as after that many
-    /// `decode` calls. Greedy and temperature sampling with `top_k` in `1..=64` run on the GPU
-    /// with the next step already queued while `on_token` runs; other sampling settings run on
-    /// the CPU one step at a time with the same results as `decode`. Token masks need `decode`.
+    /// logits, handed to `on_token` and, unless that refuses it, appended to the history.
+    /// Afterwards the session is exactly as after that many `decode` calls. Greedy and temperature
+    /// sampling with `top_k` in `1..=64` run on the GPU with the next step already queued while
+    /// `on_token` runs; other sampling settings run on the CPU one step at a time with the same
+    /// results as `decode`.
+    ///
+    /// To hold the text to a grammar, refuse what does not fit and call again with what does as
+    /// `first_mask` and, unless greedy, another seed (ADR-022).
     ///
     /// A full context and memory pressure are reported in [`Generated::finish`], not as errors.
     /// A panic in `on_token` stops generation, and is resumed here once the engine has returned,
     /// so the session stays consistent with the tokens `on_token` saw.
     pub fn generate<F>(&mut self, options: &GenerateOptions<'_>, on_token: F) -> Result<Generated>
     where
-        F: FnMut(i32) -> ControlFlow<()>,
+        F: FnMut(i32) -> Verdict,
     {
         let s = options.sampling.to_raw();
         // SAFETY: zeroed is a valid bit pattern for this POD struct; init fills every field.
@@ -236,10 +264,13 @@ impl Session<'_> {
         opts.n_stop_tokens = options.stop_tokens.len();
         opts.on_token = Some(token_trampoline::<F>);
         opts.user = (&raw mut state).cast::<c_void>();
+        if let Some(mask) = options.first_mask {
+            (opts.first_mask, opts.first_mask_words) = (mask.as_ptr(), mask.len());
+        }
         let mut n_tokens = 0;
         let mut reason = sys::SDX_FINISH_MAX_TOKENS;
-        // SAFETY: live session, exclusively borrowed; opts, s, the stop tokens and `state` outlive
-        // the call, and the trampoline never unwinds.
+        // SAFETY: live session, exclusively borrowed; opts, s, the stop tokens, the mask and
+        // `state` outlive the call, and the trampoline never unwinds.
         let status = unsafe {
             sys::sdx_session_generate(self.raw.as_ptr(), &opts, &mut n_tokens, &mut reason)
         };

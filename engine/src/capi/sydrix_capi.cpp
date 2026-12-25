@@ -45,7 +45,7 @@ static_assert(sizeof(sdx_sampling) == 32);
 static_assert(sizeof(sdx_memory_plan) == 104);
 static_assert(sizeof(sdx_pacing) == 24);
 static_assert(sizeof(sdx_stats) == 248);
-static_assert(sizeof(sdx_generate_options) == 48);
+static_assert(sizeof(sdx_generate_options) == 64);
 
 namespace {
 
@@ -134,15 +134,23 @@ sydrix::Result<sydrix::runtime::LoadOptions> to_load_options(const sdx_load_opti
   return lo;
 }
 
-// Adapts the C callback to the engine's TokenCallback (true = go on).
+// Adapts the C callback to the engine's TokenCallback.
 struct TokenSink {
   sdx_token_fn fn;
   void* user;
 };
 
-bool call_token_sink(void* sink, int32_t token) {
+sydrix::runtime::Verdict call_token_sink(void* sink, int32_t token) {
+  using sydrix::runtime::Verdict;
   const auto* s = static_cast<const TokenSink*>(sink);
-  return s->fn(token, s->user) == 0;
+  switch (s->fn(token, s->user)) {
+    case SDX_TOKEN_GO_ON:
+      return Verdict::kGoOn;
+    case SDX_TOKEN_REFUSE:
+      return Verdict::kRefuse;
+    default:
+      return Verdict::kStop;
+  }
 }
 
 }  // namespace
@@ -455,6 +463,9 @@ sdx_status sdx_session_generate(sdx_session* session, const sdx_generate_options
     go.max_tokens = opts.max_tokens;
     if (opts.n_stop_tokens != 0) {
       go.stop_tokens = std::span<const int32_t>(opts.stop_tokens, opts.n_stop_tokens);
+    }
+    if (opts.first_mask != nullptr) {
+      go.first_mask = std::span<const uint32_t>(opts.first_mask, opts.first_mask_words);
     }
     TokenSink sink{opts.on_token, opts.user};
     const sydrix::runtime::TokenCallback callback =

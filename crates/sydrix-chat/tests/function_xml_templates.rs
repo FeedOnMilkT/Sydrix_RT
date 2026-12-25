@@ -166,7 +166,7 @@ fn parse(
     options: &RenderOptions,
     reply: &str,
 ) -> Result<Vec<OutputEvent>, Box<dyn std::error::Error>> {
-    let (_, mut parser) = chat.start_reply(&json_to_value(history)?, options)?;
+    let mut parser = chat.start_reply(&json_to_value(history)?, options)?.parser;
     let chars: Vec<char> = reply.chars().collect();
     let mut events = Vec::new();
     for piece in chars.chunks(3) {

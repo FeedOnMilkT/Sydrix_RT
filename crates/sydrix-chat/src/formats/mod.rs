@@ -1,6 +1,6 @@
 //! Per-family output formats (development-plan.md §4.3 step 3), selected by the model card's
-//! `chat_format`: stop tokens and a streaming parser that splits generated text into reasoning,
-//! content and tool calls.
+//! `chat_format`: stop tokens, a streaming parser that splits generated text into reasoning,
+//! content and tool calls, and the grammar of a call.
 
 mod arguments;
 mod calls;
@@ -10,6 +10,7 @@ pub mod qwen3;
 mod scan;
 
 pub use arguments::ToolSchemas;
+use sydrix_guide::{Grammar, Id};
 
 /// A complete tool call (OpenAI `tool_calls[i].function`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +65,18 @@ pub struct ChatFormat {
     pub stop_strings: &'static [&'static str],
     /// A parser for one reply, told what the request knows ([`ReplyContext`]).
     pub parser: fn(&ReplyContext) -> Box<dyn OutputParser>,
+    pub calls: CallSyntax,
+}
+
+/// How a family writes a call.
+#[derive(Debug, Clone, Copy)]
+pub struct CallSyntax {
+    pub open: &'static str,
+    pub close: &'static str,
+    /// Everything after `open`, up to `close` and with it, for calls of these tools (at least
+    /// one). The only [`sydrix_guide::Members`] it may come to before the arguments are the
+    /// arguments themselves: from there on a text is held to it ([`crate::guide`]).
+    pub grammar: fn(&mut Grammar, &ToolSchemas) -> Id,
 }
 
 impl ChatFormat {

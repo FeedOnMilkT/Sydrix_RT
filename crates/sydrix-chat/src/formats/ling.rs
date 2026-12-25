@@ -22,13 +22,22 @@
 //!
 //! The rest (calls in reasoning, calls that were cut off, malformed calls) is in calls.rs.
 
-use super::calls::{CALL_CLOSE, CallBody, CallParser, Layout, valid_name};
-use super::{ChatFormat, ToolCall, ToolSchemas};
+use sydrix_guide::{Grammar, Id};
+
+use super::calls::{
+    CALL_CLOSE, CALL_OPEN, CallBody, CallParser, Layout, Pairs, arguments_grammar, valid_name,
+};
+use super::{CallSyntax, ChatFormat, ToolCall, ToolSchemas};
 
 pub const FORMAT: ChatFormat = ChatFormat {
     name: "ling",
     stop_strings: &["<|role_end|>", "<|endoftext|>"],
     parser: |ctx| Box::new(CallParser::<Call>::new(ctx, LAYOUT)),
+    calls: CallSyntax {
+        open: CALL_OPEN,
+        close: CALL_CLOSE,
+        grammar: call_grammar,
+    },
 };
 
 /// Without reasoning the answer is written as it is, leading newlines included.
@@ -40,6 +49,15 @@ const KEY_OPEN: &str = "<arg_key>";
 const KEY_CLOSE: &str = "</arg_key>";
 const VALUE_OPEN: &str = "<arg_value>";
 const VALUE_CLOSE: &str = "</arg_value>";
+
+const PAIRS: Pairs = Pairs {
+    key_open: KEY_OPEN,
+    key_close: KEY_CLOSE,
+    value_open: Some(VALUE_OPEN),
+    value_close: VALUE_CLOSE,
+    frame: "",
+    python: false,
+};
 
 /// Where a call stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,6 +201,20 @@ impl CallBody for Call {
         };
         Some(ToolCall { name, arguments })
     }
+}
+
+fn call_grammar(g: &mut Grammar, tools: &ToolSchemas) -> Id {
+    let (space, close) = (g.space(), g.literal(CALL_CLOSE));
+    let calls: Vec<Id> = tools
+        .iter()
+        .map(|(name, parameters)| {
+            let name = g.literal(name);
+            let arguments = arguments_grammar(g, parameters, &PAIRS, close);
+            g.seq(&[name, space, arguments])
+        })
+        .collect();
+    let call = g.choice(&calls);
+    g.seq(&[space, call])
 }
 
 #[cfg(test)]

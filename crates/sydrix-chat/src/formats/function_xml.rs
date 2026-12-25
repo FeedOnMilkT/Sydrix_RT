@@ -39,14 +39,23 @@
 //! `</function>`, without `</tool_call>`, is a call. The rest (calls in reasoning, calls that were
 //! cut off, malformed calls) is in calls.rs.
 
-use super::calls::{CALL_CLOSE, CallBody, CallParser, Layout, valid_name};
-use super::{ChatFormat, ToolCall, ToolSchemas};
+use sydrix_guide::{Grammar, Id};
+
+use super::calls::{
+    CALL_CLOSE, CALL_OPEN, CallBody, CallParser, Layout, Pairs, arguments_grammar, valid_name,
+};
+use super::{CallSyntax, ChatFormat, ToolCall, ToolSchemas};
 
 pub const FORMAT: ChatFormat = ChatFormat {
     name: "function_xml",
     // `</s>` is the end of sequence of some vocabularies; a vocabulary without a token drops it.
     stop_strings: &["<|im_end|>", "<|endoftext|>", "</s>"],
     parser: |ctx| Box::new(CallParser::<Call>::new(ctx, LAYOUT)),
+    calls: CallSyntax {
+        open: CALL_OPEN,
+        close: CALL_CLOSE,
+        grammar: call_grammar,
+    },
 };
 
 /// The templates trim the answer, with or without reasoning before it.
@@ -60,6 +69,15 @@ const PARAM_OPEN: &str = "<parameter=";
 const PARAM_CLOSE: &str = "</parameter>";
 /// Ends the name in `<function=name>` and `<parameter=key>`.
 const NAME_END: &str = ">";
+
+const PAIRS: Pairs = Pairs {
+    key_open: PARAM_OPEN,
+    key_close: NAME_END,
+    value_open: None,
+    value_close: PARAM_CLOSE,
+    frame: "\n",
+    python: true,
+};
 
 /// Where a call stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,6 +279,24 @@ impl CallBody for Call {
         };
         Some(ToolCall { name, arguments })
     }
+}
+
+fn call_grammar(g: &mut Grammar, tools: &ToolSchemas) -> Id {
+    let (space, close) = (g.space(), g.literal(CALL_CLOSE));
+    let function_close = g.literal(FUNCTION_CLOSE);
+    // The parser does without `</function>`.
+    let closed = g.seq(&[function_close, space, close]);
+    let end = g.choice(&[closed, close]);
+    let calls: Vec<Id> = tools
+        .iter()
+        .map(|(name, parameters)| {
+            let name = g.literal(&format!("{name}{NAME_END}"));
+            let arguments = arguments_grammar(g, parameters, &PAIRS, end);
+            g.seq(&[name, space, arguments])
+        })
+        .collect();
+    let (open, call) = (g.literal(FUNCTION_OPEN), g.choice(&calls));
+    g.seq(&[space, open, call])
 }
 
 #[cfg(test)]

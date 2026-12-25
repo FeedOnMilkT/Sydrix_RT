@@ -15,7 +15,7 @@
 extern "C" {
 #endif
 
-#define SDX_ABI_VERSION 5u
+#define SDX_ABI_VERSION 6u
 
 typedef enum sdx_status {
   SDX_OK = 0,
@@ -205,11 +205,20 @@ typedef enum sdx_finish_reason {
   SDX_FINISH_CONTEXT_FULL = 2,    /* the next token would exceed max_context */
   SDX_FINISH_CALLBACK = 3,        /* on_token asked to stop */
   SDX_FINISH_MEMORY_PRESSURE = 4, /* watchdog L3: the session's state was released */
+  SDX_FINISH_REFUSED = 5,         /* on_token refused the last token */
 } sdx_finish_reason;
 
-/* Called with every accepted token, the stop token included, after it was appended to the
- * context. Return 0 to go on, non-zero to stop. Runs on the calling thread; must not call back
- * into the session, and must not let an exception or panic unwind through it. */
+/* What on_token returns. */
+typedef enum sdx_token_verdict {
+  SDX_TOKEN_GO_ON = 0,
+  SDX_TOKEN_STOP = 1,   /* the token is accepted, and is the last one; so is any other value */
+  SDX_TOKEN_REFUSE = 2, /* the token is not accepted, and generation ends */
+} sdx_token_verdict;
+
+/* Called with every token that was drawn, the stop token included. Returns an sdx_token_verdict;
+ * unless that is SDX_TOKEN_REFUSE the token is appended to the context. Runs on the calling
+ * thread; must not call back into the session, and must not let an exception or panic unwind
+ * through it. */
 typedef int (*sdx_token_fn)(int32_t token, void* user);
 
 typedef struct sdx_generate_options {
@@ -220,9 +229,11 @@ typedef struct sdx_generate_options {
   size_t n_stop_tokens;         /* stop_tokens may be NULL only when this is 0 */
   sdx_token_fn on_token;        /* NULL = no callback */
   void* user;                   /* passed to on_token */
+  const uint32_t* first_mask;   /* which tokens may come first, as allowed_mask; NULL = any */
+  size_t first_mask_words;
 } sdx_generate_options;
 
-/* max_tokens = UINT32_MAX (no limit), greedy, no stop tokens, no callback. */
+/* max_tokens = UINT32_MAX (no limit), greedy, no stop tokens, no callback, no mask. */
 void sdx_generate_options_init(sdx_generate_options* options);
 
 /* Generates up to max_tokens tokens: each is drawn from the pending logits, appended to the
@@ -230,7 +241,13 @@ void sdx_generate_options_init(sdx_generate_options* options);
  * sdx_session_decode calls. Greedy and temperature sampling with top_k in [1, 64] run on the GPU
  * with the next step already queued while the callback runs; any other sampling (top_k 0 or > 64
  * with temperature > 0, repetition penalty) is sampled on the CPU one step at a time, with the
- * same results as sdx_session_decode. Not for token masks: use sdx_session_decode.
+ * same results as sdx_session_decode.
+ * To hold the text to a grammar, let on_token refuse what does not fit (ADR-022). The session is
+ * then as if that token had never been drawn; compute the mask of what does fit, and call again
+ * with it as first_mask and, unless greedy, another seed. That gives every token the probability
+ * that a mask in every step would, and costs nothing as long as nothing is refused. The first
+ * token under a mask is drawn on the CPU. In a model with recurrent layers the first refusal of a
+ * reply computes their state again, from the nearest place where the session kept it.
  * *out_n_tokens (tokens accepted) and *out_reason are set whenever the pointers are non-NULL,
  * also on an error status. A full context or memory pressure is a finish reason, not an error. */
 sdx_status sdx_session_generate(sdx_session* session, const sdx_generate_options* options,

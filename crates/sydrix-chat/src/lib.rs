@@ -6,13 +6,21 @@
 //! - [`template`]: the model's own Jinja chat template (`tokenizer_config.json` /
 //!   `chat_template.jinja`) rendered with `minijinja`, matching transformers'
 //!   `apply_chat_template` (Python string methods, `tojson` formatting)
-//! - [`formats`]: one streaming output parser per `chat_format` (reasoning, content, tool calls)
+//! - [`formats`]: one streaming output parser per `chat_format` (reasoning, content, tool calls),
+//!   and the grammar of its calls
+//! - [`guide`]: holds the calls in a reply to that grammar and the tools' schemas
+
+use std::sync::Arc;
+
+use sydrix_guide::Vocabulary;
 
 pub mod formats;
+pub mod guide;
 pub mod template;
 pub mod tokenizer;
 
 pub use formats::{ChatFormat, OutputEvent, OutputParser, ReplyContext, ToolCall, ToolSchemas};
+pub use guide::CallGuide;
 pub use template::{ChatTemplate, RenderOptions};
 pub use tokenizer::{Detokenizer, Tokenizer};
 
@@ -42,6 +50,17 @@ pub struct ChatModel {
     pub format: &'static ChatFormat,
     /// Token ids that end a turn (the format's stop tokens present in the vocabulary).
     pub stop_tokens: Vec<i32>,
+    /// What the tokens are in bytes; `None` if the tokenizer does not say, and then tool calls are
+    /// not held to anything.
+    pub vocabulary: Option<Arc<Vocabulary>>,
+}
+
+/// What a reply needs.
+pub struct Reply {
+    pub prompt: Vec<i32>,
+    pub parser: Box<dyn OutputParser>,
+    /// If there are tools to call.
+    pub guide: Option<CallGuide>,
 }
 
 impl ChatModel {
@@ -59,11 +78,13 @@ impl ChatModel {
                 format.name, format.stop_strings
             )));
         }
+        let vocabulary = tokenizer.vocabulary().map(Arc::new);
         Ok(Self {
             tokenizer,
             template,
             format,
             stop_tokens,
+            vocabulary,
         })
     }
 
@@ -79,15 +100,21 @@ impl ChatModel {
         Ok((text, ids))
     }
 
-    /// The prompt tokens and the parser for the reply to them. The parser is told what only the
-    /// request knows: the tools, and whether the prompt has opened the reasoning itself.
+    /// The prompt tokens, the parser for the reply to them, and its guide. The parser is told what
+    /// only the request knows: the tools, and whether the prompt has opened the reasoning itself.
     pub fn start_reply(
         &self,
         messages: &minijinja::Value,
         options: &RenderOptions,
-    ) -> Result<(Vec<i32>, Box<dyn OutputParser>)> {
-        let (text, ids) = self.prompt_tokens(messages, options)?;
+    ) -> Result<Reply> {
+        let (text, prompt) = self.prompt_tokens(messages, options)?;
         let context = ReplyContext::new(&text, options.tools.as_ref());
-        Ok((ids, (self.format.parser)(&context)))
+        let guide = (self.vocabulary.clone())
+            .and_then(|words| CallGuide::new(words, &self.format.calls, &context.tools));
+        Ok(Reply {
+            prompt,
+            parser: (self.format.parser)(&context),
+            guide,
+        })
     }
 }

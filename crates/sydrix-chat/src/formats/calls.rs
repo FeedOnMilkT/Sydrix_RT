@@ -12,6 +12,10 @@
 //! With thinking off some models still end what they write before a call with `</think>`, on a line
 //! of its own. Nothing opened it, so it is dropped if no answer text follows.
 
+use serde_json::Value;
+use sydrix_guide::{Grammar, Id, Members};
+
+use super::arguments::{Bare, bare};
 use super::scan::{Held, Runs, partial_tag_len};
 use super::{OutputEvent, OutputParser, ReplyContext, ToolCall, ToolSchemas};
 
@@ -42,6 +46,68 @@ pub(super) trait CallBody: Send + Sized {
 /// Whether `name` can be the name of a tool.
 pub(super) fn valid_name(name: &str) -> bool {
     !name.is_empty() && !name.contains(|c: char| c.is_whitespace() || c == '<' || c == '>')
+}
+
+/// How a family writes the arguments of a call: a key and a value in tags, one pair after another.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Pairs {
+    pub key_open: &'static str,
+    pub key_close: &'static str,
+    /// `None`: the value follows its key.
+    pub value_open: Option<&'static str>,
+    pub value_close: &'static str,
+    /// What the template puts between a value and its tags.
+    pub frame: &'static str,
+    /// The template writes `True`, `False` and `None`.
+    pub python: bool,
+}
+
+/// The pairs, each key once, and the `end` of the call.
+pub(super) fn arguments_grammar(g: &mut Grammar, parameters: &Value, pairs: &Pairs, end: Id) -> Id {
+    let space = g.space();
+    let style = Bare {
+        frame: pairs.frame,
+        end: pairs.value_close,
+        python: pairs.python,
+    };
+    let pair = |g: &mut Grammar, mut parts: Vec<Id>, value: Id| {
+        if let Some(open) = pairs.value_open {
+            parts.extend([space, g.literal(open)]);
+        }
+        parts.extend([value, space]);
+        g.seq(&parts)
+    };
+    let required = |name: &str| {
+        (parameters.get("required").and_then(Value::as_array))
+            .is_some_and(|names| names.iter().any(|n| n.as_str() == Some(name)))
+    };
+    let mut members = Vec::new();
+    for (name, schema) in (parameters.get("properties").and_then(Value::as_object))
+        .into_iter()
+        .flatten()
+    {
+        let key = g.literal(&format!("{}{name}{}", pairs.key_open, pairs.key_close));
+        let value = bare(g, schema, parameters, &style);
+        members.push((pair(g, vec![key], value), required(name)));
+    }
+    // As in `Grammar::json`: other keys only if the schema says so, or names none.
+    let extra = match parameters.get("additionalProperties") {
+        Some(Value::Bool(allowed)) => *allowed,
+        Some(_) => true,
+        None => members.is_empty(),
+    };
+    let extra = extra.then(|| {
+        let key = [g.literal(pairs.key_open), g.text_until(pairs.key_close)];
+        let value = g.text_until(pairs.value_close);
+        pair(g, key.to_vec(), value)
+    });
+    g.members(Members {
+        members,
+        extra,
+        between: None,
+        end,
+        nonempty: false,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

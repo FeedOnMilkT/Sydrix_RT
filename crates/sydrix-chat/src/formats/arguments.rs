@@ -5,6 +5,7 @@
 //! ([`ToolSchemas::argument_from_python`]).
 
 use serde_json::Value;
+use sydrix_guide::{Grammar, Id};
 
 /// The parameter schemas of the request's tools.
 #[derive(Debug, Clone, Default)]
@@ -30,6 +31,17 @@ impl ToolSchemas {
             })
             .collect();
         Self { tools }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tools.is_empty()
+    }
+
+    /// Every tool's name and the schema of its parameters.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &Value)> {
+        self.tools
+            .iter()
+            .map(|(name, value)| (name.as_str(), value))
     }
 
     fn parameter(&self, tool: &str, parameter: &str) -> Option<&Value> {
@@ -158,6 +170,73 @@ fn typed(text: &str, schema: Option<&Value>, python: bool) -> String {
         Some(_) => value(),
         None => string(),
     }
+}
+
+/// How a family writes a value as bare text.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Bare {
+    /// What stands between the value and the text around it.
+    pub frame: &'static str,
+    /// What follows the value.
+    pub end: &'static str,
+    /// Literals are spelled as in Python (they may be as in JSON all the same).
+    pub python: bool,
+}
+
+/// `true`, `false` and `null` as Python writes them.
+fn in_python(value: &Value) -> Option<&'static str> {
+    match value {
+        Value::Bool(true) => Some("True"),
+        Value::Bool(false) => Some("False"),
+        Value::Null => Some("None"),
+        _ => None,
+    }
+}
+
+/// What [`typed`] reads as a value of the parameter's `schema`, up to the end of it: bare text
+/// where a string is allowed, else JSON. References are looked up in `root`.
+pub(super) fn bare(grammar: &mut Grammar, schema: &Value, root: &Value, style: &Bare) -> Id {
+    let Bare { frame, end, python } = *style;
+    let only = match (schema.get("enum"), schema.get("const")) {
+        (Some(Value::Array(values)), _) => values.as_slice(),
+        (_, Some(value)) => std::slice::from_ref(value),
+        _ => &[],
+    };
+    if !only.is_empty() && !only.iter().any(|v| v.is_array() || v.is_object()) {
+        let mut options: Vec<Id> = Vec::new();
+        for value in only {
+            let text = match value {
+                Value::String(text) => text.clone(),
+                other => other.to_string(),
+            };
+            let python = in_python(value).filter(|_| python).map(str::to_string);
+            for text in [Some(text), python].into_iter().flatten() {
+                options.push(grammar.literal(&format!("{frame}{text}{frame}{end}")));
+            }
+        }
+        return grammar.choice(&options);
+    }
+    let mut allowed = Allowed::default();
+    allowed.collect(schema);
+    // `typed` does not follow references, and takes what it cannot tell for a string.
+    let unknown = allowed.types.is_empty() || schema.to_string().contains("\"$ref\"");
+    if unknown || allowed.allows_string() {
+        return grammar.text_until(end);
+    }
+    let mut values = vec![grammar.json(schema, root)];
+    if python {
+        for value in [Value::Bool(true), Value::Bool(false), Value::Null] {
+            if let Some(text) = in_python(&value).filter(|_| allowed.allows_type(&value)) {
+                values.push(grammar.literal(text));
+            }
+        }
+    }
+    let (space, value, end) = (
+        grammar.space(),
+        grammar.choice(&values),
+        grammar.literal(end),
+    );
+    grammar.seq(&[space, value, space, end])
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 ---
-title: "ADR-022: 混合架构——一层一个子块，循环 mixer 按 8 个 token 一块算"
-slug: "adr-022-hybrid-mixers"
+title: "ADR-023: 混合架构——一层一个子块，循环 mixer 按 8 个 token 一块算"
+slug: "adr-023-hybrid-mixers"
 source: "local"
 status: "draft"
 updated: "2026-12-25"
@@ -8,7 +8,7 @@ tags: [adr, p7, linear-attention, delta-net, mamba2, ssm, block, qwen3.5, nemotr
 summary: "P7 的两个模型怎样进引擎：层可以只有 mixer 或只有 FFN；delta 规则的两个变体共用一个 Block 和一份内核源码；Mamba-2 和它们一样，少于 8 个 token 逐个算，多了就一块 8 个用矩阵乘；所有大矩阵都经 product() 交出去，稠密模型因此不再需要第二份权重就能用 ANE。"
 ---
 
-# ADR-022：混合架构
+# ADR-023：混合架构
 
 > 起因是 P7 的 Qwen3.5-4B 和 Nemotron-3-Nano-4B。公式在 [arch-descriptor](../../specs/arch-descriptor.md) §4.1、§4.5、§4.6；循环状态怎样保存和回退见 [ADR-018](adr-018-recurrent-state.md)，这里不改。
 
