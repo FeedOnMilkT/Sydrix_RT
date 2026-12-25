@@ -59,6 +59,14 @@ struct DeltaNetKernels {
   MTL::ComputePipelineState* out = nullptr;
 };
 
+// The attention of a single token for one shape of heads; all null if there are no kernels for it.
+struct TokenAttention {
+  MTL::ComputePipelineState* direct = nullptr;  // k_attention_token
+  MTL::ComputePipelineState* matrix = nullptr;  // k_attention_token_matrix, then _merge
+  MTL::ComputePipelineState* merge = nullptr;
+};
+constexpr bool has_token_attention(uint32_t head_dim) { return head_dim == 128 || head_dim == 256; }
+
 // Compute pipelines of every kernel the ops dispatch, resolved once per model.
 struct Kernels {
   // Indexed by format::index_of(dtype); set for dtypes with matrix_kernels (ADR-005 A).
@@ -75,8 +83,8 @@ struct Kernels {
   MTL::ComputePipelineState* attention = nullptr;
   // k_attention_decode compiled for each ExecutionPlan::head_shapes entry (HeadShape::shape).
   std::vector<InputKernel> attention_decode;
-  // k_attention_token for the same shapes, null where the head is not one it knows.
-  std::vector<MTL::ComputePipelineState*> attention_token;
+  // For the same shapes.
+  std::vector<TokenAttention> attention_token;
   std::array<MTL::ComputePipelineState*, 2> attention_prefill{};  // for heads of 128, 256 dims
   [[nodiscard]] MTL::ComputePipelineState* attention_prefill_for(uint32_t head_dim) const {
     return head_dim == 128   ? attention_prefill[0]

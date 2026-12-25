@@ -3,7 +3,7 @@ title: "ADR-008: P2.4 GPU 性能设计（逐核计时、按 M 选核、decode / 
 slug: "adr-008-p2-gpu-kernels"
 source: "local"
 status: "accepted"
-updated: "2026-12-23"
+updated: "2026-12-25"
 tags: [adr, p2, performance, metal, gemv, gemm, attention, sampling, c-abi]
 summary: "P2.4 的落地设计：先用 encoder 级时间戳逐核计时；matmul 按行数 M 选 GEMV 或 GEMM，线程组形状进 ChipProfile；decode 注意力在线程组内沿 KV 加宽；prefill 用 simdgroup_matrix GEMM 与分块注意力；sdx_session_generate 用 GPU 采样做两级流水线；融合最后做。含工作拆分、文件归属和验收。"
 ---
@@ -63,6 +63,18 @@ P1 内核在 4B q4_k_m 上 decode 14.5 tok/s。只加单 token GEMV 之后（202
 - 新内核 `k_attention_decode`：一个线程组算一个 query head，组内多个 SIMD 组交错分担 key（第 s 个 SIMD 组处理 key s, s + S, …），每个 lane 持有 head_dim / 32 个维度，K、V 都连续读取；各自做在线 softmax，最后在 threadgroup 内存里合并。SIMD 组数进 ChipProfile。
 - 同一个 KV head 的多个 query head 共享读取（GQA）和跨线程组 split-K 都先不做，单线程组方案实测不够再加。
 - 参数预留 `kv_begin`（滑动窗口起点，接缝 ⑥），本阶段恒为 0。
+- **长上下文换用矩阵内核（2026-12-25，P7）**：`k_attention_token`（[ADR-017](adr-017-less-waiting.md) ④）每个 key 要做一次 `simd_sum` 和两次 `exp`，32 个 lane 算的是同一个数，所以慢在 softmax，不在读缓存。`k_attention_token_matrix` 把一个 KV 头的最多 8 个 query 头当成矩阵的 8 行，一次给 32 个 key 打分、加权、求和，每个 lane 管一个 key。一个 SIMD 组就是一个线程组，各扫一部分 key 块，部分和写进 scratch，再由 `k_attention_token_merge` 合并。
+
+  | 深度 | 模型（query 头 / KV 头 × 头宽） | 注意力，每个 token | decode |
+  | ---: | :--- | ---: | ---: |
+  | 8000 | Nemotron（40 / 8 × 128） | 2.06 → 0.91 ms | 52.5 → 55.8 tok/s |
+  | 30000 | Nemotron | 7.71 → 2.91 ms | 40.5 → 50.2 tok/s |
+  | 8000 | Qwen3.5（16 / 4 × 256） | 2.84 → 1.95 ms | — |
+  | 20000 | Qwen3.5 | 6.89 → 4.08 ms | 40.2 → 45.1 tok/s |
+  | 16000 | Mellum 的全局层（32 / 4 × 128） | 3.63 → 2.52 ms | 72.0 → 77.1 tok/s |
+
+  - 读缓存从 64 提到约 150 GB/s（上限 192.9）。从 `attention_matrix_min_keys` = 2048 个 key 起使用：第二次派发每层约 20 µs，短上下文和只看 1024 个 key 的窗口层用它反而慢。约 128 个 SIMD 组最快，再多时合并变慢。两个数都在 `ChipProfile`，`tune-gpu` 会扫。
+  - 试过但没用：沿用逐 key 的循环，只让所有 query 头共用一次读取、再把 key 分给多个线程组。深度 8000 时从 2.01 变成 3.18 ms：重复读的部分原本就由 GPU 缓存供给，不是瓶颈。
 
 ### ④ prefill 注意力（M 较大）
 

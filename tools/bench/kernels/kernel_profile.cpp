@@ -4,6 +4,7 @@
 //                         [--text <file>] [--rows R] [--chunk C]
 //                         [--gemv <dtype>=<rows_per_sg>x<sgs_per_tg>]...
 //                         [--gemm-min-rows <dtype>=<rows>]... [--attn-sgs S] [--attn-keys-per-sg K]
+//                         [--attn-matrix-min-keys K] [--attn-matrix-sgs S]
 //                         [--attn-prefill-min-rows R] [--moe-sort-min-rows R]
 //
 // --text: int32 token ids to run instead of made-up ones. Which experts a token uses, and so what a
@@ -121,6 +122,10 @@ Args parse(int argc, char** argv) {
       a.chip.attention_prefill_min_rows = number;
     } else if (arg == "--attn-keys-per-sg") {
       a.chip.attention_decode_keys_per_sg = std::max(1U, number);
+    } else if (arg == "--attn-matrix-min-keys") {
+      a.chip.attention_matrix_min_keys = number;
+    } else if (arg == "--attn-matrix-sgs") {
+      a.chip.attention_matrix_sgs = std::max(1U, number);
     } else if (arg == "--moe-sort-min-rows") {
       a.chip.moe_sort_min_rows = number;
     } else if (arg == "--gemm-min-rows") {

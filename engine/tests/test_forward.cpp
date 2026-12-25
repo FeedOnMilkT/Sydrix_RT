@@ -315,7 +315,7 @@ TEST_CASE("forward: gated delta nets and Mamba-2 vs CPU reference") {
     TinyConfig k = k_quant_config();
     k.matrix_dtype = SdxDtype::kQ5K;
     k.mixers = {mixer};
-    k.bias = !c.bias;  // of the convolutions of Mamba-2
+    k.bias = !c.bias;      // of the convolutions of Mamba-2
     k.norm_offset = 1.0F;  // of the norms of the layers, not of the one of the output (plain) ...
     k.o_norm_offset = std::string(mixer) == "mamba2" ? 0.5F : 0.0F;  // ... or with its own
     k.n_heads = 8;
@@ -582,12 +582,15 @@ TEST_CASE("forward: prefill logits match the last row of all-row evaluation") {
 
 TEST_CASE("attention: decode kernel matches the prefill kernel over long contexts") {
   // Head widths on both code paths of k_attention_decode, GQA and MQA; depths around the points
-  // where the simdgroup count changes and past its maximum; every query count it serves.
+  // where the simdgroup count changes and past its maximum; every query count it serves. Then a
+  // single token again with the matrix kernel, which takes up to 8 query heads of a KV head
+  // together: 5, 8, 9, and windows that begin within a block of keys.
   struct Shape {
     uint32_t head_dim, n_heads, n_kv_heads, window;
   };
   for (const auto& shape : {Shape{32, 4, 2, 0}, Shape{64, 4, 1, 0}, Shape{128, 4, 2, 0},
-                            Shape{256, 2, 2, 0}, Shape{128, 4, 2, 131}}) {
+                            Shape{256, 2, 2, 0}, Shape{128, 4, 2, 131}, Shape{128, 5, 1, 0},
+                            Shape{128, 8, 1, 131}, Shape{256, 8, 2, 0}, Shape{128, 9, 1, 0}}) {
     TinyConfig c;
     c.head_dim = shape.head_dim;
     c.n_heads = shape.n_heads;
@@ -618,31 +621,35 @@ TEST_CASE("attention: decode kernel matches the prefill kernel over long context
               .is_ok());
 
     chip.attention_decode_max_rows = 8;
-    auto fx = load_tiny(c, "attn_decode.sdx", chip);
-    REQUIRE(fx != nullptr);
-    auto s = make_session(*fx->model, 1024);
-    REQUIRE(s != nullptr);
-    float max_diff = 0.0F;
-    size_t at = 0;
-    for (const size_t depth : {0, 7, 127, 130, 511, 850}) {
-      if (depth > at) {
-        CHECK(s->prefill(all.subspan(at, depth - at)).is_ok());
-        at = depth;
-      }
-      for (const size_t rows : {1, 2, 5, 8}) {
-        if (depth == 0 && rows > 2) {
-          break;
+    for (const bool matrix : {false, true}) {
+      chip.attention_matrix_min_keys = matrix ? 1 : 100000;
+      auto fx = load_tiny(c, "attn_decode.sdx", chip);
+      REQUIRE(fx != nullptr);
+      auto s = make_session(*fx->model, 1024);
+      REQUIRE(s != nullptr);
+      float max_diff = 0.0F;
+      size_t at = 0;
+      for (const size_t depth : {0, 7, 127, 130, 511, 850}) {
+        if (depth > at) {
+          CHECK(s->prefill(all.subspan(at, depth - at)).is_ok());
+          at = depth;
         }
-        CHECK(s->prefill(all.subspan(at, rows)).is_ok());
-        at += rows;
-        const std::span<const float> row(want.data() + (at - 1) * c.vocab, c.vocab);
-        max_diff = std::max(max_diff, sydrix::test::max_abs_diff(s->pending_logits(), row));
+        for (const size_t rows : {1, 2, 5, 8}) {
+          if (depth == 0 && rows > 2) {
+            break;
+          }
+          CHECK(s->prefill(all.subspan(at, rows)).is_ok());
+          at += rows;
+          const std::span<const float> row(want.data() + (at - 1) * c.vocab, c.vocab);
+          max_diff = std::max(max_diff, sydrix::test::max_abs_diff(s->pending_logits(), row));
+        }
       }
+      std::fprintf(stderr, "  %u heads of %u dims, %u KV heads%s: max |logit diff| %.2e\n",
+                   shape.n_heads, shape.head_dim, shape.n_kv_heads, matrix ? ", matrix kernel" : "",
+                   static_cast<double>(max_diff));
+      // Rounding to half (weights in GEMM, inputs in decode) gives up to 4e-3; a wrong key about 1.
+      CHECK(max_diff < 5e-3F);
     }
-    std::fprintf(stderr, "  head_dim %u: max |logit diff| %.2e\n", shape.head_dim,
-                 static_cast<double>(max_diff));
-    // Rounding to half (weights in GEMM, inputs in decode) gives up to 4e-3; a wrong key about 1.
-    CHECK(max_diff < 5e-3F);
   }
 }
 

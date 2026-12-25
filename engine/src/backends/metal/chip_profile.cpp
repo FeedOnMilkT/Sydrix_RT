@@ -57,6 +57,9 @@ Status validate(const ChipProfile& p) {
       p.attention_decode_min_sgs > p.attention_decode_max_sgs) {
     return invalid("attention_decode_* out of range");
   }
+  if (p.attention_matrix_sgs == 0) {
+    return invalid("attention_matrix_sgs is 0");
+  }
   return Status::ok();
 }
 

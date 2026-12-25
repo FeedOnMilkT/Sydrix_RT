@@ -236,9 +236,11 @@ class MetalOps {
                const KvView& kv, uint32_t rows, uint32_t pos0);
   // qk_prep() and attention() of a single token in one dispatch, from the same arguments. False,
   // and nothing encoded, if there is no kernel for that: the caller then uses those two.
+  // partials: attention_partial_bytes(), only written for long contexts.
   bool attention_token(BufView qkv, const format::HeadShape& h, const QkSpec& spec,
-                       BufView inv_freq, const KvView& kv, BufView out, uint32_t pos, float scale,
-                       uint32_t window);
+                       BufView inv_freq, const KvView& kv, BufView partials, BufView out,
+                       uint32_t pos, float scale, uint32_t window);
+  static uint64_t attention_partial_bytes(const format::HeadShape& h);
   // Causal GQA attention of the Q heads of fused QKV rows over the last `window` positions of the
   // cache (SDX_ATTN_NO_WINDOW = all); scores are multiplied by `scale`; out [rows, q_width].
   void attention(BufView qkv, const format::HeadShape& h, const KvView& kv, BufView out,

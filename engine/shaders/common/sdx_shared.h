@@ -20,6 +20,10 @@
 #define SDX_ATTN_TOKEN_SGS(head_dim) (3584 / (head_dim))
 // Query heads that share one read of their KV head there.
 #define SDX_ATTN_TOKEN_SHARE(heads, kv_heads) ((heads) / (kv_heads) % 2 == 0 ? 2 : 1)
+// k_attention_token_matrix: query heads of a KV head that a simdgroup serves, and the simdgroups
+// among which the keys of a KV head can be split, at most.
+#define SDX_ATTN_MATRIX_ROWS 8
+#define SDX_ATTN_MATRIX_SCANNERS 64
 // k_attention_prefill_128, _256: heads of so many dims; the query tokens per threadgroup, which
 // share its memory with the width of the heads, and its threads (4 simdgroups).
 #define SDX_ATTN_MMA_ROWS(head_dim) (4096 / (head_dim))
@@ -149,6 +153,7 @@ struct SdxAttentionTokenParams {
   float eps;
   float offset;
   float scale;
+  uint32_t scanners;  // k_attention_token_matrix: simdgroups per KV head and block of query heads
 };
 
 // The angles of one position, for every pair of dims. All layers and simdgroups need the same ones,
@@ -405,7 +410,7 @@ static_assert(sizeof(SdxMatmulParams) == 32, "SdxMatmulParams layout changed");
 static_assert(sizeof(SdxRmsNormParams) == 16, "SdxRmsNormParams layout changed");
 static_assert(sizeof(SdxQkPrepParams) == 48, "SdxQkPrepParams layout changed");
 static_assert(sizeof(SdxAttentionParams) == 40, "SdxAttentionParams layout changed");
-static_assert(sizeof(SdxAttentionTokenParams) == 36, "SdxAttentionTokenParams layout changed");
+static_assert(sizeof(SdxAttentionTokenParams) == 40, "SdxAttentionTokenParams layout changed");
 static_assert(sizeof(SdxRotation) == 512, "SdxRotation layout changed");
 static_assert(sizeof(SdxDeltaParams) == 32, "SdxDeltaParams layout changed");
 static_assert(sizeof(SdxMambaParams) == 36, "SdxMambaParams layout changed");

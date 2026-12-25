@@ -407,8 +407,10 @@ struct Rig {
   std::optional<Kernels> kernels;
 };
 
-std::unique_ptr<Rig> make_rig(const TinyConfig& c, const std::string& file_name) {
+std::unique_ptr<Rig> make_rig(const TinyConfig& c, const std::string& file_name,
+                              const ChipProfile& chip) {
   auto rig = std::make_unique<Rig>();
+  rig->chip = chip;
   rig->runtime = make_runtime(rig->chip);
   if (!rig->runtime || rig->runtime->gpu() == nullptr) {
     return nullptr;
@@ -508,7 +510,9 @@ bool canary(Rig& rig, size_t layer, bool ffn, const Chunk& chunk) {
       .state_capacity = chunk.pos0 + chunk.rows,
   };
   CommandStream stream(gpu->queue());
-  MetalOps ops(stream, *rig.kernels, rig.weights.get(), rig.chip);
+  // As in a forward pass, where one or two tokens take kernels of their own.
+  MetalOps ops(stream, *rig.kernels, rig.weights.get(), rig.chip,
+               chunk.rows <= MetalOps::kHalfInputRows);
   block.encode(ops, io);
   const auto st = stream.sync();
   CHECK(st.is_ok());
@@ -555,8 +559,8 @@ std::vector<Chunk> common_chunks() {
 }
 
 void canary_model(const TinyConfig& c, const std::string& file_name,
-                  const std::vector<Chunk>& extra = {}) {
-  auto rig = make_rig(c, file_name);
+                  const std::vector<Chunk>& extra = {}, const ChipProfile& chip = {}) {
+  auto rig = make_rig(c, file_name, chip);
   if (!rig) {
     SKIP("GPU runtime / metallib unavailable");
   }
@@ -621,6 +625,21 @@ TEST_CASE("scratch canary: ordinary attention and a dense FFN, one token and man
   window.window = 16;
   window.rope = "neox";
   canary_model(window, "scratch_swa.sdx");
+}
+
+TEST_CASE("scratch canary: a single token that attends a long context") {
+  // As many simdgroups as k_attention_token_matrix takes, for 5 and 9 query heads per KV head.
+  ChipProfile chip;
+  chip.attention_matrix_sgs = 100000;
+  for (const uint32_t heads : {5U, 9U}) {
+    TinyConfig c = wide_tiny();
+    c.head_dim = 128;
+    c.n_heads = heads;
+    c.n_kv_heads = 1;
+    c.context_length = 4096;
+    canary_model(c, "scratch_long" + std::to_string(heads) + ".sdx",
+                 {{1, 1599, 1}, {1, 2399, 1}, {1, 2399, kMaxRows}}, chip);
+  }
 }
 
 TEST_CASE("scratch canary: recurrent mixers, whole and partial blocks of tokens") {

@@ -44,6 +44,11 @@ struct ChipProfile {
   uint32_t attention_decode_keys_per_sg = 16;
   uint32_t attention_decode_min_sgs = 8;
   uint32_t attention_decode_max_sgs = 32;
+  // A single token takes k_attention_token_matrix instead of k_attention_token from this many keys
+  // on, with about this many simdgroups on the whole GPU. Its second dispatch costs 20 us, so a
+  // layer that only attends a short window is better off without it.
+  uint32_t attention_matrix_min_keys = 2048;
+  uint32_t attention_matrix_sgs = 128;
   // k_attention_prefill (simdgroup_matrix) from this many query tokens on; k_attention below it and
   // for head widths it does not support. Under 48 tokens k_attention is 2-3% faster on an empty
   // context, but its cost per key is several times higher, so short turns on a long one lose.

@@ -3,7 +3,7 @@ title: "ADR-017: 少等一点——交接靠轮询、decode 内核、常驻内�
 slug: "adr-017-less-waiting"
 source: "local"
 status: "draft"
-updated: "2026-12-24"
+updated: "2026-12-25"
 tags: [adr, p5, metal, ane, scheduling, decode, prefill, residency, calibration, moe]
 summary: "2026-12-24 夜的一轮优化。最大的一处不在算子里：ANE 空闲 5 ms 以上后，GPU 的完成通知要晚 7–10 ms 才到，改为每 50 µs 查看一次事件后降到 70 µs，5000 token 深处一次前向快 13%。另记录：decode 内核每条指令拆两个权重、注意力合并、q4_k 缩放系数每 256 列拆一次、权重保持常驻、上下文头 8 个 token 只用 GPU、时间表带上文长度、装不下时选最快的图组合，以及证伪的做法。"
 ---
@@ -39,7 +39,7 @@ summary: "2026-12-24 夜的一轮优化。最大的一处不在算子里：ANE �
 ### ④ decode 内核
 
 - 矩阵向量乘：把两个权重的比特一起拼成半精度数 1024 + v，偏移一次性扣除。各编码读到 146–190 GB/s（上限 192.9）。
-- 注意力：归一化、旋转和注意力合并成一个内核（`k_attention_token`），旋转的正弦余弦每个 token 在 CPU 上算一次。
+- 注意力：归一化、旋转和注意力合并成一个内核（`k_attention_token`），旋转的正弦余弦每个 token 在 CPU 上算一次。上下文超过 2048 个 key 时换用矩阵内核，见 [ADR-008](adr-008-p2-gpu-kernels.md) ③。
 - 路由打分用 4 个 simdgroup。
 
 每个 token 要读约 1.55 GB，按带宽下限约 8.0 ms。

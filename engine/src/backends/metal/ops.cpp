@@ -233,16 +233,41 @@ const SdxRotation& MetalOps::rotation(BufView inv_freq, uint32_t n, uint32_t pos
   return r.values;
 }
 
+// Blocks of query heads that k_attention_token_matrix serves, those of all KV heads together.
+static uint32_t query_blocks(const format::HeadShape& h) {
+  return h.n_kv_heads * ceil_div(h.n_heads / h.n_kv_heads, SDX_ATTN_MATRIX_ROWS);
+}
+
+uint64_t MetalOps::attention_partial_bytes(const format::HeadShape& h) {
+  return has_token_attention(h.head_dim)
+             ? uint64_t{query_blocks(h)} * SDX_ATTN_MATRIX_ROWS * (SDX_ATTN_MATRIX_SCANNERS + 1) *
+                   (h.head_dim + 4) * sizeof(float)
+             : 0;
+}
+
+// The matrix kernels read keys in groups of 8, which must not run past the cache, and those of a
+// ring in blocks of 32.
+static bool in_whole_groups(const KvView& kv, uint32_t end) {
+  return kv.capacity % SDX_ATTN_MMA_KEY_BLOCK == 0 || ceil_div(end, 8) * 8 <= kv.capacity;
+}
+
 bool MetalOps::attention_token(BufView qkv, const format::HeadShape& h, const QkSpec& spec,
-                               BufView inv_freq, const KvView& kv, BufView out, uint32_t pos,
-                               float scale, uint32_t window) {
-  auto* pso = half_inputs_ ? k_.attention_token[h.shape] : nullptr;
-  if (pso == nullptr || spec.rotary_dim > SDX_ATTN_TOKEN_ROTARY ||
+                               BufView inv_freq, const KvView& kv, BufView partials, BufView out,
+                               uint32_t pos, float scale, uint32_t window) {
+  const auto& kernels = k_.attention_token[h.shape];
+  if (!half_inputs_ || kernels.direct == nullptr || spec.rotary_dim > SDX_ATTN_TOKEN_ROTARY ||
       (spec.rotary_dim != 0 && !std::has_single_bit(spec.rotary_dim))) {
     return false;
   }
   const uint32_t keys = std::min(pos + 1, window);
-  auto* e = stream_.begin("k_attention_token", 2ULL * h.kv_width() * sizeof(uint16_t) * keys,
+  const bool matrix = keys >= profile_.attention_matrix_min_keys && in_whole_groups(kv, pos);
+  const uint32_t scanners =
+      matrix ? std::clamp(ceil_div(profile_.attention_matrix_sgs, query_blocks(h)), 1U,
+                          std::min(ceil_div(keys, SDX_ATTN_MMA_KEY_BLOCK),
+                                   uint32_t{SDX_ATTN_MATRIX_SCANNERS}))
+             : 0;
+  auto* e = stream_.begin(matrix ? "k_attention_token_matrix" : "k_attention_token",
+                          2ULL * h.kv_width() * sizeof(uint16_t) * keys,
                           4ULL * h.n_heads * h.head_dim * keys);
   set(e, qkv, 0);
   // Without QK norm the offsets are 0: bound, never read.
@@ -251,16 +276,29 @@ bool MetalOps::attention_token(BufView qkv, const format::HeadShape& h, const Qk
   set_params(e, spec.rotary_dim != 0 ? rotation(inv_freq, spec.rotary_dim, pos) : SdxRotation{}, 3);
   set(e, kv.k, 4);
   set(e, kv.v, 5);
-  set(e, out, 6);
+  set(e, matrix ? partials : out, 6);
   set_params(e,
              SdxAttentionTokenParams{pos, kv.capacity, window, spec.rotary_dim, spec.neox ? 1U : 0U,
                                      spec.q_norm.present ? 1U : 0U, spec.norm.eps, spec.norm.offset,
-                                     scale},
+                                     scale, scanners},
              7);
-  e->setComputePipelineState(pso);
-  const auto pso_sgs = static_cast<uint32_t>(pso->maxTotalThreadsPerThreadgroup()) / kSimdWidth;
+  if (matrix) {
+    e->setComputePipelineState(kernels.matrix);
+    e->dispatchThreadgroups(MTL::Size(uint64_t{query_blocks(h)} * scanners, 1, 1),
+                            MTL::Size(kSimdWidth, 1, 1));
+    e = stream_.begin("k_attention_token_merge");
+    set(e, partials, 0);
+    set(e, out, 1);
+    set_params(e, scanners, 2);
+    e->setComputePipelineState(kernels.merge);
+    e->dispatchThreadgroups(MTL::Size(h.n_heads, 1, 1), MTL::Size(kSimdWidth, 1, 1));
+    return true;
+  }
+  const auto pso_sgs =
+      static_cast<uint32_t>(kernels.direct->maxTotalThreadsPerThreadgroup()) / kSimdWidth;
   const uint32_t sgs =
       attention_decode_sgs(keys, std::min(pso_sgs, uint32_t{SDX_ATTN_TOKEN_SGS(h.head_dim)}));
+  e->setComputePipelineState(kernels.direct);
   e->dispatchThreadgroups(
       MTL::Size(h.n_heads / SDX_ATTN_TOKEN_SHARE(h.n_heads, h.n_kv_heads), 1, 1),
       MTL::Size(sgs * kSimdWidth, 1, 1));
@@ -270,13 +308,9 @@ bool MetalOps::attention_token(BufView qkv, const format::HeadShape& h, const Qk
 void MetalOps::attention(BufView qkv, const format::HeadShape& h, const KvView& kv, BufView out,
                          uint32_t rows, uint32_t pos0, float scale, uint32_t window) {
   const bool few = half_inputs_ || rows <= profile_.attention_decode_max_rows;
-  // The matrix kernel reads keys in groups of 8, which must not run past the cache, and those of a
-  // ring in blocks of 32.
-  const bool whole_groups =
-      kv.capacity % SDX_ATTN_MMA_KEY_BLOCK == 0 || ceil_div(pos0 + rows, 8) * 8 <= kv.capacity;
   auto* prefill = k_.attention_prefill_for(h.head_dim);
-  const bool many =
-      !few && rows >= profile_.attention_prefill_min_rows && prefill != nullptr && whole_groups;
+  const bool many = !few && rows >= profile_.attention_prefill_min_rows && prefill != nullptr &&
+                    in_whole_groups(kv, pos0 + rows);
   // Keys that all queries together attend: the query at position t has min(t + 1, window). Each
   // costs q.k and p.v, 2 * head_dim flops per head.
   const uint64_t growing = std::min<uint64_t>(rows, window - std::min(window, pos0));

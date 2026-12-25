@@ -81,7 +81,7 @@ P6 接 Ling-3.0-tiny 时走的顺序。引擎里不出现模型名；每一步�
 | | 在哪里 | 换芯片时 |
 | :--- | :--- | :--- |
 | **契约**：SIMD 组宽 32、GEMM 瓦片的三种形状、注意力瓦片等 | `engine/shaders/common/sdx_shared.h` | 不改。加载时检查（`Kernels::load`） |
-| **可调**：GEMV 形状（宽矩阵 `rows_per_sg`、窄矩阵 `narrow_rows_per_sg`、`sgs_per_tg`）、GEMV / GEMM 切换行数、按专家排序的最少行数、注意力加宽 | `ChipProfile` | `tune-gpu` |
+| **可调**：GEMV 形状（宽矩阵 `rows_per_sg`、窄矩阵 `narrow_rows_per_sg`、`sgs_per_tg`）、GEMV / GEMM 切换行数、按专家排序的最少行数、注意力的 SIMD 组数和换用矩阵内核的上下文长度 | `ChipProfile` | `tune-gpu` |
 | **策略**：预算、命令缓冲时长、GPU 占空比、压力下的停顿、空闲释放 | `ResourcePolicy` | 按内存自动缩放 |
 
 新芯片有全新硬件能力（如 M5 的 GPU 神经加速器）时，调参数不够，需要新内核：在 `engine/shaders/` 加内核，在 `Kernels::load` 里按设备能力选用。`MetalOps` 以上的代码不用动。

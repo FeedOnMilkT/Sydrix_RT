@@ -63,6 +63,9 @@ TEST_CASE("chip: profiles outside the kernels' range are refused at load") {
   p.attention_decode_min_sgs = p.attention_decode_max_sgs + 1;
   CHECK(validate(p).code() == Code::kInvalidArgument);
   p = {};
+  p.attention_matrix_sgs = 0;
+  CHECK(validate(p).code() == Code::kInvalidArgument);
+  p = {};
   p.gemm_min_rows[3] = 0;
   CHECK(validate(p).code() == Code::kInvalidArgument);
 }

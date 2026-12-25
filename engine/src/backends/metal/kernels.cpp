@@ -266,16 +266,21 @@ Result<Kernels> Kernels::load(MetalDevice& gpu, const backends::metal::ChipProfi
         !s.is_ok()) {
       return s;
     }
-    auto*& token = k.attention_token.emplace_back(nullptr);
-    if (h.head_dim != 128 && h.head_dim != 256) {
+    auto& token = k.attention_token.emplace_back();
+    if (!has_token_attention(h.head_dim)) {
       continue;
     }
     const std::vector<MetalDevice::Constant> heads = {{SDX_FC_ATTN_HEADS, h.n_heads},
                                                       {SDX_FC_ATTN_KV_HEADS, h.n_kv_heads},
                                                       {SDX_FC_ATTN_HEAD_DIM, h.head_dim},
                                                       {SDX_FC_HALF_INPUT, 1}};
-    if (auto s = get("k_attention_token", heads, kSimdWidth, token); !s.is_ok()) {
-      return s;
+    const std::string matrix = "k_attention_token_matrix_" + std::to_string(h.head_dim);
+    for (const auto& [name, pso] :
+         {std::pair{"k_attention_token", &token.direct}, std::pair{matrix.c_str(), &token.matrix},
+          std::pair{"k_attention_token_merge", &token.merge}}) {
+      if (auto s = get(name, heads, kSimdWidth, *pso); !s.is_ok()) {
+        return s;
+      }
     }
   }
   return k;

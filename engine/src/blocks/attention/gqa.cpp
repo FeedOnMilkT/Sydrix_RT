@@ -18,7 +18,7 @@ Status unsupported(const std::string& what) { return {Code::kUnsupported, "gqa: 
 Result<GqaParams> parse_gqa(const core::SubBlockDesc& mixer, const core::ArchDescriptor& arch) {
   GqaParams p;
   const auto& j = mixer.params;
-  std::vector<std::string_view> known = {"kind",    "n_heads", "n_kv_heads",   "head_dim",
+  std::vector<std::string_view> known = {"kind",    "n_heads", "n_kv_heads",  "head_dim",
                                          "qk_norm", "bias",    "output_gate", "rope"};
   if (mixer.kind == "swa") {
     known.push_back("window");
@@ -100,12 +100,14 @@ BlockFootprint GqaBlock::footprint() const {
 struct GqaBlock::Layout {
   backends::metal::BufView qkv;   // [rows, row_width], the first region: the projection's output
   backends::metal::BufView attn;  // [rows, q_width]
+  backends::metal::BufView partials;  // of a single row, for MetalOps::attention_token()
 };
 
 GqaBlock::Layout GqaBlock::layout(uint32_t rows, Regions& scratch) const {
   Layout l;
   l.qkv = scratch.take_f32(uint64_t{rows} * heads_.row_width());
   l.attn = scratch.take_f32(uint64_t{rows} * heads_.q_width());
+  l.partials = scratch.take(backends::metal::MetalOps::attention_partial_bytes(heads_));
   return l;
 }
 
@@ -139,7 +141,7 @@ Status GqaBlock::bind(WeightBinder& binder, const std::string& layer) {
 void GqaBlock::encode(backends::metal::MetalOps& ops, const BlockIo& io) const {
   const auto& h = heads_;
   Regions scratch(io.scratch);
-  const auto [projected, attn] = layout(io.rows, scratch);
+  const auto [projected, attn, partials] = layout(io.rows, scratch);
   const auto qkv = projected.f32_at(h.lead);
   // State layout: the K cache, then the V cache.
   const backends::metal::KvView kv{
@@ -159,8 +161,8 @@ void GqaBlock::encode(backends::metal::MetalOps& ops, const BlockIo& io) const {
   if (io.unit != nullptr) {
     io.unit->begin_state();
   }
-  if (io.rows != 1 || !ops.attention_token(qkv, h, spec, io.rope_inv_freq, kv, attn, io.pos0,
-                                           p_.scale(), p_.window)) {
+  if (io.rows != 1 || !ops.attention_token(qkv, h, spec, io.rope_inv_freq, kv, partials, attn,
+                                           io.pos0, p_.scale(), p_.window)) {
     ops.qk_prep(qkv, h, spec, io.rope_inv_freq, kv, io.rows, io.pos0);
     ops.attention(qkv, h, kv, attn, io.rows, io.pos0, p_.scale(), p_.window);
   }

@@ -1,10 +1,10 @@
 """Measures the ChipProfile row of this Mac's GPU (docs/dev/extending.md).
 
 For every model given, sweeps for each dtype of its matrices the launch shape of the GEMV and the
-row count from which the GEMM wins, then the simdgroups of the decode attention, and prints the
-values to put in this chip's row in engine/src/backends/metal/chip_profile.cpp. A shape only
-replaces the current one when it is more than 1% faster, so noise does not change the table. Runs
-one model at a time.
+row count from which the GEMM wins, then the simdgroups of the decode attention and the length of
+the context from which its matrix kernel wins, and prints the values to put in this chip's row in
+engine/src/backends/metal/chip_profile.cpp. A shape only replaces the current one when it is more
+than 1% faster, so noise does not change the table. Runs one model at a time.
 
 Take the largest model that fits comfortably: small ones hide the matmuls behind fixed costs.
 A file tunes the dtypes that make up most of what a token reads; those below MIN_SHARE are left out,
@@ -36,6 +36,8 @@ PREFILL_RE = re.compile(r"^prefill (\d+) tokens: ([\d.]+) tok/s", re.MULTILINE)
 MIN_SHARE = 0.08  # of the bytes of all matrices
 GEMV_SHAPES = ["2x1", "2x2", "2x4", "4x1", "4x2", "4x4", "8x1", "8x2"]
 KEYS_PER_SG = [8, 16, 32]
+MATRIX_SGS = [64, 128, 256]
+MATRIX_KEYS = [512, 1024, 1536, 2048, 4096]  # where the matrix kernel can take over
 NARROW = 1024  # SDX_GEMV_NARROW
 MAX_GEMM_ROWS = 8
 MIN_GAIN = 0.01
@@ -109,6 +111,19 @@ def gemm_threshold(model: Path, dtype: str) -> int:
     return threshold
 
 
+def matrix_attention_threshold(model: Path) -> int | None:
+    """Smallest of MATRIX_KEYS from which the matrix kernel of the decode attention stays faster."""
+    threshold = None
+    for keys in reversed(MATRIX_KEYS):
+        direct = decode_ms(model, keys, "--attn-matrix-min-keys", "1000000")
+        matrix = decode_ms(model, keys, "--attn-matrix-min-keys", "1")
+        print(f"  attention, {keys} keys: {direct:.2f} ms, matrix {matrix:.2f} ms", flush=True)
+        if matrix >= direct:
+            break
+        threshold = keys
+    return threshold
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -133,6 +148,14 @@ def main() -> int:
         )
         if keys is not None:
             changes.append(f"attention_decode_keys_per_sg = {keys}  ({model.parent.name})")
+        sgs = sweep(
+            "attention matrix sgs", model, 4096, "--attn-matrix-sgs", [str(s) for s in MATRIX_SGS]
+        )
+        if sgs is not None:
+            changes.append(f"attention_matrix_sgs = {sgs}  ({model.parent.name})")
+        least = matrix_attention_threshold(model)
+        if least is not None:
+            changes.append(f"attention_matrix_min_keys = {least}  ({model.parent.name})")
         changes += [f"gemm_min_rows[{d}] = {gemm_threshold(model, d)}" for d in dtypes]
     chip = CHIP_RE.search(profile(args.models[0], "--tokens", "1", "--reps", "1"))
     assert chip is not None
