@@ -579,13 +579,14 @@ mod tests {
 
     #[test]
     fn dtype_table_is_the_single_source() {
-        const ALL: [Dtype; 6] = [
+        const ALL: [Dtype; 7] = [
             Dtype::F32,
             Dtype::F16,
             Dtype::Q8_0,
             Dtype::Q4K,
             Dtype::Q6K,
             Dtype::Q5_0,
+            Dtype::Q5K,
         ];
         assert_eq!(DTYPES.len(), ALL.len());
         for d in ALL {
