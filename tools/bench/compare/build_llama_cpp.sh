@@ -32,7 +32,8 @@ fi
 
 # Only what the two need: Metal backend, no examples/tests, no network at build time (curl and the
 # web UI would download during configure), no shared libraries.
-cmake -S "$SRC_DIR" -B "$BUILD_DIR" \
+# --fresh: a build directory from before an update of Xcode names an SDK that is gone.
+cmake --fresh -S "$SRC_DIR" -B "$BUILD_DIR" \
   -DCMAKE_BUILD_TYPE=Release \
   -DGGML_METAL=ON \
   -DGGML_METAL_EMBED_LIBRARY=ON \
