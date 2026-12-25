@@ -125,10 +125,9 @@ TEST_CASE("arch: a layer may lack its mixer or its FFN, but not both") {
   };
 
   // A missing key and null mean the same.
-  const auto d = parse({layer({{"mixer", mixer}}), layer({{"ffn", ffn}}),
-                        layer({{"mixer", mixer}, {"ffn", json()}}),
-                        layer({{"mixer", json()}, {"ffn", ffn}}),
-                        layer({{"mixer", mixer}, {"ffn", ffn}})});
+  const auto d = parse(
+      {layer({{"mixer", mixer}}), layer({{"ffn", ffn}}), layer({{"mixer", mixer}, {"ffn", json()}}),
+       layer({{"mixer", json()}, {"ffn", ffn}}), layer({{"mixer", mixer}, {"ffn", ffn}})});
   REQUIRE(d.is_ok());
   const auto& layers = d.value().layers;
   CHECK(layers[0].mixer.present() && !layers[0].ffn.present());
@@ -233,8 +232,13 @@ TEST_CASE("plan: the head of a Mamba-2 layer is no wider than its kernel has thr
   CHECK(code(SDX_MAMBA_MAX_HEAD_DIM + SDX_MAMBA_RECUR_DIMS, "mamba_head_wide.sdx") ==
         Code::kUnsupported);
   CHECK(code(2 * SDX_MAMBA_MAX_HEAD_DIM, "mamba_head_double.sdx") == Code::kUnsupported);
-  // Not a multiple of what a simdgroup of the recurrence takes.
-  CHECK(code(SDX_MAMBA_RECUR_DIMS + 1, "mamba_head_odd.sdx") == Code::kUnsupported);
+  // Not a multiple of what a simdgroup of the recurrence takes. The matrices are those of another
+  // width: rows of an odd length could not even be stored, which is refused before the plan.
+  TinyConfig c;
+  c.mixers = {"mamba2"};
+  auto odd = sydrix::test::tiny_arch(c);
+  odd["layers"]["pattern"][0]["mixer"]["head_dim"] = SDX_MAMBA_RECUR_DIMS + 1;
+  CHECK(plan_code(odd, sydrix::test::tiny_tensors(c), "mamba_head_odd.sdx") == Code::kUnsupported);
 }
 
 TEST_CASE("capi: the widest Mamba-2 head that is accepted also loads") {
@@ -294,7 +298,8 @@ TEST_CASE("plan: a parameter that no block knows is refused, not ignored") {
   }
   TinyConfig swa;
   swa.n_layers = 2;
-  swa.window = 64;  // the first layer is "swa"
+  swa.window = 64;  // the first layer is "swa", the second reads it all, with YaRN
+  swa.rotary_dim = swa.head_dim;
   CHECK(refuses(swa, mixer("windows")));
   TinyConfig kda;
   kda.mixers = {"kda"};
