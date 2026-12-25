@@ -5,6 +5,9 @@ worktree under .scratch/ab/) or the probe without the extra arguments; the candi
 or the probe with them. Whole runs of one probe process alternate A B B A A B B A ..., one process
 at a time, and every adjacent pair gives one ratio of conversation seconds. The mean log-ratio and
 its confidence interval say whether the candidate is faster, slower or the same.
+
+Reading the prompts and writing the answers are judged by themselves as well: one that got faster
+hides that the other got slower (P7 made the answers of two models 1% slower that way).
 """
 
 from __future__ import annotations
@@ -23,7 +26,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
 
 import texts  # noqa: E402
-from common import REPO_ROOT, gpu_lock, headroom_option, sydrix_home  # noqa: E402
+from common import REPO_ROOT, engine_command, gpu_lock, sydrix_home  # noqa: E402
 
 Json = dict[str, Any]
 
@@ -40,6 +43,7 @@ MIN_SCALE = 0.003
 # stopping at the first difference would report one far more often than 1% of the time.
 TARGET_HALF_WIDTH = 0.0075
 MAX_PAIRS = 16
+PHASES = ("prompts", "answers")
 # Two-sided 99% quantiles of Student's t by degrees of freedom; the verdict is deliberately strict,
 # because every pair of builds is judged on every conversation.
 T_99 = {1: 63.657, 2: 9.925, 3: 5.841, 4: 4.604, 5: 4.032, 6: 3.707, 7: 3.499, 8: 3.355, 9: 3.250,
@@ -92,15 +96,34 @@ def describe(name: str, r: Json) -> str:
     return f"{name}: {r['verdict']} by {abs(r['change']):.1%} ({r['change']:+.2%}; {interval})"
 
 
-def seconds_of(doc: Json) -> dict[str, float]:
-    """Seconds of one run per conversation: the median of its rounds. Reads the layout of every
-    version of the probe, as the baseline may be an old revision."""
+def rounds_of(doc: Json) -> dict[str, list[list[Json]]]:
+    """The turns of every round of every conversation, in the layout of any version of the probe, as
+    the baseline may be an old revision."""
     out = {}
     for name, scenario in doc["scenarios"].items():
         rounds = scenario["rounds"] if isinstance(scenario, dict) else scenario
-        turns = [r["turns"] if isinstance(r, dict) else r for r in rounds]
-        out[name] = statistics.median(sum(t["wall_s"] for t in r) for r in turns)
+        out[name] = [r["turns"] if isinstance(r, dict) else r for r in rounds]
     return out
+
+
+def seconds_of(doc: Json) -> dict[str, float]:
+    """Seconds of one run per conversation: the median of its rounds."""
+    return {name: statistics.median(sum(t["wall_s"] for t in r) for r in rounds)
+            for name, rounds in rounds_of(doc).items()}  # fmt: skip
+
+
+def phases_of(doc: Json) -> dict[str, float]:
+    """Seconds of one run until the first tokens of the answers, and for the rest of them."""
+    first = rest = 0.0
+    for rounds in rounds_of(doc).values():
+        first += statistics.median(sum(t["ttft_s"] for t in r) for r in rounds)
+        rest += statistics.median(sum(t["wall_s"] - t["ttft_s"] for t in r) for r in rounds)
+    return {"prompts": first, "answers": rest}
+
+
+def slower(result: Json) -> bool:
+    """Whether the candidate takes longer, as a whole or in one of its phases."""
+    return any(result[n]["verdict"] == "slower" for n in ("all", *PHASES) if n in result)
 
 
 def order(blocks: int) -> list[str]:
@@ -124,6 +147,13 @@ def pairs_of(
             out.setdefault(name, ([], []))[0].append(b)
             out[name][1].append(c)
     return out
+
+
+def result_of(
+    runs: list[tuple[str, dict[str, float]]], phases: list[tuple[str, dict[str, float]]]
+) -> Json:
+    result = {n: paired_change(*p) for n, p in pairs_of(runs).items()}
+    return result | {n: paired_change(*p) for n, p in pairs_of(phases).items() if n in PHASES}
 
 
 def git(*args: str, cwd: Path = REPO_ROOT) -> str:
@@ -157,10 +187,12 @@ class Build:
     def __exit__(self, *_: object) -> None:
         self.remove()
 
+    def knows(self, option: str) -> bool:
+        return f'"{option}"' in (self.dir / "tools" / "eval" / "eval_probe.cpp").read_text()
+
     def legacy(self) -> bool:
         """The probe of a revision before --rounds takes the old way to say 'just one round'."""
-        source = (self.dir / "tools" / "eval" / "eval_probe.cpp").read_text()
-        return '"--rounds"' not in source
+        return not self.knows("--rounds")
 
     def remove(self) -> None:
         subprocess.run(["git", "worktree", "remove", "--force", str(self.dir)], cwd=REPO_ROOT,
@@ -172,14 +204,16 @@ class Build:
 
 
 def run_probe(probe: Path, model: Path, extra: list[str], rounds: int, out: Path,
-              legacy: bool = False) -> dict[str, float]:  # fmt: skip
-    cmd = [
-        str(probe),
-        str(model),
+              legacy: bool = False, card: bool = True,
+              scenarios: Path = SCENARIOS) -> Json:  # fmt: skip
+    """`card`: the probe has the options for what the model's card says; those of old revisions do
+    not."""
+    cmd = engine_command(probe, model) if card else [str(probe), str(model)]
+    cmd += [
         "--out",
         str(out),
         "--scenarios",
-        str(SCENARIOS),
+        str(scenarios),
         "--seconds",
         "0",
     ]
@@ -191,10 +225,11 @@ def run_probe(probe: Path, model: Path, extra: list[str], rounds: int, out: Path
         done = subprocess.run([*cmd, *extra], capture_output=True, text=True, check=False)
     if done.returncode != 0:
         raise SystemExit(f"{' '.join(cmd)} failed:\n{done.stderr[-800:]}")
-    return seconds_of(json.loads(out.read_text()))
+    return json.loads(out.read_text())
 
 
-def run_ab(spec: str, model: str, pairs: int, rounds: int, out: Path, extra: str = "") -> Json:
+def run_ab(spec: str, model: str, pairs: int, rounds: int, out: Path, extra: str = "",
+           scenarios: Path = SCENARIOS) -> Json:  # fmt: skip
     """Runs the comparison; `spec` is a git ref or 'probe:<arguments of the candidate>'."""
     name, _, quant = model.partition("/")
     path = sydrix_home() / "models" / name / f"{quant or 'q4_k_m'}.sdx"
@@ -203,33 +238,36 @@ def run_ab(spec: str, model: str, pairs: int, rounds: int, out: Path, extra: str
     out.mkdir(parents=True, exist_ok=True)
     base_extra = [*shlex.split(extra), *texts.words_option(path, out)]
     ref = None if spec.startswith("probe:") else Build(spec, out / "ab-build.log")
-    # An older revision may not know the option for the memory left to the system.
-    cand_extra = [*headroom_option(path), *base_extra]
+    cand_extra = base_extra
     if ref is None:
-        base_extra = cand_extra
-        cand_extra = [*cand_extra, *shlex.split(spec.removeprefix("probe:"))]
+        cand_extra = [*base_extra, *shlex.split(spec.removeprefix("probe:"))]
     runs: list[tuple[str, dict[str, float]]] = []
+    phases: list[tuple[str, dict[str, float]]] = []
     with contextlib.ExitStack() as stack:
         base_probe = stack.enter_context(ref) if ref else PROBE
         for block in range(MAX_PAIRS // 2):
             for who in order(1):
                 candidate = who == "B"
-                seconds = run_probe(
+                doc = run_probe(
                     PROBE if candidate or ref is None else base_probe,
                     path,
                     cand_extra if candidate else base_extra,
                     rounds,
                     out / f"run{len(runs):02d}-{who}.json",
                     legacy=bool(ref) and not candidate and ref.legacy(),
+                    card=candidate or ref is None or ref.knows("--min-headroom-mib"),
+                    scenarios=scenarios,
                 )
+                seconds = seconds_of(doc)
                 runs.append((who, seconds))
+                phases.append((who, phases_of(doc)))
                 shown = ", ".join(f"{k} {v:.3f} s" for k, v in seconds.items())
                 print(f"  run {len(runs)} {who}: {shown}", flush=True)
             if 2 * (block + 1) >= max(pairs, 3):
                 total = paired_change(*pairs_of(runs)["all"])
                 if total["half_width"] <= TARGET_HALF_WIDTH:
                     break
-    result = {n: paired_change(*p) for n, p in pairs_of(runs).items()}
+    result = result_of(runs, phases)
     return {"spec": spec, "model": model, "rounds": rounds,
             "runs": [{"who": w, "seconds": s} for w, s in runs], "result": result}  # fmt: skip
 
@@ -243,6 +281,8 @@ def main_report(ab: Json) -> str:
     else:
         what = f"this tree (candidate) against {ab['spec']}"
     lines = [f"A/B on {ab['model']}: {what}"]
+    titles = {"all": "all conversations", "prompts": "until the answers start",
+              "answers": "the answers"}  # fmt: skip
     for name, r in ab["result"].items():
-        lines.append("  " + describe(name if name != "all" else "all conversations", r))
+        lines.append("  " + describe(titles.get(name, name), r))
     return "\n".join(lines)

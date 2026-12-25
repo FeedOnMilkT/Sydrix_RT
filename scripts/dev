@@ -32,6 +32,9 @@ usage: scripts/dev <command> [args]
                counters, ranked losses that add up to the time, quality (tools/eval, ADR-011, 013)
                  --quick (about 90 s per model)   --against last   --record (append to the history)
                  --history [MODEL]                --ab <git-ref | probe:"ARGS">  (A/B, 99% interval)
+  guard        did a change of the engine make a calibrated model slower? 20 s per model against
+               the baseline of this chip, alternating runs for one that looks slower
+               (tools/eval/guard.py)   --update after a commit   --check: only look at the source
   agent ..     what a model can do on its own with the tools of pi: 22 tasks, six abilities, judged
                by what it leaves behind (tools/eval/agent_eval.py)
                  --models a,b   --runs 3   --tasks fix,do-csv   --thinking on|off   --greedy
@@ -41,7 +44,8 @@ usage: scripts/dev <command> [args]
                counts tool calls that pi cannot read (tools/eval/pi_eval.py)   --models a,b --runs 3
   hw-check     do the hardware counters count right on this Mac? (known loads, no root)
   profile-ops ..  GPU time and bandwidth per kernel of one .sdx (tools/bench/kernels)
-  tune-gpu ..  measure the ChipProfile row of this Mac's GPU (tools/bench/kernels/tune_gpu.py)
+  tune-gpu ..  measure how the GPU kernels run a model fastest here and write its schedule
+               (tools/bench/kernels/tune_gpu.py)
   bench-deps   clone and build the pinned llama.cpp llama-bench under $SYDRIX_HOME/tools
   stress ..    run ADR-007 anti-freeze acceptance suite (tools/bench/stress/run_stress.py)
   profiles ..  what each resource profile costs the app in front
@@ -68,6 +72,7 @@ case "$cmd" in
     cargo test --workspace
     uv run --project tools python -m unittest discover -s tools/ane
     uv run --project tools python -m unittest discover -s tools/eval
+    uv run --project tools python -m unittest discover -s tools/bench/kernels
     ;;
   fmt)
     cargo fmt --all
@@ -90,6 +95,7 @@ case "$cmd" in
     python3 scripts/check_layers.py
     cargo clippy --workspace --all-targets -- -D warnings
     uv run --project tools ruff check tools
+    uv run --project tools python tools/eval/guard.py --check
     ;;
   py-sync) uv sync --project tools ;;
   hf-fetch) uv run --project tools python tools/golden/hf_fetch.py "$@" ;;
@@ -112,6 +118,11 @@ case "$cmd" in
   eval)
     uv run --project tools python tools/eval/run_eval.py "$@"
     ;;
+  guard)
+    cmake --preset release >/dev/null
+    cmake --build --preset release --target sydrix_eval_probe >/dev/null
+    uv run --project tools python tools/eval/guard.py "$@"
+    ;;
   agent)
     uv run --project tools python tools/eval/agent_eval.py "$@"
     ;;
@@ -129,7 +140,7 @@ case "$cmd" in
   profile-ops)
     cmake --preset release >/dev/null
     cmake --build --preset release --target sydrix_kernel_profile >/dev/null
-    build/release/tools/bench/kernels/sydrix_kernel_profile "$@"
+    uv run --project tools python tools/bench/kernels/profile_ops.py "$@"
     ;;
   tune-gpu)
     cmake --preset release >/dev/null

@@ -19,6 +19,7 @@ DENSE = SimpleNamespace(**vars(SHAPES) | {"experts": None, "calls": (0,)})
 def calibration() -> c.Calibration:
     run = c.Calibration.__new__(c.Calibration)
     run.shapes, run.graph_bytes = SHAPES, 0
+    run.sections = {"moe": {"sort_min_rows": 9}}
     run.scratch = Path(tempfile.mkdtemp())
     run.sdx_path, run.record = Path("m/q4.sdx"), {"model": "m"}
     run.graphs = run.scratch / "graphs"
@@ -169,8 +170,11 @@ class Candidates(unittest.TestCase):
 class Artifact(unittest.TestCase):
     def test_a_candidate_takes_every_pass_that_its_graphs_hold(self):
         run = calibration()
-        folder = run.artifact("x", [Variant(256, 2, 4, 2)]) / "ane" / "q4" / "coreml-8bit"
-        doc = json.loads((folder / "products.json").read_text())
+        root = run.artifact("x", [Variant(256, 2, 4, 2)])
+        folder = root / "ane" / "q4" / "coreml-8bit"
+        schedule = json.loads((root / "q4.schedule.json").read_text())
+        self.assertEqual(schedule["sections"], run.sections)  # the GPU works as it will later
+        doc = schedule["neural_engine"]
         found = doc["sets"][0]
         self.assertEqual((found["tokens"], found["experts_head"]), (256, 4))
         self.assertEqual(found["pass_ms"][-1][0], 512)
@@ -178,7 +182,7 @@ class Artifact(unittest.TestCase):
         for g in found["graphs"]:
             self.assertTrue((folder / g["file"]).is_dir())
         self.assertEqual({g["kind"] for g in found["graphs"]}, {"product", "experts"})
-        self.assertEqual((doc["version"], doc["context_ms"], found["context_ms"]), (5, 0.0, 0.0))
+        self.assertEqual((doc["weight_bits"], doc["context_ms"], found["context_ms"]), (8, 0, 0))
 
 
 class Graph(unittest.TestCase):
@@ -197,11 +201,11 @@ class Dense(unittest.TestCase):
     def test_a_model_without_experts_has_graphs_for_matrices_only(self):
         run = calibration()
         run.shapes = DENSE
-        folder = run.artifact("x", [Variant(256, 0, 0, 2)]) / "ane" / "q4" / "coreml-8bit"
-        doc = json.loads((folder / "products.json").read_text())
+        root = run.artifact("x", [Variant(256, 0, 0, 2)])
+        doc = json.loads((root / "q4.schedule.json").read_text())["neural_engine"]
         found = doc["sets"][0]
         self.assertEqual({g["kind"] for g in found["graphs"]}, {"product"})
-        self.assertEqual((found["experts_head"], doc["version"]), (0, 5))
+        self.assertEqual(found["experts_head"], 0)
 
     def measured(self, two_matrices: float, most_tokens: int = 1024,
                  for_one: int = 5) -> list[Variant]:  # fmt: skip

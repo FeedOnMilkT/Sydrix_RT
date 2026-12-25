@@ -351,11 +351,24 @@ class AB(unittest.TestCase):
         self.assertEqual(pairs["all"], pairs["x"])
         with self.assertRaises(ValueError):
             ab.pairs_of([("A", {"x": 1.0}), ("A", {"x": 1.0})])
-        turns = [{"wall_s": 1.0}, {"wall_s": 2.0}]
+        turns = [{"wall_s": 1.0, "ttft_s": 0.25}, {"wall_s": 2.0, "ttft_s": 0.5}]
         new = {"scenarios": {"c": {"rounds": [{"turns": turns}], "deep": {}}}}
         old = {"scenarios": {"c": [turns]}}
         self.assertEqual(ab.seconds_of(new), ab.seconds_of(old))
         self.assertEqual(ab.seconds_of(new), {"c": 3.0})
+        self.assertEqual(ab.phases_of(new), {"prompts": 0.75, "answers": 2.25})
+        self.assertEqual(ab.phases_of(old), ab.phases_of(new))
+
+    def test_a_faster_prefill_does_not_hide_slower_answers(self):
+        base = {"prompts": 1.0, "answers": 4.0}
+        cand = {"prompts": 0.92, "answers": 4.08}
+        phases = [(who, base if who == "A" else cand) for who in ab.order(3)]
+        runs = [(who, {"chat": sum(p.values())}) for who, p in phases]
+        result = ab.result_of(runs, phases)
+        self.assertEqual(result["all"]["verdict"], "same")
+        self.assertEqual(result["prompts"]["verdict"], "faster")
+        self.assertEqual(result["answers"]["verdict"], "slower")
+        self.assertTrue(ab.slower(result))
 
 
 class Tasks(unittest.TestCase):
