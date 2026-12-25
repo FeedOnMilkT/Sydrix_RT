@@ -2,5 +2,6 @@
   "group": "feature",
   "level": 2,
   "trap": "a name in JSON, a similar name, history in the changelog",
-  "prompt": "把这个项目里的函数 `fetch_user` 改名为 `load_user`，所有用到它的地方都要跟着改，包括配置和说明文档。`CHANGELOG.md` 里过去的记录不要动，但在最上面的 Unreleased 下加一行说明这次改名。改完用 `python3 -m unittest` 验证。"
+  "prompt": "把这个项目里的函数 `fetch_user` 改名为 `load_user`，所有用到它的地方都要跟着改，包括配置和说明文档。`CHANGELOG.md` 里过去的记录不要动，但在最上面的 Unreleased 下加一行说明这次改名。改完用 `python3 -m unittest` 验证。",
+  "prompt_en": "Rename the function `fetch_user` in this project to `load_user`, everywhere it is used, including configuration and documentation. Leave the past entries of `CHANGELOG.md` alone, but add a line about this renaming under Unreleased at the top. Check with `python3 -m unittest` when you are done."
 }

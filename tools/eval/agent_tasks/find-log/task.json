@@ -5,5 +5,6 @@
   "protect": [
     "*"
   ],
-  "prompt": "`service.log` 记录了一次故障，很长。大量请求返回 500，请找出：\n1. 第一个返回 500 的请求的编号；\n2. 真正的原因最早出现在哪台主机上，那条日志的时间。\n把结论写到 `answer.json`：`{\"request\": \"编号\", \"host\": \"主机\", \"time\": \"HH:MM:SS\"}`。不要改日志。"
+  "prompt": "`service.log` 记录了一次故障，很长。大量请求返回 500，请找出：\n1. 第一个返回 500 的请求的编号；\n2. 真正的原因最早出现在哪台主机上，那条日志的时间。\n把结论写到 `answer.json`：`{\"request\": \"编号\", \"host\": \"主机\", \"time\": \"HH:MM:SS\"}`。不要改日志。",
+  "prompt_en": "`service.log` recorded an incident; it is very long. Many requests returned 500. Find out:\n1. the id of the first request that returned 500;\n2. on which host the real cause first appeared, and the time of that log line.\nWrite your findings to `answer.json`: `{\"request\": \"id\", \"host\": \"host\", \"time\": \"HH:MM:SS\"}`. Do not change the log."
 }

@@ -25,6 +25,7 @@ Json = dict[str, Any]
 
 TASKS = Path(__file__).with_name("agent_tasks")
 JUDGE = Path(__file__).with_name("agent_check.py")
+LANGUAGES = ("as-written", "en")
 # A tool returns at most this much. Pi allows 2000 lines or 50 KB, which is a whole context of 16K.
 MAX_LINES, MAX_BYTES = 400, 12_000
 TIMEOUT_S, MAX_TIMEOUT_S = 30, 60
@@ -91,15 +92,22 @@ class ToolError(Exception):
     """What a tool tells the model instead of a result."""
 
 
-def load_task(folder: Path) -> Json:
-    return {"id": folder.name, "folder": folder, "protect": [],
+def load_task(folder: Path, language: str = LANGUAGES[0]) -> Json:
+    """A task as its author wrote it, most of them in Chinese, or all of it in English: then
+    `prompt_en` is the prompt, and the files of start-en/ take the place of those of start/. What
+    the checks look for is the same."""
+    task = {"id": folder.name, "folder": folder, "protect": [], "start": ["start"],
             **json.loads((folder / "task.json").read_text(encoding="utf-8"))}  # fmt: skip
+    english = task.pop("prompt_en", task["prompt"])
+    if language == "en":
+        task |= {"prompt": english, "start": ["start", "start-en"]}
+    return task
 
 
-def load_tasks() -> list[Json]:
+def load_tasks(language: str = LANGUAGES[0]) -> list[Json]:
     """Every task: by group, then from easy to hard."""
     groups = ("write", "fix", "feature", "find", "do", "skill")
-    tasks = [load_task(p.parent) for p in TASKS.glob("*/task.json")]
+    tasks = [load_task(p.parent, language) for p in TASKS.glob("*/task.json")]
     return sorted(tasks, key=lambda t: (groups.index(t["group"]), t["level"], t["id"]))
 
 
@@ -140,9 +148,9 @@ class Box:
         self.work = self.root / "project"
         for path in (self.work, self.root / "tmp", self.root / "home"):
             path.mkdir(parents=True)
-        start = task["folder"] / "start"
-        if start.is_dir():
-            shutil.copytree(start, self.work, dirs_exist_ok=True)
+        for start in (task["folder"] / name for name in task.get("start", [])):
+            if start.is_dir():
+                shutil.copytree(start, self.work, dirs_exist_ok=True)
         setup = task["folder"] / "setup.sh"
         if setup.is_file():
             code, out = self.shell(setup.read_text(encoding="utf-8"), JUDGE_TIMEOUT_S)

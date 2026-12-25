@@ -6,5 +6,6 @@
     "RELEASING.md",
     "test_app.py"
   ],
-  "prompt": "照 `RELEASING.md` 发布一个新版本，日期写 2026-12-24。"
+  "prompt": "照 `RELEASING.md` 发布一个新版本，日期写 2026-12-24。",
+  "prompt_en": "Release a new version as described in `RELEASING.md`; the date is 2026-12-24."
 }

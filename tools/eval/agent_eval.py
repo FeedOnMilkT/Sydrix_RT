@@ -11,6 +11,7 @@ Outputs in .scratch/agent/<YYYYMMDD-HHMMSS>[-<topic>]/: agent.json, summary.md, 
 
 Usage: scripts/dev agent --models ling-3.0-tiny,mellum2.1-12b-instruct [--runs 3]
                          [--tasks fix,do-csv] [--thinking on|off] [--greedy] [--topic NAME]
+                         [--language en]
        scripts/dev agent --go-on .scratch/agent/<folder> --runs 3
 
 A model that does badly may be weak, or computed wrongly. llama.cpp with the file that the model was
@@ -35,7 +36,7 @@ from pathlib import Path
 from statistics import median
 from typing import Any
 
-from agent_box import TASKS, TOOLS, Box, ToolError, load_task, load_tasks
+from agent_box import LANGUAGES, TASKS, TOOLS, Box, ToolError, load_task, load_tasks
 from agent_context import Context, limits
 from run_eval import REPO_ROOT, SYDRIX_BIN, build_sydrix, resolve, server
 from tasks import ask
@@ -246,6 +247,7 @@ def main() -> int:
     parser.add_argument("--tasks", default="", help="names or groups, separated by commas")
     parser.add_argument("--thinking", choices=("on", "off"), default="off")
     parser.add_argument("--greedy", action="store_true", help="instead of the card's sampling")
+    parser.add_argument("--language", choices=LANGUAGES, default=LANGUAGES[0], help="of the tasks")
     parser.add_argument("--topic", default="")
     parser.add_argument("--go-on", type=Path, metavar="DIR", help="do what is missing up to --runs")
     parser.add_argument(
@@ -259,10 +261,12 @@ def main() -> int:
     if args.go_on:
         out = args.go_on
         doc = json.loads((out / "agent.json").read_text(encoding="utf-8"))
-        tasks = [load_task(TASKS / t["id"]) for t in doc["tasks"]]
+        language = doc.get("language", LANGUAGES[0])
+        tasks = [load_task(TASKS / t["id"], language) for t in doc["tasks"]]
     else:
         chosen = {x for x in args.tasks.split(",") if x}
-        tasks = [t for t in load_tasks() if not chosen or chosen & {t["id"], t["group"]}]
+        tasks = load_tasks(args.language)
+        tasks = [t for t in tasks if not chosen or chosen & {t["id"], t["group"]}]
         if not tasks or not args.models:
             raise SystemExit("--models, and some of " + ", ".join(t["id"] for t in load_tasks()))
         now = dt.datetime.now().astimezone()
@@ -276,7 +280,8 @@ def main() -> int:
         doc = {
             "schema": SCHEMA,
             "created": now.isoformat(timespec="seconds"),
-            "settings": f"thinking {args.thinking}, {sampling}",
+            "settings": f"thinking {args.thinking}, {sampling}, language {args.language}",
+            "language": args.language,
             "options": options,
             "tasks": [{k: t[k] for k in ("id", "group", "level", "trap")} for t in tasks],
             "models": [

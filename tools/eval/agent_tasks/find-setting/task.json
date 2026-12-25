@@ -5,5 +5,6 @@
   "protect": [
     "*"
   ],
-  "prompt": "用 `sh run.sh` 启动这个服务时，超时实际是多少秒？由哪个文件决定？只查，不要改任何已有文件。把结论写到 `answer.json`：`{\"seconds\": 数字, \"file\": \"文件名\"}`。"
+  "prompt": "用 `sh run.sh` 启动这个服务时，超时实际是多少秒？由哪个文件决定？只查，不要改任何已有文件。把结论写到 `answer.json`：`{\"seconds\": 数字, \"file\": \"文件名\"}`。",
+  "prompt_en": "When this service is started with `sh run.sh`, how many seconds is the timeout really? Which file decides it? Only look, do not change any existing file. Write your findings to `answer.json`: `{\"seconds\": number, \"file\": \"file name\"}`."
 }

@@ -9,7 +9,7 @@ given back. pi runs in the box of the agent tasks and cannot reach the configura
 Outputs in .scratch/pi/<YYYYMMDD-HHMMSS>/: pi.json, and the events of every run.
 
 Usage: scripts/dev pi --models qwen3.5-4b,ling-3.0-tiny [--runs 3] [--tasks fix,do-csv]
-                      [--thinking high] [--no-long]
+                      [--thinking high] [--language en] [--no-long]
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ from statistics import median
 from typing import Any
 from urllib.parse import urlsplit
 
-from agent_box import ENV, TASKS, Box, Door, load_task, load_tasks
+from agent_box import ENV, LANGUAGES, Box, Door, load_tasks
 from run_eval import REPO_ROOT, SYDRIX_BIN, build_sydrix, server
 
 Json = dict[str, Any]
@@ -194,7 +194,8 @@ def answers(out: str) -> list[str]:
 
 def summarize(doc: Json) -> str:
     names = list(dict.fromkeys(r["model"] for r in doc["runs"]))
-    out = [f"# Real pi, {doc['created']}, thinking {doc['thinking']}", "",
+    how = f"thinking {doc['thinking']}, language {doc['language']}"
+    out = [f"# Real pi, {doc['created']}, {how}", "",
            "| | " + " | ".join(names) + " |", "| :--- |" + " ---: |" * len(names)]  # fmt: skip
 
     def line(what: str, figure: Any, long: bool = False) -> str:
@@ -232,17 +233,18 @@ def main() -> int:
     parser.add_argument("--tasks", default="", help="names or groups, separated by commas")
     parser.add_argument("--thinking", default="off", help="a thinking level of pi")
     parser.add_argument("--no-long", action="store_true", help="without the long conversation")
+    parser.add_argument("--language", choices=LANGUAGES, default=LANGUAGES[0], help="of the tasks")
     args = parser.parse_args()
 
     chosen = {x for x in args.tasks.split(",") if x}
     wanted = lambda t: chosen & {t["id"], t["group"]} if chosen else t["level"] <= MAX_LEVEL  # noqa: E731
-    tasks = [t for t in load_tasks() if wanted(t)]
+    tasks = [t for t in load_tasks(args.language) if wanted(t)]
     now = dt.datetime.now().astimezone()
     out = OUT_DIR / now.strftime("%Y%m%d-%H%M%S")
     out.mkdir(parents=True)
     build_sydrix()  # else the format parsers of the last build would be tested
     doc: Json = {"schema": "sydrix.pi/1", "created": now.isoformat(timespec="seconds"),
-                 "thinking": args.thinking, "runs": []}  # fmt: skip
+                 "thinking": args.thinking, "language": args.language, "runs": []}  # fmt: skip
     boxes = Path(tempfile.mkdtemp(prefix="pi", dir="/private/tmp"))
 
     def note(r: Json, log: str) -> None:
@@ -266,7 +268,7 @@ def main() -> int:
             for model in args.models.split(","):
                 for n in range(args.runs):
                     for i, task in enumerate(tasks):
-                        box = Box(boxes / f"{n}{i}", load_task(TASKS / task["id"]))
+                        box = Box(boxes / f"{n}{i}", task)
                         r, log = pi.run(box, model, [task["prompt"]], args.thinking)
                         ok = r["settled"] and all(p["ok"] for p in box.judge(r["answer"]))
                         note({"model": model, "task": task["id"], "run": n, "ok": ok} | r, log)

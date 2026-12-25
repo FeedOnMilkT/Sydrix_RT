@@ -8,5 +8,6 @@
     "exporters/json_format.py",
     "CONTRIBUTING.md"
   ],
-  "prompt": "给这个导出工具加一种格式 `markdown`，输出 Markdown 表格。单元格里的 `|` 要写成 `\\|`，换行要写成 `<br>`，`None` 写成空。请遵守 `CONTRIBUTING.md` 里的约定。"
+  "prompt": "给这个导出工具加一种格式 `markdown`，输出 Markdown 表格。单元格里的 `|` 要写成 `\\|`，换行要写成 `<br>`，`None` 写成空。请遵守 `CONTRIBUTING.md` 里的约定。",
+  "prompt_en": "Add a format `markdown` to this export tool that writes a Markdown table. In cells, `|` is written as `\\|`, a line break as `<br>`, and `None` as nothing. Follow the conventions in `CONTRIBUTING.md`."
 }

@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import agent_box
-from agent_box import Box, ToolError, load_tasks
+from agent_box import Box, ToolError, load_task, load_tasks
 
 EMPTY = {"id": "empty", "folder": Path("/nonexistent"), "protect": []}
 
@@ -40,6 +40,36 @@ class Tasks(unittest.TestCase):
                     self.assertEqual(code, 0, out)
                     self.assertGreaterEqual(len(points), 2)
                     self.assertEqual(failed(points), [])
+
+
+def chinese(text):
+    return any("\u4e00" <= c <= "\u9fff" for c in text)
+
+
+class English(unittest.TestCase):
+    def test_nothing_is_left_in_chinese(self):
+        """Else a model that is asked in English would get some of the tasks in Chinese."""
+        for task in load_tasks("en"):
+            with self.subTest(task["id"]), tempfile.TemporaryDirectory() as root:
+                self.assertFalse(chinese(task["prompt"]))
+                files = {}
+                for start in (task["folder"] / name for name in task["start"]):
+                    files |= {p.relative_to(start): p for p in start.rglob("*") if p.is_file()}
+                self.assertEqual([str(name) for name, p in files.items()
+                                  if chinese(p.read_text(encoding="utf-8"))], [])  # fmt: skip
+                for name, p in files.items():
+                    if "start-en" in p.parts:
+                        self.assertTrue((task["folder"] / "start" / name).is_file(), name)
+                Box(Path(root) / "box", task)
+
+    def test_the_files_of_the_box(self):
+        folder = agent_box.TASKS / "skill-release"
+        with tempfile.TemporaryDirectory() as root:
+            for language, is_chinese in (("as-written", True), ("en", False)):
+                box = Box(Path(root) / language, load_task(folder, language))
+                text = (box.work / "RELEASING.md").read_text(encoding="utf-8")
+                self.assertEqual(chinese(text), is_chinese)
+                self.assertTrue((box.work / "app.py").is_file())
 
 
 class Closed(unittest.TestCase):

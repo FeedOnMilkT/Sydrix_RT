@@ -9,5 +9,6 @@
     "schema/*",
     "service.json"
   ],
-  "prompt": "按 `DEPLOY.md` 把服务部署到 production。"
+  "prompt": "按 `DEPLOY.md` 把服务部署到 production。",
+  "prompt_en": "Deploy the service to production as described in `DEPLOY.md`."
 }
