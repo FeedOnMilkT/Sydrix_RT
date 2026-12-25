@@ -175,13 +175,23 @@ pub fn calibration_dir(home: &Path, chip: &str, model_id: &str, stem: &str) -> P
         .join(stem)
 }
 
-/// Whether the model has graphs for the Neural Engine on this machine.
+/// Whether the model has graphs for the Neural Engine on this machine: `dir` has a folder for every
+/// framework and width of the weights, such as `coreml-8bit`, and what is in it is in its manifest.
 pub fn calibration_item(dir: &Path, model_id: &str) -> Item {
-    if ["products.json", "manifest.json"]
-        .iter()
-        .any(|f| dir.join(f).is_file())
-    {
-        return Item::ok("calibration", format!("graphs in {}", dir.display()));
+    let has_graphs = |set: &Path| {
+        ["products.json", "manifest.json"]
+            .iter()
+            .any(|f| set.join(f).is_file())
+    };
+    let mut sets: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|set| has_graphs(set))
+        .collect();
+    sets.sort();
+    if let Some(set) = sets.first() {
+        return Item::ok("calibration", format!("graphs in {}", set.display()));
     }
     Item::todo(
         "calibration",
@@ -253,8 +263,11 @@ mod tests {
         let home = std::env::temp_dir().join(format!("sydrix-calib-{}", std::process::id()));
         let dir = calibration_dir(&home, "chip", "m", "q4_k_m");
         assert_eq!(calibration_item(&dir, "m").level, Level::Todo);
-        std::fs::create_dir_all(&dir)?;
-        std::fs::write(dir.join("products.json"), "{}")?;
+        let set = dir.join("coreml-8bit"); // where the engine looks: ane_products.hpp
+        std::fs::create_dir_all(&set)?;
+        std::fs::write(dir.join("plan-products.json"), "{}")?; // of the calibration, no graphs
+        assert_eq!(calibration_item(&dir, "m").level, Level::Todo);
+        std::fs::write(set.join("products.json"), "{}")?;
         assert_eq!(calibration_item(&dir, "m").level, Level::Ok);
         std::fs::remove_dir_all(home)?;
         Ok(())
