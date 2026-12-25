@@ -106,8 +106,11 @@ def figures(events: list[Json], model: str) -> Json:
     replies = [m for m in ended if m.get("role") == "assistant"]
     calls = [e for e in events if e["type"] == "tool_execution_end"]
     faults = [f"call: {why}" for e in calls if (why := unreadable(e))]
+    # A call that the limit of a reply cut off is shown as it is; the model did not end it.
+    cut_off = [m for m in replies if m.get("stopReason") == "length"]
     for m in replies:
-        faults += [f"markup in an answer: {t}" for t in MARKUP if t in text_of(m)]
+        if m not in cut_off:
+            faults += [f"markup in an answer: {t}" for t in MARKUP if t in text_of(m)]
         if m.get("stopReason") == "error":
             faults.append(f"error: {str(m.get('errorMessage'))[:200]}")
         if (who := m.get("responseModel") or m.get("model")) and who.split(":")[0] != model:
@@ -116,6 +119,7 @@ def figures(events: list[Json], model: str) -> Json:
     return {
         "replies": len(replies), "calls": len(calls),
         "failed_calls": sum(bool(e.get("isError")) for e in calls), "faults": faults,
+        "cut_off": len(cut_off),
         "compactions": sum(e["type"] == "compaction_end" and bool(e.get("result"))
                            for e in events),
         "context": max((u.get("totalTokens", 0) for u in usage), default=0),
@@ -204,6 +208,7 @@ def summarize(doc: Json) -> str:
         line("tasks done", lambda rs: f"{sum(r['ok'] for r in rs)}/{len(rs)}"),
         line("tool calls", lambda rs: sum(r["calls"] for r in rs)),
         line("faults of the format", lambda rs: sum(len(r["faults"]) for r in rs)),
+        line("replies cut off at their limit", lambda rs: sum(r["cut_off"] for r in rs)),
         line("seconds per task, median", lambda rs: f"{median(r['seconds'] for r in rs):.1f}"),
         line("stopped, only repeated itself", lambda rs: sum(r["stuck"] for r in rs)),
         line("out of time", lambda rs: sum(r["exit"] == -1 and not r["stuck"] for r in rs)),

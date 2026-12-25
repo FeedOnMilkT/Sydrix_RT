@@ -109,5 +109,21 @@ class Loop(unittest.TestCase):
         self.assertIn("| said it was done, and was not | 1 | 1 |", text)
 
 
+class Serving(unittest.TestCase):
+    def test_llama_cpp_is_told_what_the_card_says(self):
+        ours = {"name": "ling-3.0-tiny", "quant": "q4_k_m"}
+        argv, more, _ = agent_eval.how_to_serve(ours, 4096, True)
+        self.assertEqual((argv[1:3], argv[-1], more), (["serve", "ling-3.0-tiny"], "4096", {}))
+        theirs = ours | {"name": "x", "of": "ling-3.0-tiny", "program": "/l", "gguf": "/m.gguf"}
+        argv, more, seconds = agent_eval.how_to_serve(theirs, 4096, True)
+        self.assertEqual(argv[:5], ["/l", "-m", "/m.gguf", "-c", "4096"])
+        self.assertIn("temperature", more)
+        self.assertGreater(seconds, agent_eval.MAX_SECONDS)
+        theirs["of"] = "qwen3.5-4b"  # has other values for replies without thinking
+        thinking, plain = (agent_eval.how_to_serve(theirs, 4096, t)[1] for t in (True, False))
+        self.assertEqual(thinking.keys(), plain.keys())
+        self.assertNotEqual(thinking, plain)
+
+
 if __name__ == "__main__":
     unittest.main()

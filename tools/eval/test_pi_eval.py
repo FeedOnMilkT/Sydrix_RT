@@ -34,6 +34,10 @@ class Faults(unittest.TestCase):
         failed = p.figures([reply("", stopReason="error", errorMessage="too long")], "m")
         self.assertEqual(failed["faults"], ["error: too long"])
 
+    def test_a_call_cut_off_at_the_limit_is_none(self):
+        found = p.figures([reply("<tool_call>\n<function=read>", stopReason="length")], "m")
+        self.assertEqual((found["faults"], found["cut_off"]), ([], 1))
+
     def test_markup_in_reasoning_is_none(self):
         thinking = reply("done")
         thinking["message"]["content"].insert(0, {"type": "thinking", "thinking": "<tool_call>"})

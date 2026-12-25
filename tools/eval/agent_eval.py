@@ -12,6 +12,11 @@ Outputs in .scratch/agent/<YYYYMMDD-HHMMSS>[-<topic>]/: agent.json, summary.md, 
 Usage: scripts/dev agent --models ling-3.0-tiny,mellum2.1-12b-instruct [--runs 3]
                          [--tasks fix,do-csv] [--thinking on|off] [--greedy] [--topic NAME]
        scripts/dev agent --go-on .scratch/agent/<folder> --runs 3
+
+A model that does badly may be weak, or computed wrongly. llama.cpp with the file that the model was
+converted from tells which it is: the same tasks, sampling, context and seeds, beside each other.
+
+       scripts/dev agent --models qwen3.5-4b --runs 3 --llama <llama-server> --gguf <file>
 """
 
 from __future__ import annotations
@@ -23,6 +28,7 @@ import shutil
 import sys
 import tempfile
 import time
+import tomllib
 import urllib.error
 from collections import Counter
 from pathlib import Path
@@ -39,6 +45,7 @@ Json = dict[str, Any]
 SCHEMA = "sydrix.agent/1"
 OUT_DIR = REPO_ROOT / ".scratch" / "agent"
 MAX_REPLIES, MAX_SECONDS = 30, 300
+LLAMA_SECONDS = 2 * MAX_SECONDS  # it is slower, which is not what is asked here
 SAME_CALLS = 3  # one after the other, with the same result: it will not get any further
 # In the words of pi 1.9, without the paths of its own documentation.
 SYSTEM = """You are a coding assistant running inside pi, a coding agent harness. Help users \
@@ -66,7 +73,7 @@ inspect files, run commands, and modify code.
 
 
 def attempt(
-    url: str, task: Json, root: Path, options: Json, limits: Json
+    url: str, task: Json, root: Path, options: Json, limits: Json, seconds: float = MAX_SECONDS
 ) -> tuple[Json, list[Json]]:
     """One attempt at one task: the record and the conversation."""
     box = Box(root, task)
@@ -94,7 +101,7 @@ def attempt(
     answer, last, retried = "", Counter(), False
     started = time.monotonic()
     while r["replies"] < MAX_REPLIES and r["end"] == "replies":
-        if time.monotonic() - started > MAX_SECONDS:
+        if time.monotonic() - started > seconds:
             r["end"] = "time"
             break
         if context.size() > limits["shorten_at"]:
@@ -216,6 +223,21 @@ def summarize(doc: Json) -> str:
     return "\n".join(out) + "\n"
 
 
+def how_to_serve(record: Json, context: int, thinks: bool) -> tuple[list[str], Json, float]:
+    """The program for this column of the report, what it has to be told with every request, and
+    the seconds for a task."""
+    if "gguf" not in record:
+        serve = [str(SYDRIX_BIN), "serve", record["name"], "--quant", record["quant"]]
+        return [*serve, "--ctx", str(context)], {}, MAX_SECONDS
+    card = REPO_ROOT / "configs" / "models" / f"{record['of']}.toml"
+    sampling = tomllib.loads(card.read_text(encoding="utf-8"))["sampling"]
+    no_think = sampling.pop("no_think", {})
+    sampling |= {} if thinks else no_think
+    serve = [record["program"], "-m", record["gguf"], "-c", str(context), "-np", "1", "-ngl", "99"]
+    # What it keeps besides the running conversation could fill the memory of a small machine.
+    return [*serve, "--jinja", "-cram", "0", "-ctxcp", "4"], sampling, LLAMA_SECONDS
+
+
 def main() -> int:
     plain = argparse.RawDescriptionHelpFormatter
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=plain)
@@ -226,7 +248,13 @@ def main() -> int:
     parser.add_argument("--greedy", action="store_true", help="instead of the card's sampling")
     parser.add_argument("--topic", default="")
     parser.add_argument("--go-on", type=Path, metavar="DIR", help="do what is missing up to --runs")
+    parser.add_argument(
+        "--llama", type=Path, metavar="PROGRAM", help="llama-server to compare with"
+    )
+    parser.add_argument("--gguf", type=Path, help="for --llama: what the one model was made from")
     args = parser.parse_args()
+    if bool(args.llama) != bool(args.gguf) or (args.llama and "," in args.models):
+        raise SystemExit("--llama, --gguf and a single model go together")
 
     if args.go_on:
         out = args.go_on
@@ -256,6 +284,12 @@ def main() -> int:
                 for m, q, _ in (resolve(name) for name in args.models.split(","))
             ],
         }
+        if args.llama:
+            of = doc["models"][0]
+            doc["models"].append({"name": f"{of['name']} (llama.cpp)", "quant": of["quant"],
+                                  "of": of["name"], "program": str(args.llama.resolve()),
+                                  "gguf": str(args.gguf.resolve()), "runs": []})  # fmt: skip
+    thinks = doc["options"]["chat_template_kwargs"]["enable_thinking"]
     build_sydrix()  # else the format parsers of the last build would be tested
     boxes = Path(tempfile.mkdtemp(prefix="box", dir="/private/tmp"))
     try:
@@ -267,9 +301,8 @@ def main() -> int:
                 if len(done) == len(tasks):
                     continue
                 log = out / f"{model}-serve-{n}.log"
-                sizes = limits(model)
-                serve = [str(SYDRIX_BIN), "serve", model, "--quant", record["quant"],
-                         "--ctx", str(sizes["context"])]  # fmt: skip
+                sizes = limits(record.get("of", model))
+                serve, sampling, seconds = how_to_serve(record, sizes["context"], thinks)
                 time.sleep(4)  # until the memory of the last one is free again
                 with server(serve, log) as (url, _):
                     for i, task in enumerate(tasks):
@@ -277,8 +310,8 @@ def main() -> int:
                             continue
                         # Short, for the model copies it often; and without the name of the task.
                         room = boxes / str(i)
-                        more = doc["options"] | {"seed": 1000 * n + i}
-                        r, messages = attempt(url, task, room, more, sizes)
+                        more = sampling | doc["options"] | {"seed": 1000 * n + i}
+                        r, messages = attempt(url, task, room, more, sizes, seconds)
                         record["runs"].append(r | {"run": n})
                         text = transcript(task, r, messages)
                         (out / f"{model}-{task['id']}-{n}.md").write_text(text, encoding="utf-8")
