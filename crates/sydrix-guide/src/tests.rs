@@ -256,7 +256,9 @@ fn a_matcher_knows_where_it_is() {
     assert!(!follow(&g, "{").1.in_members());
     assert!(follow(&g, "{}").1.in_members());
     assert!(follow(&g, r#"{"a""#).1.after_string());
-    assert!(follow(&g, "{\"a\" \n").1.after_string());
+    assert!(follow(&g, "{\"a\" \t").1.after_string());
+    // No string holds a bare newline: whoever writes one knows that the string has ended.
+    assert!(!follow(&g, "{\"a\" \n").1.after_string());
     assert!(!follow(&g, r#"{"a":"#).1.after_string());
     assert!(!follow(&g, r#"{"a": "x"#).1.after_string());
 }

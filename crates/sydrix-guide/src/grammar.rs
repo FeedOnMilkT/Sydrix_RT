@@ -458,7 +458,8 @@ impl Matcher {
         self.in_members
     }
 
-    /// Nothing but white space has come since the end of a JSON string with free text.
+    /// Nothing but blanks has come since the end of a JSON string with free text: what comes now
+    /// may still be meant as text of it. After a bare newline, which no string holds, it is not.
     pub fn after_string(&self) -> bool {
         self.after_string
     }
@@ -495,7 +496,7 @@ impl Matcher {
         Step::Next(Self {
             ways: run.ways,
             in_members: self.in_members || run.in_members,
-            after_string: run.after_string || (self.after_string && is_space(byte)),
+            after_string: run.after_string || (self.after_string && matches!(byte, b' ' | b'\t')),
         })
     }
 }

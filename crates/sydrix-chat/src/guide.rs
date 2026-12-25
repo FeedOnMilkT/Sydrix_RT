@@ -10,7 +10,8 @@
 //!
 //! - Before the arguments. A text may talk about calls; `<tool_call>` alone does not make one.
 //! - When text goes on after the quote that has just ended a string. The quote was meant as part of
-//!   the text, and is written already: whatever fits there would leave the text cut short.
+//!   the text, and is written already: whatever fits there would leave the text cut short. Not
+//!   after a bare newline, which no string holds: then the brackets that are missing are asked for.
 //! - When a further member has been begun, by a comma say, that nothing asked for, and then does
 //!   not come: a list that should have ended there, or an argument that the tool does not know. The
 //!   comma is written already, and whatever fits after it would be made up.
@@ -284,6 +285,11 @@ mod tests {
                     "login": {"type": ["boolean", "null"]}, "shell": {"enum": ["sh", true]}},
                 "required": ["command"]}}},
             {"type": "function", "function": {"name": "stop"}},
+            {"type": "function", "function": {"name": "edit", "parameters": {"type": "object",
+                "properties": {"edits": {"type": "array", "items": {"type": "object",
+                    "properties": {"old": {"type": "string"}, "new": {"type": "string"}},
+                    "required": ["old", "new"]}}},
+                "required": ["edits"]}}},
         ]);
         let begin = "<tool_call>\n<function=bash>\n";
         let ls = "<parameter=command>\nls\n</parameter>\n";
@@ -322,6 +328,22 @@ mod tests {
             let read = read(&mut g, &format!("{good}{bad}")).len();
             assert!(read >= good.len() && read < good.len() + bad.len(), "{bad}");
         }
+
+        // Nemotron forgets the brackets after a long text. They can still come ...
+        let edit =
+            "<tool_call>\n<function=edit>\n<parameter=edits>\n[{\"old\": \"a\", \"new\": \"b\"";
+        let mut g = guide_for(&function_xml::FORMAT.calls, &tools);
+        assert_eq!(
+            read(&mut g, &format!("{edit}\n</parameter>")),
+            format!("{edit}\n")
+        );
+        assert!(allows(&g, "}") && !allows(&g, "<"));
+        let rest = format!("}}]\n</parameter>\n{end}");
+        assert_eq!(read(&mut g, &rest), rest);
+        // ... but a quote within a text is not made the end of it.
+        let mut g = guide_for(&function_xml::FORMAT.calls, &tools);
+        let said = format!("{edit} is what I want\"}}]\n</parameter>\n{end}");
+        assert_eq!(read(&mut g, &said), said);
     }
 
     /// What Ling did most often: `"oldText": """…` for a text that begins with a quote.
