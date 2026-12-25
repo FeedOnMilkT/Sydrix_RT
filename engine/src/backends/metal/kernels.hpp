@@ -1,22 +1,20 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
-#include "backends/metal/chip_profile.hpp"
 #include "backends/metal/metal_device.hpp"
 #include "common/sdx_shared.h"
 #include "core/status.hpp"
 #include "format/dtype.hpp"
+#include "format/schedule.hpp"
 #include "format/weight_ref.hpp"
 
 namespace sydrix::backends::metal {
-
-// Simdgroups of the threadgroup of k_moe_topk, at most: one for each 32 experts. kernels.cpp asks
-// the pipeline for this many threads, which is what MetalOps::moe_route() may dispatch.
-inline constexpr uint32_t kMoeTopkMaxSgs = 4;
 
 // One matmul kernel and the launch shape it was compiled for.
 struct MatmulKernel {
@@ -28,7 +26,7 @@ struct MatmulKernel {
 };
 
 // The kernels of one matrix, by row count M (ADR-008 ②). For experts (MatrixShape::use)
-// MetalOps::moe_sorts() decides instead.
+// moe_sorts() decides instead.
 struct MatmulKernels {
   MatmulKernel gemv;          // M < gemm_min_rows, one dispatch per input row
   MatmulKernel gemv_half[2];  // for half inputs: one token, and two with one read of the weights
@@ -45,52 +43,88 @@ struct InputKernel {
   }
 };
 
-// Ops that only some models have. Their kernels are compiled for a plan that says so
-// (Block::bind(), WeightBinder::uses()).
-enum class OpSet : uint8_t { kMoe, kKda, kGatedDeltaNet, kMamba2, kLatentAttention };
-using OpSets = uint32_t;  // a bit for each
-constexpr OpSets bit(OpSet set) { return 1U << static_cast<uint32_t>(set); }
+struct OpFamily;
 
-// The kernels of linear attention with the delta rule, for one of its kinds.
-struct DeltaNetKernels {
-  InputKernel few;  // for less than SDX_DELTA_BLOCK tokens, the next three for more
-  MTL::ComputePipelineState* blocks = nullptr;
-  MTL::ComputePipelineState* recur = nullptr;
-  MTL::ComputePipelineState* out = nullptr;
+// What a family of ops loads its kernels with. The first error sticks, and what is asked for after
+// it stays null.
+class KernelLoader {
+ public:
+  using Constants = std::vector<MetalDevice::Constant>;
+
+  KernelLoader(MetalDevice& gpu, format::ScheduleReader& schedule,
+               std::span<const format::HeadShape> heads, std::vector<format::SdxDtype> dtypes);
+
+  // `threads`: the most per threadgroup that the op dispatches. The kernels are written for 32-wide
+  // simdgroups and threadgroups of a known size; a GPU that cannot run them that way is
+  // refused here, not left to compute garbage.
+  void get(const std::string& name, uint32_t threads, MTL::ComputePipelineState*& slot,
+           const Constants& constants = {});
+  // For both formats of matmul inputs.
+  void get(const std::string& name, uint32_t threads, InputKernel& slot, Constants constants = {});
+  // The matmul kernels of one dtype, compiled for `shape` when given.
+  void get_matmul(format::SdxDtype dtype, const format::MatrixShape* shape, MatmulKernels& slot);
+  // Loads a family with its section of the schedule.
+  std::shared_ptr<const void> get_family(const OpFamily& family);
+
+  // Threads per threadgroup of the elementwise kernels, at most.
+  [[nodiscard]] uint32_t line_threads() const { return line_threads_; }
+  // The attention heads and the dtypes of the matrices that the model has.
+  [[nodiscard]] std::span<const format::HeadShape> heads() const { return heads_; }
+  [[nodiscard]] std::span<const format::SdxDtype> dtypes() const { return dtypes_; }
+  [[nodiscard]] const Status& status() const { return status_; }
+
+ private:
+  MetalDevice& gpu_;
+  format::ScheduleReader& schedule_;
+  uint32_t line_threads_ = 256;
+  std::span<const format::HeadShape> heads_;
+  std::vector<format::SdxDtype> dtypes_;
+  Status status_ = Status::ok();
 };
 
-// The attention of a single token for one shape of heads; all null if there are no kernels for it.
-struct TokenAttention {
-  MTL::ComputePipelineState* direct = nullptr;  // k_attention_token
-  MTL::ComputePipelineState* matrix = nullptr;  // k_attention_token_matrix, then _merge
-  MTL::ComputePipelineState* merge = nullptr;
+// Ops that only some models have, with the kernels they need: one ops_<family>.{hpp,cpp} each
+// (ADR-024). A Block that calls them names the family when it is bound (WeightBinder::uses()), and
+// only then its kernels are loaded, so a model carries nothing of the others. The family is the
+// template and what load() returns the instance for one model: compiled for its shapes, with the
+// choices that its section of the schedule makes, which are kept next to the kernels.
+struct OpFamily {
+  const char* name;  // also of the section
+  std::shared_ptr<const void> (*load)(KernelLoader& loader, format::Params& tuning);
 };
-constexpr bool has_token_attention(uint32_t head_dim) { return head_dim == 128 || head_dim == 256; }
+// For OpFamily::load: Kernels is a struct of pipelines that `Fill` gets from the loader.
+template <typename Kernels, void (*Fill)(KernelLoader&, format::Params&, Kernels&)>
+std::shared_ptr<const void> load_family(KernelLoader& loader, format::Params& tuning) {
+  auto kernels = std::make_shared<Kernels>();
+  Fill(loader, tuning, *kernels);
+  return kernels;
+}
+
+// What a model needs kernels for: collected while its Blocks bind their weights.
+struct KernelNeeds {
+  // Distinct shapes of its matrices (MatrixPart::shape) and of its attention heads
+  // (HeadShape::shape). Each gets kernels that are compiled for it.
+  std::vector<format::MatrixShape> matrix_shapes;
+  std::vector<format::HeadShape> head_shapes;
+  std::vector<const OpFamily*> families;
+  std::vector<format::SdxDtype> tables;  // of MetalOps::embed()
+  // Every dtype that has matmul kernels, not only those of `matrix_shapes`. For tests.
+  bool any_dtype = false;
+
+  void add(const OpFamily& family);
+};
 
 // Compute pipelines of every kernel the ops dispatch, resolved once per model.
 struct Kernels {
-  // Indexed by format::index_of(dtype); set for dtypes with matrix_kernels (ADR-005 A).
+  // Indexed by format::index_of(dtype), null for a dtype that the model does not have.
   MTL::ComputePipelineState* embed[format::kDtypeCount] = {};
-  MTL::ComputePipelineState* unpack[format::kDtypeCount] = {};  // of these, the quantized ones
-  // Matmul kernels compiled for each ExecutionPlan::matrix_shapes entry (MatrixPart::shape), and
-  // the generic ones per dtype for matrices outside a plan (kNoMatrixShape).
-  std::vector<MatmulKernels> shaped;
+  MTL::ComputePipelineState* unpack[format::kDtypeCount] = {};  // of the quantized ones
+  std::vector<MatmulKernels> shaped;  // for each of KernelNeeds::matrix_shapes
+  // By dtype, for a matrix without a filed shape: the rows that the Neural Engine leaves of one,
+  // which only its calibration knows.
   MatmulKernels generic[format::kDtypeCount];
   InputKernel rmsnorm;
   InputKernel add_rmsnorm;
   MTL::ComputePipelineState* bias = nullptr;
-  MTL::ComputePipelineState* qk_prep = nullptr;
-  MTL::ComputePipelineState* attention = nullptr;
-  // k_attention_decode compiled for each ExecutionPlan::head_shapes entry (HeadShape::shape).
-  std::vector<InputKernel> attention_decode;
-  // For the same shapes.
-  std::vector<TokenAttention> attention_token;
-  std::array<MTL::ComputePipelineState*, 2> attention_prefill{};  // for heads of 128, 256 dims
-  [[nodiscard]] MTL::ComputePipelineState* attention_prefill_for(uint32_t head_dim) const {
-    return head_dim == 128   ? attention_prefill[0]
-           : head_dim == 256 ? attention_prefill[1]
-                             : nullptr;
-  }
   MTL::ComputePipelineState* add = nullptr;
   InputKernel swiglu;
   InputKernel relu2;
@@ -98,40 +132,22 @@ struct Kernels {
   MTL::ComputePipelineState* to_channel_rows = nullptr;
   MTL::ComputePipelineState* from_channel_rows = nullptr;
   MTL::ComputePipelineState* add_channel_rows = nullptr;
-  std::array<DeltaNetKernels, 2> delta_net;  // OpSet::kKda, OpSet::kGatedDeltaNet
-  // OpSet::kMamba2
-  MTL::ComputePipelineState* mamba2_conv = nullptr;
-  MTL::ComputePipelineState* mamba2_step = nullptr;  // for less than SDX_MAMBA_BLOCK tokens
-  MTL::ComputePipelineState* mamba2_mix = nullptr;   // these two for more
-  MTL::ComputePipelineState* mamba2_recur = nullptr;
-  InputKernel mamba2_out;
-  // OpSet::kLatentAttention
-  InputKernel latent_prep;
-  MTL::ComputePipelineState* latent_queries = nullptr;
-  // By 16 or 32 rows per tile; `few`: for few rows, with the keys in slices.
-  std::array<MTL::ComputePipelineState*, 2> latent_attention{};
-  std::array<MTL::ComputePipelineState*, 2> latent_attention_few{};
-  MTL::ComputePipelineState* latent_unfolded_queries = nullptr;
-  MTL::ComputePipelineState* latent_unfold = nullptr;
-  MTL::ComputePipelineState* latent_unfolded_attention = nullptr;
-  MTL::ComputePipelineState* latent_weights[format::kDtypeCount] = {};
-  InputKernel latent_merge;
-  // OpSet::kMoe
-  InputKernel moe_logits;
-  MTL::ComputePipelineState* moe_logits_tiles = nullptr;
-  MTL::ComputePipelineState* moe_topk = nullptr;
-  MTL::ComputePipelineState* moe_sort = nullptr;
-  MTL::ComputePipelineState* moe_sum = nullptr;
-  MTL::ComputePipelineState* moe_channel_rows = nullptr;
-  MTL::ComputePipelineState* moe_gather = nullptr;
-  MTL::ComputePipelineState* moe_add_picked = nullptr;
   MTL::ComputePipelineState* sample_topk = nullptr;
   MTL::ComputePipelineState* sample_merge = nullptr;
+  uint32_t line_threads = 0;  // KernelLoader::line_threads()
 
-  static Result<Kernels> load(MetalDevice& gpu, const backends::metal::ChipProfile& profile,
-                              std::span<const format::MatrixShape> shapes = {},
-                              std::span<const format::HeadShape> head_shapes = {},
-                              OpSets op_sets = 0);
+  // Those of a family, which has to be among KernelNeeds::families; null otherwise.
+  [[nodiscard]] const void* of(const OpFamily& family) const;
+
+  // The caller looks at the status of `schedule` when everybody has read it.
+  static Result<Kernels> load(MetalDevice& gpu, const KernelNeeds& needs,
+                              format::ScheduleReader& schedule);
+  // For kernels alone, without a model.
+  static Result<Kernels> load(MetalDevice& gpu, const KernelNeeds& needs,
+                              const format::Schedule& schedule = {});
+
+ private:
+  std::vector<std::pair<const OpFamily*, std::shared_ptr<const void>>> families_;
 };
 
 }  // namespace sydrix::backends::metal

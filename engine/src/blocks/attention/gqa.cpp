@@ -107,7 +107,7 @@ GqaBlock::Layout GqaBlock::layout(uint32_t rows, Regions& scratch) const {
   Layout l;
   l.qkv = scratch.take_f32(uint64_t{rows} * heads_.row_width());
   l.attn = scratch.take_f32(uint64_t{rows} * heads_.q_width());
-  l.partials = scratch.take(backends::metal::MetalOps::attention_partial_bytes(heads_));
+  l.partials = scratch.take(backends::metal::attention_partial_bytes(heads_));
   return l;
 }
 
@@ -117,6 +117,7 @@ uint64_t GqaBlock::scratch_bytes(uint32_t rows) const {
 
 Status GqaBlock::bind(WeightBinder& binder, const std::string& layer) {
   const std::string prefix = layer + "attn.";
+  binder.uses(backends::metal::kAttentionOps);
   binder.heads(heads_);
   const auto& h = heads_;
   if (auto st = binder.matrix(prefix + "qkv", h.row_width(), hidden_, w_.qkv); !st.is_ok()) {
@@ -161,10 +162,10 @@ void GqaBlock::encode(backends::metal::MetalOps& ops, const BlockIo& io) const {
   if (io.unit != nullptr) {
     io.unit->begin_state();
   }
-  if (io.rows != 1 || !ops.attention_token(qkv, h, spec, io.rope_inv_freq, kv, partials, attn,
-                                           io.pos0, p_.scale(), p_.window)) {
-    ops.qk_prep(qkv, h, spec, io.rope_inv_freq, kv, io.rows, io.pos0);
-    ops.attention(qkv, h, kv, attn, io.rows, io.pos0, p_.scale(), p_.window);
+  if (io.rows != 1 || !attention_token(ops, qkv, h, spec, io.rope_inv_freq, kv, partials, attn,
+                                       io.pos0, p_.scale(), p_.window)) {
+    qk_prep(ops, qkv, h, spec, io.rope_inv_freq, kv, io.rows, io.pos0);
+    attention(ops, qkv, h, kv, attn, io.rows, io.pos0, p_.scale(), p_.window);
   }
   if (io.unit != nullptr) {
     io.unit->end_state();

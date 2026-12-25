@@ -14,6 +14,7 @@
 #include "backends/metal/command_stream.hpp"
 #include "backends/metal/metal_device.hpp"
 #include "backends/metal/ops.hpp"
+#include "backends/metal/ops_moe.hpp"
 #include "blocks/block.hpp"
 #include "core/status.hpp"
 #include "core/trace.hpp"
@@ -33,9 +34,12 @@ struct ProductsArtifact {
   format::AneProducts manifest;
 };
 
-// <root>/<framework>-<weight_bits>bit/products.json of the first framework that has one and is
-// available here. Anything unusable is logged.
-std::optional<ProductsArtifact> find_products(const std::filesystem::path& root,
+// What `plan` (format::Schedule::neural_engine) says, with its graphs in
+// <root>/<framework>-<weight_bits>bit/. A model calibrated before schedules had room for it has no
+// plan there, but a products.json next to the graphs, which then takes its place. None if it is for
+// weights of another width or a framework that is not available here; anything unusable is logged.
+std::optional<ProductsArtifact> find_products(const nlohmann::json& plan,
+                                              const std::filesystem::path& root,
                                               uint32_t weight_bits,
                                               std::span<const backends::ane::Framework> frameworks);
 

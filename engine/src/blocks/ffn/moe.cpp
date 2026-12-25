@@ -118,7 +118,7 @@ BlockFootprint MoeBlock::footprint() const {
 }
 
 Status MoeBlock::bind(WeightBinder& binder, const std::string& layer) {
-  binder.uses(backends::metal::OpSet::kMoe);
+  binder.uses(backends::metal::kMoeOps);
   const uint32_t inter = p_.expert_intermediate;
   if (auto st = binder.f32_matrix(layer + "ffn.router", p_.n_experts, hidden_, w_.router);
       !st.is_ok()) {
@@ -198,8 +198,8 @@ void MoeBlock::route(backends::metal::MetalOps& ops, const BlockIo& io, BufView 
                      uint32_t stride) const {
   Regions scratch(io.scratch);
   const MoeRouting r = layout(io.rows, scratch).routing;
-  ops.moe_route(io.in, w_.router, w_.router_bias, r, spec(), io.rows);
-  ops.moe_channel_rows(r, missing_, rows, spec(), io.rows, stride);
+  moe_route(ops, io.in, w_.router, w_.router_bias, r, spec(), io.rows);
+  moe_channel_rows(ops, r, missing_, rows, spec(), io.rows, stride);
 }
 
 Routes MoeBlock::routes(const BlockIo& io) const {
@@ -214,22 +214,22 @@ void MoeBlock::encode(backends::metal::MetalOps& ops, const BlockIo& io) const {
   const auto [r, act, results] = layout(io.rows, scratch);
   auto spec = this->spec();
   if (missing_.empty()) {
-    ops.moe_route(io.in, w_.router, w_.router_bias, r, spec, io.rows);
+    moe_route(ops, io.in, w_.router, w_.router_bias, r, spec, io.rows);
   }
   // Only the sorted path can leave experts out.
-  if (!missing_.empty() || ops.moe_sorts(io.rows)) {
+  if (!missing_.empty() || moe_sorts(ops, io.rows)) {
     const bool shared = io.unit != nullptr && missing_.empty() && io.unit->pick_experts(spec);
-    ops.moe_sort(r, spec, io.rows);
+    moe_sort(ops, r, spec, io.rows);
     if (shared) {
       io.unit->begin_experts(ops, io.in, w_.gate_up, w_.down, r, spec, io.rows);
     }
-    ops.moe_ffn_sorted(io.in, w_.gate_up, w_.down, r, act, results, io.out, spec, io.rows);
+    moe_ffn_sorted(ops, io.in, w_.gate_up, w_.down, r, act, results, io.out, spec, io.rows);
     if (shared) {
       io.unit->end_experts(ops, r, io.out, spec, io.rows);
     }
   } else {
-    ops.moe_gate_up(io.in, w_.gate_up, r, act, spec, io.rows);
-    ops.moe_down(act, w_.down, r, io.out, spec, io.rows);
+    moe_gate_up(ops, io.in, w_.gate_up, r, act, spec, io.rows);
+    moe_down(ops, act, w_.down, r, io.out, spec, io.rows);
   }
 }
 

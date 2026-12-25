@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include "common/sdx_params_attention.h"
 #include "common/sdx_shared.h"
 
 namespace sydrix::runtime {

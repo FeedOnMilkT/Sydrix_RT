@@ -8,7 +8,6 @@
 
 #include "backends/ane/ane_probe.hpp"
 #include "backends/cpu/cpu_info.hpp"
-#include "backends/metal/chip_profile.hpp"
 #include "backends/metal/metal_device.hpp"
 #include "core/status.hpp"
 #include "resource/coordinator.hpp"
@@ -33,9 +32,6 @@ struct RuntimeConfig {
   // The most that loading a model may squeeze out of idle programs when the system has too little
   // left (resource/squeeze.hpp); 0 = nothing.
   uint32_t squeeze_mib = 0;
-  // Kernel launch parameters; unset = the tuned values for this chip (find_chip_profile). Set by
-  // the kernel benchmark and by tests.
-  std::optional<backends::metal::ChipProfile> chip;
 };
 
 // Runtime-wide counters behind sdx_runtime_stats (c-abi.md §4.5).
@@ -83,7 +79,6 @@ class Runtime {
 
   [[nodiscard]] const DeviceInfo& device_info() const { return info_; }
   [[nodiscard]] resource::Profile profile() const { return config_.profile; }
-  [[nodiscard]] const backends::metal::ChipProfile& chip_profile() const { return chip_; }
   // What the resource profile allows on this machine.
   [[nodiscard]] const resource::ResourcePolicy& policy() const { return policy_; }
   Status selftest();
@@ -150,7 +145,6 @@ class Runtime {
   RuntimeConfig config_;
   resource::ResourcePolicy policy_;
   uint64_t usual_min_headroom_ = 0;  // the profile's, before a model lowers it
-  backends::metal::ChipProfile chip_;
   uint32_t memory_wait_seconds_ = 0;
   DeviceInfo info_;
   std::unique_ptr<backends::metal::MetalDevice> gpu_;

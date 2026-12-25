@@ -51,7 +51,7 @@ size_t compare_batch(SamplerBench& sb, uint32_t vocab, const std::vector<Row>& r
   {
     sydrix::backends::metal::AutoreleaseScope pool;
     sydrix::backends::metal::CommandStream stream(gpu->queue());
-    sydrix::backends::metal::MetalOps ops(stream, sb.kernels, nullptr, sb.rt->chip_profile());
+    sydrix::backends::metal::MetalOps ops(stream, sb.kernels, nullptr);
     for (size_t r = 0; r < n; ++r) {
       const auto& p = rows[r].params;
       SdxSampleParams sp{};
@@ -102,7 +102,7 @@ TEST_CASE("generate: GPU top-k sampling equals the CPU sampler on the same logit
   if (!sb.rt || sb.rt->gpu() == nullptr) {
     SKIP("GPU runtime / metallib unavailable");
   }
-  auto kernels = sydrix::backends::metal::Kernels::load(*sb.rt->gpu(), sb.rt->chip_profile());
+  auto kernels = sydrix::backends::metal::Kernels::load(*sb.rt->gpu(), {});
   REQUIRE(kernels.is_ok());
   sb.kernels = kernels.value();
 
@@ -166,7 +166,7 @@ TEST_CASE("generate: GPU argmax and top-k break ties towards the lowest index") 
   if (!sb.rt || sb.rt->gpu() == nullptr) {
     SKIP("GPU runtime / metallib unavailable");
   }
-  auto kernels = sydrix::backends::metal::Kernels::load(*sb.rt->gpu(), sb.rt->chip_profile());
+  auto kernels = sydrix::backends::metal::Kernels::load(*sb.rt->gpu(), {});
   REQUIRE(kernels.is_ok());
   sb.kernels = kernels.value();
 

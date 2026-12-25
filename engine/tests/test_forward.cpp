@@ -10,6 +10,8 @@
 #include <string>
 #include <vector>
 
+#include "backends/metal/ops_latent.hpp"
+#include "blocks/ffn/moe.hpp"
 #include "reference/ref_forward.hpp"
 #include "support/compare.hpp"
 #include "support/engine_fixture.hpp"
@@ -48,7 +50,7 @@ std::vector<double> closest_choices(const sydrix::runtime::ExecutionPlan& plan,
   std::vector<double> closest(n_tokens, std::numeric_limits<double>::infinity());
   for (size_t li = 0; li < plan.layers.size(); ++li) {
     if (plan.layers[li].ffn == nullptr ||
-        plan.layers[li].ffn->kind() != sydrix::blocks::BlockKind::kMoe) {
+        plan.layers[li].ffn->kind() != sydrix::blocks::MoeBlock::kKind) {
       continue;
     }
     auto x = ref.taps.at(li == 0 ? "embd" : "layers." + std::to_string(li - 1) + ".out");
@@ -65,10 +67,9 @@ std::vector<double> closest_choices(const sydrix::runtime::ExecutionPlan& plan,
 // Taps (single chunk) and all-row logits (several chunks) against the CPU reference; `chunks` are
 // the sizes of the chunks of the second part, at most 512.
 void check_against_reference(const TinyConfig& c, const std::string& name,
-                             const sydrix::backends::metal::ChipProfile& chip = {},
-                             size_t n_tokens = 37,
+                             const sydrix::format::Schedule& schedule = {}, size_t n_tokens = 37,
                              const std::vector<uint32_t>& chunks = {8U, 2U, 1U}) {
-  auto fx = load_tiny(c, name, chip);
+  auto fx = load_tiny(c, name, schedule);
   if (!fx) {
     SKIP("GPU runtime / metallib unavailable");
   }
@@ -268,12 +269,12 @@ TEST_CASE("forward: mixture of experts vs CPU reference, both expert paths, ever
       // A seed without near ties between the last expert chosen and the next one: rounding may pick
       // either, and in a random model that shows in the logits.
       c.seed = 30;
-      sydrix::backends::metal::ChipProfile chip;
-      chip.gemm_min_rows.fill(sorted ? 1 : 100000);
-      chip.moe_sort_min_rows = sorted ? 1 : 100000;
+      sydrix::format::Schedule schedule;
+      schedule.add("matmul", {{"gemm_min_rows", sorted ? 1 : 100000}});
+      schedule.set("moe", "sort_min_rows", sorted ? 1 : 100000);
       check_against_reference(
           c, "fwd_moe_" + std::to_string(k.n_experts) + (sorted ? "_gemm" : "_gemv") + ".sdx",
-          chip);
+          schedule);
     }
   }
 }
@@ -603,9 +604,9 @@ TEST_CASE("attention: decode kernel matches the prefill kernel over long context
 
     // The prefill kernel, for every position. Eight tokens at a time: passes of one or two always
     // take the decode kernel, with half inputs.
-    sydrix::backends::metal::ChipProfile chip;
-    chip.attention_decode_max_rows = 0;
-    auto reference = load_tiny(c, "attn_decode.sdx", chip);
+    sydrix::format::Schedule schedule;
+    schedule.set("attention", "decode_max_rows", 0);
+    auto reference = load_tiny(c, "attn_decode.sdx", schedule);
     if (!reference) {
       SKIP("GPU runtime / metallib unavailable");
     }
@@ -620,10 +621,10 @@ TEST_CASE("attention: decode kernel matches the prefill kernel over long context
                                    })
               .is_ok());
 
-    chip.attention_decode_max_rows = 8;
+    schedule.set("attention", "decode_max_rows", 8);
     for (const bool matrix : {false, true}) {
-      chip.attention_matrix_min_keys = matrix ? 1 : 100000;
-      auto fx = load_tiny(c, "attn_decode.sdx", chip);
+      schedule.set("attention", "matrix_min_keys", matrix ? 1 : 100000);
+      auto fx = load_tiny(c, "attn_decode.sdx", schedule);
       REQUIRE(fx != nullptr);
       auto s = make_session(*fx->model, 1024);
       REQUIRE(s != nullptr);
@@ -669,9 +670,9 @@ TEST_CASE("attention: matrix prefill kernel matches the per-token kernel") {
     c.context_length = 1024;
     std::vector<std::vector<float>> logits[2];
     for (const bool matrix : {false, true}) {
-      sydrix::backends::metal::ChipProfile chip;
-      chip.attention_prefill_min_rows = matrix ? 9 : 100000;
-      auto fx = load_tiny(c, "attn_prefill.sdx", chip);
+      sydrix::format::Schedule schedule;
+      schedule.set("attention", "prefill_min_rows", matrix ? 9 : 100000);
+      auto fx = load_tiny(c, "attn_prefill.sdx", schedule);
       if (!fx) {
         SKIP("GPU runtime / metallib unavailable");
       }
@@ -707,10 +708,9 @@ TEST_CASE("session: incremental KV cache matches one-shot prefill") {
   c.rotary_dim = 32;
   // Keep every chunk size on exact matmul kernels: k_gemm rounds weights to half, and passes of one
   // or two tokens their inputs, which would drown the cache errors this test looks for.
-  sydrix::backends::metal::ChipProfile chip;
-  chip.gemm_min_rows.fill(100000);
-  chip.moe_sort_min_rows = 100000;
-  auto fx = load_tiny(c, "kv_tiny.sdx", chip);
+  sydrix::format::Schedule schedule;
+  schedule.add("matmul", {{"gemm_min_rows", 100000}});
+  auto fx = load_tiny(c, "kv_tiny.sdx", schedule);
   if (!fx) {
     SKIP("GPU runtime / metallib unavailable");
   }

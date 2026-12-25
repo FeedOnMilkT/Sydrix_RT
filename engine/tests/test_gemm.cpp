@@ -27,10 +27,10 @@
 namespace {
 
 using sydrix::backends::metal::AutoreleaseScope;
-using sydrix::backends::metal::ChipProfile;
 using sydrix::backends::metal::CommandStream;
 using sydrix::backends::metal::Kernels;
 using sydrix::backends::metal::MetalOps;
+using sydrix::format::Schedule;
 using sydrix::format::SdxDtype;
 using sydrix::runtime::Model;
 using sydrix::runtime::Runtime;
@@ -42,10 +42,10 @@ using sydrix::test::token_seq;
 
 constexpr uint32_t kNever = std::numeric_limits<uint32_t>::max();
 
-ChipProfile gemm_chip(uint32_t min_rows) {
-  ChipProfile chip;
-  chip.gemm_min_rows.fill(min_rows);
-  return chip;
+Schedule gemm_from(uint32_t min_rows) {
+  Schedule schedule;
+  schedule.add("matmul", {{"gemm_min_rows", min_rows}});
+  return schedule;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -70,7 +70,7 @@ struct KernelRig {
 };
 
 std::unique_ptr<KernelRig> make_rig() {
-  auto rt = make_runtime({});
+  auto rt = make_runtime();
   if (!rt || rt->gpu() == nullptr) {
     return nullptr;
   }
@@ -119,14 +119,15 @@ KernelResult run_matmul(KernelRig& rig, const KernelCase& c, const std::vector<u
   }
   w.parts.push_back(part);
   // The row threshold is resolved into the kernel set, so each path needs its own set.
-  const auto chip = gemm_chip(gemm_min_rows);
+  const auto schedule = gemm_from(gemm_min_rows);
   const sydrix::format::MatrixShape shape{.dtype = c.dtype,
                                           .rows = c.n,
                                           .cols = c.k,
                                           .out_width = y_stride,
                                           .stored_cols = stored_cols,
                                           .in_width = c.k};
-  auto loaded = specialized ? Kernels::load(*gpu, chip, {&shape, 1}) : Kernels::load(*gpu, chip);
+  auto loaded = specialized ? Kernels::load(*gpu, {.matrix_shapes = {shape}}, schedule)
+                            : Kernels::load(*gpu, {.any_dtype = true}, schedule);
   CHECK(loaded.is_ok());
   if (!loaded.is_ok()) {
     std::fprintf(stderr, "  kernels: %s\n", loaded.status().message().c_str());
@@ -136,7 +137,7 @@ KernelResult run_matmul(KernelRig& rig, const KernelCase& c, const std::vector<u
     w.parts[0].shape = 0;
   }
   CommandStream stream(gpu->queue());
-  MetalOps ops(stream, loaded.value(), wbuf.get(), chip, half);
+  MetalOps ops(stream, loaded.value(), wbuf.get(), half);
   ops.matmul({xbuf.get(), 0}, w, {ybuf.get(), 0}, c.rows, y_stride, c.k);
   CHECK(stream.sync().is_ok());
 
@@ -252,9 +253,8 @@ TEST_CASE("gemm: a window of a stored matrix (inner rows, first columns) vs CPU"
   }
   std::mt19937_64 rng(2027);
   Worst worst;
-  for (const SdxDtype d :
-       {SdxDtype::kF16, SdxDtype::kQ8_0, SdxDtype::kQ5_0, SdxDtype::kQ4K, SdxDtype::kQ5K,
-        SdxDtype::kQ6K}) {
+  for (const SdxDtype d : {SdxDtype::kF16, SdxDtype::kQ8_0, SdxDtype::kQ5_0, SdxDtype::kQ4K,
+                           SdxDtype::kQ5K, SdxDtype::kQ6K}) {
     for (const uint32_t n : {63U, 64U, 130U}) {
       for (const uint32_t rows : {1U, 2U, 3U, 33U}) {
         check_kernel_case(*rig, {d, n, 256, rows, 0, 1.0F, 7, 512}, rng, worst);
@@ -275,12 +275,11 @@ TEST_CASE("gemm: generic and specialized kernels vs CPU, edge tiles, K tails, st
     SdxDtype id;
     std::vector<uint32_t> ks;
   };
-  const std::vector<Dtype> dtypes = {{SdxDtype::kF16, {4, 36, 100, 256}},  // K tails: k % 32 != 0
-                                     {SdxDtype::kQ8_0, {32, 96, 256}},
-                                     {SdxDtype::kQ5_0, {32, 96, 256}},
-                                     {SdxDtype::kQ4K, {256, 768, 1280}},
-                                     {SdxDtype::kQ5K, {256, 768}},
-                                     {SdxDtype::kQ6K, {256, 512}}};
+  const std::vector<Dtype> dtypes = {
+      {SdxDtype::kF16, {4, 36, 100, 256}},  // K tails: k % 32 != 0
+      {SdxDtype::kQ8_0, {32, 96, 256}},    {SdxDtype::kQ5_0, {32, 96, 256}},
+      {SdxDtype::kQ4K, {256, 768, 1280}},  {SdxDtype::kQ5K, {256, 768}},
+      {SdxDtype::kQ6K, {256, 512}}};
   for (const auto& d : dtypes) {
     Worst worst;
     uint32_t cases = 0;
@@ -356,7 +355,7 @@ TEST_CASE("gemm: stacked matrices, each for its part of a row, vs CPU") {
       std::memcpy(xbuf->contents(), x.data(), x.size() * sizeof(float));
       for (const uint32_t gemm_min_rows : {2U, kNever}) {
         for (const bool specialized : {false, true}) {
-          const auto chip = gemm_chip(gemm_min_rows);
+          const auto schedule = gemm_from(gemm_min_rows);
           const sydrix::format::MatrixShape s{.dtype = c.dtype,
                                               .rows = g.rows,
                                               .cols = g.cols,
@@ -364,8 +363,8 @@ TEST_CASE("gemm: stacked matrices, each for its part of a row, vs CPU") {
                                               .stored_cols = g.cols,
                                               .in_width = x_width,
                                               .groups = g.groups};
-          auto kernels =
-              specialized ? Kernels::load(*gpu, chip, {&s, 1}) : Kernels::load(*gpu, chip);
+          auto kernels = specialized ? Kernels::load(*gpu, {.matrix_shapes = {s}}, schedule)
+                                     : Kernels::load(*gpu, {.any_dtype = true}, schedule);
           REQUIRE(kernels.is_ok());
           sydrix::format::MatrixPart w{.w = {0, bytes, c.dtype, true},
                                        .row0 = 0,
@@ -380,8 +379,7 @@ TEST_CASE("gemm: stacked matrices, each for its part of a row, vs CPU") {
           std::fill_n(y, want.size() + n, kSentinel);
           // Half inputs are for one and two rows; an f32 input stays possible next to them.
           CommandStream stream(gpu->queue());
-          MetalOps ops(stream, kernels.value(), weights.get(), chip,
-                       rows <= MetalOps::kHalfInputRows);
+          MetalOps ops(stream, kernels.value(), weights.get(), rows <= MetalOps::kHalfInputRows);
           ops.grouped_matmul({xbuf.get(), 0}, w, g, {ybuf.get(), 0}, rows,
                              sydrix::backends::metal::Input::kF32);
           CHECK(stream.sync().is_ok());
@@ -431,13 +429,13 @@ std::vector<float> all_logits(Model& model, std::span<const int32_t> tokens, uin
 
 void check_model(const TinyConfig& c, const std::string& name) {
   const auto path = sydrix::test::write_tiny_model(c, name + ".sdx");
-  auto with_gemm = make_runtime(gemm_chip(2));
-  auto without = make_runtime(gemm_chip(kNever));
+  auto with_gemm = make_runtime();
+  auto without = make_runtime();
   if (!with_gemm || !without) {
     SKIP("GPU runtime / metallib unavailable");
   }
-  auto a = Model::load(*with_gemm, path, {});
-  auto b = Model::load(*without, path, {});
+  auto a = Model::load(*with_gemm, path, {.schedule = gemm_from(2)});
+  auto b = Model::load(*without, path, {.schedule = gemm_from(kNever)});
   if (!a.is_ok() || !b.is_ok()) {
     std::fprintf(stderr, "  load failed: %s\n",
                  (a.is_ok() ? b.status() : a.status()).message().c_str());

@@ -5,6 +5,7 @@
 // P2.
 #include <metal_stdlib>
 
+#include "sdx_params_attention.h"
 #include "sdx_shared.h"
 
 using namespace metal;

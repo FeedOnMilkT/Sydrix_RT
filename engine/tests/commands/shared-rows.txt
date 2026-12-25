@@ -1,0 +1,429 @@
+# Apple M2 Pro
+
+## 64 tokens
+0 serial timed encoder: embed
+    k_embed_q4_k 16x32x1 threads by 16x1x1
+1 serial timed encoder: embed
+    k_embed_q4_k 16x32x1 threads by 16x1x1
+0 serial timed encoder: rmsnorm
+    k_rmsnorm 32x1x1 groups by 64x1x1
+0 serial timed encoder: unpack
+    k_unpack_q4_k 200x1x1 groups by 32x1x1
+0 serial timed encoder: to_channel_rows
+    k_to_channel_rows 32x256x1 threads by 32x32x1
+0 serial timed encoder: to_channel_rows
+    k_to_channel_rows 32x256x1 threads by 32x32x1
+0 serial timed encoder: to_channel_rows
+    k_to_channel_rows 32x256x1 threads by 32x32x1
+0 -- signal
+0 -- commit
+0 serial timed encoder: k_gemm_q4_k
+    k_gemm_q4_k:10=1 1x5x1 groups by 128x1x1
+0 -- commit
+0 -- end of turn
+0 -- wait
+0 serial timed encoder: from_channel_rows
+    k_from_channel_rows 32x200x1 threads by 32x32x1
+0 serial timed encoder: add_bias
+    k_add_bias_f32 512x32x1 threads by 256x1x1
+0 serial timed encoder: qk_prep
+    k_qk_prep 6x32x1 groups by 32x1x1
+0 serial timed encoder: k_attention
+    k_attention 4x32x1 groups by 32x1x1
+0 serial timed encoder: unpack
+    k_unpack_q4_k 33x1x1 groups by 32x1x1
+0 serial timed encoder: to_channel_rows
+    k_to_channel_rows 32x256x1 threads by 32x32x1
+0 -- signal
+0 -- commit
+0 serial timed encoder: k_gemm_q4_k
+    k_gemm_q4_k:10=1 1x4x1 groups by 128x1x1
+0 -- commit
+0 -- end of turn
+0 -- wait
+0 serial timed encoder: from_channel_rows
+    k_from_channel_rows 32x33x1 threads by 32x32x1
+0 serial timed encoder: add_rmsnorm
+    k_add_rmsnorm 32x1x1 groups by 64x1x1
+0 serial timed encoder: moe_logits
+    k_moe_logits 2x32x1 groups by 32x1x1
+0 serial timed encoder: moe_topk
+    k_moe_topk 32x1x1 groups by 32x1x1
+0 serial timed encoder: moe_sort
+    k_moe_sort 1x1x1 groups by 8x1x1
+0 serial timed encoder: k_moe_gemm_up_q4_k
+    k_moe_gemm_up_q4_k:1=512:2=256:3=512:7=256:11=256:12=1:10=0 indirect by 128x1x1
+    k_moe_gemm_up_q4_k:1=512:2=256:3=512:7=256:11=256:12=1:10=1 indirect by 128x1x1
+    k_moe_gemm_up_q4_k:1=512:2=256:3=512:7=256:11=256:12=1:10=2 indirect by 128x1x1
+0 -- commit
+0 -- end of turn
+0 serial timed encoder: k_moe_gemm_up_q4_k
+    k_moe_gemm_up_q4_k:1=512:2=256:3=512:7=256:11=256:12=1:10=0 indirect by 128x1x1
+    k_moe_gemm_up_q4_k:1=512:2=256:3=512:7=256:11=256:12=1:10=1 indirect by 128x1x1
+    k_moe_gemm_up_q4_k:1=512:2=256:3=512:7=256:11=256:12=1:10=2 indirect by 128x1x1
+0 serial timed encoder: k_moe_gemm_down_q4_k
+    k_moe_gemm_down_q4_k:1=256:2=256:3=256:7=256:11=256:12=1:10=0 indirect by 128x1x1
+    k_moe_gemm_down_q4_k:1=256:2=256:3=256:7=256:11=256:12=1:10=1 indirect by 128x1x1
+    k_moe_gemm_down_q4_k:1=256:2=256:3=256:7=256:11=256:12=1:10=2 indirect by 128x1x1
+0 serial timed encoder: moe_sum
+    k_moe_sum 64x32x1 threads by 64x1x1
+1 serial timed encoder: rmsnorm
+    k_rmsnorm 32x1x1 groups by 64x1x1
+1 serial timed encoder: to_channel_rows
+    k_to_channel_rows 32x256x1 threads by 32x32x1
+1 serial timed encoder: to_channel_rows
+    k_to_channel_rows 32x256x1 threads by 32x32x1
+1 serial timed encoder: to_channel_rows
+    k_to_channel_rows 32x256x1 threads by 32x32x1
+1 -- signal
+1 -- commit
+1 serial timed encoder: k_gemm_q4_k
+    k_gemm_q4_k:10=1 1x5x1 groups by 128x1x1
+1 -- commit
+1 -- end of turn
+1 -- wait
+1 serial timed encoder: from_channel_rows
+    k_from_channel_rows 32x200x1 threads by 32x32x1
+1 serial timed encoder: add_bias
+    k_add_bias_f32 512x32x1 threads by 256x1x1
+1 serial timed encoder: qk_prep
+    k_qk_prep 6x32x1 groups by 32x1x1
+1 serial timed encoder: k_attention
+    k_attention 4x32x1 groups by 32x1x1
+1 serial timed encoder: to_channel_rows
+    k_to_channel_rows 32x256x1 threads by 32x32x1
+1 -- signal
+1 -- commit
+1 serial timed encoder: k_gemm_q4_k
+    k_gemm_q4_k:10=1 1x4x1 groups by 128x1x1
+1 -- commit
+1 -- end of turn
+1 -- wait
+1 serial timed encoder: from_channel_rows
+    k_from_channel_rows 32x33x1 threads by 32x32x1
+1 serial timed encoder: add_rmsnorm
+    k_add_rmsnorm 32x1x1 groups by 64x1x1
+1 serial timed encoder: moe_logits
+    k_moe_logits 2x32x1 groups by 32x1x1
+1 serial timed encoder: moe_topk
+    k_moe_topk 32x1x1 groups by 32x1x1
+1 serial timed encoder: moe_sort
+    k_moe_sort 1x1x1 groups by 8x1x1
+1 serial timed encoder: k_moe_gemm_up_q4_k
+    k_moe_gemm_up_q4_k:1=512:2=256:3=512:7=256:11=256:12=1:10=0 indirect by 128x1x1
+    k_moe_gemm_up_q4_k:1=512:2=256:3=512:7=256:11=256:12=1:10=1 indirect by 128x1x1
+    k_moe_gemm_up_q4_k:1=512:2=256:3=512:7=256:11=256:12=1:10=2 indirect by 128x1x1
+1 -- commit
+1 -- end of turn
+1 serial timed encoder: k_moe_gemm_up_q4_k
+    k_moe_gemm_up_q4_k:1=512:2=256:3=512:7=256:11=256:12=1:10=0 indirect by 128x1x1
+    k_moe_gemm_up_q4_k:1=512:2=256:3=512:7=256:11=256:12=1:10=1 indirect by 128x1x1
+    k_moe_gemm_up_q4_k:1=512:2=256:3=512:7=256:11=256:12=1:10=2 indirect by 128x1x1
+1 serial timed encoder: k_moe_gemm_down_q4_k
+    k_moe_gemm_down_q4_k:1=256:2=256:3=256:7=256:11=256:12=1:10=0 indirect by 128x1x1
+    k_moe_gemm_down_q4_k:1=256:2=256:3=256:7=256:11=256:12=1:10=1 indirect by 128x1x1
+    k_moe_gemm_down_q4_k:1=256:2=256:3=256:7=256:11=256:12=1:10=2 indirect by 128x1x1
+1 serial timed encoder: moe_sum
+    k_moe_sum 64x32x1 threads by 64x1x1
+0 serial timed encoder: add_rmsnorm
+    k_add_rmsnorm 32x1x1 groups by 64x1x1
+0 serial timed encoder: unpack
+    k_unpack_q4_k 200x1x1 groups by 32x1x1
+0 serial timed encoder: to_channel_rows
+    k_to_channel_rows 32x256x1 threads by 32x32x1
+0 serial timed encoder: to_channel_rows
+    k_to_channel_rows 32x256x1 threads by 32x32x1
+0 serial timed encoder: to_channel_rows
+    k_to_channel_rows 32x256x1 threads by 32x32x1
+0 -- signal
+0 -- commit
+0 serial timed encoder: k_gemm_q4_k
+    k_gemm_q4_k:10=1 1x5x1 groups by 128x1x1
+0 -- commit
+0 -- end of turn
+0 -- wait
+0 serial timed encoder: from_channel_rows
+    k_from_channel_rows 32x200x1 threads by 32x32x1
+0 serial timed encoder: add_bias
+    k_add_bias_f32 512x32x1 threads by 256x1x1
+0 serial timed encoder: qk_prep
+    k_qk_prep 6x32x1 groups by 32x1x1
+0 serial timed encoder: k_attention
+    k_attention 4x32x1 groups by 32x1x1
+0 serial timed encoder: unpack
+    k_unpack_q4_k 33x1x1 groups by 32x1x1
+0 serial timed encoder: to_channel_rows
+    k_to_channel_rows 32x256x1 threads by 32x32x1
+0 -- signal
+0 -- commit
+0 serial timed encoder: k_gemm_q4_k
+    k_gemm_q4_k:10=1 1x4x1 groups by 128x1x1
+0 -- commit
+0 -- end of turn
+0 -- wait
+0 serial timed encoder: from_channel_rows
+    k_from_channel_rows 32x33x1 threads by 32x32x1
+1 serial timed encoder: add_rmsnorm
+    k_add_rmsnorm 32x1x1 groups by 64x1x1
+1 serial timed encoder: to_channel_rows
+    k_to_channel_rows 32x256x1 threads by 32x32x1
+1 serial timed encoder: to_channel_rows
+    k_to_channel_rows 32x256x1 threads by 32x32x1
+1 serial timed encoder: to_channel_rows
+    k_to_channel_rows 32x256x1 threads by 32x32x1
+1 -- signal
+1 -- commit
+1 serial timed encoder: k_gemm_q4_k
+    k_gemm_q4_k:10=1 1x5x1 groups by 128x1x1
+1 -- commit
+1 -- end of turn
+1 -- wait
+1 serial timed encoder: from_channel_rows
+    k_from_channel_rows 32x200x1 threads by 32x32x1
+1 serial timed encoder: add_bias
+    k_add_bias_f32 512x32x1 threads by 256x1x1
+1 serial timed encoder: qk_prep
+    k_qk_prep 6x32x1 groups by 32x1x1
+1 serial timed encoder: k_attention
+    k_attention 4x32x1 groups by 32x1x1
+1 serial timed encoder: to_channel_rows
+    k_to_channel_rows 32x256x1 threads by 32x32x1
+1 -- signal
+1 -- commit
+1 serial timed encoder: k_gemm_q4_k
+    k_gemm_q4_k:10=1 1x4x1 groups by 128x1x1
+1 -- commit
+1 -- end of turn
+1 -- wait
+1 serial timed encoder: from_channel_rows
+    k_from_channel_rows 32x33x1 threads by 32x32x1
+1 serial timed encoder: add_rmsnorm
+    k_add_rmsnorm 1x1x1 groups by 64x1x1
+1 serial timed encoder: moe_logits
+    k_moe_logits 2x1x1 groups by 32x1x1
+1 serial timed encoder: moe_topk
+    k_moe_topk 1x1x1 groups by 32x1x1
+1 serial timed encoder: k_moe_gemv_up_q4_k
+    k_moe_gemv_up_q4_k:1=512:2=256:3=512:7=256:11=256:12=1:0=2 128x4x1 groups by 64x1x1
+1 serial timed encoder: k_moe_gemv_down_q4_k
+    k_moe_gemv_down_q4_k:1=256:2=256:3=256:7=256:11=256:12=1:0=2 64x1x1 groups by 64x1x1
+1 serial timed encoder: add_rmsnorm
+    k_add_rmsnorm 1x1x1 groups by 64x1x1
+1 serial timed encoder: k_gemv_q4_k
+    k_gemv_q4_k:1=96:2=256:3=96:7=256:11=256:12=1:0=2 24x1x1 groups by 64x1x1
+0 -- commit
+1 -- commit
+
+## 128 tokens
+0 serial timed encoder: embed
+    k_embed_q4_k 16x64x1 threads by 16x1x1
+1 serial timed encoder: embed
+    k_embed_q4_k 16x64x1 threads by 16x1x1
+0 serial timed encoder: rmsnorm
+    k_rmsnorm 64x1x1 groups by 64x1x1
+0 serial timed encoder: unpack
+    k_unpack_q4_k 200x1x1 groups by 32x1x1
+0 serial timed encoder: to_channel_rows
+    k_to_channel_rows 64x256x1 threads by 32x32x1
+0 serial timed encoder: to_channel_rows
+    k_to_channel_rows 64x256x1 threads by 32x32x1
+0 serial timed encoder: to_channel_rows
+    k_to_channel_rows 64x256x1 threads by 32x32x1
+0 -- signal
+0 -- commit
+0 serial timed encoder: k_gemm_q4_k
+    k_gemm_q4_k:10=1 2x5x1 groups by 128x1x1
+0 -- commit
+0 -- end of turn
+0 -- wait
+0 serial timed encoder: from_channel_rows
+    k_from_channel_rows 64x200x1 threads by 32x32x1
+0 serial timed encoder: add_bias
+    k_add_bias_f32 512x64x1 threads by 256x1x1
+0 serial timed encoder: qk_prep
+    k_qk_prep 6x64x1 groups by 32x1x1
+0 serial timed encoder: k_attention
+    k_attention 4x64x1 groups by 32x1x1
+0 serial timed encoder: unpack
+    k_unpack_q4_k 33x1x1 groups by 32x1x1
+0 serial timed encoder: to_channel_rows
+    k_to_channel_rows 64x256x1 threads by 32x32x1
+0 -- signal
+0 -- commit
+0 serial timed encoder: k_gemm_q4_k
+    k_gemm_q4_k:10=1 2x4x1 groups by 128x1x1
+0 -- commit
+0 -- end of turn
+0 -- wait
+0 serial timed encoder: from_channel_rows
+    k_from_channel_rows 64x33x1 threads by 32x32x1
+0 serial timed encoder: add_rmsnorm
+    k_add_rmsnorm 64x1x1 groups by 64x1x1
+0 serial timed encoder: moe_logits
+    k_moe_logits 2x64x1 groups by 32x1x1
+0 serial timed encoder: moe_topk
+    k_moe_topk 64x1x1 groups by 32x1x1
+0 serial timed encoder: moe_sort
+    k_moe_sort 1x1x1 groups by 8x1x1
+0 serial timed encoder: k_moe_gemm_up_q4_k
+    k_moe_gemm_up_q4_k:1=512:2=256:3=512:7=256:11=256:12=1:10=0 indirect by 128x1x1
+    k_moe_gemm_up_q4_k:1=512:2=256:3=512:7=256:11=256:12=1:10=1 indirect by 128x1x1
+    k_moe_gemm_up_q4_k:1=512:2=256:3=512:7=256:11=256:12=1:10=2 indirect by 128x1x1
+0 -- commit
+0 -- end of turn
+0 serial timed encoder: k_moe_gemm_up_q4_k
+    k_moe_gemm_up_q4_k:1=512:2=256:3=512:7=256:11=256:12=1:10=0 indirect by 128x1x1
+    k_moe_gemm_up_q4_k:1=512:2=256:3=512:7=256:11=256:12=1:10=1 indirect by 128x1x1
+    k_moe_gemm_up_q4_k:1=512:2=256:3=512:7=256:11=256:12=1:10=2 indirect by 128x1x1
+0 serial timed encoder: k_moe_gemm_down_q4_k
+    k_moe_gemm_down_q4_k:1=256:2=256:3=256:7=256:11=256:12=1:10=0 indirect by 128x1x1
+    k_moe_gemm_down_q4_k:1=256:2=256:3=256:7=256:11=256:12=1:10=1 indirect by 128x1x1
+    k_moe_gemm_down_q4_k:1=256:2=256:3=256:7=256:11=256:12=1:10=2 indirect by 128x1x1
+0 serial timed encoder: moe_sum
+    k_moe_sum 64x64x1 threads by 64x1x1
+1 serial timed encoder: rmsnorm
+    k_rmsnorm 64x1x1 groups by 64x1x1
+1 serial timed encoder: to_channel_rows
+    k_to_channel_rows 64x256x1 threads by 32x32x1
+1 serial timed encoder: to_channel_rows
+    k_to_channel_rows 64x256x1 threads by 32x32x1
+1 serial timed encoder: to_channel_rows
+    k_to_channel_rows 64x256x1 threads by 32x32x1
+1 -- signal
+1 -- commit
+1 serial timed encoder: k_gemm_q4_k
+    k_gemm_q4_k:10=1 2x5x1 groups by 128x1x1
+1 -- commit
+1 -- end of turn
+1 -- wait
+1 serial timed encoder: from_channel_rows
+    k_from_channel_rows 64x200x1 threads by 32x32x1
+1 serial timed encoder: add_bias
+    k_add_bias_f32 512x64x1 threads by 256x1x1
+1 serial timed encoder: qk_prep
+    k_qk_prep 6x64x1 groups by 32x1x1
+1 serial timed encoder: k_attention
+    k_attention 4x64x1 groups by 32x1x1
+1 serial timed encoder: to_channel_rows
+    k_to_channel_rows 64x256x1 threads by 32x32x1
+1 -- signal
+1 -- commit
+1 serial timed encoder: k_gemm_q4_k
+    k_gemm_q4_k:10=1 2x4x1 groups by 128x1x1
+1 -- commit
+1 -- end of turn
+1 -- wait
+1 serial timed encoder: from_channel_rows
+    k_from_channel_rows 64x33x1 threads by 32x32x1
+1 serial timed encoder: add_rmsnorm
+    k_add_rmsnorm 64x1x1 groups by 64x1x1
+1 serial timed encoder: moe_logits
+    k_moe_logits 2x64x1 groups by 32x1x1
+1 serial timed encoder: moe_topk
+    k_moe_topk 64x1x1 groups by 32x1x1
+1 serial timed encoder: moe_sort
+    k_moe_sort 1x1x1 groups by 8x1x1
+1 serial timed encoder: k_moe_gemm_up_q4_k
+    k_moe_gemm_up_q4_k:1=512:2=256:3=512:7=256:11=256:12=1:10=0 indirect by 128x1x1
+    k_moe_gemm_up_q4_k:1=512:2=256:3=512:7=256:11=256:12=1:10=1 indirect by 128x1x1
+    k_moe_gemm_up_q4_k:1=512:2=256:3=512:7=256:11=256:12=1:10=2 indirect by 128x1x1
+1 -- commit
+1 -- end of turn
+1 serial timed encoder: k_moe_gemm_up_q4_k
+    k_moe_gemm_up_q4_k:1=512:2=256:3=512:7=256:11=256:12=1:10=0 indirect by 128x1x1
+    k_moe_gemm_up_q4_k:1=512:2=256:3=512:7=256:11=256:12=1:10=1 indirect by 128x1x1
+    k_moe_gemm_up_q4_k:1=512:2=256:3=512:7=256:11=256:12=1:10=2 indirect by 128x1x1
+1 serial timed encoder: k_moe_gemm_down_q4_k
+    k_moe_gemm_down_q4_k:1=256:2=256:3=256:7=256:11=256:12=1:10=0 indirect by 128x1x1
+    k_moe_gemm_down_q4_k:1=256:2=256:3=256:7=256:11=256:12=1:10=1 indirect by 128x1x1
+    k_moe_gemm_down_q4_k:1=256:2=256:3=256:7=256:11=256:12=1:10=2 indirect by 128x1x1
+1 serial timed encoder: moe_sum
+    k_moe_sum 64x64x1 threads by 64x1x1
+0 serial timed encoder: add_rmsnorm
+    k_add_rmsnorm 64x1x1 groups by 64x1x1
+0 serial timed encoder: unpack
+    k_unpack_q4_k 200x1x1 groups by 32x1x1
+0 serial timed encoder: to_channel_rows
+    k_to_channel_rows 64x256x1 threads by 32x32x1
+0 serial timed encoder: to_channel_rows
+    k_to_channel_rows 64x256x1 threads by 32x32x1
+0 serial timed encoder: to_channel_rows
+    k_to_channel_rows 64x256x1 threads by 32x32x1
+0 -- signal
+0 -- commit
+0 serial timed encoder: k_gemm_q4_k
+    k_gemm_q4_k:10=1 2x5x1 groups by 128x1x1
+0 -- commit
+0 -- end of turn
+0 -- wait
+0 serial timed encoder: from_channel_rows
+    k_from_channel_rows 64x200x1 threads by 32x32x1
+0 serial timed encoder: add_bias
+    k_add_bias_f32 512x64x1 threads by 256x1x1
+0 serial timed encoder: qk_prep
+    k_qk_prep 6x64x1 groups by 32x1x1
+0 serial timed encoder: k_attention
+    k_attention 4x64x1 groups by 32x1x1
+0 serial timed encoder: unpack
+    k_unpack_q4_k 33x1x1 groups by 32x1x1
+0 serial timed encoder: to_channel_rows
+    k_to_channel_rows 64x256x1 threads by 32x32x1
+0 -- signal
+0 -- commit
+0 serial timed encoder: k_gemm_q4_k
+    k_gemm_q4_k:10=1 2x4x1 groups by 128x1x1
+0 -- commit
+0 -- end of turn
+0 -- wait
+0 serial timed encoder: from_channel_rows
+    k_from_channel_rows 64x33x1 threads by 32x32x1
+1 serial timed encoder: add_rmsnorm
+    k_add_rmsnorm 64x1x1 groups by 64x1x1
+1 serial timed encoder: to_channel_rows
+    k_to_channel_rows 64x256x1 threads by 32x32x1
+1 serial timed encoder: to_channel_rows
+    k_to_channel_rows 64x256x1 threads by 32x32x1
+1 serial timed encoder: to_channel_rows
+    k_to_channel_rows 64x256x1 threads by 32x32x1
+1 -- signal
+1 -- commit
+1 serial timed encoder: k_gemm_q4_k
+    k_gemm_q4_k:10=1 2x5x1 groups by 128x1x1
+1 -- commit
+1 -- end of turn
+1 -- wait
+1 serial timed encoder: from_channel_rows
+    k_from_channel_rows 64x200x1 threads by 32x32x1
+1 serial timed encoder: add_bias
+    k_add_bias_f32 512x64x1 threads by 256x1x1
+1 serial timed encoder: qk_prep
+    k_qk_prep 6x64x1 groups by 32x1x1
+1 serial timed encoder: k_attention
+    k_attention 4x64x1 groups by 32x1x1
+1 serial timed encoder: to_channel_rows
+    k_to_channel_rows 64x256x1 threads by 32x32x1
+1 -- signal
+1 -- commit
+1 serial timed encoder: k_gemm_q4_k
+    k_gemm_q4_k:10=1 2x4x1 groups by 128x1x1
+1 -- commit
+1 -- end of turn
+1 -- wait
+1 serial timed encoder: from_channel_rows
+    k_from_channel_rows 64x33x1 threads by 32x32x1
+1 serial timed encoder: add_rmsnorm
+    k_add_rmsnorm 1x1x1 groups by 64x1x1
+1 serial timed encoder: moe_logits
+    k_moe_logits 2x1x1 groups by 32x1x1
+1 serial timed encoder: moe_topk
+    k_moe_topk 1x1x1 groups by 32x1x1
+1 serial timed encoder: k_moe_gemv_up_q4_k
+    k_moe_gemv_up_q4_k:1=512:2=256:3=512:7=256:11=256:12=1:0=2 128x4x1 groups by 64x1x1
+1 serial timed encoder: k_moe_gemv_down_q4_k
+    k_moe_gemv_down_q4_k:1=256:2=256:3=256:7=256:11=256:12=1:0=2 64x1x1 groups by 64x1x1
+1 serial timed encoder: add_rmsnorm
+    k_add_rmsnorm 1x1x1 groups by 64x1x1
+1 serial timed encoder: k_gemv_q4_k
+    k_gemv_q4_k:1=96:2=256:3=96:7=256:11=256:12=1:0=2 24x1x1 groups by 64x1x1
+0 -- commit
+1 -- commit

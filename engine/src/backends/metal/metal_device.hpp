@@ -12,6 +12,8 @@
 
 namespace sydrix::backends::metal {
 
+class CommandLog;
+
 // RAII autorelease pool for metal-cpp calls that return autoreleased objects.
 class AutoreleaseScope {
  public:
@@ -42,7 +44,6 @@ class MetalDevice {
 
   [[nodiscard]] MTL::Device* device() const { return device_.get(); }
   [[nodiscard]] MTL::CommandQueue* queue() const { return queue_.get(); }
-  // A second one, for work that must go on while the first one waits for an event.
   [[nodiscard]] uint64_t max_buffer_bytes() const { return device_->maxBufferLength(); }
   // Bytes of every Metal allocation of this process on the device (buffers, pipelines, heaps),
   // what the MemoryLedger is checked against in tests.
@@ -60,6 +61,14 @@ class MetalDevice {
   };
   Result<MTL::ComputePipelineState*> pipeline(const std::string& name,
                                               std::span<const Constant> constants);
+  // Its name with the constants it was made with, as "k_gemv_q4_0:3=64"; "?" if it is not from
+  // here. Slow: for logs and tests.
+  [[nodiscard]] std::string pipeline_name(const MTL::ComputePipelineState* pso) const;
+  [[nodiscard]] size_t pipelines() const { return pipelines_.size(); }
+
+  // Forward passes write what they encode into it; null (the default): nowhere.
+  void set_command_log(CommandLog* log) { command_log_ = log; }
+  [[nodiscard]] CommandLog* command_log() const { return command_log_; }
 
   // Shared-storage buffer (CPU and GPU see the same memory). kOutOfMemory on failure.
   Result<NS::SharedPtr<MTL::Buffer>> new_buffer(uint64_t bytes);
@@ -83,6 +92,7 @@ class MetalDevice {
   NS::SharedPtr<MTL::Library> library_;
   std::string library_error_;
   std::unordered_map<std::string, NS::SharedPtr<MTL::ComputePipelineState>> pipelines_;
+  CommandLog* command_log_ = nullptr;
 };
 
 }  // namespace sydrix::backends::metal

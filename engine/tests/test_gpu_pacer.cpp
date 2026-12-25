@@ -63,6 +63,33 @@ TEST_CASE("pacer: learns the layer cost and grows the chunk up to the limit") {
   CHECK(p.layers_per_cb(kDecode, 0.004) == 3);
 }
 
+TEST_CASE("pacer: starts with the chunk that the measured times allow") {
+  // Like a mixture of experts: 3 ms per layer whatever the chunk, and 50 us per token.
+  std::vector<sydrix::format::PassTime> measured;
+  for (const uint32_t n : {64U, 128U, 256U, 512U}) {
+    measured.push_back({n, 10 * (3.0 + n * 0.05)});
+  }
+  GpuPacer p(10, 512, measured, 0.050);
+  CHECK(p.prefill_chunk() == 512);                   // 28.6 ms per layer
+  CHECK(p.layers_per_cb(prefill(512), 0.050) == 1);  // and no more in one command buffer
+  CHECK(p.layers_per_cb(prefill(64), 0.050) == 6);
+  CHECK(p.layers_per_cb(kDecode, 0.050) == 0);  // nobody has measured that
+  // 3.2 ms are 33 tokens, by the cost of the smallest chunk that was measured.
+  CHECK(GpuPacer(10, 512, measured, 0.004).prefill_chunk() == 33);
+  CHECK(GpuPacer(10, 100, measured, 0.050).prefill_chunk() == 100);  // max_rows
+  // Without a limit or a measurement as ever.
+  CHECK(GpuPacer(10, 512, measured, 0.0).prefill_chunk() == 64);
+  CHECK(GpuPacer(10, 512, {}, 0.050).prefill_chunk() == 64);
+  // What it was told is only where it starts: this machine turns out to be four times as slow.
+  for (int i = 0; i < 12; ++i) {
+    p.observe(prefill(p.prefill_chunk()), pass(4 * 10 * (3e-3 + p.prefill_chunk() * 50e-6)), 0.050);
+  }
+  CHECK(p.prefill_chunk() < 200);
+  GpuPacer blocked(10, 512, measured, 0.050);
+  CHECK(blocked.observe(kDecode, pass(0.0, 0.600), 0.050));
+  CHECK(blocked.prefill_chunk() == 256);
+}
+
 TEST_CASE("pacer: small chunks do not hold back large ones, and the other way round") {
   // Like a mixture of experts: 3 ms per layer whatever the chunk, and 50 us per token.
   GpuPacer p(28, 512);
@@ -135,6 +162,33 @@ TEST_CASE("pacer: shared chunks may take twice the limit, and are tried again af
     }
     CHECK(passes == 16);
     CHECK(q->layers_per_cb(shared, 0.004) == 1);  // what made it stop is forgotten
+  }
+}
+
+TEST_CASE("gpu_pacing: a session starts from the times in the model's schedule") {
+  TinyConfig c;
+  c.context_length = 256;
+  const auto path = write_tiny_model(c, "gpu_pacing_times.sdx");
+  auto rt = make_runtime();
+  if (!rt) {
+    SKIP("GPU runtime / metallib unavailable");
+  }
+  sydrix::runtime::Pacing pacing;
+  pacing.max_command_buffer_us = 50000;
+  rt->set_pacing(pacing);
+  SessionOptions o;
+  o.max_context = 256;
+  for (const bool measured : {false, true}) {
+    sydrix::runtime::LoadOptions with;
+    with.schedule.emplace();
+    if (measured) {
+      with.schedule->set("passes", "prefill_ms", {{64U, 1.0}, {256U, 2.0}});
+    }
+    auto model = Model::load(*rt, path, with);
+    REQUIRE(model.is_ok());
+    auto s = Session::create(*model.value(), o);
+    REQUIRE(s.is_ok());
+    CHECK((s.value()->adaptive_prefill_chunk() > 64) == measured);
   }
 }
 

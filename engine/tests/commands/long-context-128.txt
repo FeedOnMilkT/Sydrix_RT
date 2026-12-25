@@ -1,0 +1,57 @@
+# Apple M2 Pro
+
+## 1 token behind 1000
+0 serial encoder: embed
+    k_embed_q8_0 16x1x1 threads by 16x1x1
+0 then: rmsnorm
+    k_rmsnorm:8=1 1x1x1 groups by 64x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=1024:2=256:3=1024:7=256:11=256:12=1:0=4:8=1 128x1x1 groups by 64x1x1
+0 then: add_bias
+    k_add_bias_f32 1024x1x1 threads by 256x1x1
+0 then: k_attention_token
+    k_attention_token:4=4:5=2:6=128:8=1 2x1x1 groups by 896x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=256:2=512:3=256:7=512:11=512:12=1:0=4:8=1 32x1x1 groups by 64x1x1
+0 then: add_rmsnorm
+    k_add_rmsnorm:8=1 1x1x1 groups by 64x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=1024:2=256:3=1024:7=256:11=256:12=1:0=4:8=1 128x1x1 groups by 64x1x1
+0 then: swiglu
+    k_swiglu_f32:8=1 512x1x1 threads by 256x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=256:2=512:3=256:7=512:11=512:12=1:0=4:8=1 32x1x1 groups by 64x1x1
+0 then: add_rmsnorm
+    k_add_rmsnorm:8=1 1x1x1 groups by 64x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=96:2=256:3=96:7=256:11=256:12=1:0=4:8=1 12x1x1 groups by 64x1x1
+0 -- commit
+
+## 1 token behind 2050
+0 serial encoder: embed
+    k_embed_q8_0 16x1x1 threads by 16x1x1
+0 then: rmsnorm
+    k_rmsnorm:8=1 1x1x1 groups by 64x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=1024:2=256:3=1024:7=256:11=256:12=1:0=4:8=1 128x1x1 groups by 64x1x1
+0 then: add_bias
+    k_add_bias_f32 1024x1x1 threads by 256x1x1
+0 then: k_attention_token_matrix
+    k_attention_token_matrix_128:4=4:5=2:6=128:8=1 128x1x1 groups by 32x1x1
+0 then: k_attention_token_merge
+    k_attention_token_merge:4=4:5=2:6=128:8=1 4x1x1 groups by 32x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=256:2=512:3=256:7=512:11=512:12=1:0=4:8=1 32x1x1 groups by 64x1x1
+0 then: add_rmsnorm
+    k_add_rmsnorm:8=1 1x1x1 groups by 64x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=1024:2=256:3=1024:7=256:11=256:12=1:0=4:8=1 128x1x1 groups by 64x1x1
+0 then: swiglu
+    k_swiglu_f32:8=1 512x1x1 threads by 256x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=256:2=512:3=256:7=512:11=512:12=1:0=4:8=1 32x1x1 groups by 64x1x1
+0 then: add_rmsnorm
+    k_add_rmsnorm:8=1 1x1x1 groups by 64x1x1
+0 then: k_gemv_q8_0
+    k_gemv_q8_0:1=96:2=256:3=96:7=256:11=256:12=1:0=4:8=1 12x1x1 groups by 64x1x1
+0 -- commit

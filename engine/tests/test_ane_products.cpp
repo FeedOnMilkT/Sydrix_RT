@@ -26,6 +26,7 @@
 #include "runtime/execution_plan.hpp"
 #include "runtime/memory_estimate.hpp"
 #include "runtime/model_source.hpp"
+#include "support/command_record.hpp"
 #include "support/compare.hpp"
 #include "support/engine_fixture.hpp"
 #include "test_harness.hpp"
@@ -251,6 +252,15 @@ json manifest(json sets) {
           {"sets", std::move(sets)}};
 }
 
+// As calibration leaves it for the engine.
+json schedule_with(json plan) {
+  plan["weight_bits"] = 8;
+  return {{"format", "sydrix-schedule"},
+          {"version", 1},
+          {"sections", json::object()},
+          {"neural_engine", std::move(plan)}};
+}
+
 struct Pair {
   std::unique_ptr<sydrix::runtime::Runtime> runtime;
   std::unique_ptr<sydrix::runtime::Model> plain, shared;
@@ -268,10 +278,9 @@ std::unique_ptr<Pair> load_pair(const TinyConfig& c, const std::string& stem, co
   }
   const auto path = sydrix::test::write_tiny_model(c, stem + ".sdx");
   const auto calib = sydrix::test::test_tmp_dir() / (stem + "_calib");
-  const auto dir = calib / "ane" / stem / "fake-8bit";
   std::filesystem::remove_all(calib);
-  std::filesystem::create_directories(dir);
-  std::ofstream(dir / "products.json") << m.dump();
+  std::filesystem::create_directories(calib);
+  std::ofstream(calib / (stem + ".schedule.json")) << schedule_with(m).dump();
   sydrix::runtime::LoadOptions with;
   with.calib_dir = calib;
   with.ane_weight_bits = 8;
@@ -361,8 +370,8 @@ TEST_CASE("ane products: a shared prefill matches the GPU alone") {
   }
 }
 
-TEST_CASE("ane products: a graph takes the first rows of a matrix, the GPU the others") {
-  const TinyConfig c = mixture(SdxDtype::kQ4K, SdxDtype::kQ8_0);
+// Graphs that take the first rows of the matrices only, the GPU the others.
+json rows_manifest(const TinyConfig& c) {
   json m = manifest({product_set(c, kTokens, kTokens, kMinTokens, 0)});
   m["version"] = 5;
   auto& graphs = m["sets"][0]["graphs"];
@@ -372,7 +381,12 @@ TEST_CASE("ane products: a graph takes the first rows of a matrix, the GPU the o
     g["rows"] = rows;
     g["groups"] = groups;
   }
-  if (!matches_alone(c, "products_rows", m)) {
+  return m;
+}
+
+TEST_CASE("ane products: a graph takes the first rows of a matrix, the GPU the others") {
+  const TinyConfig c = mixture(SdxDtype::kQ4K, SdxDtype::kQ8_0);
+  if (!matches_alone(c, "products_rows", rows_manifest(c))) {
     SKIP("GPU runtime / metallib / Neural Engine unavailable");
   }
 }
@@ -386,6 +400,29 @@ TEST_CASE("ane products: two chunks at once compute what they compute one after 
   for (const uint32_t second : {1U, 7U, 31U, 32U}) {
     const auto tokens = token_seq(32 + second, c.vocab, 7);
     CHECK(prefill(*fx->shared, tokens) == prefill(*fx->shared, tokens, 32));
+  }
+}
+
+TEST_CASE("ane products: a shared pass has the GPU do what its record says") {
+  TinyConfig c = mixture(SdxDtype::kQ4K, SdxDtype::kQ4K);
+  c.n_layers = 2;
+  for (const auto& [name, graphs] :
+       {std::pair{"shared-experts", manifest({product_set(c, kTokens, kTokens, 1, 2)})},
+        std::pair{"shared-rows", rows_manifest(c)}}) {
+    auto fx = load_pair(c, "products_commands", graphs);
+    if (!fx) {
+      SKIP("GPU runtime / metallib / Neural Engine unavailable");
+    }
+    const auto tokens = token_seq(2 * kTokens, c.vocab, 5);
+    sydrix::test::CommandRecord record(*fx->runtime, name);
+    for (const uint32_t n : {kTokens, 2 * kTokens}) {
+      record.add(std::to_string(n) + " tokens", [&] {
+        g_runs = 0;
+        prefill(*fx->shared, std::span(tokens).first(n));
+        CHECK(g_runs > 0);
+      });
+    }
+    record.check();
   }
 }
 
@@ -604,6 +641,67 @@ TEST_CASE("ane products: a session's state goes first, then the fastest graphs t
   CHECK(ledger.usage().of(MemCategory::kNeuralEngine) == both);
 }
 
+TEST_CASE("ane products: the plan is in the schedule, or in a file of its own as it used to be") {
+  const TinyConfig c = mixture(SdxDtype::kQ8_0, SdxDtype::kQ8_0);
+  const auto calib = sydrix::test::test_tmp_dir() / "products_places";
+  const auto dir = calib / "ane" / "products_places" / "fake-8bit";
+  std::filesystem::remove_all(calib);
+  std::filesystem::create_directories(dir);
+  const json one = manifest({product_set(c, 32, 64, 16, 1)});
+  const json two = manifest({product_set(c, 32, 64, 16, 1), product_set(c, 64, 64, 65, 2)});
+  // The sets that are found; 0: nothing.
+  const auto sets = [&](const json& plan, uint32_t bits = 8) -> size_t {
+    const auto found = sydrix::runtime::find_products(plan, dir.parent_path(), bits, kFake);
+    CHECK((!found || found->dir == dir));
+    return found ? found->manifest.sets.size() : 0;
+  };
+  const auto in_schedule = [](const json& plan) {  // as it is read from a file
+    return json::parse(schedule_with(plan).dump())["neural_engine"];
+  };
+  CHECK(sets(json()) == 0);
+  CHECK(sets(in_schedule(two)) == 2);
+  std::ofstream(dir / "products.json") << one.dump();
+  CHECK(sets(json()) == 1);
+  CHECK(sets(in_schedule(two)) == 2);  // the newer one
+  CHECK(sets(in_schedule(two), 4) == 0);
+  json other = in_schedule(two);
+  other["framework"] = "another";
+  CHECK(sets(other) == 0);
+  json broken = in_schedule(two);
+  broken["wake_ms"] = "long";
+  CHECK(sets(broken) == 0);
+
+  // A caller that says how the GPU works still gets the Neural Engine's part.
+  auto runtime = sydrix::test::make_runtime();
+  if (!runtime || (runtime->device_info().available_units & sydrix::runtime::kUnitAne) == 0) {
+    SKIP("GPU runtime / Neural Engine unavailable");
+  }
+  const auto path = sydrix::test::write_tiny_model(c, "products_places.sdx");
+  std::ofstream(calib / "products_places.schedule.json") << schedule_with(two).dump();
+  sydrix::runtime::LoadOptions with;
+  with.calib_dir = calib;
+  with.ane_weight_bits = 8;
+  with.ane_frameworks = kFake;
+  with.schedule.emplace();
+  with.schedule->set("passes", "side_by_side", 1);
+  const auto source = sydrix::runtime::find_model(*runtime, path, with);
+  REQUIRE(source.is_ok());
+  CHECK(source.value().schedule.sections().contains("passes"));
+  REQUIRE(source.value().products.has_value());
+  CHECK(source.value().products->manifest.sets.size() == 2);
+
+  // Numbers for the GPU that this engine does not know say nothing against the Neural Engine's.
+  json file = schedule_with(two);
+  file["sections"]["passes"]["of_later"] = 1;
+  std::ofstream(calib / "products_places.schedule.json") << file.dump();
+  with.schedule.reset();
+  auto model = sydrix::runtime::Model::load(*runtime, path, with);
+  REQUIRE(model.is_ok());
+  CHECK(make_session(*model.value(), 512) != nullptr);  // loads the graphs
+  REQUIRE(model.value()->products() != nullptr);
+  CHECK(model.value()->products()->sets() == 2);
+}
+
 TEST_CASE("ane products: products.json is checked") {
   const TinyConfig c = mixture(SdxDtype::kQ8_0, SdxDtype::kQ8_0);
   const auto path = sydrix::test::test_tmp_dir() / "products_check.json";
@@ -741,6 +839,7 @@ TEST_CASE("command stream: two streams take turns on one queue") {
 
 TEST_CASE("command stream: the driver does not join the ops of a shared queue") {
   using sydrix::backends::metal::CommandStream;
+  using sydrix::backends::metal::Encoding;
   using sydrix::backends::metal::Interleaver;
   auto runtime = sydrix::test::make_runtime();
   if (!runtime) {
@@ -755,10 +854,11 @@ TEST_CASE("command stream: the driver does not join the ops of a shared queue") 
   // Metal hands out the same encoder again, label and all, when it joins two.
   const auto* name = NS::String::string("first", NS::UTF8StringEncoding);
   Interleaver order(queue.get(), /*lead=*/2);
-  CommandStream shared(queue.get(), &order, 0, nullptr);
-  shared.time_waits(samples.value().get());
-  shared.begin("a")->setLabel(name);
-  CHECK(shared.begin("b")->label() == nullptr);
+  CommandStream shared(
+      queue.get(),
+      {.encoding = Encoding::kShared, .samples = samples.value().get(), .order = &order});
+  shared.begin("a")->raw()->setLabel(name);
+  CHECK(shared.begin("b")->raw()->label() == nullptr);
   shared.commit();
   order.close(0);
   order.close(1);
@@ -767,6 +867,7 @@ TEST_CASE("command stream: the driver does not join the ops of a shared queue") 
 
 TEST_CASE("command stream: ops that are kept apart outlast the room for their times") {
   using sydrix::backends::metal::CommandStream;
+  using sydrix::backends::metal::Encoding;
   auto runtime = sydrix::test::make_runtime();
   if (!runtime) {
     SKIP("GPU runtime / metallib unavailable");
@@ -779,12 +880,10 @@ TEST_CASE("command stream: ops that are kept apart outlast the room for their ti
   sydrix::backends::metal::AutoreleaseScope pool;
   const auto* name = NS::String::string("before", NS::UTF8StringEncoding);
   for (const bool apart : {false, true}) {
-    CommandStream stream(queue.get(), 0, nullptr);
-    if (apart) {
-      stream.keep_apart(samples.value().get());
-    }
+    CommandStream stream(queue.get(), {.encoding = apart ? Encoding::kApart : Encoding::kJoined,
+                                       .samples = apart ? samples.value().get() : nullptr});
     for (int op = 0; op < 9; ++op) {  // more than there is room for
-      auto* encoder = stream.begin("op");
+      auto* encoder = stream.begin("op")->raw();
       CHECK((encoder->label() == nullptr) == (apart || op == 0));
       encoder->setLabel(name);
     }
@@ -981,9 +1080,11 @@ TEST_CASE("ane products: the rows of a matrix of two parts, cut through their bo
   constexpr uint32_t kFirst = 40;  // rows of the first part; the second has 60
   MatrixRef m;
   m.parts.push_back({.w = {.offset = 0, .bytes = 1, .dtype = SdxDtype::kQ8_0, .present = true},
-                     .row0 = 0, .rows = kFirst});
+                     .row0 = 0,
+                     .rows = kFirst});
   m.parts.push_back({.w = {.offset = 1000, .bytes = 1, .dtype = SdxDtype::kF16, .present = true},
-                     .row0 = kFirst, .rows = 60});
+                     .row0 = kFirst,
+                     .rows = 60});
   const auto cut = [&](uint32_t first, uint32_t rows) {
     MatrixRef out;
     sydrix::format::append_rows(m, kCols, first, rows, first, out);

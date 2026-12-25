@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/sdx_params_mamba2.h"
 #include "common/sdx_shared.h"
 #include "core/arch_descriptor.hpp"
 #include "core/xxh64.hpp"

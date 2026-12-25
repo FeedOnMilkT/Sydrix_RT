@@ -103,7 +103,7 @@ uint64_t Mamba2Block::scratch_bytes(uint32_t rows) const {
 
 Status Mamba2Block::bind(WeightBinder& binder, const std::string& layer) {
   const std::string prefix = layer + "attn.";
-  binder.uses(backends::metal::OpSet::kMamba2);
+  binder.uses(backends::metal::kMamba2Ops);
   if (auto st = binder.matrix(prefix + "proj", p_.proj_width(), hidden_, w_.proj); !st.is_ok()) {
     return st;
   }
@@ -137,7 +137,7 @@ void Mamba2Block::encode(backends::metal::MetalOps& ops, const BlockIo& io) cons
   if (io.unit != nullptr) {
     io.unit->begin_state();
   }
-  ops.mamba2(proj, w_.state, io.carry_in, io.carry_out, scratch, y, spec_, io.rows, io.pos0 == 0);
+  mamba2(ops, proj, w_.state, io.carry_in, io.carry_out, scratch, y, spec_, io.rows, io.pos0 == 0);
   if (io.unit != nullptr) {
     io.unit->end_state();
   }

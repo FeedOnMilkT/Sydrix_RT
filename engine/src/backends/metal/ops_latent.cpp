@@ -1,13 +1,52 @@
-// MetalOps of gated multi-head latent attention (k_latent.metal).
+#include "backends/metal/ops_latent.hpp"
+
 #include <algorithm>
+#include <array>
 #include <limits>
+#include <string>
 
 #include "backends/metal/encode.hpp"
-#include "backends/metal/ops.hpp"
+#include "common/sdx_shared.h"
 
 namespace sydrix::backends::metal {
 
 namespace {
+
+struct LatentKernels {
+  InputKernel prep;
+  MTL::ComputePipelineState* queries = nullptr;
+  // By 16 or 32 rows per tile; `few`: for few rows, with the keys in slices.
+  std::array<MTL::ComputePipelineState*, 2> attention{};
+  std::array<MTL::ComputePipelineState*, 2> attention_few{};
+  InputKernel merge;
+  MTL::ComputePipelineState* unfolded_queries = nullptr;
+  MTL::ComputePipelineState* unfold = nullptr;
+  MTL::ComputePipelineState* unfolded_attention = nullptr;
+  MTL::ComputePipelineState* weights[format::kDtypeCount] = {};
+};
+
+void load(KernelLoader& l, format::Params& /*tuning*/, LatentKernels& k) {
+  constexpr uint32_t kThreads = SDX_LATENT_SGS * kSimdWidth;
+  const uint32_t line = l.line_threads();
+  l.get("k_latent_prep", kSimdWidth, k.prep);
+  l.get("k_latent_queries", line, k.queries);
+  l.get("k_latent_attention_16", kThreads, k.attention[0]);
+  l.get("k_latent_attention_32", kThreads, k.attention[1]);
+  l.get("k_latent_attention_few_16", kThreads, k.attention_few[0]);
+  l.get("k_latent_attention_few_32", kThreads, k.attention_few[1]);
+  l.get("k_latent_merge", kSimdWidth, k.merge);
+  l.get("k_latent_unfolded_queries", line, k.unfolded_queries);
+  l.get("k_latent_unfold", kSimdWidth, k.unfold);
+  l.get("k_latent_unfolded_attention", kThreads, k.unfolded_attention);
+  for (const auto dtype : l.dtypes()) {
+    l.get("k_latent_weights_" + std::string(format::traits(dtype).name), kSimdWidth,
+          k.weights[format::index_of(dtype)]);
+  }
+}
+
+const LatentKernels& of(const MetalOps& ops) {
+  return ops.kernels<LatentKernels>(kLatentAttentionOps);
+}
 
 // Up to so many tiles of rows do not keep the GPU busy, whatever the number of keys.
 constexpr uint32_t kFewTiles = 4;
@@ -44,6 +83,8 @@ uint64_t pairs_of(uint32_t rows, uint32_t pos0) { return pairs_below(rows, pos0,
 
 }  // namespace
 
+const OpFamily kLatentAttentionOps = {"latent_attention", &load_family<LatentKernels, &load>};
+
 bool LatentSpec::unfolds(uint32_t rows, uint32_t pos0) const {
   const uint64_t folded = 2ULL * kv_rank + rotary_dim;  // multiplications per pair
   const uint64_t unfolded = uint64_t{nope_dim} + rotary_dim + v_dim;
@@ -71,36 +112,36 @@ uint64_t LatentSpec::unfolded_bytes_fixed() const {
   return width * (kv_rank * sizeof(float) + SDX_LATENT_SLAB * sizeof(uint16_t));
 }
 
-void MetalOps::latent_prep(BufView down, const format::WeightRef& q_norm,
-                           const format::WeightRef& kv_norm, BufView inv_freq, BufView cache,
-                           BufView q_latent, const LatentSpec& spec, uint32_t rows, uint32_t pos0) {
-  auto* e = stream_.begin("latent_prep");
+void latent_prep(MetalOps& ops, BufView down, const format::WeightRef& q_norm,
+                 const format::WeightRef& kv_norm, BufView inv_freq, BufView cache,
+                 BufView q_latent, const LatentSpec& spec, uint32_t rows, uint32_t pos0) {
+  auto* e = ops.begin("latent_prep");
   set(e, down, 0);
-  set(e, weights_.at(q_norm.offset), 1);
-  set(e, weights_.at(kv_norm.offset), 2);
+  set(e, ops.weight(q_norm), 1);
+  set(e, ops.weight(kv_norm), 2);
   set(e, inv_freq, 3);
   set(e, cache, 4);
   set(e, q_latent, 5);
   set_params(e, params_of(spec, rows, pos0), 6);
-  e->setComputePipelineState(k_.latent_prep.get(half_inputs_));
+  e->setComputePipelineState(of(ops).prep.get(ops.half_inputs()));
   e->dispatchThreadgroups(MTL::Size(rows, 1, 1), MTL::Size(kSimdWidth, 1, 1));
 }
 
-void MetalOps::latent_queries(BufView latent, BufView q, BufView inv_freq, BufView tiles,
-                              const LatentSpec& spec, uint32_t rows, uint32_t pos0) {
-  auto* e = stream_.begin("latent_queries");
+void latent_queries(MetalOps& ops, BufView latent, BufView q, BufView inv_freq, BufView tiles,
+                    const LatentSpec& spec, uint32_t rows, uint32_t pos0) {
+  auto* e = ops.begin("latent_queries");
   set(e, latent, 0);
   set(e, q, 1);
   set(e, inv_freq, 2);
   set(e, tiles, 3);
   set_params(e, params_of(spec, rows, pos0), 4);
-  e->setComputePipelineState(k_.latent_queries);
+  e->setComputePipelineState(of(ops).queries);
   const uint32_t width = spec.kv_rank + spec.rotary_dim / 2;
-  e->dispatchThreads(MTL::Size(width, spec.padded_rows(rows), 1), line(width));
+  e->dispatchThreads(MTL::Size(width, spec.padded_rows(rows), 1), ops.line(width));
 }
 
-void MetalOps::latent_attention(BufView tiles, BufView cache, BufView down, BufView parts,
-                                BufView out, const LatentSpec& spec, uint32_t rows, uint32_t pos0) {
+void latent_attention(MetalOps& ops, BufView tiles, BufView cache, BufView down, BufView parts,
+                      BufView out, const LatentSpec& spec, uint32_t rows, uint32_t pos0) {
   auto p = params_of(spec, rows, pos0);
   // One token's rows are a single tile, so with few of them the keys are what keeps the cores busy.
   const uint32_t tiles_n = ceil_div(rows * spec.n_heads, p.tile_rows);
@@ -112,13 +153,13 @@ void MetalOps::latent_attention(BufView tiles, BufView cache, BufView down, BufV
   const uint32_t steps_per_slice = ceil_div(steps, p.slices);
   p.slices = ceil_div(steps, steps_per_slice);
   p.slice_keys = steps_per_slice * step;
-  p.partial = p.slices > 1 || half_inputs_ ? 1U : 0U;
+  p.partial = p.slices > 1 || ops.half_inputs() ? 1U : 0U;
 
   // Per row and key: a score over all dims of the cache, a sum over those of the latent.
   const uint64_t dims = spec.kv_rank + spec.rotary_dim;
   const uint64_t pairs = spec.n_heads * pairs_of(rows, pos0);
-  auto* e = stream_.begin("latent_attention", keys * dims * sizeof(uint16_t),
-                          2 * pairs * (dims + spec.kv_rank));
+  auto* e = ops.begin("latent_attention", keys * dims * sizeof(uint16_t),
+                      2 * pairs * (dims + spec.kv_rank));
   const BufView stats =
       parts.f32_at(uint64_t{SDX_LATENT_MAX_GROUPS} * LatentSpec::kMaxTileRows * spec.kv_rank);
   set(e, tiles, 0);
@@ -127,39 +168,40 @@ void MetalOps::latent_attention(BufView tiles, BufView cache, BufView down, BufV
   set(e, p.partial != 0 ? parts : out, 3);
   set(e, stats, 4);
   set_params(e, p, 5);
-  const auto& kernels = few ? k_.latent_attention_few : k_.latent_attention;
+  const auto& kernels = few ? of(ops).attention_few : of(ops).attention;
   e->setComputePipelineState(kernels[p.tile_rows == 16 ? 0 : 1]);
   e->dispatchThreadgroups(MTL::Size(tiles_n, p.slices, 1),
                           MTL::Size(SDX_LATENT_SGS * kSimdWidth, 1, 1));
   if (p.partial == 0) {
     return;
   }
-  e = stream_.begin("latent_merge");
+  e = ops.begin("latent_merge");
   set(e, parts, 0);
   set(e, stats, 1);
   set(e, down, 2);
   set(e, out, 3);
   set_params(e, p, 4);
-  e->setComputePipelineState(k_.latent_merge.get(half_inputs_));
+  e->setComputePipelineState(of(ops).merge.get(ops.half_inputs()));
   e->dispatchThreadgroups(MTL::Size(spec.kv_rank / 16, rows * spec.n_heads, 1),
                           MTL::Size(kSimdWidth, 1, 1));
 }
 
-void MetalOps::latent_weights(const format::MatrixPart& w, BufView y,
-                              const SdxLatentWeightsParams& p, uint32_t heads) {
+// Dequantizes the matrix of every head.
+static void latent_weights(MetalOps& ops, const format::MatrixPart& w, BufView y,
+                           const SdxLatentWeightsParams& p, uint32_t heads) {
   const uint64_t rows = uint64_t{p.rows} * heads;
-  auto* e = stream_.begin("latent_weights", w.w.bytes);
-  bind_weight(e, w.w, rows * p.w_stride);
+  auto* e = ops.begin("latent_weights", w.w.bytes);
+  ops.bind_weight(e, w.w, rows * p.w_stride);
   set(e, y, 2);
   set_params(e, p, 3);
-  e->setComputePipelineState(k_.latent_weights[format::index_of(w.w.dtype)]);
+  e->setComputePipelineState(of(ops).weights[format::index_of(w.w.dtype)]);
   e->dispatchThreadgroups(MTL::Size(rows, 1, 1), MTL::Size(kSimdWidth, 1, 1));
 }
 
-void MetalOps::latent_attention_unfolded(BufView q, const format::MatrixPart& k_up_t,
-                                         const format::MatrixPart& v_up, BufView inv_freq,
-                                         BufView cache, BufView down, BufView scratch, BufView out,
-                                         const LatentSpec& spec, uint32_t rows, uint32_t pos0) {
+void latent_attention_unfolded(MetalOps& ops, BufView q, const format::MatrixPart& k_up_t,
+                               const format::MatrixPart& v_up, BufView inv_freq, BufView cache,
+                               BufView down, BufView scratch, BufView out, const LatentSpec& spec,
+                               uint32_t rows, uint32_t pos0) {
   const uint32_t width = spec.nope_dim + spec.v_dim;
   const uint32_t per_head = spec.kv_rank * width;
   const uint32_t tiles_n = ceil_div(rows, SDX_LATENT_UNFOLDED_ROWS);
@@ -170,42 +212,42 @@ void MetalOps::latent_attention_unfolded(BufView q, const format::MatrixPart& k_
                                     (spec.nope_dim + spec.rotary_dim) * sizeof(uint16_t));
 
   // [head][latent dim][nope_dim for the keys | v_dim for the values]
-  latent_weights(k_up_t, weights,
+  latent_weights(ops, k_up_t, weights,
                  {spec.kv_rank, spec.nope_dim, k_up_t.stored_cols, per_head, width, 1},
                  spec.n_heads);
-  latent_weights(v_up, weights.f32_at(spec.nope_dim),
+  latent_weights(ops, v_up, weights.f32_at(spec.nope_dim),
                  {spec.v_dim, spec.kv_rank, v_up.stored_cols, per_head, 1, width}, spec.n_heads);
 
   auto p = params_of(spec, rows, pos0);
-  auto* e = stream_.begin("latent_queries");
+  auto* e = ops.begin("latent_queries");
   set(e, q, 0);
   set(e, inv_freq, 1);
   set(e, tiles, 2);
   set_params(e, p, 3);
-  e->setComputePipelineState(k_.latent_unfolded_queries);
+  e->setComputePipelineState(of(ops).unfolded_queries);
   const uint32_t threads = spec.nope_dim + spec.rotary_dim / 2;
   e->dispatchThreads(
       MTL::Size(threads, uint64_t{tiles_n} * SDX_LATENT_UNFOLDED_ROWS * spec.n_heads, 1),
-      line(threads));
+      ops.line(threads));
 
   const uint32_t keys = pos0 + rows;
   for (; p.slab_end < keys; p.slab_begin = p.slab_end) {
     p.slab_end = std::min(keys, p.slab_begin + SDX_LATENT_SLAB);
     const uint32_t slab_keys = p.slab_end - p.slab_begin;
-    e = stream_.begin("latent_unfold", uint64_t{slab_keys} * spec.kv_rank * sizeof(uint16_t),
-                      2ULL * slab_keys * spec.n_heads * per_head);
+    e = ops.begin("latent_unfold", uint64_t{slab_keys} * spec.kv_rank * sizeof(uint16_t),
+                  2ULL * slab_keys * spec.n_heads * per_head);
     set(e, cache, 0);
     set(e, weights, 1);
     set(e, slab, 2);
     set_params(e, p, 3);
-    e->setComputePipelineState(k_.latent_unfold);
+    e->setComputePipelineState(of(ops).unfold);
     e->dispatchThreadgroups(MTL::Size(ceil_div(slab_keys, 32), width / 32, spec.n_heads),
                             MTL::Size(kSimdWidth, 1, 1));
 
     const uint64_t pairs =
         pairs_below(rows, pos0, p.slab_end) - pairs_below(rows, pos0, p.slab_begin);
-    e = stream_.begin("latent_attention", 0,
-                      2 * pairs * spec.n_heads * (spec.nope_dim + spec.rotary_dim + spec.v_dim));
+    e = ops.begin("latent_attention", 0,
+                  2 * pairs * spec.n_heads * (spec.nope_dim + spec.rotary_dim + spec.v_dim));
     set(e, tiles, 0);
     set(e, cache, 1);
     set(e, slab, 2);
@@ -213,7 +255,7 @@ void MetalOps::latent_attention_unfolded(BufView q, const format::MatrixPart& k_
     set(e, out, 4);
     set(e, stats, 5);
     set_params(e, p, 6);
-    e->setComputePipelineState(k_.latent_unfolded_attention);
+    e->setComputePipelineState(of(ops).unfolded_attention);
     e->dispatchThreadgroups(MTL::Size(tiles_n, spec.n_heads, 1),
                             MTL::Size(SDX_LATENT_SGS * kSimdWidth, 1, 1));
   }

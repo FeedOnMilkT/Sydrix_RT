@@ -2,7 +2,9 @@
 
 #include <cstdint>
 #include <memory>
+#include <string_view>
 
+#include "backends/metal/ops_latent.hpp"
 #include "blocks/block.hpp"
 #include "blocks/regions.hpp"
 #include "core/arch_descriptor.hpp"
@@ -42,11 +44,11 @@ Result<GatedMlaParams> parse_gated_mla(const core::SubBlockDesc& mixer,
 
 class GatedMlaBlock final : public Block {
  public:
-  static constexpr BlockKind kKind = BlockKind::kGatedMla;
+  static constexpr std::string_view kKind = "gated_mla";
   static Result<std::unique_ptr<Block>> create(const core::SubBlockDesc& desc,
                                                const core::ArchDescriptor& arch);
 
-  [[nodiscard]] BlockKind kind() const override { return kKind; }
+  [[nodiscard]] std::string_view kind() const override { return kKind; }
   [[nodiscard]] BlockFootprint footprint() const override;
   Status bind(WeightBinder& binder, const std::string& layer) override;
   void encode(backends::metal::MetalOps& ops, const BlockIo& io) const override;

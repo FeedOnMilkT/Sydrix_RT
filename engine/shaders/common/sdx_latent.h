@@ -4,6 +4,7 @@
 
 #include <metal_stdlib>
 
+#include "sdx_params_latent.h"
 #include "sdx_shared.h"
 
 using namespace metal;

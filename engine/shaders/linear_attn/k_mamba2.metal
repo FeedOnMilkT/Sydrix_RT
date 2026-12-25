@@ -13,6 +13,7 @@
 
 #include "sdx_half_input.h"
 #include "sdx_math.h"
+#include "sdx_params_mamba2.h"
 #include "sdx_shared.h"
 
 using namespace metal;

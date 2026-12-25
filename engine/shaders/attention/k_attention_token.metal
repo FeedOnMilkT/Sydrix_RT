@@ -13,6 +13,7 @@
 
 #include "sdx_attention_token.h"
 #include "sdx_half_input.h"
+#include "sdx_params_attention.h"
 #include "sdx_shared.h"
 
 using namespace metal;

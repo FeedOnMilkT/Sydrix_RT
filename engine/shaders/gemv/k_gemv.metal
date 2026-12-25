@@ -1,8 +1,8 @@
 // y[n] = x . W[n, :] for one token, or for two with SDX_FC_GEMV_TOKENS: the decode path. Few tokens
-// run one dispatch each; from ChipProfile::gemm_min_rows tokens on, k_gemm_* takes over. x is a
+// run one dispatch each; from gemm_min_rows of its schedule on, k_gemm_* takes over. x is a
 // matmul input (sdx_half_input.h), y f32. Each simdgroup owns kRows consecutive output rows
 // (sdx_gemv.h); there is no reduction across simdgroups. Threadgroup = simdgroups_per_tg x 32
-// threads, shape from ChipProfile::gemv; grid (along n, groups).
+// threads, shape from the schedule; grid (along n, groups).
 #include <metal_stdlib>
 
 #include "sdx_gemv.h"

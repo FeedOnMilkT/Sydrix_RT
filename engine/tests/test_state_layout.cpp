@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "blocks/block.hpp"
+#include "common/sdx_params_attention.h"
 #include "common/sdx_shared.h"
 #include "format/sdx_file.hpp"
 #include "runtime/execution_plan.hpp"

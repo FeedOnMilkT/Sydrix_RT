@@ -12,6 +12,8 @@
 #include <vector>
 
 #include "backends/metal/ops.hpp"
+#include "backends/metal/ops_moe.hpp"
+#include "common/sdx_params_moe.h"
 #include "common/sdx_shared.h"
 #include "format/sdx_file.hpp"
 #include "reference/dtype_codec.hpp"
@@ -22,7 +24,6 @@ namespace {
 
 using sydrix::backends::metal::AutoreleaseScope;
 using sydrix::backends::metal::BufView;
-using sydrix::backends::metal::ChipProfile;
 using sydrix::backends::metal::CommandStream;
 using sydrix::backends::metal::Kernels;
 using sydrix::backends::metal::MetalDevice;
@@ -30,8 +31,8 @@ using sydrix::backends::metal::MetalOps;
 using sydrix::format::MatrixShape;
 using sydrix::format::SdxDtype;
 
-constexpr SdxDtype kQuantized[] = {SdxDtype::kQ8_0, SdxDtype::kQ5_0, SdxDtype::kQ4K,
-                                   SdxDtype::kQ5K, SdxDtype::kQ6K};
+constexpr SdxDtype kQuantized[] = {SdxDtype::kQ8_0, SdxDtype::kQ5_0, SdxDtype::kQ4K, SdxDtype::kQ5K,
+                                   SdxDtype::kQ6K};
 
 struct Weights {
   std::vector<uint8_t> stored;
@@ -83,13 +84,12 @@ T* data(const NS::SharedPtr<MTL::Buffer>& b) {
 }
 
 TEST_CASE("unpack: int8 rows of every quantized dtype vs the CPU dequantizer") {
-  auto rt = sydrix::test::make_runtime({});
+  auto rt = sydrix::test::make_runtime();
   if (!rt || rt->gpu() == nullptr) {
     SKIP("GPU runtime / metallib unavailable");
   }
   auto* gpu = rt->gpu();
   std::mt19937_64 rng(5);
-  const ChipProfile chip;
   constexpr uint32_t kK = 512;
   constexpr uint32_t kStride = kK + 64;  // as surfaces may have
   constexpr uint32_t kScaleStride = 32;
@@ -101,7 +101,7 @@ TEST_CASE("unpack: int8 rows of every quantized dtype vs the CPU dequantizer") {
     AutoreleaseScope pool;
     auto wbuf = gpu->new_buffer(256 + w.stored.size()).value();
     std::memcpy(data<uint8_t>(wbuf) + 256, w.stored.data(), w.stored.size());
-    auto kernels = Kernels::load(*gpu, chip);
+    auto kernels = Kernels::load(*gpu, {.any_dtype = true});
     REQUIRE(kernels.is_ok());
     const sydrix::format::WeightRef ref{256, w.stored.size(), d, true};
     double worst_step = 0.0;
@@ -112,7 +112,7 @@ TEST_CASE("unpack: int8 rows of every quantized dtype vs the CPU dequantizer") {
       std::memset(rows->contents(), 0x55, rows->length());
       std::memset(scales->contents(), 0x55, scales->length());
       CommandStream stream(gpu->queue());
-      MetalOps ops(stream, kernels.value(), wbuf.get(), chip);
+      MetalOps ops(stream, kernels.value(), wbuf.get());
       encode(ops, sydrix::backends::metal::Int8Rows{
                       {rows.get()}, {scales.get()}, kStride, kScaleStride});
       CHECK(stream.sync().is_ok());
@@ -169,13 +169,12 @@ TEST_CASE("unpack: int8 rows of every quantized dtype vs the CPU dequantizer") {
 }
 
 TEST_CASE("moe: the busiest experts' first tokens go to another unit and their results come back") {
-  auto rt = sydrix::test::make_runtime({});
+  auto rt = sydrix::test::make_runtime();
   if (!rt || rt->gpu() == nullptr) {
     SKIP("GPU runtime / metallib unavailable");
   }
   auto* gpu = rt->gpu();
   std::mt19937_64 rng(11);
-  const ChipProfile chip;
   constexpr uint32_t kHidden = 32;
   constexpr uint32_t kStride = 48;
   const MatrixShape shape{.dtype = SdxDtype::kQ8_0,
@@ -185,8 +184,8 @@ TEST_CASE("moe: the busiest experts' first tokens go to another unit and their r
                           .stored_cols = kHidden,
                           .in_width = kHidden,
                           .use = sydrix::format::MatrixUse::kExpertGateUp};
-  auto kernels = Kernels::load(*gpu, chip, {&shape, 1}, {},
-                               sydrix::backends::metal::bit(sydrix::backends::metal::OpSet::kMoe));
+  auto kernels = Kernels::load(
+      *gpu, {.matrix_shapes = {shape}, .families = {&sydrix::backends::metal::kMoeOps}});
   REQUIRE(kernels.is_ok());
   struct Case {
     uint32_t rows, n_experts, top_k, picks, pick_tokens;
@@ -256,10 +255,10 @@ TEST_CASE("moe: the busiest experts' first tokens go to another unit and their r
     }
     {
       CommandStream stream(gpu->queue());
-      MetalOps ops(stream, kernels.value(), b_probs.get(), chip);
-      ops.moe_sort(r, spec, c.rows);
+      MetalOps ops(stream, kernels.value(), b_probs.get());
+      moe_sort(ops, r, spec, c.rows);
       for (const auto& call : calls) {
-        ops.moe_gather({x.get()}, r, call, spec, c.rows);
+        moe_gather(ops, {x.get()}, r, call, spec, c.rows);
       }
       CHECK(stream.sync().is_ok());
     }
@@ -318,9 +317,9 @@ TEST_CASE("moe: the busiest experts' first tokens go to another unit and their r
 
     {
       CommandStream stream(gpu->queue());
-      MetalOps ops(stream, kernels.value(), b_probs.get(), chip);
+      MetalOps ops(stream, kernels.value(), b_probs.get());
       for (const auto& call : calls) {
-        ops.moe_add_picked(call, r, {out.get()}, spec, c.rows);
+        moe_add_picked(ops, call, r, {out.get()}, spec, c.rows);
       }
       CHECK(stream.sync().is_ok());
     }

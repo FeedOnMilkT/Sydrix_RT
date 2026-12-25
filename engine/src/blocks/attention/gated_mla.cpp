@@ -20,8 +20,8 @@ Result<GatedMlaParams> parse_gated_mla(const core::SubBlockDesc& mixer,
                                        const core::ArchDescriptor& arch) {
   GatedMlaParams p;
   const auto& j = mixer.params;
-  if (auto st = check_keys(
-          j, {"kind", "n_heads", "q_rank", "kv_rank", "nope_dim", "v_dim", "rope"}, "gated_mla");
+  if (auto st = check_keys(j, {"kind", "n_heads", "q_rank", "kv_rank", "nope_dim", "v_dim", "rope"},
+                           "gated_mla");
       !st.is_ok()) {
     return st;
   }
@@ -120,9 +120,8 @@ uint64_t GatedMlaBlock::scratch_bytes(uint32_t rows) const {
   // A chunk of more than `few` tokens goes the unfolded way at any position, so the folded layout
   // is needed for `few` tokens at most. The unfolded one is the only one that grows with `rows`.
   const uint32_t few = spec_.max_folded_rows();
-  uint64_t most = counted_bytes([&](Regions& regions) {
-    return layout(std::min(rows, few), /*unfolded=*/false, regions);
-  });
+  uint64_t most = counted_bytes(
+      [&](Regions& regions) { return layout(std::min(rows, few), /*unfolded=*/false, regions); });
   if (few != std::numeric_limits<uint32_t>::max()) {
     most = std::max(most, counted_bytes([&](Regions& regions) {
                       return layout(rows, /*unfolded=*/true, regions);
@@ -133,7 +132,7 @@ uint64_t GatedMlaBlock::scratch_bytes(uint32_t rows) const {
 
 Status GatedMlaBlock::bind(WeightBinder& binder, const std::string& layer) {
   const std::string prefix = layer + "attn.";
-  binder.uses(backends::metal::OpSet::kLatentAttention);
+  binder.uses(backends::metal::kLatentAttentionOps);
   if (auto st = binder.matrix(prefix + "down", p_.down_width(), hidden_, w_.down); !st.is_ok()) {
     return st;
   }
@@ -170,22 +169,22 @@ void GatedMlaBlock::encode(backends::metal::MetalOps& ops, const BlockIo& io) co
   if (io.unit != nullptr) {
     io.unit->begin_state();
   }
-  ops.latent_prep(l.down, w_.q_norm, w_.kv_norm, io.rope_inv_freq, io.state, l.q_latent, spec_,
-                  io.rows, io.pos0);
+  latent_prep(ops, l.down, w_.q_norm, w_.kv_norm, io.rope_inv_freq, io.state, l.q_latent, spec_,
+              io.rows, io.pos0);
   if (io.unit != nullptr) {
     io.unit->end_state();
   }
   ops.matmul(l.q_latent, w_.q_up, l.q, io.rows, p_.q_width(), p_.q_rank);
   using backends::metal::Input;
   if (unfolds) {
-    ops.latent_attention_unfolded(l.q, w_.k_up_t, w_.v_up, io.rope_inv_freq, io.state, l.down,
-                                  l.unfolded, l.v, spec_, io.rows, io.pos0);
+    latent_attention_unfolded(ops, l.q, w_.k_up_t, w_.v_up, io.rope_inv_freq, io.state, l.down,
+                              l.unfolded, l.v, spec_, io.rows, io.pos0);
   } else {
     ops.grouped_matmul(l.q, w_.k_up_t, {p_.n_heads, p_.kv_rank, p_.nope_dim, p_.head_dim()},
                        l.latent, io.rows, Input::kF32);
-    ops.latent_queries(l.latent, l.q, io.rope_inv_freq, l.tiles, spec_, io.rows, io.pos0);
+    latent_queries(ops, l.latent, l.q, io.rope_inv_freq, l.tiles, spec_, io.rows, io.pos0);
     const auto attended = l.latent;  // done with
-    ops.latent_attention(l.tiles, io.state, l.down, l.parts, attended, spec_, io.rows, io.pos0);
+    latent_attention(ops, l.tiles, io.state, l.down, l.parts, attended, spec_, io.rows, io.pos0);
     ops.grouped_matmul(attended, w_.v_up, {p_.n_heads, p_.v_dim, p_.kv_rank, p_.kv_rank}, l.v,
                        io.rows);
   }

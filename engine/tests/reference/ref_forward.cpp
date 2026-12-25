@@ -25,8 +25,8 @@ using format::WeightRef;
 template <typename B>
 const B& block_as(const blocks::Block& b) {
   if (b.kind() != B::kKind) {
-    std::fprintf(stderr, "ref_forward: Block kind %d has no CPU reference\n",
-                 static_cast<int>(b.kind()));
+    std::fprintf(stderr, "ref_forward: a Block of kind %s, not %s\n", std::string(b.kind()).c_str(),
+                 std::string(B::kKind).c_str());
     std::abort();
   }
   return static_cast<const B&>(b);
@@ -175,20 +175,16 @@ std::vector<float> gated_mla_forward(const blocks::GatedMlaBlock& mla, const std
 
 std::vector<float> mixer_forward(const blocks::Block& block, const std::vector<float>& x, size_t T,
                                  const core::ArchDescriptor& a, const uint8_t* base) {
-  switch (block.kind()) {
-    case blocks::BlockKind::kDeltaNet:
-      return delta_net_forward(block_as<blocks::DeltaNetBlock>(block), x, T, a, base);
-    case blocks::BlockKind::kMamba2:
-      return mamba2_forward(block_as<blocks::Mamba2Block>(block), x, T, a, base);
-    case blocks::BlockKind::kGatedMla:
-      return gated_mla_forward(block_as<blocks::GatedMlaBlock>(block), x, T, a, base);
-    case blocks::BlockKind::kGqa:
-      return gqa_forward(block_as<blocks::GqaBlock>(block), x, T, a, base);
-    default:  // an FFN, or a kind that has no reference yet: never the attention one
-      std::fprintf(stderr, "ref_forward: Block kind %d is no mixer with a CPU reference\n",
-                   static_cast<int>(block.kind()));
-      std::abort();
+  if (block.kind() == blocks::DeltaNetBlock::kKind) {
+    return delta_net_forward(block_as<blocks::DeltaNetBlock>(block), x, T, a, base);
   }
+  if (block.kind() == blocks::Mamba2Block::kKind) {
+    return mamba2_forward(block_as<blocks::Mamba2Block>(block), x, T, a, base);
+  }
+  if (block.kind() == blocks::GatedMlaBlock::kKind) {
+    return gated_mla_forward(block_as<blocks::GatedMlaBlock>(block), x, T, a, base);
+  }
+  return gqa_forward(block_as<blocks::GqaBlock>(block), x, T, a, base);
 }
 
 ref::Router router_of(const blocks::MoeParams& p, std::span<const float> bias) {
@@ -203,7 +199,7 @@ ref::Router router_of(const blocks::MoeParams& p, std::span<const float> bias) {
 
 std::vector<float> ffn_forward(const blocks::Block& block, const std::vector<float>& x, size_t T,
                                size_t H, const uint8_t* base) {
-  if (block.kind() == blocks::BlockKind::kMoe) {
+  if (block.kind() == blocks::MoeBlock::kKind) {
     const auto& moe = block_as<blocks::MoeBlock>(block);
     const auto& p = moe.params();
     const auto& w = moe.weights();
@@ -214,7 +210,7 @@ std::vector<float> ffn_forward(const blocks::Block& block, const std::vector<flo
     return ref::moe(x, load(base, w.router), load(base, w.gate_up.w, 2 * n),
                     load(base, w.down.w, n), T, H, I, p.n_experts, router, p.n_shared);
   }
-  if (block.kind() == blocks::BlockKind::kDense) {
+  if (block.kind() == blocks::DenseBlock::kKind) {
     const auto& dense = block_as<blocks::DenseBlock>(block);
     const size_t I = dense.params().intermediate;
     return matmul(ref::relu2(matmul(x, T, H, base, dense.weights().up, I)), T, I, base,

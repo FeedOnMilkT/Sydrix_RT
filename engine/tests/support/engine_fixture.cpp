@@ -19,10 +19,9 @@ resource::SystemMemorySnapshot healthy_memory() {
   return s;
 }
 
-std::unique_ptr<runtime::Runtime> make_runtime(const backends::metal::ChipProfile& chip) {
+std::unique_ptr<runtime::Runtime> make_runtime() {
   runtime::RuntimeConfig cfg;
   cfg.metallib_path = SYDRIX_TEST_METALLIB;
-  cfg.chip = chip;
   auto created = runtime::Runtime::create(cfg);
   if (!created.is_ok()) {
     return nullptr;
@@ -36,14 +35,14 @@ std::unique_ptr<runtime::Runtime> make_runtime(const backends::metal::ChipProfil
 }
 
 std::unique_ptr<EngineFixture> load_tiny(const TinyConfig& c, const std::string& file_name,
-                                         const backends::metal::ChipProfile& chip) {
+                                         const format::Schedule& schedule) {
   const auto path = write_tiny_model(c, file_name);
   auto fx = std::make_unique<EngineFixture>();
-  fx->runtime = make_runtime(chip);
+  fx->runtime = make_runtime();
   if (!fx->runtime) {
     return nullptr;
   }
-  auto model = runtime::Model::load(*fx->runtime, path, {});
+  auto model = runtime::Model::load(*fx->runtime, path, {.schedule = schedule});
   if (!model.is_ok()) {
     std::fprintf(stderr, "  load failed: %s\n", model.status().message().c_str());
     CHECK(false);

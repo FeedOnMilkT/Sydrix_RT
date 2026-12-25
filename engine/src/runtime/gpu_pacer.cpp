@@ -28,10 +28,29 @@ size_t size_class(uint32_t chunk) {
 
 }  // namespace
 
-GpuPacer::GpuPacer(uint32_t n_layers, uint32_t max_rows)
+GpuPacer::GpuPacer(uint32_t n_layers, uint32_t max_rows, std::span<const format::PassTime> measured,
+                   double budget_s)
     : n_layers_(std::max(1U, n_layers)),
       max_rows_(max_rows),
-      prefill_chunk_(std::min(kFirstChunk, max_rows)) {}
+      prefill_chunk_(std::min(kFirstChunk, max_rows)) {
+  for (const auto& t : measured) {
+    double& cost = prefill_layer_tok_s_[size_class(t.tokens)];
+    cost = std::max(cost, t.ms * 1e-3 / (static_cast<double>(n_layers_) * t.tokens));
+  }
+  if (budget_s <= 0.0 || prefill_cost(prefill_chunk_) <= 0.0) {
+    return;
+  }
+  uint32_t before = 0;
+  do {
+    before = prefill_chunk_;
+    prefill_chunk_ = safe_chunk(budget_s);
+  } while (prefill_chunk_ > before);
+}
+
+uint32_t GpuPacer::safe_chunk(double budget_s) const {
+  const double rows = kTargetFraction * budget_s / prefill_cost(prefill_chunk_);
+  return std::max(1U, static_cast<uint32_t>(std::min<double>(rows, max_rows_)));
+}
 
 double GpuPacer::prefill_cost(uint32_t chunk) const {
   // Without a sample of this size a smaller one is the safe guess, then the next larger one.
@@ -101,11 +120,8 @@ bool GpuPacer::observe(const Pass& pass, const backends::metal::GpuTiming& timin
       double& cost = prefill_layer_tok_s_[size_class(pass.chunk)];
       cost = smoothed(cost, layer_tok_s);
       if (budget_s > 0.0) {
-        const auto safe_rows = static_cast<uint32_t>(
-            std::max(1.0, kTargetFraction * budget_s / prefill_cost(prefill_chunk_)));
-        // A small chunk overrates the cost of large ones, so what it allows is safe at once.
         const uint32_t step = overran_ ? prefill_chunk_ * 2U : max_rows_;
-        prefill_chunk_ = std::max(1U, std::min({max_rows_, safe_rows, step}));
+        prefill_chunk_ = std::max(1U, std::min(safe_chunk(budget_s), step));
       }
     }
   }

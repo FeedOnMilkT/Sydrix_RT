@@ -7,6 +7,7 @@
 
 #include "backends/ane/graph_set.hpp"
 #include "core/status.hpp"
+#include "format/schedule.hpp"
 #include "format/sdx_file.hpp"
 #include "runtime/ane_offload.hpp"
 #include "runtime/ane_products.hpp"
@@ -18,13 +19,16 @@ namespace sydrix::runtime {
 struct LoadOptions {
   bool verify_checksums = false;  // xxh64 of every tensor (slow)
   // Measured and compiled data for this chip and model; empty = calib/<chip-id>/<model-id> under
-  // core::sydrix_home().
+  // core::sydrix_home(). The schedule of a file <name>.sdx is <name>.schedule.json there.
   std::filesystem::path calib_dir;
   // Share the FFNs of prefill with the Neural Engine, using the graphs whose weights are this wide
   // in <calib_dir>/ane/<.sdx file stem>/ (docs/specs/ane-artifacts.md). Without usable graphs the
   // model runs on the GPU alone, as with 0.
   uint32_t ane_weight_bits = 0;
   std::span<const backends::ane::Framework> ane_frameworks = backends::ane::frameworks();
+  // How the GPU does its work (ADR-024), instead of what calib_dir says about it. What the Neural
+  // Engine takes off it still comes from there.
+  std::optional<format::Schedule> schedule;
 };
 
 // What loading a file would bring in, known from its header and the calibration data alone: maps no
@@ -38,6 +42,10 @@ struct ModelSource {
   // that hold a copy of weights.
   std::optional<ProductsArtifact> products;
   std::optional<OffloadArtifact> split;
+  // Of the GPU's work, and where it was found: empty if nobody has measured any for this model, or
+  // the caller gave one.
+  format::Schedule schedule;
+  std::filesystem::path schedule_file;
 
   // Of the weights that the plan maps.
   [[nodiscard]] uint64_t weight_bytes() const { return plan.weights_end - header.file.data_offset; }

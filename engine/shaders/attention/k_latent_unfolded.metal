@@ -12,6 +12,7 @@
 
 #include "sdx_gemm.h"
 #include "sdx_latent.h"
+#include "sdx_params_latent.h"
 #include "sdx_shared.h"
 #include "sdx_softmax.h"
 
