@@ -56,5 +56,33 @@ class Events(unittest.TestCase):
         self.assertEqual(p.answers(log), ["amber", "cobalt"])
 
 
+class Repeating(unittest.TestCase):
+    """What Rut says after every call; each is (command, what it printed)."""
+
+    def told(self, calls: list[tuple[str, str]]) -> list[bool]:
+        rut, said = p.Rut(), []
+        for i, (command, printed) in enumerate(calls):
+            call = {"type": "toolCall", "id": f"c{i}", "name": "bash",
+                    "arguments": {"command": command}}  # fmt: skip
+            result = {"role": "toolResult", "toolCallId": f"c{i}", "content": [
+                {"type": "text", "text": printed}]}  # fmt: skip
+            log = json.dumps(reply("", content=[call]) | {"id": i}) + "\n"
+            log += json.dumps({"type": "message_end", "message": result}) + "\n"
+            half = len(log) // 2  # what is read ends anywhere
+            rut(log[:half])
+            said.append(rut(log[half:]))
+        return said
+
+    def test_the_same_call_with_the_same_result(self):
+        said = self.told([("ls", "a")] + [("edit", "no such text")] * 14)
+        self.assertEqual(said.index(True), p.RUT - 1)
+
+    def test_two_that_take_turns(self):
+        self.assertTrue(self.told([("edit", "done"), ("test", "failed")] * 6)[-1])
+
+    def test_a_result_that_changes_is_progress(self):
+        self.assertFalse(any(self.told([("test", f"{n} failed") for n in range(20, 0, -1)])))
+
+
 if __name__ == "__main__":
     unittest.main()

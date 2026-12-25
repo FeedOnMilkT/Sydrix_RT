@@ -88,6 +88,17 @@ class Closed(unittest.TestCase):
         with self.assertRaisesRegex(ToolError, "timed out"):
             self.box.call("bash", '{"command": "sleep 30", "timeout": 0.3}')
 
+    def test_enough_was_seen(self):
+        seen: list[str] = []
+
+        def enough(more: str) -> bool:
+            seen.append(more)
+            return "2" in more
+
+        argv = ["/bin/bash", "-c", "echo 1; sleep 1.5; echo 2; sleep 30"]
+        code, out = self.box.run(argv, 20, enough=enough)
+        self.assertEqual((code, out, "".join(seen)), (-1, "1\n2\n", "1\n2\n"))
+
 
 class Tools(unittest.TestCase):
     def setUp(self):

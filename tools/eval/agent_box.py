@@ -15,6 +15,8 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -178,15 +180,23 @@ class Box:
         return self.run(["/bin/bash", "-c", command], timeout, extra, cwd)
 
     def run(self, argv: list[str], timeout: float, extra: Json | None = None,
-            cwd: Path | None = None, door: Door | None = None) -> tuple[int, str]:  # fmt: skip
-        """shell() for a program; -1 instead of its exit code if the time ran out."""
+            cwd: Path | None = None, door: Door | None = None,
+            enough: Callable[[str], bool] | None = None) -> tuple[int, str]:  # fmt: skip
+        """shell() for a program; -1 instead of its exit code if the time ran out, or if `enough`,
+        which gets what was written since it was last asked, wants to see no more."""
         log = self.root / "tmp" / ".output"
-        with log.open("wb") as out:
+        with log.open("wb") as out, log.open("rb") as seen:
             proc = self._start(argv, cwd or self.work, extra or {}, out, subprocess.DEVNULL, door)
+            end = time.monotonic() + timeout
+            code = -1
             try:
-                code = proc.wait(timeout)
-            except subprocess.TimeoutExpired:
-                code = -1
+                while (left := end - time.monotonic()) > 0:
+                    try:
+                        code = proc.wait(min(left, 1.0) if enough else left)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if enough and enough(seen.read().decode("utf-8", errors="replace")):
+                            break
             finally:
                 with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.killpg(proc.pid, signal.SIGKILL)

@@ -21,7 +21,7 @@ import shutil
 import sys
 import tempfile
 import time
-from collections import Counter
+from collections import Counter, deque
 from pathlib import Path
 from statistics import median
 from typing import Any
@@ -41,6 +41,7 @@ MARKUP = ("<tool_call>", "</tool_call>", "<function=", "</function>", "<paramete
           "<think>", "</think>", "<|im_")  # fmt: skip
 # The words of pi 1.9 for a call that it cannot run.
 INVALID, UNKNOWN = "Validation failed for tool", "not found"
+RUT, RUT_KINDS = 12, 2  # so many calls in a row, of so few kinds, lead nowhere any more
 FILES, FILE_LINES = 6, 700  # of the long conversation: more than a context of 64K in all
 
 
@@ -72,6 +73,31 @@ def read_events(out: str) -> list[Json]:
             if event.get("type") not in ("message_update", "tool_execution_update"):
                 found.append(event)
     return found
+
+
+class Rut:
+    """Whether the model only repeats itself: the last calls and what came of them are of one or two
+    kinds. A test that is run again after an edit is none of that, for its result changes."""
+
+    def __init__(self) -> None:
+        self.rest = ""
+        self.call = ""
+        self.last: deque[str] = deque(maxlen=RUT)
+        self.found = False
+
+    def __call__(self, more: str) -> bool:
+        *lines, self.rest = (self.rest + more).split("\n")
+        for event in read_events("\n".join(lines)):
+            if event["type"] != "message_end":
+                continue
+            message = event["message"]
+            if message.get("role") == "assistant":
+                calls = [b for b in message.get("content") or [] if b.get("type") == "toolCall"]
+                self.call = json.dumps([[b.get("name"), b.get("arguments")] for b in calls])
+            elif message.get("role") == "toolResult":
+                self.last.append(self.call + text_of(message))
+                self.found |= len(self.last) == RUT and len(set(self.last)) <= RUT_KINDS
+        return self.found
 
 
 def figures(events: list[Json], model: str) -> Json:
@@ -130,8 +156,9 @@ class Pi:
                 "--model", model, "--thinking", thinking, "--", *prompts]  # fmt: skip
         started = time.monotonic()
         path = {"PATH": f"{ENV['PATH']}:{self.path}"}
-        code, out = box.run(argv, MAX_SECONDS * len(prompts), path, door=self.door)
-        r = {"seconds": time.monotonic() - started, "exit": code}
+        rut = Rut()
+        code, out = box.run(argv, MAX_SECONDS * len(prompts), path, door=self.door, enough=rut)
+        r = {"seconds": time.monotonic() - started, "exit": code, "stuck": rut.found}
         return r | figures(read_events(out), model), out
 
 
@@ -178,7 +205,8 @@ def summarize(doc: Json) -> str:
         line("tool calls", lambda rs: sum(r["calls"] for r in rs)),
         line("faults of the format", lambda rs: sum(len(r["faults"]) for r in rs)),
         line("seconds per task, median", lambda rs: f"{median(r['seconds'] for r in rs):.1f}"),
-        line("out of time", lambda rs: sum(r["exit"] == -1 for r in rs)),
+        line("stopped, only repeated itself", lambda rs: sum(r["stuck"] for r in rs)),
+        line("out of time", lambda rs: sum(r["exit"] == -1 and not r["stuck"] for r in rs)),
         line("long conversation: answers right",
              lambda rs: " ".join(f"{r['right']}/{FILES}" for r in rs), long=True),
         line("long conversation: compactions",
@@ -224,6 +252,7 @@ def main() -> int:
         (out / "pi.json").write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
         print(f"{r['run']} {r['model']} {r['task']} {'ok' if r['ok'] else 'FAILED'}, "
               f"{r['calls']} calls, {r['compactions']} compactions, {r['seconds']:.1f} s"
+              + (", only repeated itself" if r["stuck"] else "")
               + "".join(f"\n    {f}" for f in r["faults"]), flush=True)  # fmt: skip
 
     try:
