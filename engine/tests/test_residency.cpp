@@ -33,11 +33,11 @@ TEST_CASE("residency: holds after a use, for as long as asked, and yields under 
   const std::unique_ptr<MetalDevice> gpu(made.value());
   auto buffer = gpu->new_buffer(1 << 20);
   REQUIRE(buffer.is_ok());
-  auto* b = buffer.value().get();
-  CHECK(ResidencyKeeper::create(*gpu, b, 0.0, {}) == nullptr);
+  MTL::Buffer* const held[] = {buffer.value().get()};
+  CHECK(ResidencyKeeper::create(*gpu, held, 0.0, {}) == nullptr);
 
   std::atomic<bool> pressing{false};
-  auto keeper = ResidencyKeeper::create(*gpu, b, 1.5, [&] { return pressing.load(); });
+  auto keeper = ResidencyKeeper::create(*gpu, held, 1.5, [&] { return pressing.load(); });
   if (keeper == nullptr) {
     SKIP("no residency sets before macOS 15");
   }

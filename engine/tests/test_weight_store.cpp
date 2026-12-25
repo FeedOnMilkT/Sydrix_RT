@@ -89,7 +89,7 @@ TEST_CASE("weight store: the weights count as taken until the time that used() s
     REQUIRE(opened.is_ok());
     auto& store = *opened.value();
     CHECK(store.bytes() == fx.bytes);
-    CHECK(store.buffer() != nullptr);
+    CHECK(!store.views().buffers().empty());
     CHECK(store.last_used() == 0.0);
     // Without a keeper it is 9 s after the last use that macOS lets go; with one, as long as it
     // holds them.

@@ -82,7 +82,7 @@ GpuTiming combined(std::span<const CommandStream> streams) {
 }  // namespace
 
 Result<std::unique_ptr<GpuForward>> GpuForward::create(MetalDevice& gpu, const ExecutionPlan& plan,
-                                                       MTL::Buffer* weights,
+                                                       backends::metal::WeightSource weights,
                                                        const ChipProfile& profile) {
   auto kernels = Kernels::load(gpu, profile, plan.matrix_shapes, plan.head_shapes, plan.op_sets);
   if (!kernels.is_ok()) {

@@ -76,8 +76,8 @@ void MetalOps::latent_prep(BufView down, const format::WeightRef& q_norm,
                            BufView q_latent, const LatentSpec& spec, uint32_t rows, uint32_t pos0) {
   auto* e = stream_.begin("latent_prep");
   set(e, down, 0);
-  e->setBuffer(weights_, q_norm.offset, 1);
-  e->setBuffer(weights_, kv_norm.offset, 2);
+  set(e, weights_.at(q_norm.offset), 1);
+  set(e, weights_.at(kv_norm.offset), 2);
   set(e, inv_freq, 3);
   set(e, cache, 4);
   set(e, q_latent, 5);

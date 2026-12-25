@@ -57,6 +57,7 @@ add_library(sydrix STATIC
   src/backends/metal/ops_latent.cpp
   src/backends/metal/ops_recurrent.cpp
   src/backends/metal/residency.cpp
+  src/backends/metal/weight_views.cpp
   src/blocks/attention/gated_mla.cpp
   src/blocks/attention/gqa.cpp
   src/blocks/ffn/dense.cpp
@@ -148,6 +149,7 @@ if(SYDRIX_BUILD_TESTS)
     tests/test_state_layout.cpp
     tests/test_watchdog.cpp
     tests/test_weight_store.cpp
+    tests/test_weight_views.cpp
     tests/reference/dtype_codec.cpp
     tests/reference/ref_forward.cpp
     tests/reference/ref_ops.cpp

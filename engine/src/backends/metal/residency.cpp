@@ -15,7 +15,8 @@ constexpr std::chrono::milliseconds kInterval{1000};
 
 }  // namespace
 
-std::unique_ptr<ResidencyKeeper> ResidencyKeeper::create(MetalDevice& gpu, MTL::Buffer* buffer,
+std::unique_ptr<ResidencyKeeper> ResidencyKeeper::create(MetalDevice& gpu,
+                                                         std::span<MTL::Buffer* const> buffers,
                                                          double keep_seconds, YieldFn must_yield) {
   if (keep_seconds <= 0.0) {
     return nullptr;
@@ -23,14 +24,16 @@ std::unique_ptr<ResidencyKeeper> ResidencyKeeper::create(MetalDevice& gpu, MTL::
   if (__builtin_available(macOS 15.0, *)) {
     AutoreleaseScope pool;
     auto desc = NS::TransferPtr(MTL::ResidencySetDescriptor::alloc()->init());
-    desc->setInitialCapacity(1);
+    desc->setInitialCapacity(buffers.size());
     NS::Error* error = nullptr;
     auto set = NS::TransferPtr(gpu.device()->newResidencySet(desc.get(), &error));
     if (!set) {  // the model works without, only slower after a pause
       log::warn("no residency set: the first tokens after a pause will be slow");
       return nullptr;
     }
-    set->addAllocation(buffer);
+    for (auto* buffer : buffers) {
+      set->addAllocation(buffer);
+    }
     set->commit();
     return std::unique_ptr<ResidencyKeeper>(
         new ResidencyKeeper(std::move(set), keep_seconds, std::move(must_yield)));

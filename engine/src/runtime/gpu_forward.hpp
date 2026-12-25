@@ -10,6 +10,7 @@
 #include "backends/metal/kernels.hpp"
 #include "backends/metal/metal_device.hpp"
 #include "backends/metal/ops.hpp"
+#include "backends/metal/weight_views.hpp"
 #include "core/status.hpp"
 #include "runtime/ane_offload.hpp"
 #include "runtime/ane_products.hpp"
@@ -57,13 +58,13 @@ struct CarrySlots {
 // a layer holds the rows of a whole pass (pass_rows = kPassChunks * max_rows), the other
 // activations those of one chunk; logits hold max_logit_rows rows of vocab_size.
 struct GpuState {
-  MTL::Buffer* tokens = nullptr;            // int32 [pass_rows]
-  MTL::Buffer* x = nullptr;                 // residual [pass_rows, hidden]
-  MTL::Buffer* xn = nullptr;                // normed [max_rows, hidden]
+  MTL::Buffer* tokens = nullptr;  // int32 [pass_rows]
+  MTL::Buffer* x = nullptr;       // residual [pass_rows, hidden]
+  MTL::Buffer* xn = nullptr;      // normed [max_rows, hidden]
   // Output of the Block that ran last, which the next norm adds to x. It holds the rows of the
   // whole pass because the chunks of a pass take turns: what one of them has not added yet must
   // survive the turn of the other.
-  MTL::Buffer* block_out = nullptr;  // [pass_rows, hidden]
+  MTL::Buffer* block_out = nullptr;         // [pass_rows, hidden]
   MTL::Buffer* scratch = nullptr;           // Block scratch, what the plan asks for
   MTL::Buffer* logits = nullptr;            // [max_logit_rows, vocab]
   MTL::Buffer* logits_alt = nullptr;        // [kGenSlots, vocab]: take turns with logits row 0
@@ -113,7 +114,8 @@ struct SampledStep {
 class GpuForward {
  public:
   static Result<std::unique_ptr<GpuForward>> create(backends::metal::MetalDevice& gpu,
-                                                    const ExecutionPlan& plan, MTL::Buffer* weights,
+                                                    const ExecutionPlan& plan,
+                                                    backends::metal::WeightSource weights,
                                                     const backends::metal::ChipProfile& profile);
 
   // Runs `rows` tokens (already written to state.tokens) at positions pos0 ... and writes the
@@ -130,8 +132,9 @@ class GpuForward {
                         uint32_t layers_per_cb, backends::metal::PendingCbs& out) const;
 
  private:
-  GpuForward(backends::metal::MetalDevice& gpu, const ExecutionPlan& plan, MTL::Buffer* weights,
-             const backends::metal::Kernels& kernels, const backends::metal::ChipProfile& profile)
+  GpuForward(backends::metal::MetalDevice& gpu, const ExecutionPlan& plan,
+             backends::metal::WeightSource weights, const backends::metal::Kernels& kernels,
+             const backends::metal::ChipProfile& profile)
       : gpu_(gpu), plan_(plan), weights_(weights), kernels_(kernels), profile_(profile) {}
 
   // run() with RunOptions::products: every chunk on a queue of its own.
@@ -154,7 +157,7 @@ class GpuForward {
 
   backends::metal::MetalDevice& gpu_;
   const ExecutionPlan& plan_;
-  MTL::Buffer* weights_;
+  backends::metal::WeightSource weights_;
   backends::metal::Kernels kernels_;
   backends::metal::ChipProfile profile_;
   // For CommandStream::keep_apart(); null when the GPU cannot time encoders. Nobody reads it, so

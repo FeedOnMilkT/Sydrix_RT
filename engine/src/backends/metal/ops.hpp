@@ -10,6 +10,7 @@
 #include "backends/metal/command_stream.hpp"
 #include "backends/metal/kernels.hpp"
 #include "backends/metal/metal_device.hpp"
+#include "backends/metal/weight_views.hpp"
 #include "common/sdx_shared.h"
 #include "format/weight_ref.hpp"
 
@@ -194,12 +195,12 @@ struct ExpertRows {
 // The operator layer (ADR-005 B): encodes one op per call into a CommandStream. It knows tensors,
 // kernels and launch geometry, never models — Blocks and the layer loop compose ops. Lives for one
 // forward pass, like the stream it writes to. Activations are f32, weights live in the mapped
-// .sdx buffer.
+// .sdx file.
 class MetalOps {
  public:
   // half_inputs: what matmul() and the MoE ops read (the outputs of the norms, attention() and
   // swiglu()) is half in buffers laid out for f32 (sdx_half_input.h). At most kHalfInputRows rows.
-  MetalOps(CommandStream& stream, const Kernels& kernels, MTL::Buffer* weights,
+  MetalOps(CommandStream& stream, const Kernels& kernels, WeightSource weights,
            const ChipProfile& profile, bool half_inputs = false)
       : stream_(stream),
         k_(kernels),
@@ -362,7 +363,7 @@ class MetalOps {
 
   CommandStream& stream_;
   const Kernels& k_;
-  MTL::Buffer* weights_;
+  WeightSource weights_;
   const ChipProfile& profile_;
   bool half_inputs_;
   struct Rotation {

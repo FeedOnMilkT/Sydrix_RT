@@ -5,13 +5,14 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <thread>
 
 #include "backends/metal/metal_device.hpp"
 
 namespace sydrix::backends::metal {
 
-// Keeps a buffer wired while the GPU is idle. macOS lets go of what the GPU has not touched for
+// Keeps buffers wired while the GPU is idle. macOS lets go of what the GPU has not touched for
 // about 10 s, and the next command buffer then waits until all of it is wired again: 1 to 2.5 s for
 // 7.5 GiB on a tight M2 Pro, which is a pause for a tool call in the middle of a conversation.
 //
@@ -23,15 +24,16 @@ class ResidencyKeeper {
   // next used().
   using YieldFn = std::function<bool()>;
 
-  // Holds `buffer` for `keep_seconds` after each used(). Null when there is nothing to do: no time
+  // Holds `buffers` for `keep_seconds` after each used(). Null when there is nothing to do: no time
   // to keep it for, or a macOS before 15, which has no residency sets.
-  static std::unique_ptr<ResidencyKeeper> create(MetalDevice& gpu, MTL::Buffer* buffer,
+  static std::unique_ptr<ResidencyKeeper> create(MetalDevice& gpu,
+                                                 std::span<MTL::Buffer* const> buffers,
                                                  double keep_seconds, YieldFn must_yield);
   ~ResidencyKeeper();
   ResidencyKeeper(const ResidencyKeeper&) = delete;
   ResidencyKeeper& operator=(const ResidencyKeeper&) = delete;
 
-  // The GPU has just used the buffer. Cheap enough for every decode step.
+  // The GPU has just used the buffers. Cheap enough for every decode step.
   void used();
   [[nodiscard]] bool holding() const { return holding_.load(std::memory_order_acquire); }
 

@@ -14,17 +14,22 @@ void MetalOps::delta_net(BufView proj, const DeltaNetWeightRefs& w, BufView carr
   const uint64_t cells = uint64_t{spec.n_heads} * SDX_DELTA_HEAD_DIM * SDX_DELTA_HEAD_DIM;
   const uint64_t state_bytes = 2 * cells * sizeof(float);
   const auto params = [&](uint32_t n, bool first) {
-    return SdxDeltaParams{n,           spec.n_heads,   spec.n_qk_heads,
-                          spec.taps,   first && fresh, spec.decay_floor,
-                          spec.norm.eps, spec.norm.offset};
+    return SdxDeltaParams{n,
+                          spec.n_heads,
+                          spec.n_qk_heads,
+                          spec.taps,
+                          first && fresh,
+                          spec.decay_floor,
+                          spec.norm.eps,
+                          spec.norm.offset};
   };
   if (rows < SDX_DELTA_BLOCK) {
     auto* e = stream_.begin("delta_net", state_bytes, 7 * cells * rows);
     set(e, proj, 0);
-    e->setBuffer(weights_, w.conv.offset, 1);
-    e->setBuffer(weights_, w.decay_bias.offset, 2);
-    e->setBuffer(weights_, w.decay_scale.offset, 3);
-    e->setBuffer(weights_, w.o_norm.offset, 4);
+    set(e, weights_.at(w.conv.offset), 1);
+    set(e, weights_.at(w.decay_bias.offset), 2);
+    set(e, weights_.at(w.decay_scale.offset), 3);
+    set(e, weights_.at(w.o_norm.offset), 4);
     set(e, carry_in, 5);
     set(e, carry_out, 6);
     set(e, y, 7);
@@ -49,9 +54,9 @@ void MetalOps::delta_net(BufView proj, const DeltaNetWeightRefs& w, BufView carr
 
     auto* e = stream_.begin("delta_net_blocks");
     set(e, group_proj, 0);
-    e->setBuffer(weights_, w.conv.offset, 1);
-    e->setBuffer(weights_, w.decay_bias.offset, 2);
-    e->setBuffer(weights_, w.decay_scale.offset, 3);
+    set(e, weights_.at(w.conv.offset), 1);
+    set(e, weights_.at(w.decay_bias.offset), 2);
+    set(e, weights_.at(w.decay_scale.offset), 3);
     set(e, in, 4);
     set(e, scratch, 5);
     set_params(e, group, 6);
@@ -73,7 +78,7 @@ void MetalOps::delta_net(BufView proj, const DeltaNetWeightRefs& w, BufView carr
     e = stream_.begin("delta_net_out");
     set(e, group_y, 0);
     set(e, group_proj, 1);
-    e->setBuffer(weights_, w.o_norm.offset, 2);
+    set(e, weights_.at(w.o_norm.offset), 2);
     set_params(e, group, 3);
     e->setComputePipelineState(kernels.out);
     e->dispatchThreadgroups(MTL::Size(spec.n_heads, n, 1), MTL::Size(kSimdWidth, 1, 1));
@@ -94,8 +99,8 @@ void MetalOps::mamba2(BufView proj, const Mamba2WeightRefs& w, BufView carry_in,
                               spec.norm.offset};
   auto* e = stream_.begin("mamba2_conv");
   set(e, proj, 0);
-  e->setBuffer(weights_, w.conv.offset, 1);
-  e->setBuffer(weights_, w.conv_bias.offset, 2);  // absent: 0, bound but never read
+  set(e, weights_.at(w.conv.offset), 1);
+  set(e, weights_.at(w.conv_bias.offset), 2);  // absent: 0, bound but never read
   set(e, carry_in, 3);
   set(e, carry_out, 4);
   set_params(e, params, 5);
@@ -118,9 +123,9 @@ void MetalOps::mamba2(BufView proj, const Mamba2WeightRefs& w, BufView carry_in,
   e = stream_.begin(few ? "mamba2_step" : "mamba2_recur", 2 * cells * sizeof(float),
                     5 * cells * rows);
   set(e, proj, 0);
-  e->setBuffer(weights_, w.decay_scale.offset, 1);
-  e->setBuffer(weights_, w.dt_bias.offset, 2);
-  e->setBuffer(weights_, w.skip.offset, 3);
+  set(e, weights_.at(w.decay_scale.offset), 1);
+  set(e, weights_.at(w.dt_bias.offset), 2);
+  set(e, weights_.at(w.skip.offset), 3);
   set(e, carry_in, 4);
   set(e, carry_out, 5);
   set(e, read, 6);
@@ -139,7 +144,7 @@ void MetalOps::mamba2(BufView proj, const Mamba2WeightRefs& w, BufView carry_in,
   e = stream_.begin("mamba2_out");
   set(e, read, 0);
   set(e, proj, 1);
-  e->setBuffer(weights_, w.o_norm.offset, 2);
+  set(e, weights_.at(w.o_norm.offset), 2);
   set(e, y, 3);
   set_params(e, params, 4);
   e->setComputePipelineState(k_.mamba2_out.get(half_inputs_));

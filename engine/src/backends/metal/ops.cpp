@@ -64,13 +64,13 @@ void MetalOps::bind_weight(MTL::ComputeCommandEncoder* e, const format::WeightRe
                            uint64_t elements, uint64_t first) {
   const auto planes = format::planes_of(w.dtype);
   if (planes.count == 0) {
-    e->setBuffer(weights_, w.offset + first * format::traits(w.dtype).elem_bytes, 1);
+    set(e, weights_.at(w.offset + first * format::traits(w.dtype).elem_bytes), 1);
     return;
   }
   for (uint32_t i = 0; i < planes.count; ++i) {
     const uint64_t skipped = first / planes.group * planes.bytes[i];
-    e->setBuffer(weights_, w.offset + format::plane_offset(w.dtype, elements, i) + skipped,
-                 i == 0 ? 1 : 3 + i);
+    set(e, weights_.at(w.offset + format::plane_offset(w.dtype, elements, i) + skipped),
+        i == 0 ? 1 : 3 + i);
   }
 }
 
@@ -151,7 +151,7 @@ void MetalOps::rmsnorm(BufView x, BufView y, const format::WeightRef& w, NormSpe
                        uint32_t rows, uint32_t width) {
   auto* e = stream_.begin("rmsnorm");
   set(e, x, 0);
-  e->setBuffer(weights_, w.offset, 1);
+  set(e, weights_.at(w.offset), 1);
   set(e, y, 2);
   set_params(e, SdxRmsNormParams{rows, width, norm.eps, norm.offset}, 3);
   e->setComputePipelineState(k_.rmsnorm.get(half_inputs_));
@@ -162,7 +162,7 @@ void MetalOps::add_rmsnorm(BufView x, BufView delta, BufView y, const format::We
                            NormSpec norm, uint32_t rows, uint32_t width) {
   auto* e = stream_.begin("add_rmsnorm");
   set(e, x, 0);
-  e->setBuffer(weights_, w.offset, 1);
+  set(e, weights_.at(w.offset), 1);
   set(e, y, 2);
   set_params(e, SdxRmsNormParams{rows, width, norm.eps, norm.offset}, 3);
   set(e, delta, 4);
@@ -173,7 +173,7 @@ void MetalOps::add_rmsnorm(BufView x, BufView delta, BufView y, const format::We
 void MetalOps::add_bias(BufView x, const format::WeightRef& b, uint32_t rows, uint32_t width) {
   auto* e = stream_.begin("add_bias");
   set(e, x, 0);
-  e->setBuffer(weights_, b.offset, 1);
+  set(e, weights_.at(b.offset), 1);
   set_params(e, SdxBiasParams{rows, width, width}, 2);
   e->setComputePipelineState(k_.bias);
   e->dispatchThreads(MTL::Size(width, rows, 1), line(width));
@@ -184,8 +184,8 @@ void MetalOps::qk_prep(BufView qkv, const format::HeadShape& h, const QkSpec& sp
   auto* e = stream_.begin("qk_prep");
   set(e, qkv, 0);
   // Without QK norm the offsets are 0: bound, never read.
-  e->setBuffer(weights_, spec.q_norm.offset, 1);
-  e->setBuffer(weights_, spec.k_norm.offset, 2);
+  set(e, weights_.at(spec.q_norm.offset), 1);
+  set(e, weights_.at(spec.k_norm.offset), 2);
   set(e, inv_freq, 3);
   set(e, kv.k, 4);
   set(e, kv.v, 5);
@@ -271,8 +271,8 @@ bool MetalOps::attention_token(BufView qkv, const format::HeadShape& h, const Qk
                           4ULL * h.n_heads * h.head_dim * keys);
   set(e, qkv, 0);
   // Without QK norm the offsets are 0: bound, never read.
-  e->setBuffer(weights_, spec.q_norm.offset, 1);
-  e->setBuffer(weights_, spec.k_norm.offset, 2);
+  set(e, weights_.at(spec.q_norm.offset), 1);
+  set(e, weights_.at(spec.k_norm.offset), 2);
   set_params(e, spec.rotary_dim != 0 ? rotation(inv_freq, spec.rotary_dim, pos) : SdxRotation{}, 3);
   set(e, kv.k, 4);
   set(e, kv.v, 5);
@@ -384,7 +384,7 @@ void MetalOps::moe_route(BufView x, const format::WeightRef& router, const forma
   auto params = moe_params(spec, rows);
   params.biased = bias.present ? 1U : 0U;
   auto* e = stream_.begin("moe_logits", router.bytes, 2ULL * rows * experts * spec.hidden);
-  e->setBuffer(weights_, router.offset, 1);
+  set(e, weights_.at(router.offset), 1);
   set_params(e, params, 3);
   const auto bind_from = [&](uint64_t token) {
     set(e, x.f32_at(token * spec.hidden), 0);
@@ -409,7 +409,7 @@ void MetalOps::moe_route(BufView x, const format::WeightRef& router, const forma
   set(e, r.experts, 1);
   set(e, r.probs, 2);
   set_params(e, params, 3);
-  e->setBuffer(weights_, bias.offset, 4);  // absent: 0, bound but never read
+  set(e, weights_.at(bias.offset), 4);  // absent: 0, bound but never read
   e->setComputePipelineState(k_.moe_topk);
   const uint32_t topk_sgs =
       half_inputs_ ? std::min(ceil_div(experts, kSimdWidth), kMoeTopkMaxSgs) : 1;

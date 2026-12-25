@@ -121,7 +121,7 @@ Result<std::unique_ptr<Model>> Model::load(Runtime& runtime, const std::filesyst
   std::unique_ptr<Model> model(
       new Model(runtime, std::move(slot.value()), std::move(source), reclaimed_by));
   model->weights_ = std::move(weights.value());
-  auto forward = runtime::GpuForward::create(*gpu, model->plan_, model->weights_->buffer(),
+  auto forward = runtime::GpuForward::create(*gpu, model->plan_, model->weights_->views(),
                                              runtime.chip_profile());
   if (!forward.is_ok()) {
     return forward.status();

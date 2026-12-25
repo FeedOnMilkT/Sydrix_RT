@@ -9,6 +9,7 @@
 
 #include "backends/metal/metal_device.hpp"
 #include "backends/metal/residency.hpp"
+#include "backends/metal/weight_views.hpp"
 #include "core/status.hpp"
 #include "format/mapped_file.hpp"
 #include "format/read_ahead.hpp"
@@ -18,8 +19,8 @@
 namespace sydrix::runtime {
 
 // The weights of a model from the reservation to giving them back: the memory that the ledger
-// granted for them, the mapped file, the read-ahead that fills the page cache, the Metal buffer
-// around the mapping, and the keeper that holds the buffer wired while the GPU is idle. The
+// granted for them, the mapped file, the read-ahead that fills the page cache, the Metal buffers
+// around the mapping, and the keeper that holds them wired while the GPU is idle. The
 // members are declared in the order that the implicit destructor needs: the keeper (a thread that
 // reads the others) goes first and the reservation last, after the mapping is gone.
 //
@@ -50,7 +51,7 @@ class WeightStore {
   WeightStore(const WeightStore&) = delete;
   WeightStore& operator=(const WeightStore&) = delete;
 
-  [[nodiscard]] MTL::Buffer* buffer() const { return buffer_.get(); }
+  [[nodiscard]] const backends::metal::WeightViews& views() const { return *views_; }
   // What the ledger holds for the weights.
   [[nodiscard]] uint64_t bytes() const { return reservation_.bytes(); }
 
@@ -83,15 +84,15 @@ class WeightStore {
 
   resource::Reservation reservation_;  // given back after the mapping is gone
   std::unique_ptr<format::MappedFile> file_;
-  std::unique_ptr<format::ReadAhead> read_ahead_;  // reads the file that file_ maps
-  NS::SharedPtr<MTL::Buffer> buffer_;              // around file_'s memory
+  std::unique_ptr<format::ReadAhead> read_ahead_;        // reads the file that file_ maps
+  std::unique_ptr<backends::metal::WeightViews> views_;  // of file_'s memory
   const double keep_seconds_;
   const std::function<bool()> throttled_;
   const std::function<double()> clock_;
   // Read by the keeper's thread as well, so atomic, and declared before the keeper.
   std::atomic<double> last_used_{0.0};
   std::atomic<bool> yielded_{false};  // the keeper has let go and is not asked to hold again
-  std::unique_ptr<backends::metal::ResidencyKeeper> keeper_;  // of buffer_; goes first
+  std::unique_ptr<backends::metal::ResidencyKeeper> keeper_;  // of views_; goes first
 };
 
 }  // namespace sydrix::runtime

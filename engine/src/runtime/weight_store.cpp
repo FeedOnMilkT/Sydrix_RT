@@ -1,6 +1,7 @@
 #include "runtime/weight_store.hpp"
 
 #include <utility>
+#include <vector>
 
 #include "core/clock.hpp"
 #include "core/xxh64.hpp"
@@ -53,14 +54,20 @@ Result<std::unique_ptr<WeightStore>> WeightStore::open(backends::metal::MetalDev
     stop = [] { return false; };
   }
   store->read_ahead_ = std::make_unique<format::ReadAhead>(path, weights_end, std::move(stop));
-  auto wrapped = gpu.wrap_host_memory(store->file_->data(), store->file_->mapped_size());
-  if (!wrapped.is_ok()) {
-    return wrapped.status();
+  std::vector<uint64_t> starts;
+  starts.reserve(header.tensors.size());
+  for (const auto& t : header.tensors) {
+    starts.push_back(header.file.data_offset + t.offset);
   }
-  store->buffer_ = std::move(wrapped.value());
+  auto views = backends::metal::WeightViews::create(gpu, store->file_->data(),
+                                                    store->file_->mapped_size(), starts);
+  if (!views.is_ok()) {
+    return views.status();
+  }
+  store->views_ = std::move(views.value());
   WeightStore* self = store.get();
   store->keeper_ =
-      backends::metal::ResidencyKeeper::create(gpu, store->buffer_.get(), options.keep_seconds,
+      backends::metal::ResidencyKeeper::create(gpu, store->views_->buffers(), options.keep_seconds,
                                                [self] { return self->yield_under_pressure(); });
   return store;
 }
