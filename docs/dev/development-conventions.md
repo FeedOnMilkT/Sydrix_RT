@@ -44,7 +44,7 @@ Sydrix_RT/
 │   │   ├── blocks/             #   attention/ linear_attn/（线性注意力和状态空间模型）ffn/（含 MoE）
 │   │   ├── sampling/
 │   │   ├── backends/
-│   │   │   ├── metal/          #     Metal 设备、内核加载、命令缓冲、算子编码、芯片识别与 ChipProfile 表（metal-cpp）
+│   │   │   ├── metal/          #     Metal 设备、内核加载、命令缓冲、算子编码、芯片识别（metal-cpp）
 │   │   │   ├── ane/            #     ANE 框架（Core ML；Core AI 预留）与统一接口 graph_set.hpp（唯一允许 Objective-C++ .mm 的目录）
 │   │   │   └── cpu/            #     Accelerate / NEON / sysctl
 │   │   └── capi/               #   C ABI 实现
@@ -189,7 +189,7 @@ core ← resource, sampling ←────────────────�
 - 所有 `.metal` 在构建期编译成一个 `sydrix.metallib`，运行期不做源码编译。
 - 共享的类型和常量放在 `common/*.h`，CPU 和 GPU 两侧共用同一份定义。
 - 每个 kernel 必须在 `engine/tests/` 有对拍测试（与 CPU 参考实现比较，给出容差），并在文件头注释写明：输入输出布局、线程组形状、适用的 M 范围（GEMV / GEMM）。
-- 性能相关参数（线程组大小、tile 尺寸）不写死，统一来自 `ChipProfile` 或 function constants。
+- 性能相关参数（线程组大小、tile 尺寸）不写死，统一来自模型的调度描述符（[ADR-024](../kb/decisions/adr-024-schedule-descriptor.md)）或 function constants。
 
 ### 5.3 Rust（crates/）
 

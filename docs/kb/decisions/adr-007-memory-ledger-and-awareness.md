@@ -3,7 +3,7 @@ title: "ADR-007：不让整机卡死——内存记账、准入、压力看门�
 slug: "adr-007-memory-ledger-and-awareness"
 source: "local"
 status: "accepted"
-updated: "2026-12-25"
+updated: "2026-12-26"
 tags: [adr, memory, gpu, resource-governor, companion, c-abi, p2]
 summary: "硬目标：引擎在任何档位下都不能把整机拖到卡死。两条卡死机制都要管住：内存超量（GPU 用到的权重和 KV 是 wired、换不出去，压力全落到前台应用和 WindowServer 上）和 GPU 被长命令缓冲独占（P1 的 prefill 一个命令缓冲跑数秒）。手段：统一记账 + 按系统实际余量和保底线准入 + 每 250 ms 采样的压力 / 换页看门狗、分级降级到释放内存 + 命令缓冲时长上限 + 全机 GPU 重任务排队。附带修复 companion 预算从未生效的缺陷。"
 ---
@@ -76,6 +76,7 @@ summary: "硬目标：引擎在任何档位下都不能把整机拖到卡死。�
     - 代价：准入不再保证停在换页边缘之内。上一条的实测仍然成立，别的程序此时再要内存，系统就可能换页、界面变卡。
     - 调到 256 MiB 也不够日常使用：2026-12-24 用户开着浏览器等应用时，系统只能腾出 5.9–6.4 GiB，而 Mellum 连最低线要 8.14 GiB，每次都被拒绝。下一条解决了这个问题。
     - 只有模型离了就跑不了的内存（权重、会话）能用到调低的最低线。只为更快的内存（不含权重的 ANE 图）仍要留下档位原来的 1 GiB，见 [ADR-016](adr-016-memory-for-both-units.md) ⑥。账本用 `resource::Need` 区分两者。
+    - **校准、评测、测速也按模型卡来（用户 2026-12-26 决定）。** 只有前端读模型卡，直接启动引擎的工具要自己带上它。所有 Python 工具都从 `tools/bench/common.py` 的 `engine_command()` 启动引擎，`test_engine_command.py` 会找出绕开它的；`sydrix check` 也用模型卡的值。起因：`tune-gpu` 按档位的 2 GiB 留内存，Mellum 差 0.4 GiB 被拒绝，而 `sydrix` 能跑它。工具只用 `min_headroom_mib`，不用 `squeeze_mib`：挤出别的程序的内存会干扰计时。
     - 没有放开的：系统压力为 warn 时拒绝增长，持续换页时节流，压力为 critical 或 swap 增长超过 1 GB 时释放；档位上限；companion 档位。
   - **加载前先挤出闲置程序的内存（用户 2026-12-24 决定）。** 模型卡片的 `[profiles.dedicated] squeeze_mib` 经 `sdx_runtime_config.squeeze_mib` 传给引擎，0 表示不挤。两个 Mellum 用 3584 MiB，Ling 用 2048 MiB。实现在 `resource/squeeze.*`。
     - **为什么需要：** 可回收内存不算闲置程序里能压缩的部分，而 macOS 要到内存真的紧张才压缩。`serve` 在占内存之前就拒绝，系统没有机会压缩。同一台机器、同样开着 Chrome 和 Claude，可回收内存 13:46 是 6.06 GiB，别的任务用过大量内存之后，14:13 是 9.28 GiB，其间没有写 swap。

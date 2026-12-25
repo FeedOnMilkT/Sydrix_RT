@@ -106,16 +106,15 @@ summary: "prefill 时交给 ANE 的三类子图（QKV 投影、稠密 FFN 的一
 
 校准的全部测量和选择，只供人查看和复现：`memory`、`locked-<部分>`（两组图的权重字节数和锁定字节数）、`routes`（MoE，每层每个专家得到的 token 份额）或 `units`（稠密，roofline 搜索的实测点）、`candidates[]`（每张图省的秒数、每种编码的大小和 KL 散度）、`tries[]`（试过的方案和精度）、`chosen[]`、`seconds`（各种长度的提示词，纯 GPU 与分担后）。
 
-## 6. `products.json`：权重在运行时传入的图
+## 6. 权重在运行时传入的图：描述符的 `neural_engine`
 
-> 设计理由见 [ADR-015](../kb/decisions/adr-015-run-time-weights.md)。校准过程见 [ADR-014 ⑧](../kb/decisions/adr-014-calibration-v2.md)。写入 `tools/ane/calibrate_products.py`（图的算式在 `weightless.py`），读取 `engine/src/format/ane_products.cpp`；`engine/src/runtime/pass_planner.cpp` 用其中的时间规划每次 prefill，`engine/src/runtime/ane_products.cpp` 运行图。任何模型都用这一种：候选矩阵由 `Sdx.products()` 从 .sdx 的张量表找出（各层 `attn.*`，以及不是 MoE 的层的 `ffn.*`），不看架构的名字；没有专家的模型只有 `product`。
+> 设计理由见 [ADR-015](../kb/decisions/adr-015-run-time-weights.md)。校准过程见 [ADR-014 ⑧](../kb/decisions/adr-014-calibration-v2.md)。写入 `tools/ane/calibrate_products.py`（图的算式在 `weightless.py`），读取 `engine/src/format/ane_products.cpp`，位置由 `engine/src/runtime/ane_products.cpp` 的 `find_products` 决定；`engine/src/runtime/pass_planner.cpp` 用其中的时间规划每次 prefill，`engine/src/runtime/ane_products.cpp` 运行图。任何模型都用这一种：候选矩阵由 `Sdx.products()` 从 .sdx 的张量表找出（各层 `attn.*`，以及不是 MoE 的层的 `ffn.*`），不看架构的名字；没有专家的模型只有 `product`。
 
-与 `manifest.json` 同在 `<framework>-<weight_bits>bit/`；两者都有时只用 `products.json`。目前只有 Core ML、8 bit。图不含权重，所以不记录来源张量，换一个形状相同的模型也能用。
+图在 `<framework>-<weight_bits>bit/`，说明写在模型的[描述符](schedule.md)里，字段 `neural_engine`；同时有 `manifest.json` 时只用这一种。目前只有 Core ML、8 bit。图不含权重，所以不记录来源张量，换一个形状相同的模型也能用。
 
 | 字段 | 含义 |
 | :--- | :--- |
-| `format`、`version` | `"sydrix-ane-products"`、`5`；引擎也读 `4`（没有 `of`）和 `3`（也没有 `groups`），其他版本不读，只用 GPU，要重新校准 |
-| `framework` | 与目录名一致，否则忽略整个目录 |
+| `framework`、`weight_bits` | 决定图在哪个目录；不是这次运行要的那种，就不用 |
 | `alone_ms` | `[[tokens, ms], …]`，`tokens` 递增：纯 GPU 在上下文开头一次前向的实测时间。两点之间按直线取值，两端之外按最近两点的直线延长 |
 | `context_ms` | 纯 GPU：前面每有 1000 个 token，每 1000 个新 token 多花的时间。只有注意力随上文变长，它全在 GPU 上 |
 | `wake_ms` | ANE 空闲超过 10 s 后，第一次使用比平时多花的时间 |
@@ -148,4 +147,6 @@ summary: "prefill 时交给 ANE 的三类子图（QKV 投影、稠密 FFN 的一
 
 数值约定：`w ≈ 输入 / 256 × scale`。图内必须先把每个 token 除以它的最大绝对值，最后乘回来，否则 ANE 会静默算错（ADR-015 ②）。
 
-校准记录是同级的 `plan-products.json`，引擎不读。其中 `seen` 是模型读真实文本时的 `busiest`（按每块的 token 数：最忙的专家、第二忙的专家……各得到多少份额，各层平均）和 `largest`（FFN 输出的最大绝对值）；图的列数和 `shrink` 由它们算出。
+**以前的位置。** 描述符里没有 `neural_engine` 时，引擎读图旁边的 `products.json`：字段相同，另有 `format`（`"sydrix-ane-products"`）和 `version`（`5`；也读没有 `of` 的 `4` 和也没有 `groups` 的 `3`），没有 `weight_bits`。`scripts/dev ane-calibrate <模型> --adopt` 把它移进描述符，不用重测；移走以后，2026-12-25 之前的引擎就找不到它了。
+
+校准记录是上一级的 `plan-products.json`，引擎不读。其中 `seen` 是模型读真实文本时的 `busiest`（按每块的 token 数：最忙的专家、第二忙的专家……各得到多少份额，各层平均）和 `largest`（FFN 输出的最大绝对值）；图的列数和 `shrink` 由它们算出。

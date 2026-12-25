@@ -65,6 +65,8 @@ decode 因此快 0.6%（Nemotron，56.57 → 56.90 tok/s）和 3.5%（Qwen，54.
 
 GEMV 一个线程组里放几个 simdgroup、每个算几行，原来只按数据类型定。实测 q5_0 的 1024 列以内的矩阵要更多行才跑得满，宽的不需要。`GemvShape` 因此多了 `narrow_rows_per_sg`，`tune-gpu` 两种宽度分别量。Nemotron 的 decode 从 56.90 到 59.86 tok/s。其他数据类型两种宽度的最优形状相同。
 
+> 2026-12-25：这条共用的规则已删除。派发形状改由每个模型的调度描述符按矩阵形状记（[ADR-024](adr-024-schedule-descriptor.md)）。
+
 ### ⑨ 临时缓冲按组分配
 
 delta net 按块算时要存每块的中间矩阵，原来按整个分块的大小分配。现在最多 16 MiB 一组，算完一组再算下一组（`DeltaNetSpec::kGroupBytes`）。Qwen3.5 的激活缓冲从 93.1 降到 80.9 MiB，2048 token 的 prefill 没有变慢（535.9 与 533.7 tok/s，在波动之内）。
