@@ -240,8 +240,12 @@ int main(int argc, char** argv) {
     const std::span<const int32_t> after = std::span(tokens).subspan(depth);
     const sydrix::sampling::SamplingParams greedy;
     const auto rewind = [&] {
-      check(session.truncate(depth).status());
-      if (a.rows == 0) {
+      // A model with recurrent state goes back to where it has kept one, which can be earlier.
+      const auto kept = session.truncate(depth);
+      check(kept.status());
+      if (kept.value() < depth) {
+        check(session.prefill(before.subspan(kept.value())));
+      } else if (a.rows == 0) {
         check(session.decode(greedy, {}).status());  // recomputes the truncated logits
       }
     };
