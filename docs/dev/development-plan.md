@@ -343,6 +343,7 @@ const char* sdx_last_error(void);
 - Qwen3.5-4B：Gated DeltaNet（与 KDA 同族，复用 P6 的循环状态和快照）、注意力输出门控。
 - Nemotron-3-Nano-4B：Mamba-2 Selective Scan、1D 因果卷积、无 RoPE 的 GQA；一层只有 mixer 或只有 FFN；不带门控的 ReLU² FFN；SSM 状态用 fp32。
 - **退出标准**：两个模型对拍通过；Nemotron 在 64K 上下文下内存基本不增长。
+- **实测（2026-12-25）**：两个模型对拍通过。Nemotron 的上下文设为 64K，真 pi 里同一段对话从 3 千涨到 6 万 token，服务进程一直是 2230–2242 MB；读长提示词时 ANE 的图要锁住内存，多占约 0.4–1 GB，读完就放。KV 在加载时一次分配好，所以增长不在对话里，而在设置里：64K 比 8K 多 0.875 GiB。
 
 > 模型顺序：Qwen3 → Mellum → Ling → Qwen3.5 → Nemotron。Qwen3 放在最前面，作为快速实验和对标基线。
 

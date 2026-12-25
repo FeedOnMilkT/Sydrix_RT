@@ -63,3 +63,26 @@ M2 Pro 实测（[roofline](../kb/decisions/bench-roofline-m2pro.md)）：GPU 矩
 | 5.3 分层、lint、全部测试 | 通过，0 个新增豁免 |
 
 O2、O3 和 O5 优先于 O1。
+
+## 现状（2026-12-25）
+
+| KR | 实测 | 达到 |
+| :--- | :--- | :--- |
+| 1.1 | Qwen 17.92 ms，Nemotron 16.87 ms（中位数；天花板的 82% / 84%） | 否 |
+| 1.2 | 917 / 929 tok/s（校准时测，2048 token 用时 2233 / 2204 ms；只用 GPU 是 4080 / 3473 ms） | 否；目标本身不可能达到，见「天花板从哪来」 |
+| 1.3 | 432 / 488 tok/s | 否 |
+| 1.4 | Qwen 13.67 / 12.58 / 20.44 s，Nemotron 12.95 / 11.84 / 18.76 s | 否，差 14–51% |
+| 1.5 | decode：Qwen 1.29 倍，Nemotron 1.72 倍；prefill 2048 token：1.97 / 2.52 倍 | 只有 Nemotron 的 decode 达到 |
+| 2.1 | 引擎里没有按模型名分支的代码，只有几处注释引用了实测数字 | 是 |
+| 2.2 | 查出 7 处，都改成了通用机制，清单见[交接](handoffs/2026-12-25-p7-qwen35-nemotron-onboarding.md) | 是 |
+| 2.3 | 新内核对 CPU 参考、两个切片模型对黄金数据，全部通过；另三个旧模型的黄金数据也重新跑过 | 是 |
+| 2.4 | `scripts/dev ane-calibrate <id>`，两个模型都没有为它改代码；权重只有一份 | 是 |
+| 3.1 | [`docs/skills/onboard-model/`](../skills/onboard-model/SKILL.md) | 是 |
+| 3.2 | `sydrix check` 不必下载整个模型就能回答 | 是 |
+| 3.3 | 没参与开发的代理只看 skill，三个没见过的模型都判断正确 | 是 |
+| 4.1 | 开着浏览器等日常程序，真 pi 里按需加载，没有用 `--force`，保底线仍是 1 GiB | 是 |
+| 4.2 | 同一套代码，没有特例。同一个服务里先用 Qwen 再用 Nemotron，自动换模型；长对话里 Qwen 压缩 5 次、Nemotron 1 次 | 是 |
+| 4.3 | 真 pi 里续写只算新增的几十个 token；模板改写历史时从最近的保留点重算 | 是 |
+| 5.1 | 48 题：Qwen 47，Nemotron 46，与 llama.cpp 相同，答错的题也相同 | 是 |
+| 5.2 | 14 种任务各 3 遍：Qwen 758 次、Nemotron 681 次调用，pi 都能读懂。Nemotron 另有 2 段回复写满 8192 token 被截断 | 是 |
+| 5.3 | 分层、lint、全部测试通过（引擎 286 项、Rust 220 项、Python 156 项，另有 2 项因缺 ANE 图跳过）。新增 4 处豁免：两处隐式构造函数、两处 ruff 行内豁免 | 测试是，豁免否 |
