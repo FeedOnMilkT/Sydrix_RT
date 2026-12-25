@@ -131,6 +131,7 @@ pub fn check(
     out.extend(chat_items(&dir, format));
 
     let squeeze = |c: &ModelCard| c.profiles.get(profile).squeeze_mib;
+    let headroom = |c: &ModelCard| c.profiles.get(profile).min_headroom_mib;
     out.extend(context_item(&arch, card_ref));
     let (context, allow_clamp) = match (args.ctx, card_ref) {
         (0, Some(c)) => (c.profiles.get(profile).max_context, true),
@@ -146,7 +147,10 @@ pub fn check(
             squeeze_mib: card_ref.map_or(0, squeeze),
             ane: args.ane.into(),
         },
-        options,
+        &sydrix::RuntimeOptions {
+            min_headroom_mib: card_ref.map_or(0, headroom),
+            ..options.clone()
+        },
     ));
 
     let root = repo::checkout();
@@ -167,10 +171,9 @@ pub fn check(
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
     let home = sydrix_format::store::sydrix_home().context("finding $SYDRIX_HOME")?;
-    out.push(repo::calibration_item(
-        &repo::calibration_dir(&home, &sydrix::chip_id(), &id, &stem),
-        &id,
-    ));
+    let calib_dir = repo::calibration_dir(&home, &sydrix::chip_id(), &id);
+    out.push(repo::schedule_item(&calib_dir, &stem, &sdx));
+    out.push(repo::calibration_item(&calib_dir, &stem, &id));
     Ok(out)
 }
 
