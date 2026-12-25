@@ -67,4 +67,15 @@
 
 要注意的是往返一致：引擎只能复用到新提示和已生成文本第一个不同的地方，而循环状态不能便宜地回退。模板多写一个空行，就会让每一轮都重算。先让模型真的生成一次工具调用，看它实际写的空白，再定布局。
 
-用 `scripts/dev chat-golden` 导出 transformers 渲染的文本和 token 来对拍。
+没有现成的格式时，新写一个 `formats/<family>.rs`：
+
+| 要写的 | 说明 |
+| :--- | :--- |
+| `CallBody` | 一次调用的内部怎么读 |
+| `Layout` | 模板在思考、正文、调用之间写什么空白 |
+| `Pairs` | 参数的键和值用什么标签，数值是不是 Python 写法（`True`、`None`） |
+| `CallSyntax` | 调用怎么开始、怎么结束、参数的语法（[ADR-022](../../../kb/decisions/adr-022-constrained-tool-calls.md)） |
+
+前三项供解析用，标签式的格式共用 `formats/calls.rs`。最后一项供生成用：模型写到参数时，不合语法或不合工具 schema 的 token 会被拒绝并重抽。解析器不需要去猜写坏的调用是什么意思。语法和解析器必须接受同一种写法，在 `guide.rs` 里为新格式加一个测试。
+
+用 `scripts/dev chat-golden` 导出 transformers 渲染的文本和 token 来对拍。最后用 `scripts/dev pi` 在真的 pi 里跑一遍：只有真客户端会把写坏的调用放回历史，让模型照着再写。
