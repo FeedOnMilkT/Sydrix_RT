@@ -78,6 +78,8 @@ sydrix check .scratch/gguf-head/<id>/<文件名>.gguf --tokenizer-from <原模�
 
 4. **接 pi**：`configs/pi/models.json` 加一项，`configs/pi/settings.json` 加压缩阈值（规则见 [`development-plan.md`](../../dev/development-plan.md) 3.3 节）。`contextWindow` 必须等于模型卡的值，否则 pi 会在压缩之前先撞上限。
 
+   仓库里的只是样板，用户自己的 pi 读 `~/.pi/agent/models.json` 和 `settings.json`。把新条目加进去之前先问用户，只加这个模型的条目，不覆盖整个文件，也不碰那里的 `auth.json`。
+
 5. **再查一遍**：`sydrix check <id>`。直到没有 FAIL；剩下的 `todo` 逐条看是不是该做。
 
 ## 第 3 步：验证，从便宜的开始
@@ -89,7 +91,7 @@ sydrix check .scratch/gguf-head/<id>/<文件名>.gguf --tokenizer-from <原模�
 | 3 | `python3 tools/eval/test_pi_settings.py`、`cargo test -p sydrix-server` | 通过 |
 | 4 | `scripts/dev eval --quick --models <id>` | 没有重算整段上下文，没有异常的时间损失 |
 | 5 | `scripts/dev agent --models <id>` | 工具调用格式错误 0 次；任务完成情况和同量级的模型相当 |
-| 6 | `scripts/dev pi --models <id> --runs 3` | 真的 pi，用仓库里的配置：格式错误 0 次，长对话压缩之后还答得对 |
+| 6 | `scripts/dev pi --models <id> --runs 3` | 真的 pi，用仓库里的配置：格式错误 0 次，长对话压缩之后还答得对。先用 `--tasks fix-paginate --no-long` 试一题。没做完的题和格式错误是两回事：小模型会反复做同一件事，那是能力，不是接入出了错 |
 | 7 | `scripts/dev tasks <网址>`，对 `sydrix serve` 和 `llama-server`（同一个 GGUF）各问一遍，一次只开一个 | 答对的题不少于 llama.cpp；不同的答案逐条读 |
 
 话说得通顺不代表实现正确：量化模型能容忍不小的数值错误，症状要到长上下文或工具调用时才出现。所以走 B 或 C 的模型还要过对拍（[new-architecture.md](references/new-architecture.md) 第 5 节），不能只看第 1 项。
