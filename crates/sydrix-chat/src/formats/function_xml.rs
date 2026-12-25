@@ -30,11 +30,7 @@
 //!
 //! Whitespace between blocks and at the start of reasoning and answer is not content. (One
 //! template trims the answer as the parser does; the other keeps blanks at its start, so a reply
-//! that begins its answer with more than the template's own newline comes back different.)
-//!
-//! Small models now and then take a parameter's name for the tag: `<command>` … `</command>`. That
-//! is read as the parameter if the tool has one of that name and nothing else is left over; the
-//! client would get a call that it cannot run, and the model would copy it from the history. A call
+//! that begins its answer with more than the template's own newline comes back different.) A call
 //! without `</function>` is read as if it had the tag; a call that ends the turn after
 //! `</function>`, without `</tool_call>`, is a call. The rest (calls in reasoning, calls that were
 //! cut off, malformed calls) is in calls.rs.
@@ -108,9 +104,7 @@ struct Call {
     name: Option<String>,
     key: String,
     args: Vec<(String, String)>,
-    /// Text between the parameters, where there should be none.
-    loose: Vec<String>,
-    /// Text elsewhere where there should be none, a key without a value …
+    /// Text where there should be none, a key without a value …
     broken: bool,
 }
 
@@ -118,33 +112,6 @@ struct Call {
 fn unframed(text: &str) -> &str {
     let text = text.strip_prefix('\n').unwrap_or(text);
     text.strip_suffix('\n').unwrap_or(text)
-}
-
-/// The parameters in `text` if it is nothing but values between tags of their own names, which
-/// `known` has to know.
-fn by_name(text: &str, known: impl Fn(&str) -> bool) -> Option<Vec<(String, String)>> {
-    let mut args = Vec::new();
-    let mut rest = text.trim_start();
-    while !rest.is_empty() {
-        let (key, after) = rest.strip_prefix('<')?.split_once('>')?;
-        let (value, after) = after.split_once(&format!("</{key}>"))?;
-        args.push((
-            known(key).then(|| key.to_string())?,
-            unframed(value).to_string(),
-        ));
-        rest = after.trim_start();
-    }
-    Some(args)
-}
-
-impl Call {
-    /// The last value of a parameter counts.
-    fn set(&mut self, key: String, value: String) {
-        match self.args.iter_mut().find(|(k, _)| *k == key) {
-            Some(arg) => arg.1 = value,
-            None => self.args.push((key, value)),
-        }
-    }
 }
 
 impl CallBody for Call {
@@ -157,7 +124,6 @@ impl CallBody for Call {
             name: None,
             key: String::new(),
             args: Vec::new(),
-            loose: Vec::new(),
             broken: false,
         }
     }
@@ -189,9 +155,6 @@ impl CallBody for Call {
             self.raw.push_str(tag);
         }
         let blank = text.trim().is_empty();
-        if self.part == Part::Body && !blank {
-            self.loose.push(text.clone());
-        }
         match (self.part, tag) {
             (Part::Head, FUNCTION_OPEN) => {
                 self.broken |= !blank;
@@ -201,20 +164,29 @@ impl CallBody for Call {
                 self.name = Some(text.trim().to_string());
                 self.part = Part::Body;
             }
-            (Part::Body, PARAM_OPEN) => self.part = Part::Key,
-            (Part::Body, FUNCTION_CLOSE) => self.part = Part::Tail,
+            (Part::Body, PARAM_OPEN) => {
+                self.broken |= !blank;
+                self.part = Part::Key;
+            }
+            (Part::Body, FUNCTION_CLOSE) => {
+                self.broken |= !blank;
+                self.part = Part::Tail;
+            }
             (Part::Key, NAME_END) => {
                 self.key = text.trim().to_string();
                 self.part = Part::Value;
             }
             (Part::Value, PARAM_CLOSE) => {
                 let key = std::mem::take(&mut self.key);
-                self.set(key, unframed(&text).to_string());
+                let value = unframed(&text).to_string();
+                match self.args.iter_mut().find(|(k, _)| *k == key) {
+                    Some(arg) => arg.1 = value,
+                    None => self.args.push((key, value)),
+                }
                 self.part = Part::Body;
             }
             // The call ends, with or without `</function>` before it.
-            (Part::Body, CALL_CLOSE) => return true,
-            (Part::Tail, CALL_CLOSE) => {
+            (Part::Body | Part::Tail, CALL_CLOSE) => {
                 self.broken |= !blank;
                 return true;
             }
@@ -251,12 +223,6 @@ impl CallBody for Call {
 
     fn done(mut self, tools: &ToolSchemas) -> Option<ToolCall> {
         let name = self.name.take().filter(|n| valid_name(n))?;
-        for text in std::mem::take(&mut self.loose) {
-            match by_name(&text, |key| tools.has_parameter(&name, key)) {
-                Some(args) => args.into_iter().for_each(|(k, v)| self.set(k, v)),
-                None => self.broken = true,
-            }
-        }
         let arguments = if self.broken {
             // What follows `<function=name>`.
             let raw = self.raw.as_str();
@@ -609,38 +575,6 @@ mod tests {
         ] {
             for got in every_split(&ctx, &text) {
                 assert_eq!(got, want, "{text}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_parameter_in_a_tag_of_its_own_name_is_read() {
-        let ctx = context(false);
-        let set = |rest: &str| format!("<tool_call>\n<function=set>\n{rest}</tool_call>");
-        for (rest, arguments) in [
-            (
-                "<text>\nfind . -exec ls {} \\;\n</text>\n</function>\n",
-                r#"{"text":"find . -exec ls {} \\;"}"#,
-            ),
-            // Without `</function>`, two of them, and next to one that is written right.
-            ("<text>a</text>\n<n>3</n>\n", r#"{"text":"a","n":3}"#),
-            (
-                "<parameter=on>\nTrue\n</parameter>\n<n>\n3\n</n>\n</function>\n",
-                r#"{"on":true,"n":3}"#,
-            ),
-        ] {
-            for got in every_split(&ctx, &set(rest)) {
-                assert_eq!(got, [call("set", arguments)], "{rest:?}");
-            }
-        }
-        // Not a parameter of the tool, not closed, or with something else beside it.
-        for rest in [
-            "<other>\na\n</other>\n</function>",
-            "<text>\na\n</function>",
-            "<text>a</text> b\n</function>",
-        ] {
-            for got in every_split(&ctx, &set(rest)) {
-                assert_eq!(got, [call("set", rest)], "{rest:?}");
             }
         }
     }
