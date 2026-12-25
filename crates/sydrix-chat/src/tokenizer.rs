@@ -130,12 +130,59 @@ impl Detokenizer {
         }
     }
 
-    /// Whatever is still held back (an incomplete character at the end of the stream).
+    /// What is still held back and is text. A stream that stops at a limit can end in the middle of
+    /// a character, of which nothing more will come: that is left out.
     pub fn finish(&mut self, tokenizer: &Tokenizer) -> Result<String> {
         let prefix = tokenizer.decode(&self.ids[self.prefix_offset..self.read_offset])?;
         let full = tokenizer.decode(&self.ids[self.prefix_offset..])?;
         self.prefix_offset = self.ids.len();
         self.read_offset = self.ids.len();
-        Ok(full.get(prefix.len()..).unwrap_or_default().to_string())
+        let held = full.get(prefix.len()..).unwrap_or_default();
+        Ok(held.trim_end_matches('\u{FFFD}').to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One token per byte, whose id is the byte.
+    fn bytes_as_tokens() -> Result<Tokenizer> {
+        let vocab: serde_json::Map<String, serde_json::Value> = byte_level()
+            .into_iter()
+            .map(|(c, byte)| (c.to_string(), byte.into()))
+            .collect();
+        let coder = serde_json::json!({"type": "ByteLevel", "add_prefix_space": false,
+                                       "trim_offsets": false, "use_regex": false});
+        let doc = serde_json::json!({"version": "1.0", "added_tokens": [], "decoder": coder,
+                                     "pre_tokenizer": coder,
+                                     "model": {"type": "BPE", "vocab": vocab, "merges": []}});
+        let inner = tokenizers::Tokenizer::from_bytes(doc.to_string())
+            .map_err(|e| ChatError::Tokenizer(e.to_string()))?;
+        Ok(Tokenizer { inner })
+    }
+
+    #[test]
+    fn a_character_that_was_cut_off_is_left_out() -> Result<()> {
+        let tokenizer = bytes_as_tokens()?;
+        let ids = tokenizer.encode("a响应")?;
+        assert_eq!(ids.len(), 7);
+        for (n, want) in [
+            (1, "a"),
+            (2, "a"),
+            (3, "a"),
+            (4, "a响"),
+            (6, "a响"),
+            (7, "a响应"),
+        ] {
+            let mut d = Detokenizer::new();
+            let mut text = String::new();
+            for &id in &ids[..n] {
+                text.push_str(&d.push(&tokenizer, id)?);
+            }
+            text.push_str(&d.finish(&tokenizer)?);
+            assert_eq!(text, want, "after {n} bytes");
+        }
+        Ok(())
     }
 }
