@@ -1,6 +1,6 @@
 {
- "revision": "9d697c5",
- "source": "f20b6ed20b077f8f",
+ "revision": "1e8c054",
+ "source": "a9cedd8ad97b866b",
  "models": {
   "ling-3.0-tiny/q4_k_m": {
    "prompts": 0.3006,
@@ -11,16 +11,16 @@
    "answers": 6.8595
   },
   "mellum2.1-12b-thinking/q4_k_m": {
-   "prompts": 0.5596,
-   "answers": 6.8478
+   "prompts": 0.5585,
+   "answers": 6.8298
   },
   "nemotron-3-nano-4b/q4_k_m": {
    "prompts": 0.6848,
    "answers": 10.7773
   },
   "qwen3.5-4b/q4_k_m": {
-   "prompts": 0.769,
-   "answers": 11.491
+   "prompts": 0.7703,
+   "answers": 11.4735
   }
  }
 }
