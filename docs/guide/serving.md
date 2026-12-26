@@ -27,7 +27,7 @@ The server listens on `http://127.0.0.1:8765`. It has **no authentication**: kee
 | Requests for another model | switch to it | are refused with `404` |
 | Frees the memory | after 5 minutes without a request | never with `dedicated`, after 5 minutes with `companion` |
 
-`--unload-after <minutes>` changes the last row; `0` keeps the model. Switching to a large model takes 6–8 seconds. There is one model and one running answer at a time, and further requests wait.
+`--unload-after <minutes>` changes the last row; `0` keeps the model. Switching to a large model takes 6–9 seconds. There is one model and one running answer at a time, and further requests wait.
 
 Useful options:
 
@@ -111,4 +111,5 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.sydrix.serve.plist
 | `metallib not found` | `sydrix.metallib` is missing. In a build from source, install the Metal Toolchain and build again; from a package, keep both files in one folder. |
 | macOS refuses to open the program | It was downloaded by a browser and is not notarized. Download it with `gh`, or build it. |
 | `unsupported model_type`, `no Block implements …` | The architecture is not supported yet; see [Extending](../dev/extending.md). |
+| It thinks and never answers | Some models, Qwen3.5-4B above all, can go round in circles even on easy questions. Turn thinking off, or set `max_tokens` so that it ends. |
 | Strange answers | Run `sydrix smoke <model>`. If that fails, open an issue with its output, the chip and the macOS version. |

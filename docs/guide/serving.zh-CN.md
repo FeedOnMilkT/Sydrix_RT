@@ -27,7 +27,7 @@ sydrix serve qwen3.5-4b      # 只服务一个模型，启动时就加载
 | 请求别的模型 | 切换过去 | 返回 `404` |
 | 释放内存 | 5 分钟没有请求之后 | `dedicated` 不释放，`companion` 5 分钟后释放 |
 
-`--unload-after <分钟>` 改变最后一行，`0` 表示一直保留。切换到大模型要 6–8 秒。同一时间只有一个模型、一个回答在进行，其余请求排队。
+`--unload-after <分钟>` 改变最后一行，`0` 表示一直保留。切换到大模型要 6–9 秒。同一时间只有一个模型、一个回答在进行，其余请求排队。
 
 常用选项：
 
@@ -111,4 +111,5 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.sydrix.serve.plist
 | `metallib not found` | 缺少 `sydrix.metallib`。源码编译：装好 Metal Toolchain 再编译一次；预编译包：两个文件放在同一个文件夹。 |
 | macOS 拒绝打开程序 | 它是用浏览器下载的，且没有经过公证。改用 `gh` 下载，或自己编译。 |
 | `unsupported model_type`、`no Block implements …` | 还不支持这种架构，见[扩展与移植](../dev/extending.md)。 |
+| 一直思考，不给答案 | 有些模型遇到简单问题也会反复推敲，Qwen3.5-4B 尤其明显。关闭思考，或设 `max_tokens` 让它停下。 |
 | 回答不正常 | 运行 `sydrix smoke <模型>`。如果不通过，请提 issue，附上输出、芯片型号和 macOS 版本。 |

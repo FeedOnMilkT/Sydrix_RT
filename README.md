@@ -155,7 +155,7 @@ Input is GGUF that is already quantized, with tensors in Q8_0, Q6_K, Q5_K, Q5_0 
 - [ ] Calibrate the split again for the newest GPU parameters
 - [ ] Verify and tune on other chips (M1 to M5, Pro, Max)
 - [ ] Kernels for the GPU neural accelerators of newer chips
-- [ ] Shorten the 6–8 seconds that switching to a large model takes
+- [ ] Shorten the 6–9 seconds that switching to a large model takes
 - [ ] Find out why Nemotron's graphs lock about 900 MiB more than expected
 - [ ] More models
 
