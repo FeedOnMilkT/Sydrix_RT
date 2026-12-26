@@ -20,6 +20,10 @@
 
 Sydrix_RT 让量化后的语言模型同时用上 Mac 的 GPU 和神经引擎。引擎用 C++20 编写，Metal 内核全部自研；前端用 Rust；[pi](https://github.com/earendil-works/pi) 这类编程代理通过 OpenAI 兼容接口调用它。
 
+https://github.com/user-attachments/assets/6317b7a0-7157-4791-a247-272bf269c09a
+
+<sub>Qwen3.5-4B（Q4_K_M，不开思考）在 pi 里修好一个失败的测试，全程在一台 16 GB 的 M2 Pro 上运行。画面未加速：从发出提示词到答完 24 秒，共 10 次回复，每秒 51–55 个 token。</sub>
+
 ## 特性一览
 
 - **每台 Mac 校准一次。** 两条命令实测每个模型在这颗芯片上怎样跑最快，结果写进一个很小的 JSON 文件。引擎加载时读它，运行时不再猜。

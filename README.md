@@ -20,6 +20,10 @@
 
 Sydrix_RT runs quantized language models on the GPU and the Neural Engine of a Mac at the same time. The engine is C++20 with its own Metal kernels, the front end is Rust, and coding agents such as [pi](https://github.com/earendil-works/pi) talk to it through an OpenAI-compatible API.
 
+https://github.com/user-attachments/assets/6317b7a0-7157-4791-a247-272bf269c09a
+
+<sub>Qwen3.5-4B (Q4_K_M, thinking off) fixes a failing test in pi, all on an M2 Pro with 16 GB. Real time: 24 seconds from the prompt to the answer, 10 replies at 51–55 tokens per second.</sub>
+
 ## At a glance
 
 - **Calibrated once per Mac.** Two commands measure how each model runs fastest on your chip and write the answer to a small JSON file. The engine reads it at load time and guesses nothing at run time.
