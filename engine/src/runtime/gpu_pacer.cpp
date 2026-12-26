@@ -84,7 +84,10 @@ uint32_t GpuPacer::layers_per_cb(const Pass& pass, double budget_s) const {
   if (budget_s <= 0.0) {
     return 0;
   }
-  const double layer_s = layer_seconds(pass);
+  // The first prefill pass may have to read the weights from disk, which the measured times leave
+  // out: several layers in one command buffer would then hold the GPU for seconds.
+  const bool may_read_weights = pass.kind == Kind::kPrefill && !prefilled_;
+  const double layer_s = may_read_weights ? 0.0 : layer_seconds(pass);
   if (layer_s > 0.0) {
     const auto layers = static_cast<uint32_t>(kTargetFraction * budget_s / layer_s);
     return layers >= n_layers_ ? 0U : std::max(1U, layers);
@@ -116,6 +119,7 @@ bool GpuPacer::observe(const Pass& pass, const backends::metal::GpuTiming& timin
         pause_sharing();
       }
     } else {
+      prefilled_ = true;
       passes_alone_ -= std::min(passes_alone_, 1U);
       double& cost = prefill_layer_tok_s_[size_class(pass.chunk)];
       cost = smoothed(cost, layer_tok_s);

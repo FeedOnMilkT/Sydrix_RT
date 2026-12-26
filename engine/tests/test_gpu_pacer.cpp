@@ -72,8 +72,7 @@ TEST_CASE("pacer: starts with the chunk that the measured times allow") {
   GpuPacer p(10, 512, measured, 0.050);
   CHECK(p.prefill_chunk() == 512);                   // 28.6 ms per layer
   CHECK(p.layers_per_cb(prefill(512), 0.050) == 1);  // and no more in one command buffer
-  CHECK(p.layers_per_cb(prefill(64), 0.050) == 6);
-  CHECK(p.layers_per_cb(kDecode, 0.050) == 0);  // nobody has measured that
+  CHECK(p.layers_per_cb(kDecode, 0.050) == 0);       // nobody has measured that
   // 3.2 ms are 33 tokens, by the cost of the smallest chunk that was measured.
   CHECK(GpuPacer(10, 512, measured, 0.004).prefill_chunk() == 33);
   CHECK(GpuPacer(10, 100, measured, 0.050).prefill_chunk() == 100);  // max_rows
@@ -88,6 +87,22 @@ TEST_CASE("pacer: starts with the chunk that the measured times allow") {
   GpuPacer blocked(10, 512, measured, 0.050);
   CHECK(blocked.observe(kDecode, pass(0.0, 0.600), 0.050));
   CHECK(blocked.prefill_chunk() == 256);
+}
+
+TEST_CASE("pacer: the first prefill gets one layer per command buffer, measured or not") {
+  // The measured times are those of weights in memory; the first pass may find them on disk.
+  const std::vector<sydrix::format::PassTime> measured{{64, 62.0}, {512, 286.0}};
+  GpuPacer p(10, 512, measured, 0.050);
+  for (const uint32_t rows : {20U, 64U, 512U}) {
+    CHECK(p.layers_per_cb(prefill(rows), 0.050) == 1);
+  }
+  // Decode and shared passes need not have read every weight that a prefill on the GPU reads.
+  p.observe(kDecode, pass(10e-3), 0.050);
+  p.observe({.kind = Kind::kShared, .rows = 512, .chunk = 256}, pass(100e-3), 0.050);
+  CHECK(p.layers_per_cb(prefill(64), 0.050) == 1);
+  p.observe(prefill(64), pass(62e-3), 0.050);
+  CHECK(p.layers_per_cb(prefill(64), 0.050) == 6);  // 6.2 ms per layer
+  CHECK(p.layers_per_cb(prefill(512), 0.050) == 1);
 }
 
 TEST_CASE("pacer: small chunks do not hold back large ones, and the other way round") {
