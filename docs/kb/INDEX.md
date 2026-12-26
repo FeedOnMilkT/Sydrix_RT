@@ -93,6 +93,7 @@
 | [`../guide/configuration.md`](../guide/configuration.md) / [中文](../guide/configuration.zh-CN.md) | 配置 | `accepted` | 模型卡、资源档位、内存限制、描述符、环境变量、文件位置。 |
 | [`../skills/quick-start/SKILL.md`](../skills/quick-start/SKILL.md) | 技能：部署和开发 | `accepted` | 给 AI agent 照着做：检查机器、编译、第一个模型、校准、服务、开发循环。 |
 | [`../skills/onboard-model/SKILL.md`](../skills/onboard-model/SKILL.md) | 技能：接入自己的模型 | `accepted` | 给用户和 AI agent 照着做：先判断能不能跑（`sydrix check`），再转换、写模型卡、接 pi、对拍、校准、调速；每一步都有命令和通过标准，附新架构、性能和踩坑三份参考。`.claude/skills/onboard-model` 指向它。 |
+| [`../dev/handoffs/2026-12-26-beta-release.md`](../dev/handoffs/2026-12-26-beta-release.md) | 交接 2026-12-26：第一个 beta 版 | `accepted` | 删掉了什么、公开与内部的界线、改写历史的办法、验证快照、剩下的事。 |
 | [`../dev/handoffs/2026-12-26-p7-complete.md`](../dev/handoffs/2026-12-26-p7-complete.md) | 交接 2026-12-26：P7 收尾，两个 4B 模型和框架整理都进了 `main` | `accepted` | 两个会话的共同收尾：换模型的验证（五个模型两两互换、真 pi 同一段对话）、各模型的速度和得分、合并后的验证快照、无收益的内核尝试、剩下的事。**最新交接，接手先读。** |
 | [`../dev/handoffs/2026-12-26-framework-isolation.md`](../dev/handoffs/2026-12-26-framework-isolation.md) | 交接 2026-12-26：每个模型一份描述符，接入 A 不再拖慢 B | `accepted` | 四个模型的整段对话都不比接入 P7 之前慢；代码位置、接入和校准的步骤、验证快照、校准规则踩过的坑、没做完的事（ANE 分工还在旧文件里、接入演练、守门）。 |
 | [`../dev/handoffs/2026-12-25-p7-qwen35-nemotron-onboarding.md`](../dev/handoffs/2026-12-25-p7-qwen35-nemotron-onboarding.md) | 交接 2026-12-25：Qwen3.5-4B 和 Nemotron-3-Nano-4B 接入 | `accepted` | 两个模型在 GPU + ANE 上跑通并接入 pi，接入流程做成 skill；速度与 llama.cpp 对比、验证快照、踩过的坑；P7 的共用改动让 Mellum 变慢，修了大半，剩下的见框架交接。 |

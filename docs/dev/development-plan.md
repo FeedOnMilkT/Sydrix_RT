@@ -334,6 +334,10 @@ const char* sdx_last_error(void);
 - 循环状态在各单元之间的放置纳入 Planner（参考 Empowering Hybrid Attention on NPUs，arXiv:2609.32114）。
 - **退出标准**：对拍通过（新 Block 用小模型或截断层数的模型，按 ADR-003）。
 
+### 发布 0.1.0-beta.1
+
+> 2026-12-26 整理完成，见[交接](handoffs/2026-12-26-beta-release.md)。之后的待办以 `README.md` 的 To do 为准，第一项是和 BaseRT 比速度。
+
 ### P7 Qwen3.5-4B、Nemotron-3-Nano-4B
 
 > 已完成（2026-12-26），已合并进 `main`。努力方向和打分见 [P7 OKR](p7-okr.md)，是否结束只看下面的退出标准。收尾状态见[交接](handoffs/2026-12-26-p7-complete.md)。
