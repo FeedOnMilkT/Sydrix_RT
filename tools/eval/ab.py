@@ -131,6 +131,15 @@ def order(blocks: int) -> list[str]:
     return ["A", "B", "B", "A"] * blocks
 
 
+def comparable(runs: list[tuple[str, dict[str, float]]]) -> list[int]:
+    """The runs of the pairs in which both played every conversation. A conversation that the
+    system had no memory for is missing in a run, and the sums of such a run look fast."""
+    every = {name for _, seconds in runs for name in seconds}
+    return [i for first in range(0, len(runs) - 1, 2)
+            if runs[first][1].keys() == runs[first + 1][1].keys() == every
+            for i in (first, first + 1)]  # fmt: skip
+
+
 def pairs_of(
     runs: list[tuple[str, dict[str, float]]],
 ) -> dict[str, tuple[list[float], list[float]]]:
@@ -245,7 +254,7 @@ def run_ab(spec: str, model: str, pairs: int, rounds: int, out: Path, extra: str
     phases: list[tuple[str, dict[str, float]]] = []
     with contextlib.ExitStack() as stack:
         base_probe = stack.enter_context(ref) if ref else PROBE
-        for block in range(MAX_PAIRS // 2):
+        for _ in range(MAX_PAIRS // 2):
             for who in order(1):
                 candidate = who == "B"
                 doc = run_probe(
@@ -263,12 +272,20 @@ def run_ab(spec: str, model: str, pairs: int, rounds: int, out: Path, extra: str
                 phases.append((who, phases_of(doc)))
                 shown = ", ".join(f"{k} {v:.3f} s" for k, v in seconds.items())
                 print(f"  run {len(runs)} {who}: {shown}", flush=True)
-            if 2 * (block + 1) >= max(pairs, 3):
-                total = paired_change(*pairs_of(runs)["all"])
+                for missing, why in doc.get("no_memory", {}).items():
+                    print(f"    {missing} was not played: {why}", flush=True)
+            usable = [runs[i] for i in comparable(runs)]
+            if len(usable) >= 2 * max(pairs, 3):
+                total = paired_change(*pairs_of(usable)["all"])
                 if total["half_width"] <= TARGET_HALF_WIDTH:
                     break
-    result = result_of(runs, phases)
+    kept = comparable(runs)
+    if len(kept) < 2 * 3:
+        raise SystemExit("too few pairs in which both played every conversation: "
+                         "close other programs and repeat it")  # fmt: skip
+    result = result_of([runs[i] for i in kept], [phases[i] for i in kept])
     return {"spec": spec, "model": model, "rounds": rounds,
+            "incomplete_pairs": (len(runs) - len(kept)) // 2,
             "runs": [{"who": w, "seconds": s} for w, s in runs], "result": result}  # fmt: skip
 
 
@@ -285,4 +302,6 @@ def main_report(ab: Json) -> str:
               "answers": "the answers"}  # fmt: skip
     for name, r in ab["result"].items():
         lines.append("  " + describe(titles.get(name, name), r))
+    if left_out := ab.get("incomplete_pairs"):
+        lines.append(f"  {left_out} pairs left out: no memory for some of the conversations")
     return "\n".join(lines)

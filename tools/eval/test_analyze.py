@@ -359,6 +359,11 @@ class AB(unittest.TestCase):
         self.assertEqual(ab.phases_of(new), {"prompts": 0.75, "answers": 2.25})
         self.assertEqual(ab.phases_of(old), ab.phases_of(new))
 
+    def test_a_pair_with_a_missing_conversation_is_not_compared(self):
+        whole, part = {"agent": 1.0, "chat": 2.0}, {"agent": 1.0}
+        runs = [("A", whole), ("B", whole), ("B", part), ("A", whole), ("A", part), ("B", part)]
+        self.assertEqual(ab.comparable(runs), [0, 1])
+
     def test_a_faster_prefill_does_not_hide_slower_answers(self):
         base = {"prompts": 1.0, "answers": 4.0}
         cand = {"prompts": 0.92, "answers": 4.08}
