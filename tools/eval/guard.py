@@ -77,6 +77,11 @@ def measure(sdx: Path, scenarios: Path, scratch: Path) -> dict[str, float]:
     return {phase: min(r[phase] for r in runs) for phase in ab.PHASES}
 
 
+def keep_absent(old: Json, new: Json) -> Json:
+    """The models timed now, and the last times of those that are not installed any more."""
+    return dict(sorted((old | new).items()))
+
+
 def reminder(baseline: Path) -> str:
     """For lint: what to do about shared code that no model has been timed with."""
     if not baseline.is_file():
@@ -140,6 +145,7 @@ def main() -> int:
             if ab.slower(result["result"]):
                 slower.append(name)
     if args.update:
+        new["models"] = keep_absent(old["models"], new["models"])
         baseline.write_text(json.dumps(new, indent=1) + "\n")
         print(f"wrote {baseline.relative_to(REPO_ROOT)}")
     print(f"SLOWER: {', '.join(slower)}" if slower else "no model got slower")

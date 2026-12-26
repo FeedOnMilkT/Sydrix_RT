@@ -18,6 +18,10 @@ class Guard(unittest.TestCase):
         self.assertAlmostEqual(change["answers"], 0.02)
         self.assertGreater(max(change.values()), guard.SUSPICIOUS)
 
+    def test_an_update_keeps_models_that_are_not_installed(self) -> None:
+        kept = guard.keep_absent({"a": 1, "b": 1}, {"b": 2, "c": 2})
+        self.assertEqual(kept, {"a": 1, "b": 2, "c": 2})
+
     def test_the_fingerprint_sees_content_and_names(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
