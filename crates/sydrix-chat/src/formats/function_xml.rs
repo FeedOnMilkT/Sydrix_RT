@@ -38,7 +38,8 @@
 use sydrix_guide::{Grammar, Id};
 
 use super::calls::{
-    CALL_CLOSE, CALL_OPEN, CallBody, CallParser, Layout, Pairs, arguments_grammar, valid_name,
+    CALL_CLOSE, CALL_OPEN, CallBody, CallParser, Layout, Pairs, SoFar, arguments_grammar, object,
+    valid_name,
 };
 use super::{CallSyntax, ChatFormat, ToolCall, ToolSchemas};
 
@@ -178,11 +179,8 @@ impl CallBody for Call {
             }
             (Part::Value, PARAM_CLOSE) => {
                 let key = std::mem::take(&mut self.key);
-                let value = unframed(&text).to_string();
-                match self.args.iter_mut().find(|(k, _)| *k == key) {
-                    Some(arg) => arg.1 = value,
-                    None => self.args.push((key, value)),
-                }
+                // Of a key that comes twice, JSON readers take the last value.
+                self.args.push((key, unframed(&text).to_string()));
                 self.part = Part::Body;
             }
             // The call ends, with or without `</function>` before it.
@@ -232,18 +230,24 @@ impl CallBody for Call {
             let rest = after_name.and_then(|rest| rest.split_once(NAME_END));
             rest.map_or(raw, |(_, rest)| rest).trim().to_string()
         } else {
-            let pairs: Vec<String> = (self.args.iter())
-                .map(|(k, v)| {
-                    format!(
-                        "{}:{}",
-                        serde_json::Value::from(k.as_str()),
-                        tools.argument_from_python(&name, k, v)
-                    )
-                })
-                .collect();
-            format!("{{{}}}", pairs.join(","))
+            object::<Self>(tools, &name, &self.args)
         };
         Some(ToolCall { name, arguments })
+    }
+
+    fn so_far(&self) -> Option<SoFar<'_>> {
+        let name = (self.name.as_deref()).filter(|n| !self.broken && valid_name(n))?;
+        // A newline at the end may be the template's.
+        let value = || (self.key.as_str(), unframed(&self.text));
+        Some(SoFar {
+            name,
+            args: &self.args,
+            open: (self.part == Part::Value).then(value),
+        })
+    }
+
+    fn typed(tools: &ToolSchemas, name: &str, key: &str, value: &str) -> String {
+        tools.argument_from_python(name, key, value)
     }
 }
 
@@ -267,7 +271,7 @@ fn call_grammar(g: &mut Grammar, tools: &ToolSchemas) -> Id {
 
 #[cfg(test)]
 mod tests {
-    use super::super::scan::push_merged;
+    use super::super::push_merged;
     use super::super::{OutputEvent, OutputParser, ReplyContext};
     use super::*;
     use crate::template::json_to_value;
@@ -542,8 +546,9 @@ mod tests {
     fn a_call_cut_off_in_the_answer_stays_visible() {
         let ctx = context(false);
         for text in [
-            "x<tool_call>\n<function=set>\n<parameter=text>\nrm -r b",
-            "x<tool_call>\n<function=set>\n<parameter=text>\na\n</parameter>",
+            "x<tool_call>\n<function=set>\n<parameter=n>\n1",
+            "x<tool_call>\n<function=set>\n<parameter=n>\n1\n</parameter>",
+            "x<tool_call>\n<function=set>\n<parameter=text>",
             "x<tool_call>\n<function=set>\n<param",
             "x<tool_call>\n<function=set",
             "x<tool_call>\n<function=set>",
@@ -560,6 +565,63 @@ mod tests {
         }
         assert_eq!(run_in(&ctx, &["1 <", " 2"]), [content("1 < 2")]);
         assert_eq!(run_in(&ctx, &["a <"]), [content("a <")]);
+    }
+
+    #[test]
+    fn a_string_goes_out_while_it_is_written() {
+        let mut p = CallParser::<Call>::new(&context(false), LAYOUT);
+        let mut push = |text: &str| p.push(text);
+        let more = |text: &str| [OutputEvent::Arguments(text.into())];
+        // The type of a number is known at its end only; it goes out with the string after it.
+        let start = "Hm.\n\n<tool_call>\n<function=set>\n<parameter=n>\n1\n</parameter>\n";
+        assert_eq!(push(start), [content("Hm.")]);
+        assert_eq!(push("<parameter=text>\n"), []);
+        assert_eq!(push("a \"b\""), [call("set", r#"{"n":1,"text":"a \"b\""#)]);
+        // A newline before the closing tag is the template's, and this could be that tag.
+        assert_eq!(push("\n"), []);
+        assert_eq!(push("</para"), []);
+        assert_eq!(push("graph>\n"), more("\\n</paragraph>"));
+        assert_eq!(push("é"), more("\\né"));
+        assert_eq!(push("\n</parameter>\n<parameter=on>\nTr"), more("\""));
+        assert_eq!(push("ue\n</parameter>\n"), more(r#","on":true"#));
+        assert_eq!(push("</function>\n"), []);
+        assert_eq!(push("</tool_call>"), more("}"));
+        assert_eq!(push("\nDone."), [content("Done.")]);
+    }
+
+    #[test]
+    fn a_call_that_ends_badly_after_its_start_went_out_is_never_whole() {
+        let ctx = context(false);
+        let start = "<tool_call>\n<function=set>\n<parameter=text>\nrm -r b";
+        for (rest, arguments) in [
+            // Cut off in the value, after it, and before the next one.
+            ("", r#"{"text":"rm -r b"#),
+            ("\n</parameter>\n", r#"{"text":"rm -r b""#),
+            ("\n</parameter>\n<parameter=n>\n4", r#"{"text":"rm -r b""#),
+            // The value lacks its end; text between the parameters.
+            (
+                "\n</function>\n</tool_call>",
+                r#"{"text":"rm -r b\n</function>\n</tool_call>"#,
+            ),
+            (
+                "\n</parameter>\noops\n</function>\n</tool_call>",
+                r#"{"text":"rm -r b""#,
+            ),
+        ] {
+            for got in every_split(&ctx, &format!("x{start}{rest}")) {
+                assert_eq!(got, [content("x"), call("set", arguments)], "{rest:?}");
+            }
+            assert!(serde_json::from_str::<serde_json::Value>(arguments).is_err());
+        }
+        // The next call has nothing to do with it.
+        let text = format!(
+            "{start}\n</parameter>\noops\n</tool_call>\n{}",
+            one("set", "text", "c")
+        );
+        for got in every_split(&ctx, &text) {
+            let calls = [r#"{"text":"rm -r b""#, r#"{"text":"c"}"#].map(|a| call("set", a));
+            assert_eq!(got, calls);
+        }
     }
 
     #[test]

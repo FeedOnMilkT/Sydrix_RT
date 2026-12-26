@@ -49,6 +49,18 @@ impl ToolSchemas {
         parameters.get("properties")?.get(parameter)
     }
 
+    /// Whether `tool`'s `parameter` is a string whatever its text is, so that the start of the text
+    /// is the start of the value.
+    pub fn is_text(&self, tool: &str, parameter: &str) -> bool {
+        let mut allowed = Allowed::default();
+        if let Some(schema) = self.parameter(tool, parameter) {
+            allowed.collect(schema);
+        }
+        allowed.values.is_empty()
+            && !allowed.types.is_empty()
+            && allowed.types.iter().all(|t| t == "string")
+    }
+
     /// The value of `tool`'s `parameter` as JSON text, typed by the schema (see [`typed`]).
     pub fn argument(&self, tool: &str, parameter: &str, text: &str) -> String {
         typed(text, self.parameter(tool, parameter), false)

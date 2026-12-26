@@ -9,6 +9,12 @@
 //! was closed but is malformed reaches the client with the arguments as the model wrote them, so
 //! that an agent can tell the model what is wrong.
 //!
+//! The arguments of a call go out while the model writes them, from the first text of a string on:
+//! a file can take many seconds to write. What went out cannot be taken back, so only that is sent
+//! which no later text changes: a value whose type depends on all of it waits for its end, as does
+//! a call inside reasoning. A call that turns out malformed, or is cut off, stays without its last
+//! brace ([`OutputEvent::Arguments`]).
+//!
 //! With thinking off some models still end what they write before a call with `</think>`, on a line
 //! of its own. Nothing opened it, so it is dropped if no answer text follows.
 
@@ -17,7 +23,7 @@ use sydrix_guide::{Grammar, Id, Members};
 
 use super::arguments::{Bare, bare};
 use super::scan::{Held, Runs, partial_tag_len};
-use super::{OutputEvent, OutputParser, ReplyContext, ToolCall, ToolSchemas};
+use super::{OutputEvent, OutputParser, ReplyContext, ToolCall, ToolSchemas, push_merged};
 
 pub(super) const THINK_CLOSE: &str = "</think>";
 pub(super) const CALL_OPEN: &str = "<tool_call>";
@@ -41,6 +47,50 @@ pub(super) trait CallBody: Send + Sized {
     fn closed_at_end(&mut self) -> bool;
     /// The call as the client gets it; `None` if there is no tool's name.
     fn done(self, tools: &ToolSchemas) -> Option<ToolCall>;
+    /// What is known of the call before it ends; `None` if it has no name yet or is malformed.
+    fn so_far(&self) -> Option<SoFar<'_>>;
+    /// The value of an argument as JSON text.
+    fn typed(tools: &ToolSchemas, name: &str, key: &str, value: &str) -> String;
+}
+
+/// A call that is being read.
+pub(super) struct SoFar<'a> {
+    pub name: &'a str,
+    /// The arguments that are complete; more may follow, but these stay as they are.
+    pub args: &'a [(String, String)],
+    /// The key and the start of the value that is being read, without what may not belong to it.
+    pub open: Option<(&'a str, &'a str)>,
+}
+
+/// The arguments of a complete call.
+pub(super) fn object<C: CallBody>(
+    tools: &ToolSchemas,
+    name: &str,
+    args: &[(String, String)],
+) -> String {
+    let pairs: Vec<String> = (args.iter())
+        .map(|(key, value)| format!("{}{}", json_key(key), C::typed(tools, name, key, value)))
+        .collect();
+    format!("{{{}}}", pairs.join(","))
+}
+
+fn json_key(key: &str) -> String {
+    format!("{}:", Value::from(key))
+}
+
+/// `text` as it stands inside a JSON string.
+fn escaped(text: &str) -> String {
+    let quoted = Value::from(text).to_string();
+    quoted[1..quoted.len() - 1].to_string()
+}
+
+/// How much of a call has gone out.
+#[derive(Default)]
+struct Sent {
+    /// Arguments that are complete.
+    args: usize,
+    /// Bytes of the value after them, if it has begun.
+    value: Option<usize>,
 }
 
 /// Whether `name` can be the name of a tool.
@@ -130,6 +180,8 @@ pub(super) struct CallParser<C> {
     layout: Layout,
     mode: Mode,
     call: Option<C>,
+    /// Set once the start of `call` has gone out.
+    sent: Option<Sent>,
     /// Undecided text (may hold a partial tag).
     buf: String,
     runs: Runs,
@@ -147,6 +199,7 @@ impl<C: CallBody> CallParser<C> {
                 Mode::Content
             },
             call: None,
+            sent: None,
             buf: String::new(),
             runs: Runs {
                 trim_start: ctx.reasoning_open || layout.trim_bare_answer,
@@ -172,10 +225,59 @@ impl<C: CallBody> CallParser<C> {
     }
 
     fn text(&mut self, text: &str, out: &mut Vec<OutputEvent>) {
-        match (&mut self.call, self.mode) {
-            (Some(call), _) => call.add(text),
+        match (self.call.take(), self.mode) {
+            (Some(mut call), _) => {
+                call.add(text);
+                self.send(&call, out);
+                self.call = Some(call);
+            }
             (None, Mode::Content) => self.runs.content(text, out),
             (None, Mode::Thinking) => self.held.reasoning(&mut self.runs, text, out),
+        }
+    }
+
+    /// Sends on what is new in the call.
+    fn send(&mut self, call: &C, out: &mut Vec<OutputEvent>) {
+        let Some(SoFar { name, args, open }) = call.so_far().filter(|_| !call.in_reasoning())
+        else {
+            return;
+        };
+        let open = open.filter(|(key, text)| !text.is_empty() && self.tools.is_text(name, key));
+        let begins = self.sent.is_none();
+        if begins && open.is_none() {
+            return;
+        }
+        let sent = self.sent.get_or_insert_default();
+        let mut text = String::new();
+        for (key, value) in &args[sent.args..] {
+            match sent.value.take() {
+                Some(at) => text += &format!("{}\"", escaped(&value[at..])),
+                None => {
+                    text.push(if sent.args == 0 { '{' } else { ',' });
+                    text += &json_key(key);
+                    text += &C::typed(&self.tools, name, key, value);
+                }
+            }
+            sent.args += 1;
+        }
+        if let Some((key, value)) = open {
+            let at = sent.value.unwrap_or_else(|| {
+                text.push(if sent.args == 0 { '{' } else { ',' });
+                text += &json_key(key);
+                text.push('"');
+                0
+            });
+            text += &escaped(&value[at..]);
+            sent.value = Some(value.len());
+        }
+        if begins {
+            self.runs.content_ws.clear(); // whitespace before a tool call is not content
+            out.push(OutputEvent::ToolCall(ToolCall {
+                name: name.to_string(),
+                arguments: text,
+            }));
+        } else if !text.is_empty() {
+            push_merged(out, OutputEvent::Arguments(text));
         }
     }
 
@@ -186,6 +288,14 @@ impl<C: CallBody> CallParser<C> {
     }
 
     fn close_call(&mut self, call: C, out: &mut Vec<OutputEvent>) {
+        self.send(&call, out);
+        if self.sent.take().is_some() {
+            if call.so_far().is_some() {
+                push_merged(out, OutputEvent::Arguments("}".into()));
+            }
+            self.runs.trim_start = true;
+            return;
+        }
         let in_reasoning = call.in_reasoning();
         let text = format!("{CALL_OPEN}{}{CALL_CLOSE}", call.raw());
         let parsed = call.done(&self.tools);
@@ -233,6 +343,7 @@ impl<C: CallBody> CallParser<C> {
             return;
         };
         call.add(before);
+        self.send(&call, out);
         if tag == THINK_CLOSE {
             // The call was only mentioned in the reasoning.
             self.held.text.push_str(CALL_OPEN);
@@ -277,6 +388,9 @@ impl<C: CallBody> OutputParser for CallParser<C> {
             call.add(&rest);
             if call.closed_at_end() {
                 self.close_call(call, &mut out);
+            } else if self.sent.is_some() {
+                self.send(&call, &mut out);
+                self.sent = None;
             } else {
                 // Cut off (by the token limit, say): keep it visible, but never run it.
                 let text = format!("{CALL_OPEN}{}", call.raw());

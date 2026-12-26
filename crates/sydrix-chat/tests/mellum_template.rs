@@ -88,7 +88,7 @@ fn qwen3_format_serves_the_mellum_template() -> TestResult {
             OutputEvent::Content("Checking.".into()),
             OutputEvent::ToolCall(sydrix_chat::ToolCall {
                 name: "get_weather".into(),
-                arguments: "{\"city\":\"Rome\"}".into(),
+                arguments: "{\"city\": \"Rome\"}".into(),
             }),
         ]
     );

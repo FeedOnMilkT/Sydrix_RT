@@ -50,6 +50,8 @@ Useful options:
 
 Fields of a request that are used: `model`, `messages`, `tools`, `tool_choice` (only `"none"` has an effect), `stream`, `stream_options`, `max_tokens` or `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `seed`, `stop`. What a request leaves out comes from the model card.
 
+In a stream, a tool call comes in pieces, as from OpenAI: the first has its `id` and name, the others more of its `arguments`. Arguments that are not whole when the stream ends (`finish_reason` `length`, or a call that the model wrote badly) are never valid JSON, so check them before running a call.
+
 - **A specific quantization**: `"model": "qwen3.5-4b:q8_0"`.
 - **Thinking** is on by default. Turn it off with `"enable_thinking": false`, `"reasoning_effort": "none"` or `"chat_template_kwargs": {"enable_thinking": false}`.
 - **Not supported**: `n` above 1, images, embeddings, the older completions endpoint.

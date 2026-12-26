@@ -26,7 +26,23 @@ pub enum OutputEvent {
     Reasoning(String),
     /// Visible answer text.
     Content(String),
+    /// A call: all of it, or the start of one whose arguments are long.
     ToolCall(ToolCall),
+    /// The arguments of the last call go on. They are whole when they are valid JSON: a call that
+    /// was cut off, or that the model wrote badly, never gets the brace that closes them, so no
+    /// client can take a part of it for the call.
+    Arguments(String),
+}
+
+/// Appends `ev`, joining it to the last event when it goes on with the same text or call.
+pub fn push_merged(out: &mut Vec<OutputEvent>, ev: OutputEvent) {
+    match (out.last_mut(), ev) {
+        (Some(OutputEvent::Content(a)), OutputEvent::Content(b))
+        | (Some(OutputEvent::Reasoning(a)), OutputEvent::Reasoning(b))
+        | (Some(OutputEvent::Arguments(a)), OutputEvent::Arguments(b)) => a.push_str(&b),
+        (Some(OutputEvent::ToolCall(a)), OutputEvent::Arguments(b)) => a.arguments.push_str(&b),
+        (_, ev) => out.push(ev),
+    }
 }
 
 /// Incremental parser: feed decoded text pieces as they stream, then `finish`.

@@ -25,7 +25,8 @@
 use sydrix_guide::{Grammar, Id};
 
 use super::calls::{
-    CALL_CLOSE, CALL_OPEN, CallBody, CallParser, Layout, Pairs, arguments_grammar, valid_name,
+    CALL_CLOSE, CALL_OPEN, CallBody, CallParser, Layout, Pairs, SoFar, arguments_grammar, object,
+    valid_name,
 };
 use super::{CallSyntax, ChatFormat, ToolCall, ToolSchemas};
 
@@ -146,10 +147,8 @@ impl CallBody for Call {
             }
             (Part::Value, VALUE_CLOSE) => {
                 let key = std::mem::take(&mut self.key);
-                match self.args.iter_mut().find(|(k, _)| *k == key) {
-                    Some(arg) => arg.1 = text,
-                    None => self.args.push((key, text)),
-                }
+                // Of a key that comes twice, JSON readers take the last value.
+                self.args.push((key, text));
                 self.part = Part::Head;
                 false
             }
@@ -188,18 +187,23 @@ impl CallBody for Call {
                 .trim()
                 .to_string()
         } else {
-            let pairs: Vec<String> = (self.args.iter())
-                .map(|(k, v)| {
-                    format!(
-                        "{}:{}",
-                        serde_json::Value::from(k.as_str()),
-                        tools.argument(&name, k, v)
-                    )
-                })
-                .collect();
-            format!("{{{}}}", pairs.join(","))
+            object::<Self>(tools, &name, &self.args)
         };
         Some(ToolCall { name, arguments })
+    }
+
+    fn so_far(&self) -> Option<SoFar<'_>> {
+        let name = (self.name.as_deref()).filter(|n| !self.broken && valid_name(n))?;
+        let value = || (self.key.as_str(), self.text.as_str());
+        Some(SoFar {
+            name,
+            args: &self.args,
+            open: (self.part == Part::Value).then(value),
+        })
+    }
+
+    fn typed(tools: &ToolSchemas, name: &str, key: &str, value: &str) -> String {
+        tools.argument(name, key, value)
     }
 }
 
@@ -219,7 +223,7 @@ fn call_grammar(g: &mut Grammar, tools: &ToolSchemas) -> Id {
 
 #[cfg(test)]
 mod tests {
-    use super::super::scan::push_merged;
+    use super::super::push_merged;
     use super::super::{OutputEvent, OutputParser, ReplyContext};
     use super::*;
     use crate::template::json_to_value;
@@ -435,11 +439,31 @@ mod tests {
     }
 
     #[test]
+    fn a_string_goes_out_while_it_is_written() {
+        let start = "<tool_call>set\n<arg_key>n</arg_key>\n<arg_value>1</arg_value>\n<arg_key>text</arg_key>\n<arg_value>";
+        for (text, arguments) in [
+            // Cut off in the value, closed, and with the end of the value missing.
+            ("rm -r b\n", r#"{"n":1,"text":"rm -r b\n"#),
+            ("a\n</arg_value></tool_call>", r#"{"n":1,"text":"a\n"}"#),
+            ("a</tool_call>", r#"{"n":1,"text":"a</tool_call>"#),
+        ] {
+            for got in every_split(&context(false), &format!("x{start}{text}")) {
+                assert_eq!(got, [content("x"), call("set", arguments)], "{text:?}");
+            }
+        }
+        let mut p = CallParser::<Call>::new(&context(false), LAYOUT);
+        assert_eq!(p.push(start), []);
+        assert_eq!(p.push("a"), [call("set", r#"{"n":1,"text":"a"#)]);
+        assert_eq!(p.push("\"b</arg"), [OutputEvent::Arguments("\\\"b".into())]);
+    }
+
+    #[test]
     fn a_call_cut_off_in_the_answer_stays_visible() {
         let ctx = context(false);
         for text in [
-            "x<tool_call>set\n<arg_key>text</arg_key>\n<arg_value>rm -r b",
-            "x<tool_call>set\n<arg_key>text</arg_key>\n<arg_value>a</arg_value>",
+            "x<tool_call>set\n<arg_key>n</arg_key>\n<arg_value>1",
+            "x<tool_call>set\n<arg_key>n</arg_key>\n<arg_value>1</arg_value>",
+            "x<tool_call>set\n<arg_key>text</arg_key>\n<arg_value>",
             "x<tool_call>set\n<arg_key>te",
             "x<tool_call>set",
         ] {

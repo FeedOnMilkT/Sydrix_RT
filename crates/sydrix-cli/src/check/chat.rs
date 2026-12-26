@@ -93,7 +93,9 @@ fn read_calls(
     let tools = options(false)?.tools;
     let mut parser = (format.parser)(&ReplyContext::new(&full[..start], tools.as_ref()));
     let mut events = parser.push(reply);
-    events.extend(parser.finish());
+    for event in parser.finish() {
+        sydrix_chat::push_merged(&mut events, event);
+    }
     let calls = events
         .into_iter()
         .filter_map(|e| match e {

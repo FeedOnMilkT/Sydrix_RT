@@ -113,8 +113,9 @@ fn turn(
                 write!(out, "{t}")?;
             }
             GenEvent::Output(OutputEvent::ToolCall(c)) => {
-                writeln!(out, "\n[tool call] {}({})", c.name, c.arguments)?;
+                write!(out, "\n[tool call] {} {}", c.name, c.arguments)?;
             }
+            GenEvent::Output(OutputEvent::Arguments(t)) => write!(out, "{t}")?,
             GenEvent::Done { finish, usage } => {
                 writeln!(out, "{reset}")?;
                 if finish.as_openai() == "length" {

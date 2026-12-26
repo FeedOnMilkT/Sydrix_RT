@@ -19,7 +19,9 @@ pub mod guide;
 pub mod template;
 pub mod tokenizer;
 
-pub use formats::{ChatFormat, OutputEvent, OutputParser, ReplyContext, ToolCall, ToolSchemas};
+pub use formats::{
+    ChatFormat, OutputEvent, OutputParser, ReplyContext, ToolCall, ToolSchemas, push_merged,
+};
 pub use guide::CallGuide;
 pub use template::{ChatTemplate, RenderOptions};
 pub use tokenizer::{Detokenizer, Tokenizer};

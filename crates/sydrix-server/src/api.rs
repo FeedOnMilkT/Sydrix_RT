@@ -22,7 +22,7 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sydrix::{Sampling, WatchdogLevel};
 use sydrix_chat::template::json_to_value;
-use sydrix_chat::{OutputEvent, RenderOptions};
+use sydrix_chat::{OutputEvent, RenderOptions, ToolCall};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::sync::watch;
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -530,6 +530,11 @@ async fn stream_response(
                     calls += 1;
                     send(chunk(json!({"tool_calls": [call]}), None))
                 }
+                GenEvent::Output(OutputEvent::Arguments(t)) => {
+                    let more =
+                        json!({"index": calls.saturating_sub(1), "function": {"arguments": t}});
+                    send(chunk(json!({"tool_calls": [more]}), None))
+                }
                 GenEvent::Done { finish, usage } => {
                     log_done(&id, finish, &usage);
                     send(chunk(json!({}), Some(finish.as_openai())));
@@ -563,17 +568,18 @@ async fn stream_response(
 async fn full_response(mut rx: UnboundedReceiver<GenEvent>, id: String, model: String) -> Response {
     let mut content = String::new();
     let mut reasoning = String::new();
-    let mut calls = Vec::new();
+    let mut calls: Vec<ToolCall> = Vec::new();
     while let Some(ev) = rx.recv().await {
         match ev {
             GenEvent::Started => {}
             GenEvent::Output(OutputEvent::Reasoning(t)) => reasoning.push_str(&t),
             GenEvent::Output(OutputEvent::Content(t)) => content.push_str(&t),
-            GenEvent::Output(OutputEvent::ToolCall(c)) => calls.push(json!({
-                "id": format!("call_{}_{}", id.trim_start_matches("chatcmpl-"), calls.len()),
-                "type": "function",
-                "function": {"name": c.name, "arguments": c.arguments},
-            })),
+            GenEvent::Output(OutputEvent::ToolCall(c)) => calls.push(c),
+            GenEvent::Output(OutputEvent::Arguments(t)) => {
+                if let Some(call) = calls.last_mut() {
+                    call.arguments.push_str(&t);
+                }
+            }
             GenEvent::Done { finish, usage } => {
                 log_done(&id, finish, &usage);
                 let mut message = json!({
@@ -584,7 +590,15 @@ async fn full_response(mut rx: UnboundedReceiver<GenEvent>, id: String, model: S
                     message["reasoning_content"] = Value::String(reasoning);
                 }
                 if !calls.is_empty() {
-                    message["tool_calls"] = Value::Array(calls);
+                    let request = id.trim_start_matches("chatcmpl-");
+                    let calls = calls.iter().enumerate().map(|(i, c)| {
+                        json!({
+                            "id": format!("call_{request}_{i}"),
+                            "type": "function",
+                            "function": {"name": c.name, "arguments": c.arguments},
+                        })
+                    });
+                    message["tool_calls"] = calls.collect();
                 }
                 return Json(json!({
                     "id": id, "object": "chat.completion", "created": now(), "model": model,

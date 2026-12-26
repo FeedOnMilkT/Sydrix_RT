@@ -1,7 +1,7 @@
 //! What the streaming parsers of different families share: holding back a possible partial tag,
 //! and emitting reasoning and content runs without the whitespace that only separates blocks.
 
-use super::OutputEvent;
+use super::{OutputEvent, push_merged};
 
 /// Length of the longest suffix of `s` that is a proper prefix of one of `tags`.
 pub(super) fn partial_tag_len(s: &str, tags: &[&str]) -> usize {
@@ -19,15 +19,6 @@ pub(super) fn partial_tag_len(s: &str, tags: &[&str]) -> usize {
         }
     }
     best
-}
-
-/// Appends `ev`, joining it to the last event when both are the same kind of text.
-pub(super) fn push_merged(out: &mut Vec<OutputEvent>, ev: OutputEvent) {
-    match (out.last_mut(), ev) {
-        (Some(OutputEvent::Content(a)), OutputEvent::Content(b)) => a.push_str(&b),
-        (Some(OutputEvent::Reasoning(a)), OutputEvent::Reasoning(b)) => a.push_str(&b),
-        (_, ev) => out.push(ev),
-    }
 }
 
 /// Reasoning and content emitters. Whitespace at the end of a run is held back and released only

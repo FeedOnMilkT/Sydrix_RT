@@ -12,7 +12,7 @@
 use std::path::PathBuf;
 
 use sydrix_chat::template::json_to_value;
-use sydrix_chat::{ChatFormat, ChatModel, OutputEvent, RenderOptions, ReplyContext};
+use sydrix_chat::{ChatFormat, ChatModel, OutputEvent, RenderOptions, ReplyContext, push_merged};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -142,6 +142,7 @@ fn assistant_message(events: &[OutputEvent]) -> String {
         match ev {
             OutputEvent::Reasoning(t) => reasoning.push_str(t),
             OutputEvent::Content(t) => content.push_str(t),
+            OutputEvent::Arguments(_) => unreachable!("merged into its call"),
             OutputEvent::ToolCall(c) => calls.push(format!(
                 r#"{{"type": "function", "function": {{"name": {:?}, "arguments": {}}}}}"#,
                 c.name, c.arguments
@@ -171,14 +172,12 @@ fn parse(
     let mut events = Vec::new();
     for piece in chars.chunks(3) {
         for ev in parser.push(&piece.iter().collect::<String>()) {
-            match (events.last_mut(), ev) {
-                (Some(OutputEvent::Content(a)), OutputEvent::Content(b)) => a.push_str(&b),
-                (Some(OutputEvent::Reasoning(a)), OutputEvent::Reasoning(b)) => a.push_str(&b),
-                (_, ev) => events.push(ev),
-            }
+            push_merged(&mut events, ev);
         }
     }
-    events.extend(parser.finish());
+    for ev in parser.finish() {
+        push_merged(&mut events, ev);
+    }
     Ok(events)
 }
 

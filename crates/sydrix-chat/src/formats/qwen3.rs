@@ -5,13 +5,19 @@
 //! the start of a tag is held back until it is decided. Whitespace between blocks (the `\n\n`
 //! after `</think>`, newlines around tool calls) is not content.
 //!
+//! The arguments of a call go out as the model writes them, once their first member has begun; the
+//! brace that closes them waits for the end of the call (see calls.rs, which does the same for calls
+//! in tags).
+//!
 //! A thinking model sometimes ends its turn with a call but forgets to close `<think>` first. A
 //! call that ends the turn is meant, wherever it stands; one that more text follows is not.
 
 use sydrix_guide::{Grammar, Id};
 
 use super::scan::{Held, Runs, partial_tag_len};
-use super::{CallSyntax, ChatFormat, OutputEvent, OutputParser, ToolCall, ToolSchemas};
+use super::{
+    CallSyntax, ChatFormat, OutputEvent, OutputParser, ToolCall, ToolSchemas, push_merged,
+};
 
 /// Qwen3 (also Qwen2.5-style tool calls). The prompt usually leaves the model to open `<think>`
 /// itself (`enable_thinking` true, the template default); one that opens it starts in reasoning.
@@ -46,6 +52,8 @@ pub struct Qwen3Parser {
     buf: String,
     runs: Runs,
     call: String,
+    /// The arguments in `call`, once their first member has begun.
+    arguments: Option<Arguments>,
     /// Closed calls at the end of the reasoning so far (as raw JSON).
     held: Held<String>,
 }
@@ -72,12 +80,42 @@ impl Qwen3Parser {
             buf: String::new(),
             runs: Runs::new(),
             call: String::new(),
+            arguments: None,
             held: Held::new(),
+        }
+    }
+
+    /// More of a call in the answer: sends on what is new in its arguments.
+    fn call_text(&mut self, text: &str, out: &mut Vec<OutputEvent>) {
+        self.call.push_str(text);
+        if let Some(arguments) = &mut self.arguments {
+            let more = arguments.read(&self.call);
+            if !more.is_empty() {
+                push_merged(out, OutputEvent::Arguments(more.to_owned()));
+            }
+        } else if let Some((name, start)) = arguments_start(&self.call)
+            && (self.call[start..].strip_prefix('{'))
+                .is_some_and(|members| members.trim_start().starts_with('"'))
+        {
+            let mut arguments = Arguments::new(start);
+            let text = arguments.read(&self.call).to_owned();
+            self.arguments = Some(arguments);
+            self.runs.content_ws.clear(); // whitespace before a tool call is not content
+            out.push(OutputEvent::ToolCall(ToolCall {
+                name,
+                arguments: text,
+            }));
         }
     }
 
     fn finish_call(&mut self, out: &mut Vec<OutputEvent>) {
         let raw = std::mem::take(&mut self.call);
+        if let Some(sent) = self.arguments.take() {
+            let call = parse_call(&raw).or_else(|| malformed_call(&raw));
+            sent.finish(&raw, call, out);
+            self.runs.trim_start = true;
+            return;
+        }
         match parse_call(&raw).or_else(|| malformed_call(&raw)) {
             Some(call) => {
                 self.runs.content_ws.clear(); // whitespace before a tool call is not content
@@ -92,12 +130,96 @@ impl Qwen3Parser {
     }
 }
 
+/// The object with the arguments in the text of a call, followed while the text grows.
+struct Arguments {
+    /// Where in the text it starts, and how far it has been read and sent.
+    start: usize,
+    at: usize,
+    /// Brackets that are open.
+    depth: usize,
+    in_string: bool,
+    escaped: bool,
+    /// It has ended; the brace that ends it is at `at`, and has not been sent.
+    ended: bool,
+}
+
+impl Arguments {
+    fn new(start: usize) -> Self {
+        Self {
+            start,
+            at: start,
+            depth: 0,
+            in_string: false,
+            escaped: false,
+            ended: false,
+        }
+    }
+
+    /// Reads on in `call`; what is new, but for the brace that ends the object.
+    fn read<'a>(&mut self, call: &'a str) -> &'a str {
+        let from = self.at;
+        if self.ended {
+            return "";
+        }
+        for byte in &call.as_bytes()[from..] {
+            match byte {
+                _ if self.escaped => self.escaped = false,
+                b'\\' if self.in_string => self.escaped = true,
+                b'"' => self.in_string = !self.in_string,
+                _ if self.in_string => {}
+                b'{' | b'[' => self.depth += 1,
+                b'}' | b']' if self.depth <= 1 => {
+                    self.ended = true;
+                    break;
+                }
+                b'}' | b']' => self.depth -= 1,
+                _ => {}
+            }
+            self.at += 1;
+        }
+        &call[from..self.at]
+    }
+
+    /// At the end of the call in `raw`: the rest of the arguments, if there is a `call`.
+    fn finish(self, raw: &str, call: Option<ToolCall>, out: &mut Vec<OutputEvent>) {
+        let rest = call.and_then(|call| {
+            let rest = call.arguments.strip_prefix(&raw[self.start..self.at])?;
+            Some(rest.to_owned())
+        });
+        if let Some(rest) = rest.filter(|rest| !rest.is_empty()) {
+            push_merged(out, OutputEvent::Arguments(rest));
+        }
+    }
+}
+
+/// The name of the tool, and where the arguments start in the text of a call.
+fn arguments_start(raw: &str) -> Option<(String, usize)> {
+    fn after<'a>(s: &'a str, token: &str) -> Option<&'a str> {
+        s.trim_start().strip_prefix(token)
+    }
+    let rest = after(after(after(raw, "{")?, "\"name\"")?, ":")?;
+    let mut strings = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+    let name = strings.next()?.ok()?;
+    let rest = after(&rest[strings.byte_offset()..], ",")?;
+    let rest = after(after(rest, "\"arguments\"")?, ":")?.trim_start();
+    Some((name, raw.len() - rest.len()))
+}
+
+/// The arguments are the text that the model wrote, as far as they are where the template puts them.
 fn parse_call(raw: &str) -> Option<ToolCall> {
     let v: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
     let name = v.get("name")?.as_str()?.to_string();
     let arguments = match v.get("arguments") {
         None | Some(serde_json::Value::Null) => "{}".to_string(),
         Some(serde_json::Value::String(s)) => s.clone(),
+        Some(object @ serde_json::Value::Object(_)) => match arguments_start(raw) {
+            Some((_, start)) => {
+                let mut arguments = Arguments::new(start);
+                arguments.read(raw);
+                raw[start..=arguments.at].to_string()
+            }
+            None => object.to_string(),
+        },
         Some(other) => other.to_string(),
     };
     Some(ToolCall { name, arguments })
@@ -109,15 +231,8 @@ fn parse_call(raw: &str) -> Option<ToolCall> {
 /// Only for closed calls: one cut off by the token limit must not reach a client that might run
 /// the half of a command.
 fn malformed_call(raw: &str) -> Option<ToolCall> {
-    fn after<'a>(s: &'a str, token: &str) -> Option<&'a str> {
-        s.trim_start().strip_prefix(token)
-    }
-    let rest = after(after(after(raw, "{")?, "\"name\"")?, ":")?;
-    let mut strings = serde_json::Deserializer::from_str(rest).into_iter::<String>();
-    let name = strings.next()?.ok()?;
-    let rest = after(&rest[strings.byte_offset()..], ",")?;
-    let rest = after(after(rest, "\"arguments\"")?, ":")?;
-    let rest = rest.trim();
+    let (name, start) = arguments_start(raw)?;
+    let rest = raw[start..].trim_end();
     // Without the brace that closes the call itself; if just that one is missing, nothing is.
     let whole = serde_json::from_str::<serde_json::Value>(rest).is_ok_and(|v| v.is_object());
     let arguments = if whole {
@@ -181,7 +296,8 @@ impl OutputParser for Qwen3Parser {
                 match self.state {
                     State::Content => self.runs.content(&ready, &mut out),
                     State::Thinking => self.held.reasoning(&mut self.runs, &ready, &mut out),
-                    State::ThinkingCall | State::ToolCall => self.call.push_str(&ready),
+                    State::ThinkingCall => self.call.push_str(&ready),
+                    State::ToolCall => self.call_text(&ready, &mut out),
                 }
                 return out;
             };
@@ -220,7 +336,7 @@ impl OutputParser for Qwen3Parser {
                     self.runs.trim_start = true;
                 }
                 (State::ToolCall, _) => {
-                    self.call.push_str(&before);
+                    self.call_text(&before, &mut out);
                     self.state = State::Content;
                     self.finish_call(&mut out);
                 }
@@ -256,14 +372,18 @@ impl OutputParser for Qwen3Parser {
             State::ToolCall => {
                 // Small models sometimes end the turn right after the JSON, without
                 // `</tool_call>`: a complete call still counts. Otherwise (e.g. max_tokens hit
-                // mid-JSON) keep it visible as text.
-                let raw = std::mem::take(&mut self.call) + &rest;
-                match parse_call(&raw) {
-                    Some(call) => {
+                // mid-JSON) it must not run: what has gone out stays without its last brace, and
+                // a call of which nothing has gone out stays visible as text.
+                self.call_text(&rest, &mut out);
+                let raw = std::mem::take(&mut self.call);
+                let sent = self.arguments.take();
+                match (parse_call(&raw), sent) {
+                    (call, Some(sent)) => sent.finish(&raw, call, &mut out),
+                    (Some(call), None) => {
                         self.runs.content_ws.clear();
                         out.push(OutputEvent::ToolCall(call));
                     }
-                    None => self.runs.content(&format!("{CALL_OPEN}{raw}"), &mut out),
+                    (None, None) => self.runs.content(&format!("{CALL_OPEN}{raw}"), &mut out),
                 }
             }
         }
@@ -274,7 +394,7 @@ impl OutputParser for Qwen3Parser {
 
 #[cfg(test)]
 mod tests {
-    use super::super::scan::push_merged;
+    use super::super::push_merged;
     use super::*;
 
     fn run(pieces: &[&str]) -> Vec<OutputEvent> {
@@ -346,7 +466,7 @@ mod tests {
                     OutputEvent::Content("Checking.".into()),
                     OutputEvent::ToolCall(ToolCall {
                         name: "read".into(),
-                        arguments: r#"{"path":"a.txt"}"#.into()
+                        arguments: r#"{"path": "a.txt"}"#.into()
                     }),
                     OutputEvent::ToolCall(ToolCall {
                         name: "ls".into(),
@@ -355,6 +475,33 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn arguments_go_out_while_they_are_written() {
+        let text = "I will.\n<tool_call>\n{\"name\": \"write\", \"arguments\": {\"path\": \"a\", \"content\": \"x = {\\\"";
+        let mut p = Qwen3Parser::new();
+        let mut out = p.push(text);
+        assert_eq!(
+            out,
+            [
+                OutputEvent::Content("I will.".into()),
+                OutputEvent::ToolCall(ToolCall {
+                    name: "write".into(),
+                    arguments: r#"{"path": "a", "content": "x = {\""#.into()
+                }),
+            ]
+        );
+        assert_eq!(p.push("k}]"), [OutputEvent::Arguments("k}]".into())]);
+        // The last brace of the arguments comes with the end of the call.
+        assert_eq!(p.push("\"}}"), [OutputEvent::Arguments("\"".into())]);
+        assert_eq!(
+            p.push("\n</tool_call>"),
+            [OutputEvent::Arguments("}".into())]
+        );
+        out = p.push("\nDone.");
+        out.extend(p.finish());
+        assert_eq!(out, [OutputEvent::Content("Done.".into())]);
     }
 
     #[test]
@@ -445,17 +592,24 @@ mod tests {
                 OutputEvent::Content("ok".into()),
                 OutputEvent::ToolCall(ToolCall {
                     name: "ls".into(),
-                    arguments: r#"{"a":1}"#.into()
+                    arguments: r#"{"a": 1}"#.into()
                 }),
             ]
         );
-        // Broken JSON and no closing tag: perhaps cut off, so it must not run.
-        assert_eq!(
-            run(&["<tool_call>{\"name\": \"bash\", \"arguments\": {\"command\": \"rm -r b"]),
-            vec![OutputEvent::Content(
-                "<tool_call>{\"name\": \"bash\", \"arguments\": {\"command\": \"rm -r b".into()
-            )]
-        );
+        // No closing tag, and the JSON is not whole: perhaps cut off, so the arguments must not be
+        // whole either, wherever the end came.
+        let call = r#"<tool_call>{"name": "bash", "arguments": {"command": "rm -r b}", "n": [1]}"#;
+        let start = call.find(r#"{"command"#).unwrap_or_default();
+        for end in start + 2..=call.len() {
+            for got in every_split(&call[..end]) {
+                let [OutputEvent::ToolCall(got)] = got.as_slice() else {
+                    panic!("{got:?}");
+                };
+                assert_eq!(got.name, "bash");
+                assert_eq!(got.arguments, call[start..end.min(call.len() - 1)]);
+                assert!(serde_json::from_str::<serde_json::Value>(&got.arguments).is_err());
+            }
+        }
         // A lone "<" that never becomes a tag is released at the end.
         assert_eq!(
             run(&["1 <", " 2"]),

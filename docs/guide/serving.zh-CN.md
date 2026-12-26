@@ -50,6 +50,8 @@ sydrix serve qwen3.5-4b      # 只服务一个模型，启动时就加载
 
 会用到的请求字段：`model`、`messages`、`tools`、`tool_choice`（只有 `"none"` 起作用）、`stream`、`stream_options`、`max_tokens` 或 `max_completion_tokens`、`temperature`、`top_p`、`top_k`、`min_p`、`repetition_penalty`、`seed`、`stop`。没写的取自模型卡。
 
+流式输出时，工具调用分段发送，和 OpenAI 一样：第一段带 `id` 和名字，后面各段是 `arguments` 的续文。流结束时参数不完整（`finish_reason` 为 `length`，或模型把调用写坏了），它就一定不是合法的 JSON，所以执行之前要先检查。
+
 - **指定量化**：`"model": "qwen3.5-4b:q8_0"`。
 - **思考**默认打开。关闭用 `"enable_thinking": false`、`"reasoning_effort": "none"` 或 `"chat_template_kwargs": {"enable_thinking": false}`。
 - **不支持**：`n` 大于 1、图像、向量、旧的 completions 接口。
