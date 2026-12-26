@@ -26,26 +26,18 @@ Sydrix_RT 让量化后的语言模型同时用上 Mac 的 GPU 和神经引擎。
 - **分配最快的异构调度。** 校准会真的试各种 GPU / 神经引擎分工，用整段对话计时，只有比单用 GPU 快才会采用。
 - **内存有人管。** 每个字节先记账再分配，放不下的模型直接拒绝；看门狗会在 macOS 开始卡顿之前先退让。
 - **模型就是配置。** 架构是模型文件里的数据，采样、上下文、内存限制写在一张很短的 TOML 卡片里。引擎里没有任何按模型名写的代码。
-- **在这台机器上比 llama.cpp 快。** 同一个量化文件，生成快 1.3–1.9 倍，处理提示词快 1.0–2.5 倍。
+- **在这台机器上比 llama.cpp 快。** 同一个量化文件，生成快 1.3–1.8 倍，处理提示词快 1.0–2.5 倍。
 
 ### 与 llama.cpp 的速度对比
 
-单位是 token/秒，越大越好。双方都只用 GPU，跑同一个 Q4_K_M 文件。
+粗体是相对 llama.cpp 的倍数，下面是 Sydrix_RT / llama.cpp 每秒处理的 token 数。双方都只用 GPU，跑同一个 Q4_K_M 文件。
 
-| 模型 | 测试 | Sydrix_RT | llama.cpp | |
-| :--- | :--- | ---: | ---: | ---: |
-| **Ling-3.0-tiny**（MoE） | 提示词 512 token | 1800 | 1370 | **1.31×** |
-| | 提示词 2048 token | 2674 | 1270 | **2.11×** |
-| | 生成 | 154.0 | 86.3 | **1.79×** |
-| **Mellum2.1-12B-A2.5B**（MoE） | 提示词 512 token | 1001 | 770 | **1.30×** |
-| | 提示词 2048 token | 1174 | 720 | **1.63×** |
-| | 生成 | 90.0 | 62.8 | **1.43×** |
-| **Nemotron-3-Nano-4B** | 提示词 512 token | 603 | 364 | **1.65×** |
-| | 提示词 2048 token | 913 | 362 | **2.52×** |
-| | 生成 | 59.4 | 34.6 | **1.72×** |
-| **Qwen3.5-4B** | 提示词 512 token | 706 | 472 | **1.50×** |
-| | 提示词 2048 token | 914 | 464 | **1.97×** |
-| | 生成 | 56.0 | 43.3 | **1.29×** |
+| 模型 | 提示词 512 token | 提示词 2048 token | 生成 |
+| :--- | ---: | ---: | ---: |
+| **Ling-3.0-tiny**（MoE） | **1.31×**<br><sub>1800 / 1370</sub> | **2.11×**<br><sub>2674 / 1270</sub> | **1.79×**<br><sub>154.0 / 86.3</sub> |
+| **Mellum2.1-12B-A2.5B**（MoE） | **1.30×**<br><sub>1001 / 770</sub> | **1.63×**<br><sub>1174 / 720</sub> | **1.43×**<br><sub>90.0 / 62.8</sub> |
+| **Nemotron-3-Nano-4B** | **1.65×**<br><sub>603 / 364</sub> | **2.52×**<br><sub>913 / 362</sub> | **1.72×**<br><sub>59.4 / 34.6</sub> |
+| **Qwen3.5-4B** | **1.50×**<br><sub>706 / 472</sub> | **1.97×**<br><sub>914 / 464</sub> | **1.29×**<br><sub>56.0 / 43.3</sub> |
 
 <sub>M2 Pro（16 核 GPU，16 GB），macOS 27，2026 年 12 月 24、25 日用 `scripts/dev bench` 测得，对照 llama.cpp b13151（`-ngl 99 -fa 1`）。「生成」是从空上下文生成 128 个 token。这些是单项测试的峰值，不是整段对话的速度。提示词很短时可能没有优势：Qwen3.5-4B 处理 64 个 token 时是 1.02×。更早的稠密模型 Qwen3 生成快 1.11–1.23 倍，但处理 512 token 的提示词只有 0.92–0.93 倍。</sub>
 
@@ -83,10 +75,14 @@ cargo build --release -p sydrix-cli
 下载一个模型并转换。转换时，每个量化后的权重都逐位保留。
 
 ```bash
-export PATH="$PWD/build/cargo/release:$PATH" HF_HUB_CACHE="$HOME/.sydrix/hf-cache"
-uvx --from huggingface_hub hf download unsloth/Qwen3.5-4B-GGUF Qwen3.5-4B-Q4_K_M.gguf
-uvx --from huggingface_hub hf download Qwen/Qwen3.5-4B --include '*.json' --include '*.jinja' --include '*.txt'
-sydrix convert unsloth/Qwen3.5-4B-GGUF --gguf Qwen3.5-4B-Q4_K_M.gguf \
+export PATH="$PWD/build/cargo/release:$PATH"
+export HF_HUB_CACHE="$HOME/.sydrix/hf-cache"
+uvx --from huggingface_hub hf download \
+  unsloth/Qwen3.5-4B-GGUF Qwen3.5-4B-Q4_K_M.gguf
+uvx --from huggingface_hub hf download Qwen/Qwen3.5-4B \
+  --include '*.json' --include '*.jinja' --include '*.txt'
+sydrix convert unsloth/Qwen3.5-4B-GGUF \
+  --gguf Qwen3.5-4B-Q4_K_M.gguf \
   --model-id qwen3.5-4b --tokenizer-from Qwen/Qwen3.5-4B
 sydrix run qwen3.5-4b
 ```
@@ -161,14 +157,12 @@ sydrix serve    # http://127.0.0.1:8765/v1
 
 ## 文档
 
-| | |
-| :--- | :--- |
-| [快速上手](docs/guide/quick-start.zh-CN.md) | 从一台新 Mac 到校准好的模型 |
-| [部署服务](docs/guide/serving.zh-CN.md) | 服务器、接口、接入代理、排查问题 |
-| [配置](docs/guide/configuration.zh-CN.md) | 模型卡、资源档位、内存、环境变量、文件位置 |
-| [扩展与移植](docs/dev/extending.md) | 加芯片、内核、架构、对话格式时改哪里 |
-| [规格](docs/specs/) | `.sdx` 文件、架构描述符、调度描述符、神经引擎的图、C ABI |
-| [开发规范](docs/dev/development-conventions.md) | 目录、代码风格、测试 |
+- [快速上手](docs/guide/quick-start.zh-CN.md)：从一台新 Mac 到校准好的模型
+- [部署服务](docs/guide/serving.zh-CN.md)：服务器、接口、接入代理、排查问题
+- [配置](docs/guide/configuration.zh-CN.md)：模型卡、资源档位、内存、环境变量、文件位置
+- [扩展与移植](docs/dev/extending.md)：加芯片、内核、架构、对话格式时改哪里
+- [规格](docs/specs/)：`.sdx` 文件、架构描述符、调度描述符、神经引擎的图、C ABI
+- [开发规范](docs/dev/development-conventions.md)：目录、代码风格、测试
 
 给编程代理的 skill：[快速上手](docs/skills/quick-start/SKILL.md)、[接入模型](docs/skills/onboard-model/SKILL.md)。
 

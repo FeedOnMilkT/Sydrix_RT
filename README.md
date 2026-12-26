@@ -26,26 +26,18 @@ Sydrix_RT runs quantized language models on the GPU and the Neural Engine of a M
 - **The fastest split of GPU and Neural Engine.** The calibration tries real splits of the prefill, times whole conversations, and installs one only if it beats the GPU alone.
 - **Memory under control.** Every byte is booked before it is allocated, models that do not fit are refused, and a watchdog backs off before macOS starts to freeze.
 - **Models are configuration.** The architecture is data in the model file, and sampling, context and memory limits are a short TOML card. The engine has no code for any model by name.
-- **Faster than llama.cpp here.** 1.3–1.9× in generation and 1.0–2.5× in prompt processing, on the same quantized files.
+- **Faster than llama.cpp here.** 1.3–1.8× in generation and 1.0–2.5× in prompt processing, on the same quantized files.
 
 ### Compared with llama.cpp
 
-Tokens per second, higher is better. Both on the GPU alone, from the same Q4_K_M file.
+How many times as fast as llama.cpp, and below it the tokens per second of Sydrix_RT / llama.cpp. Both on the GPU alone, from the same Q4_K_M file.
 
-| Model | Test | Sydrix_RT | llama.cpp | |
-| :--- | :--- | ---: | ---: | ---: |
-| **Ling-3.0-tiny** (MoE) | prompt, 512 tokens | 1800 | 1370 | **1.31×** |
-| | prompt, 2048 tokens | 2674 | 1270 | **2.11×** |
-| | generation | 154.0 | 86.3 | **1.79×** |
-| **Mellum2.1-12B-A2.5B** (MoE) | prompt, 512 tokens | 1001 | 770 | **1.30×** |
-| | prompt, 2048 tokens | 1174 | 720 | **1.63×** |
-| | generation | 90.0 | 62.8 | **1.43×** |
-| **Nemotron-3-Nano-4B** | prompt, 512 tokens | 603 | 364 | **1.65×** |
-| | prompt, 2048 tokens | 913 | 362 | **2.52×** |
-| | generation | 59.4 | 34.6 | **1.72×** |
-| **Qwen3.5-4B** | prompt, 512 tokens | 706 | 472 | **1.50×** |
-| | prompt, 2048 tokens | 914 | 464 | **1.97×** |
-| | generation | 56.0 | 43.3 | **1.29×** |
+| Model | Prompt, 512 tokens | Prompt, 2048 tokens | Generation |
+| :--- | ---: | ---: | ---: |
+| **Ling-3.0-tiny** (MoE) | **1.31×**<br><sub>1800 / 1370</sub> | **2.11×**<br><sub>2674 / 1270</sub> | **1.79×**<br><sub>154.0 / 86.3</sub> |
+| **Mellum2.1-12B-A2.5B** (MoE) | **1.30×**<br><sub>1001 / 770</sub> | **1.63×**<br><sub>1174 / 720</sub> | **1.43×**<br><sub>90.0 / 62.8</sub> |
+| **Nemotron-3-Nano-4B** | **1.65×**<br><sub>603 / 364</sub> | **2.52×**<br><sub>913 / 362</sub> | **1.72×**<br><sub>59.4 / 34.6</sub> |
+| **Qwen3.5-4B** | **1.50×**<br><sub>706 / 472</sub> | **1.97×**<br><sub>914 / 464</sub> | **1.29×**<br><sub>56.0 / 43.3</sub> |
 
 <sub>M2 Pro (16-core GPU, 16 GB), macOS 27, measured on 24 and 25 December 2026 with `scripts/dev bench` against llama.cpp b13151 (`-ngl 99 -fa 1`). Generation is 128 tokens from an empty context. These are peak rates of single tests, not of whole conversations. For very short prompts the lead can vanish: 64 tokens on Qwen3.5-4B run at 1.02×. The older dense Qwen3 models generate 1.11–1.23× as fast, but process 512-token prompts at 0.92–0.93×.</sub>
 
@@ -83,10 +75,14 @@ cargo build --release -p sydrix-cli
 Get a model and convert it. Conversion keeps every quantized weight bit for bit.
 
 ```bash
-export PATH="$PWD/build/cargo/release:$PATH" HF_HUB_CACHE="$HOME/.sydrix/hf-cache"
-uvx --from huggingface_hub hf download unsloth/Qwen3.5-4B-GGUF Qwen3.5-4B-Q4_K_M.gguf
-uvx --from huggingface_hub hf download Qwen/Qwen3.5-4B --include '*.json' --include '*.jinja' --include '*.txt'
-sydrix convert unsloth/Qwen3.5-4B-GGUF --gguf Qwen3.5-4B-Q4_K_M.gguf \
+export PATH="$PWD/build/cargo/release:$PATH"
+export HF_HUB_CACHE="$HOME/.sydrix/hf-cache"
+uvx --from huggingface_hub hf download \
+  unsloth/Qwen3.5-4B-GGUF Qwen3.5-4B-Q4_K_M.gguf
+uvx --from huggingface_hub hf download Qwen/Qwen3.5-4B \
+  --include '*.json' --include '*.jinja' --include '*.txt'
+sydrix convert unsloth/Qwen3.5-4B-GGUF \
+  --gguf Qwen3.5-4B-Q4_K_M.gguf \
   --model-id qwen3.5-4b --tokenizer-from Qwen/Qwen3.5-4B
 sydrix run qwen3.5-4b
 ```
@@ -161,14 +157,12 @@ Input is GGUF that is already quantized, with tensors in Q8_0, Q6_K, Q5_K, Q5_0 
 
 ## Documentation
 
-| | |
-| :--- | :--- |
-| [Quick start](docs/guide/quick-start.md) | from a fresh Mac to a calibrated model |
-| [Serving](docs/guide/serving.md) | the server, its API, use with agents, troubleshooting |
-| [Configuration](docs/guide/configuration.md) | model cards, profiles, memory, environment variables, files |
-| [Extending](docs/dev/extending.md) (Chinese) | where to add a chip, a kernel, an architecture or a chat format |
-| [Specifications](docs/specs/) (Chinese) | `.sdx` files, architecture descriptors, schedules, Neural Engine graphs, the C ABI |
-| [Development conventions](docs/dev/development-conventions.md) (Chinese) | layout, code style, tests |
+- [Quick start](docs/guide/quick-start.md): from a fresh Mac to a calibrated model
+- [Serving](docs/guide/serving.md): the server, its API, use with agents, troubleshooting
+- [Configuration](docs/guide/configuration.md): model cards, profiles, memory, environment variables, files
+- [Extending](docs/dev/extending.md) (Chinese): where to add a chip, a kernel, an architecture or a chat format
+- [Specifications](docs/specs/) (Chinese): `.sdx` files, architecture descriptors, schedules, Neural Engine graphs, the C ABI
+- [Development conventions](docs/dev/development-conventions.md) (Chinese): layout, code style, tests
 
 Skills for coding agents: [quick start](docs/skills/quick-start/SKILL.md) and [adding a model](docs/skills/onboard-model/SKILL.md).
 
