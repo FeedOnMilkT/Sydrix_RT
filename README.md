@@ -44,4 +44,4 @@ scripts/dev help
 | Nemotron-3-Nano-4B | Mamba-2 + 注意力 |
 | Qwen3 0.6B / 1.7B / 4B | 稠密，普通注意力 |
 
-当前阶段：P0–P6 已完成，正在做 P7（Qwen3.5-4B 和 Nemotron-3-Nano-4B），见[开发计划](docs/dev/development-plan.md)。目前只在 M2 Pro 上实机验证过。
+当前阶段：P0–P7 已完成，见[开发计划](docs/dev/development-plan.md)。目前只在 M2 Pro 上实机验证过。

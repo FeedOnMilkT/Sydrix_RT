@@ -336,7 +336,7 @@ const char* sdx_last_error(void);
 
 ### P7 Qwen3.5-4B、Nemotron-3-Nano-4B
 
-> 努力方向见 [P7 OKR](p7-okr.md)，是否结束只看下面的退出标准。
+> 已完成（2026-12-26），已合并进 `main`。努力方向和打分见 [P7 OKR](p7-okr.md)，是否结束只看下面的退出标准。收尾状态见[交接](handoffs/2026-12-26-p7-complete.md)。
 
 用户 2026-12-24 决定加入，排在 Ling 之后。两者之间的先后是建议，按可复用的程度排。Gemma 4 E4B 同日移出范围（agent 任务上的公开分数明显偏低）。
 
