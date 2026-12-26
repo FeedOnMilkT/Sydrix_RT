@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/brand/lu-step/logo-dark.svg">
+  <img src="docs/brand/lu-step/logo-light.svg" alt="Sydrix_RT" width="280">
+</picture>
+
 # Sydrix_RT
 
 在 Apple Silicon（首个调优机型 M2 Pro 16 GB）上自研的本地 LLM 推理引擎：C++20 + metal-cpp 后端、Rust 前端、CPU/GPU/ANE 异构执行，供 [pi](https://github.com/earendil-works/pi) coding agent 通过 OpenAI 兼容接口调用。

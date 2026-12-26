@@ -35,6 +35,7 @@
 | `docs/kb/thesis/raw/` | Downloaded from Drive `thesis/` | **No** (`.gitignore`) | Local PDF/binary cache only. |
 | `docs/kb/decisions/` | Local engineering work | Yes | ADRs, kernel benchmarks, precision audits. Never touched by Drive sync. |
 | `docs/dev/` , `docs/specs/` | Local engineering governance | Yes | Plan, conventions, interface/format specs. Outside the KB sync scope; frontmatter per `development-conventions.md` §6. |
+| `docs/brand/` | Local design work | Yes | Logo sets (SVG originals + exported PNG); [`docs/brand/README.md`](docs/brand/README.md) names the one in use. Outside the KB sync scope. |
 
 > Paper notes in `docs/kb/thesis/notes/` may also come from papers read outside Drive; mark them `source_drive_id: "local"` and do not add them to `.sync-manifest.json`.
 >

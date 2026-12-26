@@ -3,7 +3,7 @@ title: "Sydrix_RT 开发规范"
 slug: "development-conventions"
 source: "local"
 status: "accepted"
-updated: "2026-12-23"
+updated: "2026-12-26"
 tags: [conventions, repo-layout, file-lifecycle, cpp20, rust, metal, testing, docs]
 summary: "仓库目录分类与归属、持久/临时文件生命周期、命名、C++/Rust/Metal/Python 代码规范、文档规范、测试与基准、版本管理及 AI agent 行为约束。"
 ---
@@ -81,6 +81,7 @@ Sydrix_RT/
 ├── docs/
 │   ├── dev/                    #   开发计划、开发规范等工程治理文档
 │   │   └── handoffs/           #     会话交接记录 YYYY-MM-DD-<topic>.md（只增不改）
+│   ├── brand/                  #   标志：每套一个目录（SVG 原件 + 导出的 PNG），README.md 写明当前用哪套
 │   ├── specs/                  #   接口与格式规范：c-abi.md、sdx-format.md、arch-descriptor.md
 │   ├── skills/                 #   给 AI agent 用的技能，每个一个目录：SKILL.md + references/；.claude/skills/ 里是指向这里的链接
 │   └── kb/                     #   知识库（规则见 AGENTS.md）

@@ -74,7 +74,7 @@
 
 ---
 
-## 4. Project Engineering Docs (`docs/dev/`, `docs/specs/`)
+## 4. Project Engineering Docs (`docs/dev/`, `docs/specs/`, `docs/brand/`)
 
 - Not part of Drive sync. Read these before writing code or creating files.
 
@@ -111,3 +111,4 @@
 | [`../specs/schedule.md`](../specs/schedule.md) | 调度描述符格式 v1 | `draft` | 每个「模型 × 量化 × 芯片」一份 `<文件名>.schedule.json`：GPU 怎样干活、ANE 分走什么，各由一个工具写。GPU 内核怎样派发，每个模块一节；由 `scripts/dev tune-gpu` 生成，引擎加载时读一次；缺了、旧了、坏了都退回默认值（ADR-024）。 |
 | [`../specs/c-abi.md`](../specs/c-abi.md) | C ABI | `accepted` | 唯一跨语言边界：规则、线程与版本规则、P0 函数、P1 签名（模型/会话/采样/调控/统计，P1.3–1.5 已实现）与当前实现限制。 |
 | [`../specs/arch-descriptor.md`](../specs/arch-descriptor.md) | ArchDescriptor | `accepted` | 模型结构描述符 v1：字段、kind 登记表、规范张量名（含行分段 `.part<k>`）、校验规则（含当前内核限制）、Qwen3-0.6B 示例。 |
+| [`../brand/README.md`](../brand/README.md) | 标志 | `accepted` | 两套标志：LU Step（当前使用）和 Fusion（备选）；文件用途、颜色与尺寸规格、使用规则 |
