@@ -19,10 +19,3 @@ kernel void k_from_channel_rows(device float* x [[buffer(0)]], device const half
                                 uint2 gid [[thread_position_in_grid]]) {
   x[gid.x * p.x_stride + gid.y] = float(y[gid.y * p.stride + gid.x]);
 }
-
-// x[t, c] += y[c, t]
-kernel void k_add_channel_rows(device float* x [[buffer(0)]], device const half* y [[buffer(1)]],
-                               constant SdxChannelRowsParams& p [[buffer(2)]],
-                               uint2 gid [[thread_position_in_grid]]) {
-  x[gid.x * p.x_stride + gid.y] += float(y[gid.y * p.stride + gid.x]);
-}

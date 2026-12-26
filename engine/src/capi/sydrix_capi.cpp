@@ -39,7 +39,7 @@ static_assert(sizeof(sdx_device_info) == 104);
 static_assert(sizeof(sdx_host_policy) == 12);
 static_assert(sizeof(sdx_file_info) == 32);
 static_assert(sizeof(sdx_load_options) == 24);
-static_assert(sizeof(sdx_model_info) == 168);
+static_assert(sizeof(sdx_model_info) == 160);
 static_assert(sizeof(sdx_session_options) == 16);
 static_assert(sizeof(sdx_sampling) == 32);
 static_assert(sizeof(sdx_memory_plan) == 104);
@@ -121,9 +121,6 @@ sydrix::Result<sydrix::runtime::LoadOptions> to_load_options(const sdx_load_opti
     case SDX_ANE_DEFAULT:
     case SDX_ANE_INT8:
       lo.ane_weight_bits = 8;
-      break;
-    case SDX_ANE_INT4:
-      lo.ane_weight_bits = 4;
       break;
     case SDX_ANE_OFF:
       lo.ane_weight_bits = 0;
@@ -333,8 +330,6 @@ sdx_status sdx_model_info_get(const sdx_model* model, sdx_model_info* out_info) 
     out_info->context_length = m.plan().arch.context_length;
     out_info->placed_units = m.placed_units();
     out_info->weight_bytes = m.weight_bytes();
-    const auto offload = m.offload();
-    out_info->shared_layers = offload != nullptr ? offload->layers() : 0;
     return SDX_OK;
   });
 }

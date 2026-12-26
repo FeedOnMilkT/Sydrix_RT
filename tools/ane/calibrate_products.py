@@ -272,7 +272,7 @@ class Calibration:
         self.sdx = Sdx(sdx_path)
         self.shapes = Shapes(self.sdx)
         self.sdx_path, self.scratch = sdx_path, scratch
-        self.engine = Engine(sdx_path, 8, "coreml", scratch)
+        self.engine = Engine(sdx_path, 8, scratch)
         self.graphs = scratch / "graphs"
         self.graphs.mkdir()
         self.graph_bytes = GRAPH_BYTES

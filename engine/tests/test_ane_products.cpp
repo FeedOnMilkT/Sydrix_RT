@@ -39,8 +39,6 @@ using sydrix::Result;
 using sydrix::Status;
 using sydrix::backends::ane::Element;
 using sydrix::backends::ane::Framework;
-using sydrix::backends::ane::GraphSet;
-using sydrix::backends::ane::GraphSetSpec;
 using sydrix::backends::ane::Port;
 using sydrix::backends::ane::ProductGraph;
 using sydrix::backends::ane::ProductGraphSpec;
@@ -179,14 +177,11 @@ class FakeProductGraph final : public ProductGraph {
   std::vector<Bytes> out_;
 };
 
-Result<std::unique_ptr<GraphSet>> load_nothing(const GraphSetSpec& /*spec*/) {
-  return Status(Code::kUnsupported, "no constant weights here");
-}
 Result<std::unique_ptr<ProductGraph>> load_fake(const ProductGraphSpec& spec) {
   ++g_loads;
   return std::unique_ptr<ProductGraph>(std::make_unique<FakeProductGraph>(spec));
 }
-constexpr Framework kFake[] = {{"fake", [] { return true; }, &load_nothing, &load_fake}};
+constexpr Framework kFake[] = {{"fake", [] { return true; }, &load_fake}};
 
 TinyConfig mixture(SdxDtype matrices, SdxDtype down) {
   TinyConfig c;
@@ -424,6 +419,22 @@ TEST_CASE("ane products: a shared pass has the GPU do what its record says") {
     }
     record.check();
   }
+}
+
+TEST_CASE("ane products: a deep model does not block itself") {
+  // Everything stays open until the encoding thread serves the graphs: far more calls than the 64
+  // command buffers that a queue has room for.
+  TinyConfig c = mixture(SdxDtype::kQ8_0, SdxDtype::kQ8_0);
+  c.n_layers = 48;
+  auto fx = load_pair(c, "products_deep",
+                      manifest(json::array({product_set(c, kTokens, kTokens, kMinTokens, 1)})));
+  if (!fx) {
+    SKIP("GPU runtime / metallib / Neural Engine unavailable");
+  }
+  g_runs = 0;
+  CHECK(!prefill(*fx->shared, token_seq(2 * kTokens, c.vocab, 9), kExact).empty());
+  CHECK(fx->shared->products() != nullptr);
+  CHECK(g_runs > 64);
 }
 
 TEST_CASE("ane products: a pass takes the smallest graphs that hold its chunks") {
@@ -1031,7 +1042,6 @@ TEST_CASE("ane products: the estimate equals what the graphs and the session hol
   const auto source = sydrix::runtime::find_model(*fx->runtime, path, with);
   REQUIRE(source.is_ok());
   CHECK(source.value().products.has_value());
-  CHECK(!source.value().split.has_value());
   CHECK(source.value().plan.prefill_rows == fx->shared->plan().prefill_rows);
   CHECK(source.value().plan.scratch_bytes(source.value().plan.prefill_rows) ==
         fx->shared->plan().scratch_bytes(fx->shared->plan().prefill_rows));

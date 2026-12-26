@@ -17,16 +17,24 @@ x/2 (1 + tanh(x/2)) is the same function.
 
 from __future__ import annotations
 
+import logging
 import math
+import os
 import tempfile
+import warnings
 from pathlib import Path
 
 import numpy as np
-from graphs import quiet
 
 # From the largest result of an FFN that was seen to the largest f16 number: other texts reach
 # further, and one expert's result may be larger than the sum of all.
 MARGIN = 16
+
+
+def quiet() -> None:
+    warnings.filterwarnings("ignore")
+    logging.getLogger("coremltools").setLevel(logging.ERROR)
+    os.environ["TQDM_DISABLE"] = "1"
 
 
 def shrink_for(largest: float) -> int:

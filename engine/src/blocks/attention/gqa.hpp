@@ -59,7 +59,6 @@ class GqaBlock final : public Block {
   Status bind(WeightBinder& binder, const std::string& layer) override;
   void encode(backends::metal::MetalOps& ops, const BlockIo& io) const override;
   [[nodiscard]] uint64_t scratch_bytes(uint32_t rows) const override;
-  [[nodiscard]] uint32_t input_projection() const override { return heads_.row_width(); }
 
   [[nodiscard]] const GqaParams& params() const { return p_; }
   [[nodiscard]] const GqaWeights& weights() const { return w_; }

@@ -10,6 +10,8 @@ summary: "交给 ANE 的工作从「每层 FFN 切一个比例」扩展为按图
 
 # ADR-014：校准第二版——以整段对话为目标，内存和精度为约束
 
+> **2026-12-26：⑧ 以外的部分（把权重写进图里的校准 `--baked-in`）已从代码中删除**，由 [ADR-015](adr-015-run-time-weights.md)（权重在运行时传入）取代。本文留作记录。
+
 > 扩展 [ADR-010](adr-010-p3-ane-prefill-split.md) 的 ③、⑤、⑦；没有提到的部分仍按 ADR-010。磁盘格式见 [`ane-artifacts.md`](../../specs/ane-artifacts.md)（v3）。
 
 ## 背景

@@ -103,7 +103,6 @@ def main() -> int:
                 "engine_tok_s": test["tokens_per_second"]["mean"],
                 "engine_gpu_busy": test["gpu_busy_fraction"],
                 "engine_ane_busy": test["ane_busy_fraction"],
-                "engine_shared_layers": doc["shared_layers"],
                 "engine_log": log.splitlines(),
                 "max_cb_us": test["max_cb_gpu_us"],
             })  # fmt: skip
@@ -118,15 +117,15 @@ def main() -> int:
     dest.mkdir(parents=True)
     (dest / "profiles.json").write_text(json.dumps(doc, indent=1) + "\n")
     print("| profile | phase | fps loss | late frames | frame p95 | CPU loss | engine tok/s | "
-          "engine GPU | ANE (layers) | max CB |")  # fmt: skip
+          "engine GPU | ANE | max CB |")  # fmt: skip
     print("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for r in rows:
         w = r["with_engine"]
         print(f"| {r['profile']} | {r['phase']} | {r['fps_loss']:.1%} | "
               f"{w['late'] / w['frames']:.1%} | {r['before']['latency_ms']['p95']:.1f} -> "
               f"{w['latency_ms']['p95']:.1f} ms | {r['cpu_loss']:.1%} | {r['engine_tok_s']:.1f} | "
-              f"{r['engine_gpu_busy']:.0%} | {r['engine_ane_busy']:.0%} "
-              f"({r['engine_shared_layers']}) | {r['max_cb_us'] / 1000:.1f} ms |"
+              f"{r['engine_gpu_busy']:.0%} | {r['engine_ane_busy']:.0%} | "
+              f"{r['max_cb_us'] / 1000:.1f} ms |"
               + ("" if r["valid"] else f" INVALID: drifted {r['drift']:.1%} alone"))  # fmt: skip
     print(f"wrote {dest}")
     return 0

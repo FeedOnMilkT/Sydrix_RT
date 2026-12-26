@@ -214,30 +214,6 @@ TEST_CASE("scratch: what a Block asks for never shrinks as the chunk grows") {
   }
 }
 
-TEST_CASE("scratch: a Block without the experts of another unit needs no more than the whole") {
-  size_t checked = 0;
-  for (const auto& [name, block] : all_blocks()) {
-    if (block->kind() != sydrix::blocks::MoeBlock::kKind) {
-      continue;
-    }
-    const std::array<uint32_t, 3> missing = {0, 3, 7};
-    auto rest = block->without_experts(missing);
-    CHECK(rest.is_ok());
-    if (!rest.is_ok()) {
-      continue;
-    }
-    ++checked;
-    for (uint32_t rows = 1; rows <= kMaxRows; ++rows) {
-      if (rest.value()->scratch_bytes(rows) > block->scratch_bytes(rows)) {
-        std::fprintf(stderr, "  %s: %u rows\n", name.c_str(), rows);
-        CHECK(rest.value()->scratch_bytes(rows) <= block->scratch_bytes(rows));
-        break;
-      }
-    }
-  }
-  CHECK(checked >= 4);
-}
-
 TEST_CASE("scratch: latent attention goes the unfolded way for every chunk above max_folded_rows") {
   // scratch_bytes() relies on it: it counts the folded way for no more tokens than that.
   size_t unfolding = 0;

@@ -6,10 +6,17 @@
 #include <string>
 #include <vector>
 
-#include "backends/ane/graph_set.hpp"
 #include "core/status.hpp"
 
 namespace sydrix::backends::ane {
+
+// Page-aligned memory that the CPU, the GPU (wrapped without a copy) and the Neural Engine all
+// reach.
+struct Surface {
+  void* data = nullptr;
+  uint64_t bytes = 0;   // whole pages
+  uint32_t stride = 0;  // elements of a row, >= Port::cols
+};
 
 enum class Element : uint8_t { kF16, kInt8 };
 

@@ -1,7 +1,6 @@
 #include "backends/metal/ops_moe.hpp"
 
 #include <algorithm>
-#include <bit>
 
 #include "backends/metal/encode.hpp"
 #include "common/sdx_shared.h"
@@ -23,7 +22,6 @@ struct MoeKernels {
   MTL::ComputePipelineState* topk = nullptr;
   MTL::ComputePipelineState* sort = nullptr;
   MTL::ComputePipelineState* sum = nullptr;
-  MTL::ComputePipelineState* channel_rows = nullptr;
   MTL::ComputePipelineState* gather = nullptr;
   MTL::ComputePipelineState* add_picked = nullptr;
 };
@@ -36,7 +34,6 @@ void load(KernelLoader& l, format::Params& tuning, MoeKernels& k) {
   l.get("k_moe_topk", kTopkMaxSgs * kSimdWidth, k.topk);
   l.get("k_moe_sort", SDX_MOE_MAX_EXPERTS, k.sort);
   l.get("k_moe_sum", line, k.sum);
-  l.get("k_moe_channel_rows", line, k.channel_rows);
   l.get("k_moe_gather", SDX_CHANNEL_ROWS_SIDE * SDX_CHANNEL_ROWS_SIDE, k.gather);
   l.get("k_moe_add_picked", line, k.add_picked);
 }
@@ -44,24 +41,21 @@ void load(KernelLoader& l, format::Params& tuning, MoeKernels& k) {
 const MoeKernels& of(const MetalOps& ops) { return ops.kernels<MoeKernels>(kMoeOps); }
 
 SdxMoeParams moe_params(const MoeSpec& s, uint32_t rows) {
-  SdxMoeParams p{.rows = rows,
-                 .n_experts = s.n_experts,
-                 .top_k = s.top_k,
-                 .hidden = s.hidden,
-                 .inter = s.inter,
-                 .norm_topk = s.norm_topk ? 1U : 0U,
-                 .absent = {},
-                 .picks = s.picks,
-                 .pick_tokens = s.pick_tokens,
-                 .head = s.head,
-                 .n_shared = s.n_shared,
-                 .sigmoid = s.sigmoid ? 1U : 0U,
-                 .biased = 0,
-                 .groups = s.groups,
-                 .groups_used = s.groups_used,
-                 .scale = s.scale};
-  std::ranges::copy(s.absent, p.absent);
-  return p;
+  return {.rows = rows,
+          .n_experts = s.n_experts,
+          .top_k = s.top_k,
+          .hidden = s.hidden,
+          .inter = s.inter,
+          .norm_topk = s.norm_topk ? 1U : 0U,
+          .picks = s.picks,
+          .pick_tokens = s.pick_tokens,
+          .head = s.head,
+          .n_shared = s.n_shared,
+          .sigmoid = s.sigmoid ? 1U : 0U,
+          .biased = 0,
+          .groups = s.groups,
+          .groups_used = s.groups_used,
+          .scale = s.scale};
 }
 
 SdxMoePickParams pick_params(const MoeSpec& s, const ExpertRows& y, uint32_t rows) {
@@ -122,13 +116,9 @@ bool moe_sorts(const MetalOps& ops, uint32_t rows) {
 static OpEncoder* begin_experts(MetalOps& ops, const MatmulKernel& kernel, uint32_t reads,
                                 const format::MatrixPart& w, BufView x, BufView y,
                                 const MoeSpec& spec, uint32_t rows) {
-  // The host does not know how many tokens the absent experts have; counted as an average share.
-  uint32_t present = spec.n_experts;
-  for (const uint32_t bits : spec.absent) {
-    present -= std::popcount(bits);
-  }
-  auto* e = ops.begin(kernel.name.c_str(), std::min(reads, present) * (w.w.bytes / spec.n_experts),
-                      2ULL * rows * spec.top_k * w.rows * w.stored_cols * present / spec.n_experts);
+  auto* e =
+      ops.begin(kernel.name.c_str(), std::min(reads, spec.n_experts) * (w.w.bytes / spec.n_experts),
+                2ULL * rows * spec.top_k * w.rows * w.stored_cols);
   set(e, x, 0);
   ops.bind_weight(e, w.w, static_cast<uint64_t>(w.stored_rows) * w.stored_cols);
   set(e, y, 2);
@@ -201,18 +191,6 @@ void moe_sort(MetalOps& ops, const MoeRouting& r, const MoeSpec& spec, uint32_t 
   set(e, r.picked, 6);
   e->setComputePipelineState(of(ops).sort);
   e->dispatchThreadgroups(MTL::Size(1, 1, 1), MTL::Size(spec.n_experts, 1, 1));
-}
-
-void moe_channel_rows(MetalOps& ops, const MoeRouting& r, std::span<const uint32_t> experts,
-                      BufView y, const MoeSpec& spec, uint32_t rows, uint32_t stride) {
-  auto* e = ops.begin("moe_channel_rows");
-  set(e, r.experts, 0);
-  set(e, r.probs, 1);
-  set(e, y, 2);
-  set_params(e, SdxMoeChannelRowsParams{spec.top_k, stride}, 3);
-  e->setBytes(experts.data(), experts.size_bytes(), 4);
-  e->setComputePipelineState(of(ops).channel_rows);
-  e->dispatchThreads(MTL::Size(rows, experts.size(), 1), ops.line(rows));
 }
 
 void moe_gather(MetalOps& ops, BufView x, const MoeRouting& r, const ExpertRows& y,

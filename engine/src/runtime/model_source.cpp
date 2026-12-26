@@ -56,25 +56,14 @@ Result<ModelSource> find_model(const Runtime& runtime, const std::filesystem::pa
   std::tie(source.schedule, source.schedule_file) = find_schedule(calib, path);
   if (!calib.empty() && options.ane_weight_bits != 0 &&
       (runtime.device_info().available_units & kUnitAne) != 0) {
-    const auto graphs = calib / "ane" / path.stem();
-    source.products = find_products(source.schedule.neural_engine(), graphs,
+    source.products = find_products(source.schedule.neural_engine(), calib / "ane" / path.stem(),
                                     options.ane_weight_bits, options.ane_frameworks);
-    if (!source.products) {
-      source.split =
-          find_offload(graphs, options.ane_weight_bits, source.header, options.ane_frameworks);
-    }
   }
   if (options.schedule) {
     source.schedule = *options.schedule;
     source.schedule_file.clear();
   }
-  auto plan = build_execution_plan(source.header, source.split ? &source.split->manifest : nullptr);
-  if (!plan.is_ok() && source.split) {
-    log::warn("not using the Neural Engine graphs in " + source.split->dir.string() + ": " +
-              plan.status().message());
-    source.split.reset();
-    plan = build_execution_plan(source.header);
-  }
+  auto plan = build_execution_plan(source.header);
   if (!plan.is_ok()) {
     return plan.status();
   }

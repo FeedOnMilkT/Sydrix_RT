@@ -16,8 +16,8 @@ Outputs in .scratch/eval/<YYYYMMDD-HHMMSS>[-<topic>]/: eval.json (schema sydrix.
 answers, traces for https://ui.perfetto.dev, and the raw output and logs of every tool.
 
 Usage: scripts/dev eval [--models mellum2.1-12b-instruct/q4_k_m] [--quick] [--topic NAME]
-                        [--against last|<eval.json>] [--ane-bits 8|4|0] [--framework NAME]
-                        [--isolated] [--skip-build] [--probe-args "--inject-delay-ms 1"] [--record]
+                        [--against last|<eval.json>] [--ane-bits 8|0]
+                        [--isolated] [--skip-build] [--probe-args "--rounds 3"] [--record]
        scripts/dev eval --history [MODEL]
        scripts/dev eval --ab <git-ref | probe:"ARGS"> [--models MODEL] [--ab-pairs 6]
 Exit code 1 when sharing the prefill costs answers, or when --against finds a conversation that
@@ -71,6 +71,7 @@ Json = dict[str, Any]
 SCHEMA = "sydrix.eval/3"
 OUT_DIR = REPO_ROOT / ".scratch" / "eval"
 SCENARIOS, PROBE = ab.SCENARIOS, ab.PROBE
+FRAMEWORK = "coreml"  # what drives the Neural Engine
 # Tasks a record may lose against an older one before that counts as worse.
 TASKS_LOST = 1
 FULL = {"bench": ["-p", "64,512,2048", "-n", "128", "-d", "0,1024,4096", "-r", "5"],
@@ -151,36 +152,24 @@ def resolve(name: str) -> tuple[str, str, Path]:
 
 
 def graphs_info(chip: str, model: str, quant: str, framework: str, bits: int) -> Json | None:
-    """What the calibration has installed, of the kind that the engine takes first."""
+    """What the calibration has installed, if anything."""
     calib_dir = sydrix_home() / "calib" / chip / model
-    folder = calib_dir / "ane" / quant / f"{framework}-{bits}bit"
-    if (doc := schedule_file.neural_engine(calib_dir, quant, framework, bits)) is not None:
-        return {
-            "route": "products",
-            "framework": doc["framework"],
-            "sets": [
-                {"tokens": s["tokens"], "experts_head": s.get("experts_head"),
-                 "calls": max((g.get("calls", 1) for g in s["graphs"]), default=1),
-                 "part": min((g["rows"] / g.get("of", g["rows"]) for g in s["graphs"]
-                              if g["kind"] == "product"), default=1.0)}
-                for s in doc["sets"]
-            ],
-            "shares_from": shares_from(doc),
-            "about": doc.get("about"),
-        }  # fmt: skip
-    if not (path := folder / "manifest.json").is_file():
+    doc = schedule_file.neural_engine(calib_dir, quant, framework, bits)
+    if doc is None:
         return None
-    doc = json.loads(path.read_text())
-    keys = ("framework", "version", "weight_bits", "tokens", "hidden", "shares")
-    parts = [g["part"] for g in doc["graphs"]]
-    return (
-        {"route": "offload"}
-        | {k: doc.get(k) for k in keys}
-        | {
-            "graphs": {part: parts.count(part) for part in doc["shares"]},
-            "bytes": sum(g["bytes"] for g in doc["graphs"]),
-        }
-    )
+    return {
+        "route": "products",
+        "framework": doc["framework"],
+        "sets": [
+            {"tokens": s["tokens"], "experts_head": s.get("experts_head"),
+             "calls": max((g.get("calls", 1) for g in s["graphs"]), default=1),
+             "part": min((g["rows"] / g.get("of", g["rows"]) for g in s["graphs"]
+                          if g["kind"] == "product"), default=1.0)}
+            for s in doc["sets"]
+        ],
+        "shares_from": shares_from(doc),
+        "about": doc.get("about"),
+    }  # fmt: skip
 
 
 def shares_from(products: Json) -> int | None:
@@ -198,22 +187,15 @@ def describe_graphs(g: Json | None, ane: Json) -> str:
     """`g`: what is installed; `ane`: what the engine had memory for."""
     if ane["route"] == "none" or g is None:
         return "GPU alone"
-    if g["route"] == "products":
-        # Sets for chunks of one size differ in how much of the matrices they take.
-        chunks = ", ".join(
-            f"{s['tokens']}" + (f" ({p:.0%} of the rows)" if (p := s.get("part", 1.0)) < 1 else "")
-            for s in g["sets"]
-        )
-        room = "" if ane["sets"] == len(g["sets"]) else (
-            f"; **memory for the first {ane['sets']} of {len(g['sets'])} sets only**")  # fmt: skip
-        return (f"{g['framework']} on the ANE: matrix products of chunks of {chunks} tokens "
-                f"({ane['bytes'] / 2**20:.0f} MiB){room}")  # fmt: skip
-    names = {"qkv": "QKV projections", "ffn": "FFN shares", "experts": "groups of experts"}
-    parts = ", ".join(f"{n} {names[part]}" for part, n in g["graphs"].items())
-    total = sum(g["graphs"].values())
-    room = "" if ane["graphs"] == total else (
-        f"; **memory for the first {ane['graphs']} of {total} only**")  # fmt: skip
-    return f"{g['framework']} on the ANE: {parts} ({g['bytes'] / 2**20:.0f} MiB){room}"
+    # Sets for chunks of one size differ in how much of the matrices they take.
+    chunks = ", ".join(
+        f"{s['tokens']}" + (f" ({p:.0%} of the rows)" if (p := s.get("part", 1.0)) < 1 else "")
+        for s in g["sets"]
+    )
+    room = "" if ane["sets"] == len(g["sets"]) else (
+        f"; **memory for the first {ane['sets']} of {len(g['sets'])} sets only**")  # fmt: skip
+    return (f"{g['framework']} on the ANE: matrix products of chunks of {chunks} tokens "
+            f"({ane['bytes'] / 2**20:.0f} MiB){room}")  # fmt: skip
 
 
 def calibration_problems(g: Json | None, ane: Json, macos: str, prefill_s: dict[str, float],
@@ -224,12 +206,9 @@ def calibration_problems(g: Json | None, ane: Json, macos: str, prefill_s: dict[
     if g is None:
         return ["never calibrated on this Mac (scripts/dev ane-calibrate)"]
     out = []
-    wanted, loaded = (g["sets"], ane.get("sets")) if g["route"] == "products" else (
-        range(sum(g["graphs"].values())), ane.get("graphs"))  # fmt: skip
+    wanted, loaded = g["sets"], ane.get("sets")
     if loaded != len(wanted):
         out.append(f"memory for {loaded} of {len(wanted)} sets of graphs: close other programs")
-    if g["route"] != "products":
-        return out
     about = g["about"] or {}
     if not about.get("prefill_s"):
         return [*out, "the graphs were not installed by a calibration that ends with conversations"]
@@ -304,8 +283,6 @@ def evaluate(name: str, args: argparse.Namespace, roofline: Json, macos: str, ou
         file = out / f"{tag}-{what}.json"
         cmd = engine_command(PROBE, path, "--out", str(file), "--ane-bits", str(args.ane_bits))
         cmd += [*options, *shlex.split(args.probe_args)]
-        if args.framework:
-            cmd += ["--framework", args.framework]
         run(cmd, out / f"{tag}-{what}.log")
         return json.loads(file.read_text())
 
@@ -313,7 +290,7 @@ def evaluate(name: str, args: argparse.Namespace, roofline: Json, macos: str, ou
     probe = run_probe("probe", ["--scenarios", str(SCENARIOS), *plan["probe"],
                                 *texts.words_option(path, out)])  # fmt: skip
     chip = args.chip
-    graphs = graphs_info(chip, model, quant, args.framework or "coreml", args.ane_bits)
+    graphs = graphs_info(chip, model, quant, FRAMEWORK, args.ane_bits)
     took_part = graphs_used(probe["scenarios"])
     if args.ane_bits and graphs and not took_part:
         # The engine goes on without them, only slower: that would look like a slower engine.
@@ -327,7 +304,7 @@ def evaluate(name: str, args: argparse.Namespace, roofline: Json, macos: str, ou
         found = run_probe("quality", ["--texts", str(judged)])
         numeric = quality.judge(found["quality"], quality.hf_top1(tag), found.get("decode"))
 
-    ane = {0: "off", 4: "int4", 8: "int8"}[args.ane_bits]
+    ane = {0: "off", 8: "int8"}[args.ane_bits]
     bench = None
     if args.isolated:
         print(f"{tag}: isolated speeds", flush=True)
@@ -693,8 +670,7 @@ def main() -> int:
     ap.add_argument("--quick", action="store_true", help="about 90 seconds per model")
     ap.add_argument("--topic", default="")
     ap.add_argument("--against", help="'last' or the eval.json to compare with")
-    ap.add_argument("--ane-bits", type=int, choices=(0, 4, 8), default=8)
-    ap.add_argument("--framework", default="", help="graphs of this framework only (time lines)")
+    ap.add_argument("--ane-bits", type=int, choices=(0, 8), default=8)
     ap.add_argument("--probe-args", default="", help="more arguments for sydrix_eval_probe")
     ap.add_argument(
         "--isolated",
@@ -772,7 +748,7 @@ def main() -> int:
         "created": created.isoformat(timespec="seconds"),
         "environment": env,
         "roofline": {"created": roofline["created"], "os": roofline["chip"]["os"]},
-        "settings": {"quick": args.quick, "ane_bits": args.ane_bits, "framework": args.framework},
+        "settings": {"quick": args.quick, "ane_bits": args.ane_bits},
         "models": models,
         "broken": broken,
     }

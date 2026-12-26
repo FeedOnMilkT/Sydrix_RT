@@ -1,12 +1,10 @@
 // Raw observations of one model for the evaluation (ADR-011, ADR-013); run_eval.py drives it and
 // analyze.py interprets the output.
 //
-//   sydrix_eval_probe <model.sdx> --out <file.json> [--ane-bits 8|4|0] [--calib-dir D]
-//                     [--framework coreml|coreai] [--profile dedicated|companion]
-//                     [--min-headroom-mib N]
+//   sydrix_eval_probe <model.sdx> --out <file.json> [--ane-bits 8|0] [--calib-dir D]
+//                     [--profile dedicated|companion] [--min-headroom-mib N]
 //                     --scenarios scenarios.json [--words tokens.json] [--seconds 20]
 //                     [--rounds 1] [--deep] [--graph-sets sets.json]
-//                     [--inject-delay-ms MS] [--inject-error E] [--inject-graph N]
 //   sydrix_eval_probe <model.sdx> --out <file.json> --texts tokens.json [--text-rows N]
 //   [--graph-sets sets.json]
 //                     [the graphs' options]
@@ -23,14 +21,14 @@
 // --deep:  two more plays of every conversation, never timed for the result: one reads the
 //          hardware counters at the end of every phase and traces the decode pipeline, one has the
 //          op profiler on (a trace of the prefill, a table of kernels per phase).
-// texts:   {"name": [token, ...]}: the split prefill against the GPU alone, as in the engine test
-//          "split with the Neural Engine", and nothing else. Next to it "decode": the
+// texts:   {"name": [token, ...]}: the shared prefill against the GPU alone, and nothing else. Next
+// to it "decode": the
 //          same tokens one by one, as the GPU decodes them. Its rounding differs from that of the
 //          prefill too, so this is how far apart two accepted ways to compute the model are.
-// graph sets: [[graph, ...], ...]: once per entry, with only these graphs of the manifest, or with
-//          only these sets of graphs without weights. For the calibration. [] = the GPU alone.
+// graph sets: [[set, ...], ...]: once per entry, with only these sets of graphs. For the
+//          calibration. [] = the GPU alone.
 // prompts: "available_bytes", what a session leaves of the memory; "with_headroom_bytes", the same
-//          for those that may take headroom (graphs without weights); and the seconds that
+//          for the graphs, which may take headroom; and the seconds that
 //          prefilling so many tokens takes, with each set of graphs in turn, over and over in one
 //          process: that is what makes small differences visible. [] = the GPU alone.
 //          With --deep also "ops": the time of every GPU op, in one more run.
@@ -40,8 +38,6 @@
 //          FFN's result; "side_bytes": [[tokens, what AneProducts takes for a second chunk]].
 //          With --states also what the FFNs read, before its norm, at the start of every text:
 //          f32 [text][layer][128 tokens][hidden].
-// --inject-*: faults the evaluation must find (its acceptance test): graph N (default: every one)
-//          takes MS longer, or returns values off by a relative error E.
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -60,7 +56,6 @@
 #include <utility>
 #include <vector>
 
-#include "backends/ane/graph_set.hpp"
 #include "backends/metal/op_profiler.hpp"
 #include "core/clock.hpp"
 #include "core/trace.hpp"
@@ -76,10 +71,6 @@ namespace {
 using nlohmann::json;
 using sydrix::Result;
 using sydrix::Status;
-using sydrix::backends::ane::Framework;
-using sydrix::backends::ane::GraphSet;
-using sydrix::backends::ane::GraphSetSpec;
-using sydrix::backends::ane::Surface;
 using sydrix::backends::metal::OpProfiler;
 using sydrix::core::monotonic_seconds;
 using sydrix::core::Trace;
@@ -89,10 +80,9 @@ using sydrix::runtime::Model;
 using sydrix::runtime::Session;
 
 constexpr size_t kTraceEvents = 200'000;
-constexpr double kCloseCosine = 0.999;  // ADR-010
 
 struct Args {
-  std::string model, out, calib_dir, framework, texts, sets, scenarios, words, routes, states;
+  std::string model, out, calib_dir, texts, sets, scenarios, words, routes, states;
   std::vector<uint32_t> prompts;
   double seconds = 20.0;
   bool companion = false;
@@ -102,10 +92,6 @@ struct Args {
   uint32_t rounds = 1;            // at least, besides --seconds
   uint32_t text_rows = 512;       // of --texts in a pass: all their logits are kept
 };
-
-double g_delay_ms = 0.0;
-double g_error = 0.0;
-int64_t g_graph = -1;  // the faulty one, -1 = all
 
 [[noreturn]] void die(const std::string& message) {
   std::fprintf(stderr, "sydrix_eval_probe: %s\n", message.c_str());
@@ -147,8 +133,6 @@ Args parse(int argc, char** argv) {
       a.ane_bits = number;
     } else if (arg == "--calib-dir") {
       a.calib_dir = value;
-    } else if (arg == "--framework") {
-      a.framework = value;
     } else if (arg == "--texts") {
       a.texts = value;
     } else if (arg == "--text-rows") {
@@ -175,12 +159,6 @@ Args parse(int argc, char** argv) {
       a.companion = value == "companion";
     } else if (arg == "--min-headroom-mib") {
       a.min_headroom_mib = number;
-    } else if (arg == "--inject-delay-ms") {
-      g_delay_ms = std::strtod(value.c_str(), nullptr);
-    } else if (arg == "--inject-error") {
-      g_error = std::strtod(value.c_str(), nullptr);
-    } else if (arg == "--inject-graph") {
-      g_graph = number;
     } else {
       die("unknown option " + arg);
     }
@@ -189,74 +167,6 @@ Args parse(int argc, char** argv) {
     die("usage: sydrix_eval_probe <model.sdx> --out <file.json> [options], see the file header");
   }
   return a;
-}
-
-// A framework's graphs with the faults of --inject-*.
-class FaultyGraphs final : public GraphSet {
- public:
-  FaultyGraphs(std::unique_ptr<GraphSet> graphs, const GraphSetSpec& spec)
-      : graphs_(std::move(graphs)), channels_(spec.out_channels), tokens_(spec.tokens) {}
-  [[nodiscard]] Surface input(uint32_t slot) const override { return graphs_->input(slot); }
-  [[nodiscard]] Surface output(uint32_t slot) const override { return graphs_->output(slot); }
-  Status run(uint32_t index, uint32_t slot) override {
-    const Status st = graphs_->run(index, slot);
-    if (g_graph >= 0 && g_graph != index) {
-      return st;
-    }
-    if (g_delay_ms > 0.0) {
-      std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(g_delay_ms));
-    }
-    if (g_error > 0.0) {
-      const Surface s = graphs_->output(slot);
-      auto* values = static_cast<_Float16*>(s.data);
-      for (uint32_t c = 0; c < channels_; ++c) {
-        const double factor = 1.0 + (c % 2 == 0 ? g_error : -g_error);
-        for (uint32_t t = 0; t < tokens_; ++t) {
-          auto& v = values[static_cast<size_t>(c) * s.stride + t];
-          v = static_cast<_Float16>(static_cast<double>(v) * factor);
-        }
-      }
-    }
-    return st;
-  }
-
- private:
-  std::unique_ptr<GraphSet> graphs_;
-  uint32_t channels_;
-  uint32_t tokens_;
-};
-
-const Framework* g_framework = nullptr;  // behind the probe's own row
-
-Result<std::unique_ptr<GraphSet>> load_faulty(const GraphSetSpec& spec) {
-  auto graphs = g_framework->load(spec);
-  if (!graphs.is_ok()) {
-    return graphs.status();
-  }
-  return std::unique_ptr<GraphSet>(std::make_unique<FaultyGraphs>(std::move(graphs.value()), spec));
-}
-
-// The frameworks to load graphs from: all, or the one --framework names.
-std::vector<Framework> choose_frameworks(const std::string& name) {
-  std::vector<Framework> out;
-  for (const auto& fw : sydrix::backends::ane::frameworks()) {
-    if (name.empty() || fw.name == name) {
-      out.push_back(fw);
-    }
-  }
-  if (out.empty()) {
-    die("unknown framework " + name);
-  }
-  if (g_delay_ms > 0.0 || g_error > 0.0) {
-    if (name.empty()) {
-      die("--inject-* needs --framework");
-    }
-    static Framework chosen;
-    chosen = out.front();
-    g_framework = &chosen;
-    out.front().load = &load_faulty;
-  }
-  return out;
 }
 
 json read_json(const std::string& path) {
@@ -341,12 +251,6 @@ json ane_json(const Model& model) {
             {"sets", products->sets()},
             {"bytes", products->bytes()}};
   }
-  if (const auto offload = model.offload(); offload != nullptr) {
-    return {{"route", "offload"},
-            {"graphs", offload->graphs()},
-            {"layers", offload->layers()},
-            {"bytes", offload->bytes()}};
-  }
   return {{"route", "none"}, {"graphs", 0}};
 }
 
@@ -361,13 +265,11 @@ json memory_json(const Model& model) {
           {"total", usage.total}};
 }
 
-// Only these graphs, or sets of them, from now on; none = the GPU alone.
+// Only these sets of graphs from now on; none = the GPU alone.
 // `always`: also where the GPU alone would be faster.
 void share_only(Model& model, const std::vector<uint32_t>& which, bool always = false) {
   if (const auto products = model.products(); products != nullptr) {
     products->share_only(which, always);
-  } else if (const auto offload = model.offload(); offload != nullptr) {
-    offload->share_only(which);
   } else if (!which.empty()) {
     die("no graphs are loaded");
   }
@@ -557,26 +459,8 @@ struct Likely {
 struct Outputs {
   std::vector<int32_t> top1;
   double nll = 0.0;
-  double kl = 0.0;                                   // from the reference, mean per token
-  std::map<std::string, std::vector<float>> layers;  // of the first chunk
-  std::vector<Likely> likely;                        // only of a reference
-};
-
-class LayerTap final : public sydrix::runtime::ForwardTap {
- public:
-  explicit LayerTap(uint32_t chunk) : chunk_(chunk) {}
-  std::map<std::string, std::vector<float>> layers;
-  void on_tensor(std::string_view name, const float* data, uint32_t rows, uint32_t width) override {
-    if (name.ends_with(".out")) {
-      auto& rows_so_far = layers[std::string(name)];
-      const size_t missing =
-          size_t{chunk_} * width - std::min(rows_so_far.size(), size_t{chunk_} * width);
-      rows_so_far.insert(rows_so_far.end(), data, data + std::min(missing, size_t{rows} * width));
-    }
-  }
-
- private:
-  uint32_t chunk_;
+  double kl = 0.0;             // from the reference, mean per token
+  std::vector<Likely> likely;  // only of a reference
 };
 
 Likely likeliest(const float* row, uint32_t vocab, double log_sum) {
@@ -607,13 +491,10 @@ double divergence(const Likely& want, const float* row, double log_sum) {
   return kl + want.rest * std::log(want.rest / std::max(1.0 - covered, 1e-12));
 }
 
-// Runs `tokens` and keeps the layers of the first `chunk` (0: of none). Compares with `reference`,
-// or becomes one if that is null. The tap sees two chunks: graphs may be for prompts longer than
-// one.
-Outputs evaluate(Session& session, uint32_t vocab, std::span<const int32_t> tokens, uint32_t chunk,
+// Runs `tokens`. Compares with `reference`, or becomes one if that is null.
+Outputs evaluate(Session& session, uint32_t vocab, std::span<const int32_t> tokens,
                  const Outputs* reference) {
   Outputs out;
-  LayerTap tap(chunk);
   size_t done = 0;
   const auto on_logits = [&](size_t, uint32_t rows, const float* logits) {
     for (uint32_t i = 0; i < rows; ++i, ++done) {
@@ -635,32 +516,11 @@ Outputs evaluate(Session& session, uint32_t vocab, std::span<const int32_t> toke
       }
     }
   };
-  if (chunk != 0) {
-    check(session.truncate(0).status());
-    session.set_tap(&tap);
-    check(session.prefill_all_logits(tokens.first(std::min<size_t>(tokens.size(), 2 * chunk)),
-                                     [](size_t, uint32_t, const float*) {}));
-    session.set_tap(nullptr);
-  }
-  check(session.truncate(0).status());  // again without the tap: that is how prompts run
+  check(session.truncate(0).status());
   check(session.prefill_all_logits(tokens, on_logits));
   out.nll /= static_cast<double>(tokens.size() - 1);
   out.kl /= static_cast<double>(tokens.size());
-  out.layers = std::move(tap.layers);
   return out;
-}
-
-double cosine(const float* a, const float* b, size_t n) {
-  double ab = 0.0;
-  double aa = 0.0;
-  double bb = 0.0;
-  for (size_t i = 0; i < n; ++i) {
-    ab += static_cast<double>(a[i]) * b[i];
-    aa += static_cast<double>(a[i]) * a[i];
-    bb += static_cast<double>(b[i]) * b[i];
-  }
-  const double c = ab / std::sqrt(aa * bb);
-  return std::isfinite(c) ? c : -1.0;
 }
 
 json compare_outputs(const std::string& text, const Outputs& gpu, const Outputs& got) {
@@ -674,34 +534,6 @@ json compare_outputs(const std::string& text, const Outputs& gpu, const Outputs&
           {"kl", got.kl}};
 }
 
-json compare_layers(const Outputs& gpu, const Outputs& got, uint32_t chunk,
-                    const sydrix::runtime::ExecutionPlan& plan) {
-  const size_t hidden = plan.arch.hidden;
-  std::vector<double> worst(chunk, 1.0);
-  json lost = json::object();  // layer -> tokens that are no longer close from there on
-  double deviation = 0.0;      // 1 - cosine behind the last layer, mean per token
-  for (size_t li = 0; li < plan.layers.size(); ++li) {
-    const std::string layer = "layers." + std::to_string(li) + ".out";
-    const auto& want = gpu.layers.at(layer);
-    const auto& have = got.layers.at(layer);
-    deviation = 0.0;
-    for (size_t t = 0; t < chunk; ++t) {
-      const double c = cosine(have.data() + t * hidden, want.data() + t * hidden, hidden);
-      if (worst[t] >= kCloseCosine && c < kCloseCosine) {
-        lost[std::to_string(li)].push_back(t);
-      }
-      worst[t] = std::min(worst[t], c);
-      deviation += (1.0 - c) / chunk;
-    }
-  }
-  return {
-      {"deviation", deviation},
-      {"layer_tokens", chunk},
-      {"close_tokens", std::ranges::count_if(worst, [](double c) { return c >= kCloseCosine; })},
-      {"lost_at_layer", lost},
-      {"worst_cosine", *std::ranges::min_element(worst)}};
-}
-
 // Every text through the GPU alone and through the split: with all its graphs, or with each of the
 // sets of graphs in the file --graph-sets.
 void probe_quality(const Args& a, Model& model, json& out) {
@@ -713,16 +545,10 @@ void probe_quality(const Args& a, Model& model, json& out) {
   options.max_logit_rows = a.text_rows;
   const auto session = take(Session::create(model, options));
   out["ane"] = ane_json(model);
-  const auto offload = model.offload();
-  if (offload == nullptr && model.products() == nullptr) {
+  if (model.products() == nullptr) {
     die("nothing is loaded that shares prefill with the Neural Engine");
   }
-  // Layer by layer only with graphs that hold their own weights, which can be picked one by one.
-  const uint32_t chunk = offload != nullptr ? offload->tokens() : 0;
-  if (chunk > a.text_rows) {
-    die("graphs for " + std::to_string(chunk) + " tokens");
-  }
-  std::vector<uint32_t> all(offload != nullptr ? offload->graphs() : model.products()->sets());
+  std::vector<uint32_t> all(model.products()->sets());
   std::iota(all.begin(), all.end(), 0U);
   const json wanted = a.sets.empty() ? json::array({all}) : read_json(a.sets);
   json results(wanted.size(), json::array());
@@ -735,7 +561,7 @@ void probe_quality(const Args& a, Model& model, json& out) {
     const auto run = [&](const std::vector<uint32_t>& graphs, const Outputs* reference) {
       share_only(model, graphs, /*always=*/true);
       const double before = model.runtime().stats().ane_seconds;
-      Outputs o = evaluate(*session, vocab, tokens, chunk, reference);
+      Outputs o = evaluate(*session, vocab, tokens, reference);
       if ((model.runtime().stats().ane_seconds > before) == graphs.empty()) {
         die(graphs.empty() ? "the reference was not computed by the GPU alone"
                            : "the graphs took no part in " + name);
@@ -744,14 +570,11 @@ void probe_quality(const Args& a, Model& model, json& out) {
     };
     const Outputs gpu = run({}, nullptr);
     if (one_by_one != nullptr) {
-      decode.push_back(compare_outputs(name, gpu, evaluate(*one_by_one, vocab, tokens, 0, &gpu)));
+      decode.push_back(compare_outputs(name, gpu, evaluate(*one_by_one, vocab, tokens, &gpu)));
     }
     for (size_t i = 0; i < wanted.size(); ++i) {
-      const Outputs got = run(wanted[i].get<std::vector<uint32_t>>(), &gpu);
-      results[i].push_back(compare_outputs(name, gpu, got));
-      if (chunk != 0) {
-        results[i].back().update(compare_layers(gpu, got, chunk, model.plan()));
-      }
+      results[i].push_back(
+          compare_outputs(name, gpu, run(wanted[i].get<std::vector<uint32_t>>(), &gpu)));
     }
   }
   if (ane_json(model) != out["ane"]) {
@@ -987,10 +810,8 @@ int main(int argc, char** argv) {
   config.profile =
       a.companion ? sydrix::resource::Profile::kCompanion : sydrix::resource::Profile::kDedicated;
   const auto rt = take(sydrix::runtime::Runtime::create(config));
-  const auto frameworks = choose_frameworks(a.framework);
-  const auto model = take(Model::load(
-      *rt, a.model,
-      {.calib_dir = a.calib_dir, .ane_weight_bits = a.ane_bits, .ane_frameworks = frameworks}));
+  const auto model =
+      take(Model::load(*rt, a.model, {.calib_dir = a.calib_dir, .ane_weight_bits = a.ane_bits}));
   json out;
   if (!a.texts.empty()) {
     probe_quality(a, *model, out);

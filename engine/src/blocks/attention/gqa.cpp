@@ -150,9 +150,7 @@ void GqaBlock::encode(backends::metal::MetalOps& ops, const BlockIo& io) const {
       io.state.bytes_at(static_cast<uint64_t>(h.kv_width()) * io.state_capacity * sizeof(uint16_t)),
       io.state_capacity};
 
-  if (!io.projected) {
-    product(ops, io, io.in, w_.qkv, projected, h.row_width(), hidden_);
-  }
+  product(ops, io, io.in, w_.qkv, projected, h.row_width(), hidden_);
   if (p_.bias) {
     ops.add_bias(projected, w_.bias, io.rows, h.row_width());
   }

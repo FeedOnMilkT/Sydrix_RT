@@ -42,14 +42,12 @@ impl LoadOptions {
     }
 }
 
-/// Weights of the Neural Engine's copy of FFN shares (ADR-010). Without graphs of that width for
+/// Weights that the Neural Engine gets for its matrix products (ADR-015). Without graphs for
 /// the model (`scripts/dev ane-calibrate`) prefill runs on the GPU alone, as with `Off`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AneWeights {
     #[default]
     Int8,
-    /// Half the extra memory of `Int8`, less accurate, not faster.
-    Int4,
     Off,
 }
 
@@ -57,7 +55,6 @@ impl AneWeights {
     pub(crate) fn to_sys(self) -> u32 {
         match self {
             Self::Int8 => sys::SDX_ANE_INT8,
-            Self::Int4 => sys::SDX_ANE_INT4,
             Self::Off => sys::SDX_ANE_OFF,
         }
     }
@@ -71,8 +68,6 @@ pub struct ModelInfo {
     pub context_length: u32,
     pub placed_units: Units,
     pub weight_bytes: u64,
-    /// Layers whose FFN the Neural Engine takes part in now, during prefill.
-    pub shared_layers: u32,
 }
 
 /// A loaded model. Borrows the runtime; sessions borrow the model, so the compiler enforces the
@@ -97,7 +92,6 @@ impl Model<'_> {
             context_length: info.context_length,
             placed_units: Units(info.placed_units),
             weight_bytes: info.weight_bytes,
-            shared_layers: info.shared_layers,
         })
     }
 

@@ -42,8 +42,6 @@ pub struct AneOpt {
 #[derive(Clone, Copy, ValueEnum)]
 pub enum AneArg {
     Int8,
-    /// Half the extra memory of int8, less accurate, not faster.
-    Int4,
     Off,
 }
 
@@ -51,7 +49,6 @@ impl From<AneOpt> for sydrix::AneWeights {
     fn from(opt: AneOpt) -> Self {
         match opt.ane {
             AneArg::Int8 => Self::Int8,
-            AneArg::Int4 => Self::Int4,
             AneArg::Off => Self::Off,
         }
     }

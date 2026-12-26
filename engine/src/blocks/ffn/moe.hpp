@@ -2,9 +2,7 @@
 
 #include <cstdint>
 #include <memory>
-#include <span>
 #include <string_view>
-#include <vector>
 
 #include "backends/metal/ops_moe.hpp"
 #include "blocks/block.hpp"
@@ -55,9 +53,6 @@ class MoeBlock final : public Block {
   Status bind(WeightBinder& binder, const std::string& layer) override;
   void encode(backends::metal::MetalOps& ops, const BlockIo& io) const override;
   [[nodiscard]] uint64_t scratch_bytes(uint32_t rows) const override;
-  Result<std::unique_ptr<Block>> without_experts(std::span<const uint32_t> experts) const override;
-  void route(backends::metal::MetalOps& ops, const BlockIo& io, backends::metal::BufView rows,
-             uint32_t stride) const override;
   [[nodiscard]] Routes routes(const BlockIo& io) const override;
 
   [[nodiscard]] const MoeParams& params() const { return p_; }
@@ -73,7 +68,6 @@ class MoeBlock final : public Block {
   MoeParams p_;
   MoeWeights w_;
   uint32_t hidden_;
-  std::vector<uint32_t> missing_;  // the experts that another compute unit has
 };
 
 }  // namespace sydrix::blocks

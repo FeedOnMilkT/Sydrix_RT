@@ -206,16 +206,11 @@ pub fn calibration_item(calib_dir: &Path, stem: &str, model_id: &str) -> Item {
     if schedule["neural_engine"].is_object() {
         return Item::ok("calibration", format!("graphs by {}", file.display()));
     }
-    let has_graphs = |set: &Path| {
-        ["products.json", "manifest.json"]
-            .iter()
-            .any(|f| set.join(f).is_file())
-    };
     let mut sets: Vec<PathBuf> = std::fs::read_dir(calib_dir.join("ane").join(stem))
         .into_iter()
         .flatten()
         .filter_map(|entry| Some(entry.ok()?.path()))
-        .filter(|set| has_graphs(set))
+        .filter(|set| set.join("products.json").is_file())
         .collect();
     sets.sort();
     if let Some(set) = sets.first() {

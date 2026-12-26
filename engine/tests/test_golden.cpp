@@ -9,8 +9,7 @@
 //   <model>-<label>  ->  $SYDRIX_HOME/models/<model>/<label>.sdx
 // A model cut for ADR-003 tier 3 (`gguf.layers` in the manifest) has its .sdx in the golden
 // directory instead (`sydrix convert --layers N --out`). A cut model writes nonsense, so it has
-// the per-layer prefills and one teacher-forced text, no greedy decoding and no Neural Engine
-// split. Those two are for the others only; the split is checked against the GPU alone (ADR-010).
+// the per-layer prefills and one teacher-forced text, no greedy decoding.
 // A model without a reference shows up as one skipped case that names the command that makes it;
 // a case of one without its .sdx is skipped, too.
 #include <algorithm>
@@ -54,7 +53,6 @@ constexpr double kLayerCosineMin = 0.999;  // f16_layer_cosine_min
 constexpr double kTop1Min = 0.99;          // top1_agreement_min
 constexpr double kSameCosine = 0.9999;     // of what goes into a layer
 constexpr double kRouteTie = 1e-4;         // of scores in 0 ... 1
-constexpr double kCloseTokensMin = 0.99;   // with the Neural Engine: tokens at kLayerCosineMin
 
 struct Variant {
   std::string model;      // $SYDRIX_HOME/models/<model>/
@@ -64,16 +62,11 @@ struct Variant {
   std::string tf_case = "tf-devplan";
   std::string tf_tokens;
   // A model cut for ADR-003 tier 3: its .sdx is in the golden directory, not in the library, and
-  // nonsense output rules out decoding and ANE cases.
+  // nonsense output rules out decoding.
   bool cut = false;
   std::vector<std::string> prefills;  // the cases of kind "prefill", in the order of the file
   bool has_reference = false;
 };
-
-// The texts the split is judged on, taken together: one text of 1024 tokens passes or fails by a
-// token or two.
-constexpr const char* kSplitTexts[] = {"tf-devplan", "tf-en",      "tf-zh",
-                                       "tf-code",    "tf-chat-en", "tf-chat-zh"};
 
 fs::path golden_dir(const Variant& v) {
   return fs::path(SYDRIX_REPO_DIR) / ".scratch" / "golden" / v.golden_id;
@@ -433,164 +426,6 @@ void check_greedy(const Variant& v) {
   CHECK(prefix == generated.size());
 }
 
-struct PrefillRun {
-  std::vector<int32_t> top1;
-  double mean_nll = 0.0;
-  std::map<std::string, std::vector<float>> outs;  // layer outputs of the first chunk
-};
-
-PrefillRun run_prefill(Session& s, size_t V, std::span<const int32_t> tokens, uint32_t chunk) {
-  PrefillRun out;
-  CHECK(s.truncate(0).is_ok());
-  double nll = 0.0;
-  CHECK(s.prefill_all_logits(tokens, [&](size_t first, uint32_t rows, const float* l) {
-           for (uint32_t i = 0; i < rows; ++i) {
-             const std::span<const float> row(l + size_t{i} * V, V);
-             out.top1.push_back(argmax(row));
-             if (first + i + 1 < tokens.size()) {
-               const float mx = *std::max_element(row.begin(), row.end());
-               double sum = 0.0;
-               for (const float x : row) {
-                 sum += std::exp(static_cast<double>(x - mx));
-               }
-               nll += mx + std::log(sum) - row[tokens[first + i + 1]];
-             }
-           }
-         }).is_ok());
-  out.mean_nll = nll / static_cast<double>(tokens.size() - 1);
-
-  CollectTap tap;
-  CHECK(s.truncate(0).is_ok());
-  s.set_tap(&tap);
-  CHECK(s.prefill_all_logits(tokens.first(chunk), [](size_t, uint32_t, const float*) {}).is_ok());
-  s.set_tap(nullptr);
-  for (auto& [name, x] : tap.taps) {
-    if (name.ends_with(".out")) {
-      out.outs[name] = std::move(x);
-    }
-  }
-  return out;
-}
-
-size_t count_equal(std::span<const int32_t> a, std::span<const int32_t> b) {
-  size_t same = 0;
-  for (size_t i = 0; i < a.size(); ++i) {
-    same += a[i] == b[i] ? 1 : 0;
-  }
-  return same;
-}
-
-// Worst cosine over the layer outputs, per token. Judged per token: the small errors of the
-// Neural Engine grow a lot in the odd token that sits between two attention patterns.
-std::vector<double> worst_cosines(const PrefillRun& got, const PrefillRun& want, uint32_t tokens,
-                                  size_t hidden) {
-  std::vector<double> worst(tokens, 1.0);
-  for (const auto& [name, x] : want.outs) {
-    const std::span<const float> y = got.outs.at(name);
-    for (size_t i = 0; i < tokens; ++i) {
-      worst[i] = std::min(
-          worst[i], sydrix::test::min_row_cosine(y.subspan(i * hidden, hidden),
-                                                 std::span(x).subspan(i * hidden, hidden), hidden));
-    }
-  }
-  return worst;
-}
-
-// Prefill shared with the Neural Engine (ADR-010), with the graphs installed on this machine,
-// against the same model on the GPU alone, over all of kSplitTexts together. int4 is an option the
-// user picks knowing that it is less accurate: reported, not judged.
-void check_split(const Variant& v, uint32_t weight_bits) {
-  shared(nullptr);  // one model at a time
-  const auto fx = load_variant(v, {.ane_weight_bits = weight_bits});
-  if (fx == nullptr) {
-    SKIP_ASSET("model file or golden dumps not present for variant");
-  }
-  Model& model = *fx->model;
-  // One session for everything: another one could need the memory of the graphs.
-  constexpr uint32_t chunk = 256;
-  const auto session = make_session(model, 1025, 512, chunk);
-  REQUIRE(session != nullptr);  // loads the graphs
-  const size_t V = model.plan().arch.vocab_size;
-  const auto shared_layers = std::ranges::count_if(model.plan().layers, [](const auto& layer) {
-    return layer.ffn_shared.has_value() || layer.mixer_projected;
-  });
-  if (shared_layers == 0) {
-    SKIP_ASSET("no Neural Engine graphs for variant (scripts/dev ane-calibrate)");
-  }
-  if (model.offload() == nullptr || model.offload()->layers() != shared_layers) {
-    SKIP_ASSET("not enough free memory to share every layer, which is what has to be judged");
-  }
-  REQUIRE(model.offload()->tokens() == chunk);
-
-  struct Text {
-    const char* name;
-    std::vector<int32_t> tokens;
-    std::vector<int32_t> hf_top1;
-    PrefillRun split;
-  };
-  std::vector<Text> texts;
-  for (const char* name : kSplitTexts) {
-    const fs::path path = golden_dir(v) / (std::string(name) + ".npz");
-    if (!fs::exists(path)) {
-      SKIP_ASSET("golden dumps are older than tests/golden/qwen3-cases.toml (scripts/dev golden)");
-    }
-    const auto npz = Npz::open(path);
-    REQUIRE(npz.has_value());
-    texts.push_back({name, npz->at("tokens").i32(), npz->at("argmax").i32(), {}});
-    REQUIRE(texts.back().tokens.size() % chunk == 0);  // every chunk is split
-    REQUIRE(texts.back().tokens.size() < session->max_context());
-  }
-  for (Text& text : texts) {
-    text.split = run_prefill(*session, V, text.tokens, chunk);
-    REQUIRE(model.offload() != nullptr);  // no graph failed on the way
-  }
-  model.ane().retire("now the GPU alone");
-
-  size_t tokens = 0;
-  size_t same_gpu = 0;
-  size_t same_hf = 0;
-  size_t gpu_same_hf = 0;
-  size_t measured = 0;
-  size_t close = 0;
-  for (const Text& text : texts) {
-    const auto gpu = run_prefill(*session, V, text.tokens, chunk);
-    const size_t n = text.tokens.size();
-    REQUIRE(text.split.top1.size() == n && gpu.top1.size() == n && text.hf_top1.size() == n);
-    REQUIRE(gpu.outs.size() == model.plan().layers.size());
-    REQUIRE(text.split.outs.size() == gpu.outs.size());
-    const auto worst = worst_cosines(text.split, gpu, chunk, model.plan().arch.hidden);
-    const auto near = static_cast<size_t>(
-        std::ranges::count_if(worst, [](double c) { return c >= kLayerCosineMin; }));
-    const size_t with_gpu = count_equal(text.split.top1, gpu.top1);
-    std::fprintf(stderr,
-                 "  [%s] int%u split, %-10s: top-1 vs GPU %zu/%zu, mean NLL %.4f / %.4f; layer "
-                 "outputs: %zu/%u tokens >= %.3f, worst %.6f\n",
-                 tag(v).c_str(), weight_bits, text.name, with_gpu, n, text.split.mean_nll,
-                 gpu.mean_nll, near, chunk, kLayerCosineMin, *std::ranges::min_element(worst));
-    tokens += n;
-    same_gpu += with_gpu;
-    same_hf += count_equal(text.split.top1, text.hf_top1);
-    gpu_same_hf += count_equal(gpu.top1, text.hf_top1);
-    measured += chunk;
-    close += near;
-  }
-
-  const auto share = [](size_t part, size_t all) {
-    return static_cast<double>(part) / static_cast<double>(all);
-  };
-  std::fprintf(stderr,
-               "  [%s] int%u split, all texts : top-1 vs GPU %.4f, tokens >= %.3f: %zu/%zu = "
-               "%.4f\n",
-               tag(v).c_str(), weight_bits, share(same_gpu, tokens), kLayerCosineMin, close,
-               measured, share(close, measured));
-  std::fprintf(stderr, "  [%s] int%u split, all texts : top-1 vs HF %.4f (GPU alone %.4f)\n",
-               tag(v).c_str(), weight_bits, share(same_hf, tokens), share(gpu_same_hf, tokens));
-  if (weight_bits == 8) {
-    CHECK(share(close, measured) >= kCloseTokensMin);
-    CHECK(share(same_hf, tokens) >= kTop1Min);
-  }
-}
-
 // TEST_CASE names functions by __LINE__, so the per-variant cases are registered here.
 const bool kRegistered = [] {
   static const std::vector<Variant> variants = discover();  // the cases keep references into it
@@ -598,10 +433,6 @@ const bool kRegistered = [] {
   const auto add = [](const Variant& v, const std::string& what, std::function<void()> fn) {
     names.push_back("golden " + tag(v) + ": " + what);
     sydrix::test::registry().push_back({names.back().c_str(), std::move(fn)});
-  };
-  const auto add_split = [&](const Variant& v, uint32_t bits) {
-    add(v, "int" + std::to_string(bits) + " split with the Neural Engine",
-        [&v, bits] { check_split(v, bits); });
   };
   for (const Variant& v : variants) {
     if (!v.has_reference) {
@@ -621,8 +452,6 @@ const bool kRegistered = [] {
       continue;
     }
     add(v, "greedy-chat via the decode path", [&v] { check_greedy(v); });
-    add_split(v, 8);
-    add_split(v, 4);
   }
   return true;
 }();

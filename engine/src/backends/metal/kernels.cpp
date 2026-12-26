@@ -220,7 +220,6 @@ Result<Kernels> Kernels::load(MetalDevice& gpu, const KernelNeeds& needs,
   loader.get("k_sigmoid_gate", line, k.sigmoid_gate);
   loader.get("k_to_channel_rows", kChannelRowsThreads, k.to_channel_rows);
   loader.get("k_from_channel_rows", kChannelRowsThreads, k.from_channel_rows);
-  loader.get("k_add_channel_rows", kChannelRowsThreads, k.add_channel_rows);
   loader.get("k_sample_topk", SDX_SAMPLE_THREADS, k.sample_topk);
   loader.get("k_sample_merge", SDX_SAMPLE_THREADS, k.sample_merge);
   for (const auto dtype : needs.tables) {

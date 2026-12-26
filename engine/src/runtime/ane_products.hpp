@@ -10,6 +10,7 @@
 #include <span>
 #include <vector>
 
+#include "backends/ane/framework.hpp"
 #include "backends/ane/product_graph.hpp"
 #include "backends/metal/command_stream.hpp"
 #include "backends/metal/metal_device.hpp"
@@ -22,11 +23,12 @@
 #include "resource/memory.hpp"
 #include "runtime/execution_plan.hpp"
 #include "runtime/pass_planner.hpp"
+#include "runtime/state_layout.hpp"
 
 namespace sydrix::runtime {
 
 // Chunks that go through the layers side by side.
-inline constexpr uint32_t kLanes = 2;
+inline constexpr uint32_t kLanes = kPassChunks;
 
 struct ProductsArtifact {
   const backends::ane::Framework* framework = nullptr;

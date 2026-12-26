@@ -131,7 +131,6 @@ struct Kernels {
   InputKernel sigmoid_gate;
   MTL::ComputePipelineState* to_channel_rows = nullptr;
   MTL::ComputePipelineState* from_channel_rows = nullptr;
-  MTL::ComputePipelineState* add_channel_rows = nullptr;
   MTL::ComputePipelineState* sample_topk = nullptr;
   MTL::ComputePipelineState* sample_merge = nullptr;
   uint32_t line_threads = 0;  // KernelLoader::line_threads()

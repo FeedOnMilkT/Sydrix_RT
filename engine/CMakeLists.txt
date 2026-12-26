@@ -22,28 +22,10 @@ target_compile_definitions(sydrix_nlohmann_json INTERFACE JSON_USE_IMPLICIT_CONV
 # ---------------------------------------------------------------------------
 # libsydrix (static) — the engine
 # ---------------------------------------------------------------------------
-# Core AI has a Swift interface only: its bridge becomes one object of the library, which names the
-# frameworks it needs itself. An SDK without Core AI (before macOS 27) gets a stand-in.
-execute_process(COMMAND xcrun --sdk macosx --show-sdk-path
-  OUTPUT_VARIABLE sydrix_sdk OUTPUT_STRIP_TRAILING_WHITESPACE)
-if(EXISTS "${sydrix_sdk}/System/Library/Frameworks/CoreAI.framework")
-  set(sydrix_coreai "${CMAKE_CURRENT_BINARY_DIR}/coreai_bridge.o")
-  set(sydrix_coreai_src "${CMAKE_CURRENT_SOURCE_DIR}/src/backends/ane/coreai_bridge.swift")
-  add_custom_command(OUTPUT "${sydrix_coreai}"
-    COMMAND xcrun --sdk macosx swiftc -c -parse-as-library -swift-version 5 -O
-            -target "arm64-apple-macos${CMAKE_OSX_DEPLOYMENT_TARGET}" -module-name sydrix_coreai
-            "${sydrix_coreai_src}" -o "${sydrix_coreai}"
-    DEPENDS "${sydrix_coreai_src}" VERBATIM)
-  set_source_files_properties("${sydrix_coreai}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
-else()
-  set(sydrix_coreai src/backends/ane/coreai_stub.cpp)
-endif()
-
 # Every source file belongs to the engine; a new one needs no entry here.
 file(GLOB_RECURSE SYDRIX_SOURCES CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/*.mm")
-list(FILTER SYDRIX_SOURCES EXCLUDE REGEX "/coreai_stub[.]cpp$")  # only as ${sydrix_coreai}
-add_library(sydrix STATIC ${sydrix_coreai} ${SYDRIX_SOURCES})
+add_library(sydrix STATIC ${SYDRIX_SOURCES})
 add_dependencies(sydrix sydrix_metallib)
 
 target_include_directories(sydrix
@@ -54,7 +36,7 @@ target_compile_definitions(sydrix PRIVATE
   SYDRIX_DEFAULT_METALLIB="${SYDRIX_METALLIB}"
   SYDRIX_VERSION_STRING="${PROJECT_VERSION}")
 target_compile_options(sydrix PRIVATE -Wall -Wextra -Wpedantic $<$<BOOL:${SYDRIX_WERROR}>:-Werror>)
-set_source_files_properties(src/backends/ane/ane_probe.mm src/backends/ane/coreml_graph_set.mm
+set_source_files_properties(src/backends/ane/ane_probe.mm src/backends/ane/coreml_product_graph.mm
   PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 target_link_libraries(sydrix PUBLIC
   "-framework Foundation" "-framework Metal" "-framework CoreML" "-framework IOKit"

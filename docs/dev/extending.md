@@ -28,7 +28,7 @@ summary: "每种扩展只改一处表 + 一份实现；结构都见过的模型�
 | Block（注意力、FFN、MoE…） | `kMixers` / `kFfns`，`engine/src/blocks/registry.cpp` | `blocks/<类别>/`，实现 `Block` 接口 | 加载时报 `no Block implements …` |
 | 模型家族 | `FAMILIES`，`crates/sydrix-convert/src/arch/mod.rs` | `arch/<family>.rs` | 转换时报 `unsupported model_type` |
 | 对话格式 | `ChatFormat::ALL`，`crates/sydrix-chat/src/formats/mod.rs` | `formats/<family>.rs` | 模型卡测试 |
-| 驱动 ANE 的框架 | `kFrameworks`，`engine/src/backends/ane/frameworks.cpp` | `backends/ane/`，实现 `GraphSet`；`tools/ane/build_graphs.py` 的 `FRAMEWORKS` 加一行，给出写图的函数 | 日志里没有 `gpu+ane`；`ane offload` 测试约束接口行为 |
+| 驱动 ANE 的框架 | `kFrameworks`，`engine/src/backends/ane/frameworks.cpp` | `backends/ane/`，实现 `ProductGraph`；`tools/ane/weightless.py` 写它的图 | 日志里没有 `gpu+ane`；`ane products` 测试约束接口行为 |
 | 引擎模块 | `ALLOWED`，`scripts/check_layers.py` | `engine/src/<模块>/` | `scripts/dev lint` |
 
 ### 2.1 接一个新架构的模型

@@ -23,9 +23,6 @@ struct SdxMoeParams {
   uint32_t hidden;
   uint32_t inter;      // units of one expert
   uint32_t norm_topk;  // 1: the probabilities of the chosen experts are scaled to sum up to 1
-  // A bit per expert, SDX_MOE_IS_ABSENT(): its products are left out, for another compute unit
-  // that has them. Only the kernels for many tokens know this.
-  uint32_t absent[SDX_MOE_MAX_EXPERTS / 32];
   // The `picks` experts with the most entries leave their first `pick_tokens` entries to another
   // compute unit, which the host cannot tell in advance. At most n_experts.
   uint32_t picks;
@@ -55,7 +52,6 @@ static inline uint32_t sdx_moe_head(uint32_t n, uint32_t shape, uint32_t head) {
 #define SDX_MOE_GRID_REST 1  // gate | up
 #define SDX_MOE_GRID_DOWN 2
 #define SDX_MOE_GRID_SETS 3
-#define SDX_MOE_IS_ABSENT(absent, e) (((absent)[(e) / 32] >> ((e) % 32) & 1U) != 0)
 
 // One call of the unit that takes the picked experts: `experts` of them, from `first_pick` on.
 struct SdxMoePickParams {
@@ -67,11 +63,6 @@ struct SdxMoePickParams {
   uint32_t pick_tokens;
   uint32_t stride;  // elements per channel row
   float shrink;     // the results in the surface are smaller by this factor
-};
-
-struct SdxMoeChannelRowsParams {
-  uint32_t top_k;
-  uint32_t stride;  // elements per row
 };
 
 // Up to SDX_GEMM_TOKENS(shape) entries of one expert, consecutive in the order of k_moe_sort. The
@@ -92,9 +83,8 @@ static inline uint32_t sdx_moe_tiles_at(uint32_t entries, uint32_t n_experts, ui
 }
 
 #ifndef __METAL_VERSION__
-static_assert(sizeof(SdxMoeParams) == 92, "SdxMoeParams layout changed");
+static_assert(sizeof(SdxMoeParams) == 60, "SdxMoeParams layout changed");
 static_assert(sizeof(SdxMoePickParams) == 32, "SdxMoePickParams layout changed");
-static_assert(sizeof(SdxMoeChannelRowsParams) == 8, "SdxMoeChannelRowsParams layout changed");
 static_assert(sizeof(SdxMoeTile) == 12, "SdxMoeTile layout changed");
 #endif
 

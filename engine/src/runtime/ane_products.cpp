@@ -178,7 +178,7 @@ std::optional<ProductsArtifact> find_products(
     std::error_code ec;
     const bool there = plan.is_null() ? std::filesystem::exists(old, ec)
                                       : plan.value("framework", nlohmann::json()) == fw.name;
-    if (fw.load_product == nullptr || !there || !fw.available()) {
+    if (!there || !fw.available()) {
       continue;
     }
     auto manifest = plan.is_null() ? format::read_ane_products(old)

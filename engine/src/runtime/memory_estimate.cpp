@@ -2,7 +2,6 @@
 
 #include <algorithm>
 
-#include "runtime/ane_offload.hpp"
 #include "runtime/ane_products.hpp"
 #include "runtime/state_pool.hpp"
 
@@ -10,26 +9,18 @@ namespace sydrix::runtime {
 
 namespace {
 
-// What AneShare::load() would load once `held` bytes of weights and session are there. `view` is
-// the ledger's as it would be then: with what is held, the room that load() asks for is made on
-// top of it.
+// What AneShare::load() would load once `held` bytes of weights and session are there: the room
+// that load() asks for is made on top of them.
 uint64_t neural_engine_bytes(const resource::MemoryLedger& ledger, const ModelSource& source,
-                             const resource::AdmissionView& view, uint64_t held) {
-  const auto left = [held](const resource::AdmissionView& v) {
-    return v.available > held ? v.available - held : 0;
-  };
-  if (source.products) {
-    const uint64_t all = AneProducts::bytes_of(*source.products, source.plan);
-    const uint64_t spare = left(ledger.admission_view(all + held, resource::Need::kUseful));
-    const auto choice = AneProducts::choose(*source.products, source.plan, spare);
-    return choice.bytes <= spare ? choice.bytes : 0;
+                             uint64_t held) {
+  if (!source.products) {
+    return 0;
   }
-  if (source.split) {
-    const uint64_t spare = left(view);
-    const auto choice = AneOffload::choose(source.split->manifest, spare);
-    return choice.bytes <= spare ? choice.bytes : 0;
-  }
-  return 0;
+  const uint64_t all = AneProducts::bytes_of(*source.products, source.plan);
+  const auto view = ledger.admission_view(all + held, resource::Need::kUseful);
+  const uint64_t spare = view.available > held ? view.available - held : 0;
+  const auto choice = AneProducts::choose(*source.products, source.plan, spare);
+  return choice.bytes <= spare ? choice.bytes : 0;
 }
 
 }  // namespace
@@ -71,7 +62,7 @@ Result<MemoryEstimate> estimate_memory(const Runtime& runtime,
   est.state_bytes = StatePool::state_bytes(plan, shape);
   const uint64_t held = est.weight_bytes + est.activations_bytes + est.state_bytes;
   if (est.fits) {
-    est.neural_engine_bytes = neural_engine_bytes(ledger, source, est.admission, held);
+    est.neural_engine_bytes = neural_engine_bytes(ledger, source, held);
   }
   est.total_bytes = held + est.neural_engine_bytes;
   return est;

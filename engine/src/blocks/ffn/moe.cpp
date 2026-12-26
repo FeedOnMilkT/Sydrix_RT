@@ -168,38 +168,16 @@ uint64_t MoeBlock::scratch_bytes(uint32_t rows) const {
 }
 
 backends::metal::MoeSpec MoeBlock::spec() const {
-  backends::metal::MoeSpec spec{.n_experts = p_.stacked(),
-                                .top_k = p_.per_token(),
-                                .hidden = hidden_,
-                                .inter = p_.expert_intermediate,
-                                .n_shared = p_.n_shared,
-                                .norm_topk = p_.norm_topk,
-                                .sigmoid = p_.sigmoid,
-                                .groups = p_.groups,
-                                .groups_used = p_.groups_used,
-                                .scale = p_.scale};
-  for (const uint32_t e : missing_) {
-    spec.absent[e / 32] |= 1U << (e % 32);
-  }
-  return spec;
-}
-
-Result<std::unique_ptr<Block>> MoeBlock::without_experts(std::span<const uint32_t> experts) const {
-  if (std::ranges::any_of(experts, [&](uint32_t e) { return e >= p_.stacked(); })) {
-    return bad("there are only " + std::to_string(p_.stacked()) + " experts");
-  }
-  std::unique_ptr<MoeBlock> rest(new MoeBlock(p_, hidden_));
-  rest->w_ = w_;
-  rest->missing_.assign(experts.begin(), experts.end());
-  return std::unique_ptr<Block>(std::move(rest));
-}
-
-void MoeBlock::route(backends::metal::MetalOps& ops, const BlockIo& io, BufView rows,
-                     uint32_t stride) const {
-  Regions scratch(io.scratch);
-  const MoeRouting r = layout(io.rows, scratch).routing;
-  moe_route(ops, io.in, w_.router, w_.router_bias, r, spec(), io.rows);
-  moe_channel_rows(ops, r, missing_, rows, spec(), io.rows, stride);
+  return {.n_experts = p_.stacked(),
+          .top_k = p_.per_token(),
+          .hidden = hidden_,
+          .inter = p_.expert_intermediate,
+          .n_shared = p_.n_shared,
+          .norm_topk = p_.norm_topk,
+          .sigmoid = p_.sigmoid,
+          .groups = p_.groups,
+          .groups_used = p_.groups_used,
+          .scale = p_.scale};
 }
 
 Routes MoeBlock::routes(const BlockIo& io) const {
@@ -213,12 +191,9 @@ void MoeBlock::encode(backends::metal::MetalOps& ops, const BlockIo& io) const {
   Regions scratch(io.scratch);
   const auto [r, act, results] = layout(io.rows, scratch);
   auto spec = this->spec();
-  if (missing_.empty()) {
-    moe_route(ops, io.in, w_.router, w_.router_bias, r, spec, io.rows);
-  }
-  // Only the sorted path can leave experts out.
-  if (!missing_.empty() || moe_sorts(ops, io.rows)) {
-    const bool shared = io.unit != nullptr && missing_.empty() && io.unit->pick_experts(spec);
+  moe_route(ops, io.in, w_.router, w_.router_bias, r, spec, io.rows);
+  if (moe_sorts(ops, io.rows)) {
+    const bool shared = io.unit != nullptr && io.unit->pick_experts(spec);
     moe_sort(ops, r, spec, io.rows);
     if (shared) {
       io.unit->begin_experts(ops, io.in, w_.gate_up, w_.down, r, spec, io.rows);

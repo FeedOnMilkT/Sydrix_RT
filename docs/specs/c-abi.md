@@ -3,7 +3,7 @@ title: "Sydrix C ABI"
 slug: "c-abi"
 source: "local"
 status: "accepted"
-updated: "2026-12-25"
+updated: "2026-12-26"
 tags: [spec, c-abi, ffi]
 summary: "C++ 引擎与 Rust 前端之间唯一的跨语言边界：设计规则、版本规则、P0 已实现函数与 P1 签名（模型加载、会话、prefill/decode、采样、调控、统计，P1.3–1.5 已实现）、v3 的多 token sdx_session_generate（GPU 采样、两级流水线）、v5 的内存改动（估算带加载选项、统计分项含 Neural Engine、sdx_session_release）、v6 的拒收与首个 token 的 mask（让工具调用守住格式）及当前实现限制。"
 ---
@@ -11,7 +11,7 @@ summary: "C++ 引擎与 Rust 前端之间唯一的跨语言边界：设计规则
 # Sydrix C ABI
 
 > 头文件：`engine/include/sydrix/sydrix.h`（实现以头文件为准，本文件是它的设计说明）。Rust 侧：`crates/sydrix-sys`（原始声明）+ `crates/sydrix`（安全封装）。
-> 状态：**accepted**（P0 定稿）。§3 是 P0 实现的函数；§4 的签名已在 P1.3–1.5 全部实现（实现现状与限制见 §4.7）；§4.3.1 是 ABI v3 新增的 `sdx_session_generate`；v6 给它加了拒收；§4.3.2 和 §4.5 是 ABI v5 的内存改动。P1 实现时如需改动，在同一次提交里先改本文件。
+> 状态：**accepted**（P0 定稿）。§3 是 P0 实现的函数；§4 的签名已在 P1.3–1.5 全部实现（实现现状与限制见 §4.7）；§4.3.1 是 ABI v3 新增的 `sdx_session_generate`；v6 给它加了拒收；§4.3.2 和 §4.5 是 ABI v5 的内存改动；v7 去掉了 `SDX_ANE_INT4` 和 `sdx_model_info.shared_layers`（权重写进图里的旧 ANE 路径已删除）。P1 实现时如需改动，在同一次提交里先改本文件。
 
 ## 1. 规则
 
@@ -104,9 +104,9 @@ void sdx_set_log_callback(sdx_log_fn fn, void* user, sdx_log_level min_level);
 ```c
 typedef struct sdx_model sdx_model;
 
-typedef enum sdx_ane_weights {   /* weights of the Neural Engine's copy of FFN shares */
+typedef enum sdx_ane_weights {   /* weights that the Neural Engine gets for its matrix products */
   SDX_ANE_DEFAULT = 0,          /* INT8 */
-  SDX_ANE_INT8 = 1, SDX_ANE_INT4 = 2, SDX_ANE_OFF = 3
+  SDX_ANE_INT8 = 1, SDX_ANE_OFF = 2
 } sdx_ane_weights;
 
 typedef struct sdx_load_options {
@@ -125,8 +125,6 @@ typedef struct sdx_model_info {
   uint32_t context_length; /* trained maximum, from the ArchDescriptor */
   uint32_t placed_units;   /* SDX_UNIT_* actually used by the loaded PlacementPlan */
   uint64_t weight_bytes;   /* mapped weight bytes */
-  uint32_t shared_layers;  /* whose FFN the Neural Engine takes part in now, during prefill */
-  uint32_t reserved;
 } sdx_model_info;
 
 void sdx_load_options_init(sdx_load_options* options);
@@ -358,7 +356,7 @@ void sdx_set_memory_callback(sdx_runtime* runtime, sdx_memory_fn fn, void* user)
 
 | 项 | 现状 |
 | :--- | :--- |
-| 放置 | Decode 只用 GPU。`calib_dir` 里有所选位数的 ANE 图（[ane-artifacts.md](ane-artifacts.md)）时，第一个会话的状态分配完后，剩下的内存放得下几层就由 GPU + ANE 分担几层的 FFN（先舍弃靠前的层），`placed_units` 从那时起含 `SDX_UNIT_ANE`，`shared_layers` 是层数；之后创建会话时若内存够放全部层，会重新加载；没有图、图不匹配、内存不够放下所要的上下文、或会话的状态被释放（L3，或 `sdx_session_release`）之后，都退回纯 GPU，`placed_units` 随之改变，下一个会话在内存够时把放掉的图原样加载回来，不重新加载模型；ANE 出错的图不再恢复，直到模型重新加载。用哪个框架驱动 ANE 不经过 ABI |
+| 放置 | Decode 只用 GPU。`calib_dir` 里有 ANE 图（[ane-artifacts.md](ane-artifacts.md)）时，第一个会话的状态分配完后，剩下的内存放得下的那几组图参与 prefill，`placed_units` 从那时起含 `SDX_UNIT_ANE`；没有图、图不匹配、内存不够放下所要的上下文、或会话的状态被释放（L3，或 `sdx_session_release`）之后，都退回纯 GPU，`placed_units` 随之改变，下一个会话在内存够时把放掉的图原样加载回来，不重新加载模型；ANE 出错的图不再恢复，直到模型重新加载。用哪个框架驱动 ANE 不经过 ABI |
 | 权重 | 2-D 张量支持 `f16`、`q8_0`、`q4_k`、`q6_k`（后三种来自 GGUF，P1.6），其他 dtype 返回 `UNSUPPORTED`；同一模型里各张量可以不同，融合矩阵可以按行分段（[arch-descriptor.md](arch-descriptor.md) §5）；整个 `.sdx` 文件 mmap 后零拷贝包成一个 Metal buffer |
 | 激活 / KV | 激活 f32，只有一次前向一两个 token 时 matmul 的输入是 half（ADR-008 ②）；KV cache f16；`SDX_KV_Q8` 返回 `UNSUPPORTED`，`SDX_KV_DEFAULT` 在两个档位都是 f16 |
 | 内存预算 | dedicated 为 GPU 推荐工作集的 90%，companion 为物理内存的 7/16（16 GB 机器上是 7 GiB），`sdx_pacing.memory_budget_bytes` 可覆盖；模型或 KV 超预算返回 `OUT_OF_MEMORY` |

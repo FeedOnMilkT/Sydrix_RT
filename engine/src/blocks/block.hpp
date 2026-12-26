@@ -60,8 +60,6 @@ class WeightBinder {
   // Matrices of one tensor that each multiply their part of a row (MetalOps::grouped_matmul()).
   virtual Status grouped(const std::string& name, const format::GroupedShape& shape,
                          format::MatrixPart& out) = 0;
-  // Files the shapes of the parts of `m`, a [rows, cols] window of matrices bound before.
-  virtual void window(uint64_t rows, uint64_t cols, format::MatrixRef& m) = 0;
   // Files an attention head geometry under its index, so that kernels are compiled for it.
   virtual void heads(format::HeadShape& h) = 0;
   // The Block calls these ops, so their kernels have to be loaded.
@@ -113,8 +111,6 @@ struct BlockIo {
   uint32_t rows = 0;
   uint32_t pos0 = 0;
   uint32_t state_capacity = 0;  // positions `state` holds
-  // `scratch` starts with the product of `in` and the Block's input_projection() already.
-  bool projected = false;
   ProductUnit* unit = nullptr;  // helps the GPU
 };
 
@@ -143,29 +139,6 @@ class Block {
   // may use. One scratch is shared by every Block, since Blocks run one after another. Comes from
   // the same layout function as the regions that encode() cuts.
   [[nodiscard]] virtual uint64_t scratch_bytes(uint32_t rows) const = 0;
-  // Outputs of the matrix that the Block multiplies its input with before anything else, for a
-  // Block that takes this product from another compute unit (BlockIo::projected); 0 = it does not.
-  [[nodiscard]] virtual uint32_t input_projection() const { return 0; }
-  // For an FFN whose output is a sum over intermediate units: a Block over all but the last
-  // `units` of them, on the same weights (called after bind()). Another compute unit adds the rest
-  // (ADR-010). Null when nothing is left to compute. Its footprint and scratch_bytes() are at most
-  // this Block's.
-  virtual Result<std::unique_ptr<Block>> without_last_units(uint32_t /*units*/,
-                                                            WeightBinder& /*binder*/) const {
-    return Status(Code::kUnsupported, "this Block cannot be split by units");
-  }
-  // For an FFN of experts: a Block without the shares of `experts`, on the same weights (called
-  // after bind()), which another compute unit adds. route() goes before every encode(), with the
-  // same `io`. Its footprint and scratch_bytes() are at most this Block's.
-  virtual Result<std::unique_ptr<Block>> without_experts(
-      std::span<const uint32_t> /*experts*/) const {
-    return Status(Code::kUnsupported, "this Block has no experts");
-  }
-  // Of a Block made by without_experts(): chooses the experts of every token, and writes how likely
-  // each of the missing ones is (0 if it is not chosen) to `rows`, f16 with one row of `stride`
-  // elements per missing expert, for the unit that computes them.
-  virtual void route(backends::metal::MetalOps& /*ops*/, const BlockIo& /*io*/,
-                     backends::metal::BufView /*rows*/, uint32_t /*stride*/) const {}
   // Where encode() with the same `io` leaves its choice of experts, in the scratch. For tools.
   [[nodiscard]] virtual Routes routes(const BlockIo& /*io*/) const { return {}; }
 

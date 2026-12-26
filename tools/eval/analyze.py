@@ -26,10 +26,10 @@ SHARE_FLOOR = 0.01
 SHARE_PARTS = (".idle.", ".busy.", ".loss.", ".slowdown")
 # Encoders and graphs of one pass: a gap between GPU events is a hand-over when the next event is
 # one of these.
-HANDOVER = ("add_channel_rows", "from_channel_rows")
+HANDOVER = ("from_channel_rows",)
 # Ops that only bring weights and activations to the Neural Engine and its results back.
-FOR_THE_NEURAL_ENGINE = ("unpack", "to_channel_rows", "from_channel_rows", "add_channel_rows",
-                         "moe_gather", "moe_add_picked", "zero_channels")  # fmt: skip
+FOR_THE_NEURAL_ENGINE = ("unpack", "to_channel_rows", "from_channel_rows", "moe_gather",
+                         "moe_add_picked", "zero_channels")  # fmt: skip
 # How much of the unexplained time may stay before the ranking is called untrustworthy.
 UNEXPLAINED_LIMIT = 0.05
 

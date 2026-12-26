@@ -180,11 +180,6 @@ class Binder final : public blocks::WeightBinder {
     return Status::ok();
   }
   void uses(const backends::metal::OpFamily& ops) override { needs_.add(ops); }
-  void window(uint64_t rows, uint64_t cols, format::MatrixRef& m) override {
-    for (auto& part : m.parts) {
-      assign_shape(part, cols, rows);
-    }
-  }
   void heads(format::HeadShape& h) override {
     auto& heads = needs_.head_shapes;
     const auto it = std::ranges::find_if(heads, [&](const auto& s) {
@@ -288,40 +283,9 @@ void account(LayerPlan& L, ExecutionPlan& plan) {
   plan.ropes.push_back(rope);
 }
 
-Status split_layers(const format::AneManifest& split, ExecutionPlan& plan, Binder& binder) {
-  for (const auto& graph : split.graphs) {
-    if (split.hidden != plan.arch.hidden || graph.layer >= plan.layers.size()) {
-      return {Code::kFormat, "the Neural Engine graphs do not match the model's shape"};
-    }
-    auto& L = plan.layers[graph.layer];
-    const auto& share = split.shares[graph.share];
-    const bool for_mixer = share.part == format::AnePart::kQkv;
-    if ((for_mixer ? L.mixer : L.ffn) == nullptr) {
-      return {Code::kFormat, "the graphs are for a part that layer " + std::to_string(graph.layer) +
-                                 " does not have"};
-    }
-    if (for_mixer) {
-      if (L.mixer->input_projection() != share.outputs) {
-        return {Code::kFormat, "the graphs compute another projection than the mixer's"};
-      }
-      L.mixer_projected = true;
-      continue;
-    }
-    auto rest = share.part == format::AnePart::kFfn ? L.ffn->without_last_units(share.units, binder)
-                                                    : L.ffn->without_experts(graph.experts);
-    if (!rest.is_ok()) {
-      return rest.status();
-    }
-    L.ffn_shared = share.part;
-    L.ffn_gpu_share = std::move(rest.value());
-  }
-  return Status::ok();
-}
-
 }  // namespace
 
-Result<ExecutionPlan> build_execution_plan(const format::SdxHeader& header,
-                                           const format::AneManifest* split) {
+Result<ExecutionPlan> build_execution_plan(const format::SdxHeader& header) {
   auto arch = core::parse_arch_descriptor(header.arch);
   if (!arch.is_ok()) {
     return arch.status();
@@ -364,11 +328,6 @@ Result<ExecutionPlan> build_execution_plan(const format::SdxHeader& header,
                     "layer " + std::to_string(i) + ": " + layer.status().message());
     }
     account(plan.layers.emplace_back(std::move(layer.value())), plan);
-  }
-  if (split != nullptr) {
-    if (auto st = split_layers(*split, plan, binder); !st.is_ok()) {
-      return st;
-    }
   }
   binder.warn_unused();
   plan.weights_end = binder.end();

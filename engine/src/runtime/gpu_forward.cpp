@@ -118,45 +118,31 @@ Result<std::unique_ptr<GpuForward>> GpuForward::create(MetalDevice& gpu, const E
 
 Status GpuForward::run(const GpuState& s, uint32_t rows, uint32_t pos0, const RunOptions& options,
                        GpuTiming& timing) const {
-  const uint32_t chunk_rows = options.chunk_rows != 0 ? options.chunk_rows : rows;
-  const bool one_chunk = rows <= chunk_rows;
+  const uint32_t chunk_rows =
+      options.products != nullptr && options.chunk_rows != 0 ? options.chunk_rows : rows;
   if (rows == 0 || std::min(rows, chunk_rows) > s.max_rows || rows > kPassChunks * chunk_rows ||
       (options.logits == Logits::kAll && rows > s.max_logit_rows) ||
-      (((options.logits == Logits::kAll && options.products == nullptr) ||
-        options.tap != nullptr) &&
-       !one_chunk) ||
-      pos0 + rows > s.max_ctx) {
+      (options.tap != nullptr && rows > chunk_rows) || pos0 + rows > s.max_ctx) {
     return {Code::kInternal, "GpuForward::run: rows/positions exceed the StatePool"};
   }
   if (options.products != nullptr) {
     return run_lanes(s, rows, pos0, options, timing);
   }
   AutoreleaseScope pool;  // outlives `stream`, whose command buffers are autoreleased
-  std::optional<AneOffload::Pass> split;
   StreamOptions how{.side_by_side = side_by_side_ != 0,
                     .layers_per_cb = options.tap == nullptr ? options.layers_per_cb : 0,
                     .profiler = options.profiler,
                     .log = gpu_.command_log()};
-  if (options.offload != nullptr) {
-    split.emplace(*options.offload, rows, /*stepwise=*/options.tap != nullptr,
-                  options.profiler != nullptr ? options.profiler->trace() : nullptr);
-    // A tapped pass never waits on the GPU.
-    how.samples = options.tap == nullptr ? split->encoder_samples() : nullptr;
-  } else if (rows > MetalOps::kHalfInputRows) {
+  if (rows > MetalOps::kHalfInputRows) {
     how.encoding = Encoding::kApart;
     how.samples = encoder_samples_.get();
   }
   CommandStream stream(gpu_.queue(), how);
   // A tap reads the matmul inputs, and without a final norm the head's input is the residual.
-  const bool half_inputs = rows <= MetalOps::kHalfInputRows && options.tap == nullptr &&
-                           options.offload == nullptr && plan_.arch.final_norm;
+  const bool half_inputs =
+      rows <= MetalOps::kHalfInputRows && options.tap == nullptr && plan_.arch.final_norm;
   MetalOps ops(stream, kernels_, weights_, half_inputs);
-  Status st = encode(stream, ops, s, rows, {pos0, options.carry, {s.tokens}, {s.logits}}, options,
-                     split ? &*split : nullptr);
-  if (st.is_ok() && split) {
-    stream.commit();
-    st = split->run();
-  }
+  Status st = encode(stream, ops, s, rows, {pos0, options.carry, {s.tokens}, {s.logits}}, options);
   if (const Status gpu = stream.sync(); st.is_ok()) {
     st = gpu;
   }
@@ -165,7 +151,7 @@ Status GpuForward::run(const GpuState& s, uint32_t rows, uint32_t pos0, const Ru
 }
 
 // Encodes one chunk of a pass, layer by layer: the only place that knows the order of a layer's
-// parts. Chunks that share buffers take turns with layer().
+// parts.
 //
 // A layer is a sequence of steps, one for each sub-block it has: "x += pending; xn = norm(x);
 // block(xn) -> out". `pending_` says whether `out` still has to be added to x, which the norm of
@@ -182,13 +168,8 @@ class GpuForward::Lane {
     const SideBuffers* side = nullptr;  // instead of those of the GpuState
     bool last = true;                   // the last row is that of the pass
   };
-  // Who helps the GPU, one at most: a unit for matrix products, or one for whole parts of layers.
-  struct Helper {
-    blocks::ProductUnit* unit = nullptr;
-    AneOffload::Pass* split = nullptr;
-  };
   Lane(const ExecutionPlan& plan, const GpuState& s, const Chunk& c, const PassIo& pass,
-       const RunOptions& options, CommandStream& stream, MetalOps& ops, const Helper& helper)
+       const RunOptions& options, CommandStream& stream, MetalOps& ops, blocks::ProductUnit* unit)
       : plan_(plan),
         s_(s),
         c_(c),
@@ -199,7 +180,7 @@ class GpuForward::Lane {
                                                               : 0),
         stream_(stream),
         ops_(ops),
-        helper_(helper),
+        unit_(unit),
         x_(row(BufView{s.x}, c.first)),
         out_(row(BufView{s.block_out}, c.first)),
         xn_{c.side != nullptr ? c.side->xn.get() : s.xn},
@@ -232,16 +213,12 @@ class GpuForward::Lane {
       pending_ = false;
       return tap("layers." + std::to_string(li) + ".out", x_, c_.rows);
     }
-    // Now rather than when the next mixer needs it: the GPU has the other chunk to do first.
-    if (shared_ == nullptr) {
-      start_projection(li + 1);
-    }
     return Status::ok();
   }
 
   Status head() {
-    if (auto st = finish_shared(); !st.is_ok() || out_rows_ == 0) {
-      return st;
+    if (out_rows_ == 0) {
+      return Status::ok();
     }
     const auto& a = plan_.arch;
     const uint32_t first = c_.rows - out_rows_;
@@ -263,22 +240,9 @@ class GpuForward::Lane {
 
  private:
   Status mixer(uint32_t li) {
-    if (auto st = finish_shared(); !st.is_ok()) {
-      return st;
-    }
     const auto& L = plan_.layers[li];
-    auto io = this->io(li, s_.layer_state[li].layout.mixer);
-    start_projection(li);  // unless the layer before has done it
-    if (std::exchange(projecting_, false)) {
-      if (auto st = helper_.split->end(stream_, ops_, io.scratch, c_.index, /*whole=*/true);
-          !st.is_ok()) {
-        return st;
-      }
-      io.projected = true;
-    } else {
-      norm_input(L.attn_norm, 0);
-    }
-    L.mixer->encode(ops_, io);
+    norm_input(L.attn_norm, 0);
+    L.mixer->encode(ops_, io(li, s_.layer_state[li].layout.mixer));
     pending_ = true;
     return tap_ == nullptr ? Status::ok()
                            : tap("layers." + std::to_string(li) + ".attn_out", out_, c_.rows);
@@ -295,32 +259,14 @@ class GpuForward::Lane {
       return Status::ok();
     }
     auto io = this->io(li, s_.layer_state[li].layout.ffn);
-    io.in = xn_;
     io.rows -= skip;
     io.pos0 += skip;
     io.out = row(out_, skip);
     norm_input(L.ffn_norm, skip);
-    auto* const split = helper_.split;
-    if (split != nullptr && L.ffn_shared && skip == 0 &&
-        split->covers(*L.ffn_shared, li, c_.rows)) {
-      if (*L.ffn_shared == format::AnePart::kExperts) {
-        const auto [probs, stride] = split->expert_rows(c_.index);
-        L.ffn_gpu_share->route(ops_, io, probs, stride);
-      }
-      split->begin(stream_, ops_, xn_, *L.ffn_shared, li, c_.index, c_.rows);
-      shared_ = &L;
-      if (L.ffn_gpu_share != nullptr) {
-        L.ffn_gpu_share->encode(ops_, io);
-      }
-    } else {
-      L.ffn->encode(ops_, io);
-    }
+    L.ffn->encode(ops_, io);
     pending_ = true;
     if (tap_ == nullptr) {
       return Status::ok();
-    }
-    if (auto st = finish_shared(); !st.is_ok()) {
-      return st;
     }
     const std::string name = "layers." + std::to_string(li) + ".ffn_out";
     if (auto st = tap(name, out_, c_.rows); !st.is_ok()) {
@@ -359,7 +305,7 @@ class GpuForward::Lane {
             .rows = c_.rows,
             .pos0 = pass_.pos0 + c_.first,
             .state_capacity = block.capacity,
-            .unit = helper_.unit};
+            .unit = unit_};
   }
 
   // xn = norm(x) for the rows from `skip` on, after the add of what the step before left in `out`
@@ -374,27 +320,6 @@ class GpuForward::Lane {
     }
   }
 
-  // Has the Neural Engine run the input projection of a layer's mixer, if it can.
-  void start_projection(uint32_t li) {
-    auto* const split = helper_.split;
-    if (split == nullptr || projecting_ || li == plan_.layers.size() ||
-        !plan_.layers[li].mixer_projected || !split->covers(format::AnePart::kQkv, li, c_.rows)) {
-      return;
-    }
-    norm_input(plan_.layers[li].attn_norm, 0);
-    split->begin(stream_, ops_, xn_, format::AnePart::kQkv, li, c_.index, c_.rows);
-    projecting_ = true;
-  }
-
-  // Collects the Neural Engine's part of `out`.
-  Status finish_shared() {
-    if (shared_ == nullptr) {
-      return Status::ok();
-    }
-    const bool whole = std::exchange(shared_, nullptr)->ffn_gpu_share == nullptr;
-    return helper_.split->end(stream_, ops_, out_, c_.index, whole);
-  }
-
   const ExecutionPlan& plan_;
   const GpuState& s_;
   const Chunk c_;
@@ -405,11 +330,9 @@ class GpuForward::Lane {
   const uint32_t out_rows_;  // that the output head reads
   CommandStream& stream_;
   MetalOps& ops_;
-  const Helper helper_;
+  blocks::ProductUnit* const unit_;  // helps the GPU
   const BufView x_, out_, xn_, scratch_, logits_;
-  bool pending_ = false;               // out still has to be added to x
-  const LayerPlan* shared_ = nullptr;  // whose Neural Engine result is still missing in out
-  bool projecting_ = false;  // the Neural Engine has the input projection of the next mixer to run
+  bool pending_ = false;  // out still has to be added to x
 };
 
 Status GpuForward::run_lanes(const GpuState& s, uint32_t rows, uint32_t pos0,
@@ -444,7 +367,7 @@ Status GpuForward::run_lanes(const GpuState& s, uint32_t rows, uint32_t pos0,
                             .last = i + 1 == count};
     ops[i].emplace(streams[i], kernels_, weights_);
     lanes[i].emplace(plan_, s, chunk, PassIo{pos0, options.carry, {s.tokens}, {s.logits}}, options,
-                     streams[i], *ops[i], Lane::Helper{.unit = pass.unit(i, streams[i])});
+                     streams[i], *ops[i], pass.unit(i, streams[i]));
   }
   const auto encode = [&] {
     const auto layers = static_cast<uint32_t>(plan_.layers.size());
@@ -512,44 +435,24 @@ Status GpuForward::submit_sampled(const GpuState& s, const SampledStep& step, ui
   MetalOps ops(stream, kernels_, weights_, plan_.arch.final_norm);
   ops.sample(step.logits_in, {s.sample_scratch}, step.token_slot, step.sample);
   const Status st =
-      encode(stream, ops, s, 1, {pos0, step.carry, step.token_slot, step.logits_out}, {}, nullptr);
+      encode(stream, ops, s, 1, {pos0, step.carry, step.token_slot, step.logits_out}, {});
   stream.submit(out);
   return st;
 }
 
 Status GpuForward::encode(CommandStream& stream, MetalOps& ops, const GpuState& s, uint32_t rows,
-                          const PassIo& pass, const RunOptions& options,
-                          AneOffload::Pass* split) const {
-  std::optional<Lane> chunks[kPassChunks];
-  uint32_t count = 0;
-  for (uint32_t first = 0; first < rows; ++count) {
-    const uint32_t left = rows - first;
-    const uint32_t n = options.chunk_rows != 0 ? std::min(left, options.chunk_rows) : left;
-    chunks[count].emplace(plan_, s,
-                          Lane::Chunk{.index = count, .first = first, .rows = n, .last = n == left},
-                          pass, options, stream, ops, Lane::Helper{.split = split});
-    first += n;
-  }
-  const std::span lanes(chunks, count);
-  for (auto& lane : lanes) {
-    if (auto st = lane->embed(); !st.is_ok()) {
-      return st;
-    }
+                          const PassIo& pass, const RunOptions& options) const {
+  Lane lane(plan_, s, {.rows = rows}, pass, options, stream, ops, nullptr);
+  if (auto st = lane.embed(); !st.is_ok()) {
+    return st;
   }
   for (uint32_t li = 0; li < plan_.layers.size(); ++li) {
-    for (auto& lane : lanes) {
-      if (auto st = lane->layer(li); !st.is_ok()) {
-        return st;
-      }
-      stream.split_point();
-    }
-  }
-  for (auto& lane : lanes) {
-    if (auto st = lane->head(); !st.is_ok()) {
+    if (auto st = lane.layer(li); !st.is_ok()) {
       return st;
     }
+    stream.split_point();
   }
-  return Status::ok();
+  return lane.head();
 }
 
 }  // namespace sydrix::runtime

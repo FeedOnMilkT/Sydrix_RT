@@ -21,8 +21,7 @@ usage: scripts/dev <command> [args]
   golden ...   export HF reference activations   (tools/golden/export_reference.py)
   chat-golden  export transformers chat template / tokenizer reference (tools/golden/chat_reference.py)
   ane-calibrate ..  find, build and install the fastest GPU / Neural Engine split of a model's
-               prefill on this Mac, judged by whole conversations (tools/ane/calibrate.py; a
-               dense model needs roofline first)
+               prefill on this Mac, judged by whole conversations (tools/ane/calibrate.py)
   roofline ..  CPU/GPU/ANE roofline suite -> $SYDRIX_HOME/calib/<chip-id>/roofline.json
                (release build; --baseline also updates tools/bench/baselines/)
   bench ..     sydrix vs llama.cpp on one model: pp/tg tables in

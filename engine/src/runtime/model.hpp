@@ -8,7 +8,6 @@
 
 #include "core/status.hpp"
 #include "resource/coordinator.hpp"
-#include "runtime/ane_offload.hpp"
 #include "runtime/ane_products.hpp"
 #include "runtime/ane_share.hpp"
 #include "runtime/execution_plan.hpp"
@@ -45,8 +44,7 @@ class Model {
   // The Neural Engine's share of prefill: an extra that takes only memory nobody else asked for.
   [[nodiscard]] AneShare& ane() { return ane_; }
   [[nodiscard]] const AneShare& ane() const { return ane_; }
-  // The graphs that share prefill, of either kind; null while the model runs on the GPU alone.
-  [[nodiscard]] std::shared_ptr<AneOffload> offload() const { return ane_.offload(); }
+  // The graphs that share prefill; null while the model runs on the GPU alone.
   [[nodiscard]] std::shared_ptr<AneProducts> products() const { return ane_.products(); }
 
   // Sessions register themselves so destroying a model under a live session can be reported.

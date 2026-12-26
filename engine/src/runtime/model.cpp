@@ -41,8 +41,7 @@ Model::Model(Runtime& runtime, resource::GpuSlotLease slot, ModelSource&& source
       gpu_slot_(std::move(slot)),
       plan_(std::move(source.plan)),
       model_id_(source.header.model_id),
-      ane_(*runtime.gpu(), runtime.memory(), plan_, std::move(source.products),
-           std::move(source.split), reclaimed_by) {}
+      ane_(*runtime.gpu(), runtime.memory(), plan_, std::move(source.products), reclaimed_by) {}
 
 Result<std::unique_ptr<Model>> Model::load(Runtime& runtime, const std::filesystem::path& path,
                                            const LoadOptions& options) {

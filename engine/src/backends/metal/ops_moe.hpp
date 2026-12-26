@@ -1,8 +1,6 @@
 #pragma once
 
-#include <array>
 #include <cstdint>
-#include <span>
 
 #include "backends/metal/ops.hpp"
 #include "common/sdx_params_moe.h"
@@ -26,8 +24,6 @@ struct MoeSpec {
   uint32_t groups = 1;
   uint32_t groups_used = 1;
   float scale = 1.0F;
-  // Bit e: expert e is left out of moe_ffn_sorted(), and another compute unit adds its share.
-  std::array<uint32_t, SDX_MOE_MAX_EXPERTS / 32> absent{};
   // The busiest experts of a chunk leave their first entries to another compute unit:
   // moe_sort() picks them, moe_gather() and moe_add_picked() are the way there and back.
   uint32_t picks = 0;
@@ -73,10 +69,6 @@ void moe_gate_up(MetalOps& ops, BufView x, const format::MatrixPart& gate_up, co
 void moe_down(MetalOps& ops, BufView act, const format::MatrixPart& down, const MoeRouting& r,
               BufView out, const MoeSpec& spec, uint32_t rows);
 void moe_sort(MetalOps& ops, const MoeRouting& r, const MoeSpec& spec, uint32_t rows);
-// For another compute unit that has the shares of `experts`: how likely each token goes to each
-// of them (0: not chosen), f16 [experts, stride] in channel rows.
-void moe_channel_rows(MetalOps& ops, const MoeRouting& r, std::span<const uint32_t> experts,
-                      BufView y, const MoeSpec& spec, uint32_t rows, uint32_t stride);
 // The whole FFN after moe_sort(). act: f32 [entries, inter], results: f32 [entries, hidden].
 void moe_ffn_sorted(MetalOps& ops, BufView x, const format::MatrixPart& gate_up,
                     const format::MatrixPart& down, const MoeRouting& r, BufView act,

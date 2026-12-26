@@ -72,33 +72,4 @@ void DenseSwigluBlock::encode(backends::metal::MetalOps& ops, const BlockIo& io)
   product(ops, io, act, w_.down, io.out, hidden_, inter);
 }
 
-Result<std::unique_ptr<Block>> DenseSwigluBlock::without_last_units(uint32_t units,
-                                                                    WeightBinder& binder) const {
-  const uint32_t inter = p_.intermediate;
-  if (units == inter) {
-    return std::unique_ptr<Block>();
-  }
-  if (units == 0 || units > inter) {
-    return Status(Code::kInvalidArgument, "dense_swiglu: cannot give away " +
-                                              std::to_string(units) + " of " +
-                                              std::to_string(inter) + " units");
-  }
-  const uint32_t keep = inter - units;
-  // `down` is read up to column `keep`, which must end a quantization group (and a float4).
-  for (const auto& part : w_.down.parts) {
-    if (keep % std::max(4U, format::planes_of(part.w.dtype).group) != 0) {
-      return Status(Code::kUnsupported, "dense_swiglu: a split at unit " + std::to_string(keep) +
-                                            " cuts a quantization group");
-    }
-  }
-  std::unique_ptr<DenseSwigluBlock> share(new DenseSwigluBlock({keep}, hidden_));
-  auto& w = share->w_;
-  format::append_rows(w_.gate_up, hidden_, 0, keep, 0, w.gate_up);
-  format::append_rows(w_.gate_up, hidden_, inter, keep, keep, w.gate_up);
-  binder.window(2ULL * keep, hidden_, w.gate_up);
-  format::append_rows(w_.down, inter, 0, hidden_, 0, w.down);
-  binder.window(hidden_, keep, w.down);
-  return std::unique_ptr<Block>(std::move(share));
-}
-
 }  // namespace sydrix::blocks

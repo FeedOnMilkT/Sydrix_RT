@@ -6,7 +6,7 @@
 
 use std::os::raw::{c_char, c_int, c_void};
 
-pub const SDX_ABI_VERSION: u32 = 6;
+pub const SDX_ABI_VERSION: u32 = 7;
 
 pub type sdx_status = i32;
 pub const SDX_OK: sdx_status = 0;
@@ -100,8 +100,7 @@ pub const SDX_LOAD_VERIFY_CHECKSUMS: u32 = 1 << 0;
 /// `sdx_ane_weights`.
 pub const SDX_ANE_DEFAULT: u32 = 0;
 pub const SDX_ANE_INT8: u32 = 1;
-pub const SDX_ANE_INT4: u32 = 2;
-pub const SDX_ANE_OFF: u32 = 3;
+pub const SDX_ANE_OFF: u32 = 2;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -123,8 +122,6 @@ pub struct sdx_model_info {
     pub context_length: u32,
     pub placed_units: u32,
     pub weight_bytes: u64,
-    pub shared_layers: u32,
-    pub reserved: u32,
 }
 
 pub type sdx_kv_dtype = u32;
@@ -429,7 +426,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<sdx_host_policy>(), 12);
         assert_eq!(std::mem::size_of::<sdx_file_info>(), 32);
         assert_eq!(std::mem::size_of::<sdx_load_options>(), 24);
-        assert_eq!(std::mem::size_of::<sdx_model_info>(), 168);
+        assert_eq!(std::mem::size_of::<sdx_model_info>(), 160);
         assert_eq!(std::mem::size_of::<sdx_session_options>(), 16);
         assert_eq!(std::mem::size_of::<sdx_sampling>(), 32);
         assert_eq!(std::mem::size_of::<sdx_memory_plan>(), 104);

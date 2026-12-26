@@ -111,22 +111,5 @@ TEST_CASE("channel rows: all values, and none outside, at sizes that are no mult
       wrong += x[i] != want ? 1 : 0;
     }
     CHECK(wrong == 0);
-
-    // The same, added to what is there.
-    if (s.x_stride == s.channels) {
-      CommandStream stream(gpu->queue());
-      MetalOps ops(stream, kernels.value(), nullptr);
-      ops.add_channel_rows(BufView{xbuf.get()}, BufView{ybuf.get()}, s.tokens, s.channels,
-                           s.stride);
-      REQUIRE(stream.sync().is_ok());
-      wrong = 0;
-      for (size_t i = 0; i < x_cells; ++i) {
-        const float want = inside_x(i) ? 2 * value_at(static_cast<uint32_t>(i / s.x_stride),
-                                                      static_cast<uint32_t>(i % s.x_stride))
-                                       : kSentinel;
-        wrong += x[i] != want ? 1 : 0;
-      }
-      CHECK(wrong == 0);
-    }
   }
 }

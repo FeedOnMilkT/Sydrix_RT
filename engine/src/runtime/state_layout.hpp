@@ -2,13 +2,12 @@
 
 #include <cstdint>
 
-#include "backends/ane/graph_set.hpp"
 #include "runtime/execution_plan.hpp"
 
 namespace sydrix::runtime {
 
 // Chunks one pass can take through the layers side by side (RunOptions::chunk_rows).
-inline constexpr uint32_t kPassChunks = backends::ane::kSlots;
+inline constexpr uint32_t kPassChunks = 2;
 
 // The next prompt of a conversation differs from what the session holds in the last reply at
 // most, usually in a few dozen tokens: chat templates render tool calls anew. A pass may write

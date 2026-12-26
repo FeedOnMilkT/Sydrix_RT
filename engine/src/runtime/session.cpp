@@ -131,16 +131,6 @@ Status Session::check_tokens(std::span<const int32_t> tokens) const {
   return Status::ok();
 }
 
-std::shared_ptr<AneOffload> Session::sharing(size_t remaining) const {
-  auto offload = model_.offload();
-  if (offload == nullptr || !pacer_.may_share()) {
-    return nullptr;
-  }
-  const bool fits = std::min<size_t>(remaining, offload->tokens()) <= pool_->gpu_state().max_rows;
-  const bool wanted = tap_ != nullptr || offload->pays(remaining, core::monotonic_seconds());
-  return fits && wanted ? offload : nullptr;
-}
-
 Session::Step Session::product_pass(size_t remaining) const {
   auto products = model_.products();
   if (products == nullptr || !pacer_.may_share()) {
@@ -216,7 +206,7 @@ Status Session::pressure_error(const char* what) const {
 }
 
 Status Session::forward(std::span<const int32_t> tokens, Logits logits, const Step& step) {
-  const auto& [_, offload, products, product_set] = step;
+  const auto& [_, products, product_set] = step;
   const auto& st = pool_->gpu_state();
   const auto rows = static_cast<uint32_t>(tokens.size());
   std::memcpy(st.tokens->contents(), tokens.data(), tokens.size_bytes());
@@ -231,13 +221,6 @@ Status Session::forward(std::span<const int32_t> tokens, Logits logits, const St
                              .rows = rows,
                              .chunk = rows};
   GpuPacer::Pass pass = alone;
-  if (offload != nullptr) {
-    options.offload = offload.get();
-    const bool one_chunk = tap_ != nullptr || logits == Logits::kAll;
-    options.chunk_rows = one_chunk ? offload->tokens() : offload->chunk_rows(rows);
-    pass = {
-        .kind = GpuPacer::Kind::kShared, .rows = rows, .chunk = std::min(rows, options.chunk_rows)};
-  }
   if (products != nullptr) {
     options.products = products.get();
     options.product_set = product_set;
@@ -250,21 +233,16 @@ Status Session::forward(std::span<const int32_t> tokens, Logits logits, const St
   duty_.wait_turn(model_.runtime().gpu_duty_cycle_pct());
   backends::metal::GpuTiming timing;
   Status s = model_.forward().run(st, rows, pos0, options, timing);
-  if (!s.is_ok() && ((options.offload != nullptr && offload->failed()) ||
-                     (options.products != nullptr && products->failed()))) {
+  if (!s.is_ok() && products != nullptr && products->failed()) {
     // Nothing of the failed pass is kept: the same tokens overwrite the same positions, and what
     // they started from is still in its slot.
     model_.ane().retire(s.message());
     pass = alone;
-    options.offload = nullptr;
     options.products = nullptr;
     options.chunk_rows = 0;
     options.layers_per_cb = layers_per_cb(pass);
     timing = {};
     s = model_.forward().run(st, rows, pos0, options, timing);
-  }
-  if (offload != nullptr) {
-    model_.runtime().stats().ane_seconds += offload->take_busy_seconds();
   }
   if (products != nullptr) {
     model_.runtime().stats().ane_seconds += products->take_busy_seconds();
@@ -314,23 +292,14 @@ Status Session::wait_out_pressure() {
 
 Session::Step Session::next_pass(size_t remaining) const {
   Step shared = product_pass(remaining);
-  auto offload = shared.products == nullptr ? sharing(remaining) : nullptr;
-  if (shared.products == nullptr && offload == nullptr) {
+  if (shared.products == nullptr) {
     return {.tokens = std::min<size_t>(pacer_.prefill_chunk(), remaining)};
   }
-  constexpr uint32_t kExactFirstTokens = 8;  // with graphs whose manifest does not say it
-  const size_t exact = exact_first_tokens_.value_or(
-      shared.products != nullptr ? shared.products->exact_first_tokens() : kExactFirstTokens);
+  const size_t exact = exact_first_tokens_.value_or(shared.products->exact_first_tokens());
   if (history_.size() < exact && tap_ == nullptr) {
     return {.tokens = std::min(exact - history_.size(), remaining)};
   }
-  if (shared.products != nullptr) {
-    return shared;
-  }
-  // Chunks as the Neural Engine is best at, side by side so that it does not wait for the GPU.
-  const size_t chunks = tap_ != nullptr ? 1 : kPassChunks;
-  const size_t tokens = std::min<size_t>(chunks * offload->tokens(), remaining);
-  return {.tokens = tokens, .offload = std::move(offload)};
+  return shared;
 }
 
 Status Session::prefill(std::span<const int32_t> tokens) {
@@ -378,8 +347,7 @@ Status Session::prefill_all_logits(std::span<const int32_t> tokens, const Logits
     const size_t most = std::min<size_t>(st.max_logit_rows, tokens.size() - i);
     Step step = product_pass(most);
     if (step.products == nullptr) {
-      step.offload = sharing(tokens.size() - i);
-      step.tokens = step.offload != nullptr ? std::min<size_t>(step.offload->tokens(), most) : most;
+      step.tokens = most;
     }
     const auto part = tokens.subspan(i, step.tokens);
     if (auto s = forward(part, Logits::kAll, step); !s.is_ok()) {

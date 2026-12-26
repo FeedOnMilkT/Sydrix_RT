@@ -360,7 +360,7 @@ const char* sdx_last_error(void);
 | D5 | 约束解码：先在 GPU 上自由采样，前端检查；不合格的 token 拒收，前端算出 mask 再抽一次（ADR-022；原设想是每一步都用 mask） |
 | D6 | 内核参考 llama.cpp / MLX Steel / llm.c / Apple MPP 指南 |
 | D7 | 放置方法：本机 roofline + 离线 profiling 代价表 + DP Planner（+ 可选的 trace 引导搜索），加载期固定，运行期不搜索。P3 先只选一个切分比例，DP 推迟到 P5 / P6（ADR-010） |
-| D8 | ANE 只通过公开框架使用：Core ML 与 Core AI 在同一接口后并存（ADR-010；用户 2026-12-23 决定 Core AI 一直保留）；Objective-C++ 和 Swift 只允许出现在 `engine/src/backends/ane/` |
+| D8 | ANE 只通过公开框架使用：目前只有 Core ML，在统一接口后面（ADR-015）。Core AI 后端随权重写进图里的旧路径一起删除（用户 2026-12-26 决定，取代 2026-12-23 的保留决定）；Objective-C++ 只允许出现在 `engine/src/backends/ane/` |
 | ADR-002 | 量化模型以 HF 上的 GGUF 为主输入；`.sdx` 无损保留源量化（只重排不改数值），首批 `q8_0` / `q4_k` / `q6_k` |
 | ADR-003 | 正确性验证分档（全局标准）：每个模型只做固定问题冒烟测试；新量化类型、新架构第一次出现时用小模型（或截断层数的模型）与 HF 对拍一次 |
 | ADR-004 | 只接入量化模型：转换器只接受量化 GGUF，不再有 safetensors / f16 模型的转换、对拍和测试 |

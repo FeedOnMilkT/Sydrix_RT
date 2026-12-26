@@ -15,7 +15,7 @@
 extern "C" {
 #endif
 
-#define SDX_ABI_VERSION 6u
+#define SDX_ABI_VERSION 7u
 
 typedef enum sdx_status {
   SDX_OK = 0,
@@ -116,14 +116,13 @@ typedef struct sdx_model sdx_model;
 
 #define SDX_LOAD_VERIFY_CHECKSUMS (1u << 0) /* xxh64 of every tensor (slow) */
 
-/* Weights of the Neural Engine's copy of FFN shares (ADR-010). Prefill splits its FFNs between
- * GPU and Neural Engine when graphs of that width exist for this model and chip
- * (docs/specs/ane-artifacts.md); otherwise, and with OFF, the GPU does everything. */
+/* Weights that the Neural Engine gets for its matrix products (ADR-015). It takes part in prefill
+ * when graphs for that width exist for this model and chip (docs/specs/ane-artifacts.md);
+ * otherwise, and with OFF, the GPU does everything. */
 typedef enum sdx_ane_weights {
   SDX_ANE_DEFAULT = 0, /* INT8 */
   SDX_ANE_INT8 = 1,
-  SDX_ANE_INT4 = 2, /* half the extra memory, less accurate, not faster */
-  SDX_ANE_OFF = 3,
+  SDX_ANE_OFF = 2,
 } sdx_ane_weights;
 
 typedef struct sdx_load_options {
@@ -142,8 +141,6 @@ typedef struct sdx_model_info {
   uint32_t context_length; /* trained maximum, from the ArchDescriptor */
   uint32_t placed_units;   /* SDX_UNIT_* actually used by the loaded PlacementPlan */
   uint64_t weight_bytes;   /* mapped weight bytes */
-  uint32_t shared_layers;  /* whose FFN the Neural Engine takes part in now, during prefill */
-  uint32_t reserved;
 } sdx_model_info;
 
 void sdx_load_options_init(sdx_load_options* options);

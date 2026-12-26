@@ -34,8 +34,6 @@ class DenseSwigluBlock final : public Block {
   Status bind(WeightBinder& binder, const std::string& layer) override;
   void encode(backends::metal::MetalOps& ops, const BlockIo& io) const override;
   [[nodiscard]] uint64_t scratch_bytes(uint32_t rows) const override;
-  Result<std::unique_ptr<Block>> without_last_units(uint32_t units,
-                                                    WeightBinder& binder) const override;
 
   [[nodiscard]] const DenseSwigluParams& params() const { return p_; }
   [[nodiscard]] const DenseSwigluWeights& weights() const { return w_; }

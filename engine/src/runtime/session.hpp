@@ -217,20 +217,17 @@ class Session {
   // kMemoryPressure with `what` and the watchdog's reason.
   [[nodiscard]] Status pressure_error(const char* what) const;
   Status wait_out_pressure();
-  // The graphs that share the next pass when `remaining` tokens are left; null = the GPU alone.
-  // Asked once per pass: the answer depends on the time.
-  [[nodiscard]] std::shared_ptr<AneOffload> sharing(size_t remaining) const;
   [[nodiscard]] uint32_t layers_per_cb(const GpuPacer::Pass& pass) const;
   // Adds a finished pass to the statistics and lets the pacer learn from it.
   void record_timing(const GpuPacer::Pass& pass, const backends::metal::GpuTiming& timing);
   // The next pass of a prefill with `remaining` tokens left, and what shares it.
   struct Step {
     size_t tokens = 0;
-    std::shared_ptr<AneOffload> offload;
     std::shared_ptr<AneProducts> products;
     uint32_t product_set = 0;
   };
-  // With products: the pass that they plan; .products is null if the GPU is to go on alone.
+  // The pass that the products plan; .products is null if the GPU is to go on alone. Asked once per
+  // pass: the answer depends on the time.
   [[nodiscard]] Step product_pass(size_t remaining) const;
   [[nodiscard]] Step next_pass(size_t remaining) const;
   // One pass over all `tokens`, shared as `step` says.

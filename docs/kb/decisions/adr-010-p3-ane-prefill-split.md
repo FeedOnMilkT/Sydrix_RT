@@ -2,13 +2,15 @@
 title: "ADR-010: P3 先只切 prefill 的 FFN，放置只选一个比例"
 slug: "adr-010-p3-ane-prefill-split"
 source: "local"
-status: "accepted"
+status: "superseded"
 updated: "2026-12-23"
 tags: [adr, p3, ane, core-ml, core-ai, heterogeneous, prefill, roofline, calibration]
 summary: "prefill 时把每层 FFN 沿中间维切给 GPU 和 ANE 并行算；切分比例在校准阶段由扩展 roofline 模型预测、引擎实测修正后选定，运行时没有动态调度。ANE 副本默认 int8、可选 int4；Core ML（默认）与 Core AI 都已实现，在同一接口后，精度相同。P4 起两块 token 错开走，ANE 与 GPU 同时工作。DP Planner 与 CPU AMX 推迟。实测 pp512 为纯 GPU 的 1.36 / 2.57 / 1.68 倍（0.6B / 1.7B / 4B；P3 时 1.17 / 1.49 / 1.59）。ANE 路径按 99% 的 token 逐层余弦 ≥ 0.999 且 top-1 ≥ 99% 验收。"
 ---
 
 # ADR-010：P3 先只切 prefill 的 FFN，放置只选一个比例
+
+> **2026-12-26：把权重写进图里的这条路径已从代码中删除**，由 [ADR-015](adr-015-run-time-weights.md)（权重在运行时传入）取代。本文留作记录。
 
 > **已实现（Core ML）。** 实测 pp512 为纯 GPU 的 1.17 / 1.49 / 1.59 倍（0.6B / 1.7B / 4B），见 [`bench-p3-split-calibration-m2pro.md`](bench-p3-split-calibration-m2pro.md)；动手前的可行性测量见 [`bench-p3-ane-feasibility-m2pro.md`](bench-p3-ane-feasibility-m2pro.md)。下面标「估算」的数字是测量之前写的，以报告为准。
 

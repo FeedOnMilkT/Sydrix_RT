@@ -9,7 +9,6 @@
 #include "blocks/block.hpp"
 #include "core/arch_descriptor.hpp"
 #include "core/status.hpp"
-#include "format/ane_manifest.hpp"
 #include "format/sdx_file.hpp"
 #include "format/weight_ref.hpp"
 
@@ -23,11 +22,6 @@ struct LayerPlan {
                                           // mixer / the FFN is there
   std::unique_ptr<blocks::Block> mixer;
   std::unique_ptr<blocks::Block> ffn;
-  // What the Neural Engine can take over of `ffn`, if anything, and what is left to the GPU then;
-  // null = nothing.
-  std::optional<format::AnePart> ffn_shared;
-  std::unique_ptr<blocks::Block> ffn_gpu_share;
-  bool mixer_projected = false;           // the Neural Engine can do the mixer's input_projection()
   uint64_t state_bytes_per_position = 0;  // mixer state, then ffn state
   uint32_t rope_offset = 0;               // where the mixer's table starts in rope_inv_freq()
 
@@ -50,8 +44,8 @@ inline constexpr uint32_t kMaxPrefillRows = 1024;
 
 // Fixed at load time (development-plan.md §4): Blocks created from the ArchDescriptor, every
 // weight bound to its place in the file, and the sizes StatePool needs (summed / maxed over the
-// Blocks' footprints). The GPU runs all of
-// it; prefill may share FFNs with the Neural Engine (ADR-010).
+// Blocks' footprints). The GPU runs all of it; prefill may leave matrix products to the Neural
+// Engine (ADR-015).
 struct ExecutionPlan {
   core::ArchDescriptor arch;
   format::WeightRef tok_embd;
@@ -77,9 +71,7 @@ struct ExecutionPlan {
 
 // arch-descriptor.md §6 rules 2–4 plus the limits of the current kernels. kUnsupported for
 // features not implemented yet, kFormat for a missing or mis-shaped tensor.
-// `split`: the Neural Engine graphs to share layers with; an error if they do not fit the model.
-Result<ExecutionPlan> build_execution_plan(const format::SdxHeader& header,
-                                           const format::AneManifest* split = nullptr);
+Result<ExecutionPlan> build_execution_plan(const format::SdxHeader& header);
 
 // f32 inverse frequencies of the plan's rotary tables, one after another (HF semantics); empty
 // without RoPE.

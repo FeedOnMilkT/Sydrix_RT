@@ -490,8 +490,8 @@ pub fn run(mut args: BenchArgs, options: &sydrix::RuntimeOptions) -> anyhow::Res
     print_table(&model_id, &quant, &results);
     // Read after the tests: the engine drops the Neural Engine when it fails or memory runs short.
     let placed = model.info()?;
-    let (prefill_units, shared_layers) = (placed.placed_units.to_string(), placed.shared_layers);
-    println!("prefill units: {prefill_units}, {shared_layers} layers shared");
+    let prefill_units = placed.placed_units.to_string();
+    println!("prefill units: {prefill_units}");
 
     if let Some(out) = &args.out {
         let profile = match options.profile {
@@ -513,7 +513,6 @@ pub fn run(mut args: BenchArgs, options: &sydrix::RuntimeOptions) -> anyhow::Res
             "profile": profile,
             "kv_dtype": "f16",
             "prefill_units": prefill_units,
-            "shared_layers": shared_layers,
             "arch": {
                 "n_layers": info.n_layers,
                 "vocab_size": info.vocab_size,

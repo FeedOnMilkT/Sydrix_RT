@@ -58,19 +58,17 @@ class NoMemory(Exception):
 class Engine:
     """One model in the engine, with whatever graphs a measurement wants."""
 
-    def __init__(self, sdx_path: Path, bits: int, framework: str, scratch: Path) -> None:
-        self.sdx_path, self.bits, self.framework = sdx_path, bits, framework
-        self.scratch = scratch
+    def __init__(self, sdx_path: Path, bits: int, scratch: Path) -> None:
+        self.sdx_path, self.bits, self.scratch = sdx_path, bits, scratch
         self.words = texts.write(scratch / "words.json", texts.spoken(sdx_path))
         self.locked_alone: int | None = None  # what locked() compares with
 
     def run(self, options: list[str], root: Path | None, graphs: int = 0, tries: int = 6) -> dict:
-        """`graphs`: how many of those in `root`, or of its sets of graphs without weights, have to
-        be in use."""
+        """`graphs`: how many of the sets of graphs in `root` have to be in use."""
         out = self.scratch / "probe.json"
         cmd = engine_command(PROBE, self.sdx_path, "--out", str(out), *options)
         cmd += ["--ane-bits", str(self.bits if root else 0)]
-        cmd += ["--calib-dir", str(root), "--framework", self.framework] if root else []
+        cmd += ["--calib-dir", str(root)] if root else []
         with gpu_lock():
             done = subprocess.run(cmd, capture_output=True, text=True)
         scarce = root is not None and any(sign in done.stderr for sign in SCARCE)

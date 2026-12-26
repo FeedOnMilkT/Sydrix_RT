@@ -12,8 +12,6 @@
 //   k_moe_gemm_up_*    one threadgroup per tile and its output columns: act, as k_moe_gemv_up_*
 //   k_moe_gemm_down_*  the same for down, a row per entry
 //   k_moe_sum          out[t] from the rows of its entries
-// Some experts may be left to another compute unit (SdxMoeParams::absent), which learns the tokens'
-// probabilities from k_moe_channel_rows.
 //
 // Expert matrices are one .sdx matrix with the rows of expert e at e * n (arch-descriptor.md §5).
 // Weight planes at buffers 1, 4, 5, 6 as in k_gemv.metal / k_gemm.metal.
@@ -230,35 +228,18 @@ kernel void k_moe_topk(device const float* logits [[buffer(0)]], device uint* ex
   }
 }
 
-// y[i, t] = the probability of token t for the expert ids[i], 0 if it is not among the chosen ones.
-// Grid (tokens, experts).
-kernel void k_moe_channel_rows(device const uint* experts [[buffer(0)]],
-                               device const float* probs [[buffer(1)]],
-                               device half* y [[buffer(2)]],
-                               constant SdxMoeChannelRowsParams& p [[buffer(3)]],
-                               constant uint* ids [[buffer(4)]],
-                               uint2 gid [[thread_position_in_grid]]) {
-  float found = 0.0f;
-  for (uint s = 0; s < p.top_k; ++s) {
-    const uint entry = gid.x * p.top_k + s;
-    found = experts[entry] == ids[gid.y] ? probs[entry] : found;
-  }
-  y[(ulong)gid.y * p.stride + gid.x] = half(found);
-}
-
 static inline uint3 moe_tiles(uint count) {  // of each shape, as sdx_moe_tile_shape() chooses
   const uint large = (count + 15) / 64;
   const uint rest = count - min(count, large * 64);
   return uint3(large, rest > 16 ? 1 : 0, rest % 32 != 0 && rest % 32 <= 16 ? 1 : 0);
 }
 
-// Counting sort of the entries by expert, stable. order[i] = the i-th entry, place[entry] = its i,
-// or the number of entries for an absent expert, which gets no tiles. The tiles
-// (sdx_moe_tiles_at()) and the grids (SDX_MOE_GRID_*) are for k_moe_gemm_*. picked[r] = the entries
-// that the expert with the r-th most of them leaves to another unit. They get no tiles either, and
-// place[entry] = the number of entries + r * pick_tokens + the entry's position among them. One
-// threadgroup with a thread per expert; the first `blocks` threads also count and place a block of
-// the entries each.
+// Counting sort of the entries by expert, stable. order[i] = the i-th entry, place[entry] = its i.
+// The tiles (sdx_moe_tiles_at()) and the grids (SDX_MOE_GRID_*) are for k_moe_gemm_*. picked[r] =
+// the entries that the expert with the r-th most of them leaves to another unit. They get no tiles
+// either, and place[entry] = the number of entries + r * pick_tokens + the entry's position among
+// them. One threadgroup with a thread per expert; the first `blocks` threads also count and place a
+// block of the entries each.
 kernel void k_moe_sort(device const uint* experts [[buffer(0)]], device uint* order [[buffer(1)]],
                        device uint* place [[buffer(2)]], device SdxMoeTile* tiles [[buffer(3)]],
                        device uint* grids [[buffer(4)]], constant SdxMoeParams& p [[buffer(5)]],
@@ -306,7 +287,7 @@ kernel void k_moe_sort(device const uint* experts [[buffer(0)]], device uint* or
   uint3 at_tile = 0;
   for (uint o = 0; o < e; ++o) {
     first += counts[o];
-    at_tile += SDX_MOE_IS_ABSENT(p.absent, o) ? uint3(0) : moe_tiles(counts[o] - takes[o]);
+    at_tile += moe_tiles(counts[o] - takes[o]);
   }
   firsts[e] = first;
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -314,14 +295,12 @@ kernel void k_moe_sort(device const uint* experts [[buffer(0)]], device uint* or
     const uint x = experts[i];
     const uint nth = mine[x]++;
     order[firsts[x] + nth] = i;
-    place[i] = SDX_MOE_IS_ABSENT(p.absent, x) ? n
-               : nth < takes[x]               ? n + ranks[x] * p.pick_tokens + nth
-                                              : firsts[x] + nth;
+    place[i] = nth < takes[x] ? n + ranks[x] * p.pick_tokens + nth : firsts[x] + nth;
   }
   if (rank < p.picks) {
     picked[rank] = SdxMoeTile{e, first, taken};
   }
-  for (uint done = SDX_MOE_IS_ABSENT(p.absent, e) ? count : taken; done < count;) {
+  for (uint done = taken; done < count;) {
     const uint shape = sdx_moe_tile_shape(count - done);
     const uint take = min(count - done, uint(SDX_GEMM_TOKENS(shape)));
     tiles[sdx_moe_tiles_at(n, p.n_experts, shape) + at_tile[shape]++] =

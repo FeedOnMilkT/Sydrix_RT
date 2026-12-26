@@ -45,7 +45,7 @@ Sydrix_RT/
 │   │   ├── sampling/
 │   │   ├── backends/
 │   │   │   ├── metal/          #     Metal 设备、内核加载、命令缓冲、算子编码、芯片识别（metal-cpp）
-│   │   │   ├── ane/            #     ANE 框架（Core ML；Core AI 预留）与统一接口 graph_set.hpp（唯一允许 Objective-C++ .mm 的目录）
+│   │   │   ├── ane/            #     ANE 框架（Core ML）与统一接口 framework.hpp、product_graph.hpp（唯一允许 Objective-C++ .mm 的目录）
 │   │   │   └── cpu/            #     Accelerate / NEON / sysctl
 │   │   └── capi/               #   C ABI 实现
 │   ├── shaders/                #   .metal，按类别分子目录：common/ gemv/ gemm/ attention/ linear_attn/ moe/ norm/ sampling/
@@ -68,7 +68,7 @@ Sydrix_RT/
 │
 ├── tools/                      # 离线工具（不参与运行期），一个 uv 项目：pyproject.toml + uv.lock
 │   ├── golden/                 #   HF transformers 参考输出导出
-│   ├── ane/                    #   ANE 子图（graphs、build_graphs）、切分模型（split_model）、选图（plan）与校准（calibrate）、ANE 探针
+│   ├── ane/                    #   ANE 图（weightless）、分块计划（pass_plan）与校准（calibrate、calibrate_products）
 │   ├── eval/                   #   评测框架（ADR-011、013）：对话场景、硬件计数器、按秒排序的损失、质量、历史与 A/B，`scripts/dev eval`；`hw_check` 用已知负载检查计数器；`agent_*` 是代理任务，`scripts/dev agent`，上下文快满时按 pi 的规则和 `configs/pi/` 的阈值压缩；`pi_eval` 在同一个沙盒里跑真的 pi，`scripts/dev pi`
 │   └── bench/                  #   基准脚本；roofline/ 微基准；kernels/ 逐核计时与 tune_gpu；stress/ 防卡死压测；profiles/ 前台负载与档位；baselines/ 小型回归基线 JSON（持久）
 │
@@ -181,7 +181,7 @@ core ← resource, sampling ←────────────────�
   - 跨 CPU/GPU 共享的结构体用 `static_assert` 校验 `sizeof` 和对齐，并在 `engine/shaders/common/` 中维护对应的定义。
 - **模型无关**：`engine/` 中禁止出现 `if (arch == "qwen3")` 一类按模型名分支的代码。特殊行为必须成为描述符字段或新 Block。
 - 头文件只放声明和必要的内联代码；每个模块对外只暴露一个头文件。
-- **Objective-C++（`.mm`）和 Swift 只允许出现在 `engine/src/backends/ane/`**：`.mm` 用 ARC 编译；Swift 只用来桥接没有 C / Objective-C 接口的框架（Core AI），对外是纯 C 函数。其他代码通过纯 C++ 头文件调用它们。
+- **Objective-C++（`.mm`）只允许出现在 `engine/src/backends/ane/`**，用 ARC 编译。其他代码通过纯 C++ 头文件调用它们。
 - metal-cpp 的私有实现宏只在 `backends/metal/metal_impl.cpp` 一个翻译单元里定义。
 - 不使用 RTTI 做分发；Block 分发用 `kind` 枚举加注册表。
 

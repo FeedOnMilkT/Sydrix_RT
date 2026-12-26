@@ -12,7 +12,6 @@
 #include "backends/metal/ops.hpp"
 #include "backends/metal/weight_views.hpp"
 #include "core/status.hpp"
-#include "runtime/ane_offload.hpp"
 #include "runtime/ane_products.hpp"
 #include "runtime/execution_plan.hpp"
 #include "runtime/state_layout.hpp"
@@ -79,23 +78,20 @@ struct GpuState {
 
 enum class Logits : uint8_t { kNone, kLast, kAll };
 
-// How one GpuForward::run() call executes; only `offload` changes the results.
+// How one GpuForward::run() call executes; only `products` changes the results.
 struct RunOptions {
   Logits logits = Logits::kLast;
   CarrySlots carry;
-  // Rows per chunk, 0 = all in one. The chunks of a pass take turns in every layer, which gives the
-  // Neural Engine work for one of them while the GPU computes the attention of the other. A tap or
-  // Logits::kAll needs a single chunk.
-  uint32_t chunk_rows = 0;
   ForwardTap* tap = nullptr;   // disables command buffer splitting
   uint32_t layers_per_cb = 0;  // commit every N layers (0 = one command buffer)
   backends::metal::OpProfiler* profiler = nullptr;
-  // Shares the FFNs of the chunks it takes with the Neural Engine. The results differ slightly
-  // (f16 and re-quantized weights).
-  AneOffload* offload = nullptr;
   // Has the Neural Engine compute matrix products, for chunks that run at the same time (ADR-015).
+  // The results differ slightly (f16).
   AneProducts* products = nullptr;
   uint32_t product_set = 0;  // which of its sets of graphs
+  // With products: rows per chunk, 0 = all in one. While the Neural Engine works for one chunk, the
+  // GPU goes on with the other. A tap needs a single chunk.
+  uint32_t chunk_rows = 0;
 };
 
 // One step of generate(): draw a token from `logits_in` on the GPU, then run that token.
@@ -155,11 +151,10 @@ class GpuForward {
     backends::metal::BufView logits;  // the wanted rows
   };
 
-  // Encodes a whole pass whose chunks take turns on one stream. The caller ends the stream; only a
-  // tap syncs it in between.
+  // Encodes a whole pass as one chunk. The caller ends the stream; only a tap syncs it in between.
   Status encode(backends::metal::CommandStream& stream, backends::metal::MetalOps& ops,
-                const GpuState& s, uint32_t rows, const PassIo& pass, const RunOptions& options,
-                AneOffload::Pass* split) const;
+                const GpuState& s, uint32_t rows, const PassIo& pass,
+                const RunOptions& options) const;
 
   backends::metal::MetalDevice& gpu_;
   const ExecutionPlan& plan_;

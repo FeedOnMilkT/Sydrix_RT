@@ -176,7 +176,7 @@ int collect_token(int32_t token, void* user) {
 
 TEST_CASE("generate: C ABI sdx_session_generate") {
   size_t kept = 0;
-  CHECK(SDX_ABI_VERSION == 6);
+  CHECK(SDX_ABI_VERSION == 7);
   TinyConfig c;
   const auto path = sydrix::test::write_tiny_model(c, "gen_capi.sdx");
   sdx_runtime_config cfg;

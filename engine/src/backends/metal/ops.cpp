@@ -281,9 +281,4 @@ void MetalOps::from_channel_rows(BufView x, BufView y, uint32_t tokens, uint32_t
   channel_rows(k_.from_channel_rows, "from_channel_rows", x, y, tokens, channels, stride, x_stride);
 }
 
-void MetalOps::add_channel_rows(BufView x, BufView y, uint32_t tokens, uint32_t channels,
-                                uint32_t stride) {
-  channel_rows(k_.add_channel_rows, "add_channel_rows", x, y, tokens, channels, stride, channels);
-}
-
 }  // namespace sydrix::backends::metal

@@ -88,7 +88,7 @@ class Attribution(unittest.TestCase):
                 event("gpu", "to_channel_rows", 100, 200),
                 event("gpu", "k_gemm_q4_k", 201, 500),
                 event("ane", "graph0", 220, 600),
-                event("gpu", "add_channel_rows", 630, 900),
+                event("gpu", "from_channel_rows", 630, 900),
             ],
         }
         gap = {k: v * 1e6 for k, v in analyze.prefill_gaps(trace).items()}
@@ -549,7 +549,7 @@ class Quality(unittest.TestCase):
     """HF decides where it has run the model; the agreement with the GPU is always reported."""
 
     TEXT = {"text": "a", "tokens": 4, "same_top1": 3, "split_top1": [1, 2, 3, 4], "nll_split": 1.0,
-            "nll_gpu": 1.0, "layer_tokens": 4, "close_tokens": 4}  # fmt: skip
+            "nll_gpu": 1.0}  # fmt: skip
 
     def test_against_hf(self) -> None:
         q = quality.judge([self.TEXT], {"a": [1, 2, 3, 4]})
@@ -564,36 +564,10 @@ class Quality(unittest.TestCase):
         self.assertTrue(quality.judge([self.TEXT | {"nll_split": 1.02}], {})["ok"])
         self.assertFalse(quality.judge([self.TEXT | {"nll_split": 1.2}], {})["ok"])
 
-    def test_products_have_no_figures_by_layer(self) -> None:
-        text = {k: v for k, v in self.TEXT.items() if k not in ("layer_tokens", "close_tokens")}
-        self.assertIsNone(quality.judge([text], {})["close"])
-
     def test_the_gpus_own_decode_is_reported_next_to_it(self) -> None:
         far, near = self.TEXT | {"kl": 4e-3}, {"tokens": 4, "same_top1": 4, "kl": 1e-3}
         q = quality.judge([far], {}, [near])
         self.assertEqual((q["kl"], q["kl_decode"], q["top1_decode"]), (4e-3, 1e-3, 1.0))
-
-
-class Damage(unittest.TestCase):
-    """How much of what is allowed a split uses up; the calibration plans with it."""
-
-    TEXT = {"tokens": 1000, "same_top1": 998, "layer_tokens": 1000, "close_tokens": 940,
-            "kl": 1e-4}  # fmt: skip
-    DECODE = {"tokens": 1000, "same_top1": 990, "kl": 4e-4}
-
-    def test_the_limit_that_is_used_up_most_counts(self) -> None:
-        self.assertAlmostEqual(quality.damage([self.TEXT]), 6.0)  # 6% are not close, 1% may be
-        close = self.TEXT | {"close_tokens": 1000}
-        self.assertAlmostEqual(quality.damage([close]), 0.2)
-
-    def test_as_close_as_the_gpus_own_decode_will_do_instead(self) -> None:
-        self.assertAlmostEqual(quality.damage([self.TEXT], [self.DECODE]), 0.5)
-        far = self.TEXT | {"kl": 16e-4}
-        self.assertAlmostEqual(quality.damage([far], [self.DECODE]), 2.0)
-
-    def test_nothing_makes_up_for_other_tokens(self) -> None:
-        other = self.TEXT | {"same_top1": 970}
-        self.assertAlmostEqual(quality.damage([other], [self.DECODE]), 3.0)
 
 
 class Texts(unittest.TestCase):
