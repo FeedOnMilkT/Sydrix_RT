@@ -1,5 +1,5 @@
-//! `sydrix` CLI; `sydrix help` lists the commands. Later: calibrate, profile
-//! (development-plan.md §3).
+//! `sydrix` CLI; `sydrix help` lists the commands.
+
 mod bench;
 mod cache;
 mod chat;

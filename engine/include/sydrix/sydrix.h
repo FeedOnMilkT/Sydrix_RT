@@ -30,7 +30,7 @@ typedef enum sdx_status {
   SDX_ERR_MEMORY_PRESSURE = 9, /* paused or aborted by the memory pressure watchdog (ADR-007 ④) */
 } sdx_status;
 
-/* Resource profile, see docs/dev/development-plan.md §6. Fixed at runtime creation. */
+/* Resource profile, see docs/guide/configuration.md. Fixed at runtime creation. */
 typedef enum sdx_profile {
   SDX_PROFILE_DEDICATED = 0,
   SDX_PROFILE_COMPANION = 1,

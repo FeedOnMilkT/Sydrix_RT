@@ -1,5 +1,5 @@
-//! The engine worker: one thread owns the runtime, model and a single session (P1 serves one
-//! conversation at a time, development-plan.md §3.3), and runs chat requests in arrival order.
+//! The engine worker: one thread owns the runtime, model and a single session (one
+//! conversation at a time), and runs chat requests in arrival order.
 //!
 //! Prefix KV reuse: the session's token history is compared with each new prompt; the longest
 //! common prefix stays in the KV cache (`truncate`), only the rest is prefilled (c-abi.md §4.3).

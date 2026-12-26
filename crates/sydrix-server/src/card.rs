@@ -1,6 +1,6 @@
-//! Model cards (development-plan.md §4.3 step 2): `card.toml` next to the model's files, or else
-//! the default from `configs/models/<id>.toml`, embedded into the binary. And resolving a model
-//! argument to a `.sdx` file plus its card.
+//! Model cards: `card.toml` next to the model's files, or else the default from
+//! `configs/models/<id>.toml`, embedded into the binary. And resolving a model argument to a `.sdx`
+//! file plus its card.
 
 use std::path::{Path, PathBuf};
 

@@ -76,7 +76,7 @@ sydrix check .scratch/gguf-head/<id>/<文件名>.gguf --tokenizer-from <原模�
 
 3. **模型卡** `configs/models/<id>.toml`：抄同家族的一张来改。采样参数照模型主页的建议写，并在注释里写明出处；引擎没有的选项（如 presence_penalty）也注明。上下文按内存定，不是按模型支持的上限定。只想试一下，把同样内容放在 `~/.sydrix/models/<id>/card.toml`，不用重新编译。
 
-4. **接 pi**：`configs/pi/models.json` 加一项，`configs/pi/settings.json` 加压缩阈值（规则见 [`development-plan.md`](../../dev/development-plan.md) 3.3 节）。`contextWindow` 必须等于模型卡的值，否则 pi 会在压缩之前先撞上限。
+4. **接 pi**：`configs/pi/models.json` 加一项，`configs/pi/settings.json` 加压缩阈值（规则见 [`extending.md`](../../dev/extending.md) §2 第 8 步）。`contextWindow` 必须等于模型卡的值，否则 pi 会在压缩之前先撞上限。
 
    仓库里的只是样板，用户自己的 pi 读 `~/.pi/agent/models.json` 和 `settings.json`。把新条目加进去之前先问用户，只加这个模型的条目，不覆盖整个文件，也不碰那里的 `auth.json`。
 

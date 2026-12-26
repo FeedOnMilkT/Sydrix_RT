@@ -42,7 +42,7 @@ struct LayerPlan {
 inline constexpr uint32_t kMinPrefillRows = 512;
 inline constexpr uint32_t kMaxPrefillRows = 1024;
 
-// Fixed at load time (development-plan.md §4): Blocks created from the ArchDescriptor, every
+// Fixed at load time: Blocks created from the ArchDescriptor, every
 // weight bound to its place in the file, and the sizes StatePool needs (summed / maxed over the
 // Blocks' footprints). The GPU runs all of it; prefill may leave matrix products to the Neural
 // Engine (ADR-015).

@@ -1,5 +1,5 @@
-//! OpenAI-compatible `/v1/chat/completions` server (development-plan.md §3.3) and the engine
-//! worker it shares with `sydrix run` / `sydrix smoke`.
+//! OpenAI-compatible `/v1/chat/completions` server and the engine worker it shares with
+//! `sydrix run` / `sydrix smoke`.
 //!
 //! - [`api`]: the HTTP routes (axum)
 //! - [`cache`]: state of idle sessions on disk (ADR-009)

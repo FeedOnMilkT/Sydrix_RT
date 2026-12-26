@@ -74,7 +74,7 @@
 | `CallBody` | 一次调用的内部怎么读 |
 | `Layout` | 模板在思考、正文、调用之间写什么空白 |
 | `Pairs` | 参数的键和值用什么标签，数值是不是 Python 写法（`True`、`None`） |
-| `CallSyntax` | 调用怎么开始、怎么结束、参数的语法（[ADR-022](../../../kb/decisions/adr-022-constrained-tool-calls.md)） |
+| `CallSyntax` | 调用怎么开始、怎么结束、参数的语法（ADR-022） |
 
 前三项供解析用，标签式的格式共用 `formats/calls.rs`。最后一项供生成用：模型写到参数时，不合语法或不合工具 schema 的 token 会被拒绝并重抽。解析器不需要去猜写坏的调用是什么意思。语法和解析器必须接受同一种写法，在 `guide.rs` 里为新格式加一个测试。
 

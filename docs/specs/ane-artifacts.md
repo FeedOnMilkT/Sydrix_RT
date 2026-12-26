@@ -10,7 +10,7 @@ summary: "prefill 时交给 ANE 的图：不含权重，权重在运行时传入
 
 # ANE 图与校准结果的磁盘格式
 
-> 设计理由见 [ADR-015](../kb/decisions/adr-015-run-time-weights.md)，校准过程见 [ADR-014 ⑧](../kb/decisions/adr-014-calibration-v2.md)。写入 `tools/ane/calibrate_products.py`（图的算式在 `weightless.py`），读取 `engine/src/format/ane_products.cpp`，位置由 `engine/src/runtime/ane_products.cpp` 的 `find_products` 决定；`engine/src/runtime/pass_planner.cpp` 用其中的时间规划每次 prefill，`engine/src/runtime/ane_products.cpp` 运行图。
+> 设计理由见 ADR-015，校准过程见 ADR-014 ⑧。写入 `tools/ane/calibrate_products.py`（图的算式在 `weightless.py`），读取 `engine/src/format/ane_products.cpp`，位置由 `engine/src/runtime/ane_products.cpp` 的 `find_products` 决定；`engine/src/runtime/pass_planner.cpp` 用其中的时间规划每次 prefill，`engine/src/runtime/ane_products.cpp` 运行图。
 >
 > 把权重写进图里的旧格式（`manifest.json`，ADR-010）和 Core AI 后端已于 2026-12-26 删除，引擎不再读它们。
 
@@ -39,9 +39,9 @@ summary: "prefill 时交给 ANE 的图：不含权重，权重在运行时传入
 | `alone_ms` | `[[tokens, ms], …]`，`tokens` 递增：纯 GPU 在上下文开头一次前向的实测时间。两点之间按直线取值，两端之外按最近两点的直线延长 |
 | `context_ms` | 纯 GPU：前面每有 1000 个 token，每 1000 个新 token 多花的时间。只有注意力随上文变长，它全在 GPU 上 |
 | `wake_ms` | ANE 空闲超过 10 s 后，第一次使用比平时多花的时间 |
-| `exact_first_tokens` | 上下文开头只用 GPU 算的 token 数：之后所有 token 都会看它们，前缀缓存还会把它们交给别的对话（[ADR-017 ②](../kb/decisions/adr-017-less-waiting.md)） |
+| `exact_first_tokens` | 上下文开头只用 GPU 算的 token 数：之后所有 token 都会看它们，前缀缓存还会把它们交给别的对话（ADR-017 ②） |
 | `sets[]` | 按 `tokens` 不减；块大小相同、交出的工作不同的集合可以并存 |
-| `about` | 可省略，引擎不读。校准时的 `model`、`chip`、`macos`、`engine`（commit）、`created`，以及 `prefill_s`：验收时每段对话的 prefill 秒数，评测用它判断校准是否过期（[ADR-013 ⑨](../kb/decisions/adr-013-evaluation-v2.md)） |
+| `about` | 可省略，引擎不读。校准时的 `model`、`chip`、`macos`、`engine`（commit）、`created`，以及 `prefill_s`：验收时每段对话的 prefill 秒数，评测用它判断校准是否过期（ADR-013 ⑨） |
 
 `sets[]` 的字段：
 
@@ -64,7 +64,7 @@ summary: "prefill 时交给 ANE 的图：不含权重，权重在运行时传入
 
 `groups`：一张 ANE 张量最多 16384 个通道，行数更多的矩阵（Qwen3.5 的 `ffn.gate_up` 18432 行、Nemotron 的 `attn.proj` 17504 行）切成 `groups` 块，每块 `ceil(rows / groups)` 行，相叠放在 `w`、`w_scale`、`y` 里（`[groups, 块行数, …]`）；`x` 是 `[groups, cols, tokens]`，每块各有一份。解包时矩阵的第 `r` 行写到第 `r` 个通道，所以块只是同一块内存的分法；`rows` 不是 `groups` 的倍数时最后一块补的行永远是 0，结果不读。`cols` 超过 16384 的矩阵不做图。
 
-`of`：矩阵一共有多少行。图算前 `rows` 行，GPU 在同一时间算其余的行，两边都不用等对方的输入（[ADR-015 ⑧](../kb/decisions/adr-015-run-time-weights.md)）。引擎按 `of`、`cols` 等于乘积的 `n`、`k` 找图。本身就是别的矩阵的一个窗口时（例如剪掉专家后的 FFN）不再切，整个由 GPU 算。
+`of`：矩阵一共有多少行。图算前 `rows` 行，GPU 在同一时间算其余的行，两边都不用等对方的输入（ADR-015 ⑧）。引擎按 `of`、`cols` 等于乘积的 `n`、`k` 找图。本身就是别的矩阵的一个窗口时（例如剪掉专家后的 FFN）不再切，整个由 GPU 算。
 
 **以前的位置。** 描述符里没有 `neural_engine` 时，引擎读图旁边的 `products.json`：字段相同，另有 `format`（`"sydrix-ane-products"`）和 `version`（`5`；也读没有 `of` 的 `4` 和也没有 `groups` 的 `3`），没有 `weight_bits`。`scripts/dev ane-calibrate <模型> --adopt` 把它移进描述符，不用重测；移走以后，2026-12-25 之前的引擎就找不到它了。
 

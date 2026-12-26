@@ -45,7 +45,7 @@ struct GqaWeights {
 inline constexpr uint32_t kMaxHeadDim = 256;
 
 // Parses and validates the "gqa" / "swa" parameters, including the limits of the current kernels
-// (kUnsupported) — Block::validate() in development-plan.md §4.
+// (kUnsupported).
 Result<GqaParams> parse_gqa(const core::SubBlockDesc& mixer, const core::ArchDescriptor& arch);
 
 class GqaBlock final : public Block {

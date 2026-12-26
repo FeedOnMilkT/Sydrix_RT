@@ -41,7 +41,7 @@ summary: "C++ 引擎与 Rust 前端之间唯一的跨语言边界：设计规则
 | 类型 | 说明 |
 | :--- | :--- |
 | `sdx_status` | `SDX_OK=0`、`INVALID_ARGUMENT=1`、`IO=2`、`FORMAT=3`、`UNSUPPORTED=4`、`DEVICE=5`、`INTERNAL=6`；P1 追加 `OUT_OF_MEMORY=7`、`CONTEXT_FULL=8`；ADR-007 追加 `MEMORY_PRESSURE=9` |
-| `sdx_profile` | `SDX_PROFILE_DEDICATED=0`、`SDX_PROFILE_COMPANION=1`（含义见 development-plan.md §6） |
+| `sdx_profile` | `SDX_PROFILE_DEDICATED=0`、`SDX_PROFILE_COMPANION=1`（含义见[配置指南](../guide/configuration.zh-CN.md#资源档位)） |
 | `SDX_UNIT_*` | `CPU=1<<0`、`GPU=1<<1`、`ANE=1<<2`、`ALL` |
 
 ## 3. P0 已实现
@@ -174,7 +174,7 @@ size_t sdx_session_max_context(const sdx_session* session);
 - 每次 `decode` 只出一个 token，mask 可以每一步都不同。要一次生成多个 token 用 §4.3.1 的 `sdx_session_generate`；它也能让文字守住语法，而且不必每一步都算 mask。
 - `decode` 路径上的停止条件（EOS、停止串、最大长度）完全由前端判断；取消就是不再调用。`generate` 路径见 §4.3.1。
 - 前缀复用：前端比较新请求与 session 里已有的 token 序列，求最长公共前缀后 `truncate`，再从 `*out_kept` 开始 `prefill` 剩余部分。`*out_kept` 可能小于要求的长度，不能假定两者相等。
-- `*out_kept` 是实际保留的 token 数。有循环层的模型退到这之前最近的保留点，例如上一个提示词的末尾（[ADR-018](../kb/decisions/adr-018-recurrent-state.md)）；其他模型是 `keep_tokens`，或者 0。模型有滑动窗口层时，引擎只保留这些层最近的一段状态（[ADR-016](../kb/decisions/adr-016-memory-for-both-units.md)），退得太远就只能从头开始。从曾经的最大长度往回 1024 个 token 以内总能保留。`out_kept` 不能为 `NULL`。
+- `*out_kept` 是实际保留的 token 数。有循环层的模型退到这之前最近的保留点，例如上一个提示词的末尾（ADR-018）；其他模型是 `keep_tokens`，或者 0。模型有滑动窗口层时，引擎只保留这些层最近的一段状态（ADR-016），退得太远就只能从头开始。从曾经的最大长度往回 1024 个 token 以内总能保留。`out_kept` 不能为 `NULL`。
 
 ### 4.3.0 状态的导出与导入（ADR-009；v4 加了 `out_window`、`out_whole`、`whole`）
 
@@ -189,7 +189,7 @@ sdx_status sdx_session_state_import(sdx_session* session, const int32_t* tokens,
 
 - 把 token 区间 `[first, first + n)` 的状态复制成一段连续字节，或把这样一段接到上下文末尾。引擎只复制，不知道文件、配额和闲置；策略在 `sydrix-session-store` 和服务端。
 - 缓冲大小必须等于 `n * bytes_per_token`。一段只能按导出时的 `n` 整段导入，前面的上下文也必须相同；换了模型文件或 `layout_id` 不同都不能导入（由调用方检查）。
-- 有循环层的模型不支持：三个函数都返回 `SDX_ERR_UNSUPPORTED`，因为那种状态不能按 token 拆开（[ADR-018](../kb/decisions/adr-018-recurrent-state.md)）。调用方用 `state_info` 问一次即可。
+- 有循环层的模型不支持：三个函数都返回 `SDX_ERR_UNSUPPORTED`，因为那种状态不能按 token 拆开（ADR-018）。调用方用 `state_info` 问一次即可。
 - 导入不跑前向，之后没有待用 logits：下一次 `decode` 重算最后一个 token，和 `truncate` 之后一样。上下文放不下时返回 `SDX_ERR_CONTEXT_FULL`，session 不变。
 - 滑动窗口层可能已经丢掉较早的状态：`*out_whole` 为 0 表示这一段不完整，缺的部分填 0；导入时把它原样交给 `whole`。要在 n 个 token 之后继续，最后 `*out_window` 个 token 的状态必须完整（0 表示总是完整），否则 `prefill` 和 `decode` 返回 `INVALID_ARGUMENT`，只能继续导入或 `truncate`。
 - 只能在两次调用之间使用（session 本来就不能并发），生成循环里没有与它有关的代码。
@@ -231,7 +231,7 @@ sdx_status sdx_session_generate(sdx_session* session, const sdx_generate_options
 - **返回值**：上下文满、内存压力是结束原因，状态码为 `SDX_OK`；参数错误（`sampling` 非法、`stop_tokens` 为 NULL 而数量非 0、`struct_size` 过小）为 `SDX_ERR_INVALID_ARGUMENT`，没有预填内容时同 `decode`。`out_n_tokens` / `out_reason` 可为 NULL，非 NULL 时无论成败都会写入（失败时是出错前已接受的 token 数）。
 - **回调**：在调用线程上执行，不得再调用本 session，也不得让异常 / panic 穿过它（Rust 封装会捕获 panic、停止、返回后重新抛出）。
 - **采样**：贪心，以及 temperature + `top_k` ∈ [1, 64] + top-p + min-p，在 GPU 上执行；两步在飞：第 t + 1 步在第 t 步完成前就已编码提交，读取第 t 步在 GPU 上采出的 token，回调与编码下一步重叠。结束时已经在跑的那一步被丢弃（不进历史）。其余组合（`temperature > 0` 且 `top_k` 为 0 或 > 64、`repetition_penalty != 1`）在内部回到 CPU 采样器，逐步同步，结果与 `decode` 相同。GPU 路径的抽样与 CPU 一致（同样的顺序与规则，最小 id 赢并列，随机数来自 `step_seed(seed, 位置)`）；GPU 用 f32 而 CPU 用 f64 算概率，只有累计概率落在 top-p / min-p / 抽样边界几个 ulp 之内时才可能选出不同的 token。
-- **拒收（v6）**：`on_token` 返回 `SDX_TOKEN_REFUSE` 时，这个 token 不算数：不进上下文，不计入 `out_n_tokens`，生成以 `SDX_FINISH_REFUSED` 结束，session 和没有采过它一样。要让文字守住一种语法，就拒收不合语法的 token，算出此处哪些合法，再以它为 `first_mask` 调用一次；不是贪心时还要换一个 `seed`。这样每个 token 的概率和每一步都用 mask 相同，而没有拒收时不多花任何时间（[ADR-022](../kb/decisions/adr-022-constrained-tool-calls.md)）。
+- **拒收（v6）**：`on_token` 返回 `SDX_TOKEN_REFUSE` 时，这个 token 不算数：不进上下文，不计入 `out_n_tokens`，生成以 `SDX_FINISH_REFUSED` 结束，session 和没有采过它一样。要让文字守住一种语法，就拒收不合语法的 token，算出此处哪些合法，再以它为 `first_mask` 调用一次；不是贪心时还要换一个 `seed`。这样每个 token 的概率和每一步都用 mask 相同，而没有拒收时不多花任何时间（ADR-022）。
 - **`first_mask`（v6）**：只管这次调用的第一个 token，格式同 `sdx_session_decode` 的 `allowed_mask`。这个 token 在 CPU 上采样，之后照常走 GPU。
 - **拒收的开销**：流水线里已经在跑的下一步作废，待用 logits 还在，不重算。有循环层的模型例外：一次回复里第一次拒收时，之前的循环状态可能已被下一步覆盖，引擎从最近的保留点重算。带 `first_mask` 的调用会多留一个状态，之后的拒收就不用重算。
 - 给 session 挂了 tap 或 profiler（仅内部测试）时也走逐步同步路径。
@@ -362,7 +362,7 @@ void sdx_set_memory_callback(sdx_runtime* runtime, sdx_memory_fn fn, void* user)
 | 内存预算 | dedicated 为 GPU 推荐工作集的 90%，companion 为物理内存的 7/16（16 GB 机器上是 7 GiB），`sdx_pacing.memory_budget_bytes` 可覆盖；模型或 KV 超预算返回 `OUT_OF_MEMORY` |
 | `max_context = 0` | 取 `min(context_length, 预算扣除已驻留字节和 scratch 后能放下的 token 数)`；显式值大于 `context_length` 返回 `INVALID_ARGUMENT` |
 | `truncate` | 可能保留 0 个 token（§4.3）；截断后待用 logits 失效；下一次 `decode` 会先重算最后一个保留 token（KV 写入相同值） |
-| `sdx_pacing` | 命令缓冲时长上限和 GPU 占空比都已生效，0 用档位默认值（[ADR-012](../kb/decisions/adr-012-resource-profiles.md)） |
+| `sdx_pacing` | 命令缓冲时长上限和 GPU 占空比都已生效，0 用档位默认值（ADR-012） |
 | `sdx_host_policy` | 档位里引擎自己做不了的部分：模型和会话归调用方所有，由调用方释放。引擎只给数字，不检查是否照做 |
 | `sdx_stats` | `unit_busy_fraction`：GPU 为命令缓冲的 GPU 时间 / 墙钟时间，ANE 为图调用时间 / 墙钟时间；CPU 为 0 |
 | `generate` | 每步一个 GPU 采样前向，两步在飞；GPU 采样内核 `engine/shaders/sampling/k_sample.metal`；`logits` 为 `generate` 多留两行交替用的缓冲（v6 起，拒收时上一步的 logits 还在），另有 token 槽和候选暂存，都由 StatePool 分配并计入 `fixed_bytes()`；在 GPU 上采样但没有挂 tap / profiler 时不逐步同步 |
@@ -371,4 +371,4 @@ void sdx_set_memory_callback(sdx_runtime* runtime, sdx_memory_fn fn, void* user)
 
 ## 5. 不在 ABI 里的东西
 
-分词、chat template、工具调用、HTTP、模型下载与转换——都在 Rust 侧（development-plan.md §3.1）。引擎只认 token id。
+分词、chat template、工具调用、HTTP、模型下载与转换——都在 Rust 侧。引擎只认 token id。

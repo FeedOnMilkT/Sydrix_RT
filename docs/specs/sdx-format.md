@@ -58,7 +58,7 @@ summary: "Sydrix 自有权重格式 v1：16 字节前导 + JSON 头 + 64 KiB 对
 | `arch` | object | ✅ | ArchDescriptor（[arch-descriptor.md](arch-descriptor.md)）。格式层只检查它是对象，内容由加载期 §6 校验 |
 | `tokenizer` | object | ✅ | v1 只允许 `{"embedded": false, "files": [string, ...]}`：分词器不进 `.sdx`，转换器把 `files` 里列出的文件原样复制到 `.sdx` 所在目录，Rust 前端从那里读取。引擎不读这个字段 |
 | `tensors` | array | ✅ | 张量条目，见 §2.3 |
-| `metadata` | object | ✅ | 自由键值，可为空对象。引擎忽略。`sydrix-convert` 写入：`quant`（源 GGUF 的量化类型名，如 `"Q8_0"`、`"Q4_K_M"`；只转换量化模型，[ADR-004](../kb/decisions/adr-004-quantized-models-only.md)）；分词器文件不是从 `source` 那个仓库复制来时，`tokenizer_source: {"id", "revision"}` 记录实际来源（GGUF 仓库通常不带 `tokenizer.json`，转换器从原 HF 仓库取） |
+| `metadata` | object | ✅ | 自由键值，可为空对象。引擎忽略。`sydrix-convert` 写入：`quant`（源 GGUF 的量化类型名，如 `"Q8_0"`、`"Q4_K_M"`；只转换量化模型，ADR-004）；分词器文件不是从 `source` 那个仓库复制来时，`tokenizer_source: {"id", "revision"}` 记录实际来源（GGUF 仓库通常不带 `tokenizer.json`，转换器从原 HF 仓库取） |
 
 ### 2.3 张量条目
 
@@ -92,8 +92,8 @@ summary: "Sydrix 自有权重格式 v1：16 字节前导 + JSON 头 + 64 KiB 对
 - **1 维张量（norm 权重、偏置）一律 `f32`**：体积可忽略，省掉精度问题。
 - `tok_embd` 可以量化；`tie_embeddings: true` 时它同时充当输出层。
 - 量化 dtype 的平面统一这样排：每行切成若干组（`q8_0` / `q5_0` 32、`q4_k` / `q5_k` / `q6_k` 256），每组给每个平面贡献固定字节数，平面 0 从偏移 0 开始，后一个平面从前一个平面末尾向上取整到 256 处开始。这些 GGUF dtype 的大张量和 GGUF 文件里一样大（`q8_0` 每 32 个 34 字节、`q5_0` 每 32 个 22 字节、`q4_k` 每 256 个 144 字节、`q5_k` 每 256 个 176 字节、`q6_k` 每 256 个 210 字节），小张量多出的只是平面间的对齐填充。
-- 源自 GGUF 的 dtype（`q8_0`、`q5_0`、`q4_k`、`q5_k`、`q6_k`）沿用 llama.cpp 的名字转小写（[ADR-002](../kb/decisions/adr-002-gguf-input-lossless-quant.md) Q4），反量化结果与 GGUF 文件逐位相同。原先为自行量化预留的仿射格式 `q8g128` / `q4g64` 从未有转换器路径，已于 P2 删除（[ADR-006](../kb/decisions/adr-006-p2-scope-and-decisions.md)）；真有只发布 bf16 的目标模型时，另写 ADR 重新加入。
-- `f16` 矩阵只来自量化 GGUF 里留成 `F16` 的张量，按位照搬；不从 bf16 / f32 浮点模型转换（[ADR-004](../kb/decisions/adr-004-quantized-models-only.md)）。
+- 源自 GGUF 的 dtype（`q8_0`、`q5_0`、`q4_k`、`q5_k`、`q6_k`）沿用 llama.cpp 的名字转小写（ADR-002 Q4），反量化结果与 GGUF 文件逐位相同。原先为自行量化预留的仿射格式 `q8g128` / `q4g64` 从未有转换器路径，已于 P2 删除（ADR-006）；真有只发布 bf16 的目标模型时，另写 ADR 重新加入。
+- `f16` 矩阵只来自量化 GGUF 里留成 `F16` 的张量，按位照搬；不从 bf16 / f32 浮点模型转换（ADR-004）。
 
 ### 2.5 转换器的职责与确定性
 

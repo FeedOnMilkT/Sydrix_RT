@@ -11,7 +11,7 @@ summary: "仓库目录分类与归属、持久/临时文件生命周期、命名
 # Sydrix_RT 开发规范
 
 > 适用于所有人和所有 AI agent（Claude、Gemini 等）。与 [`AGENTS.md`](../../AGENTS.md) 冲突时以 `AGENTS.md` 为准；修改本规范需同步更新 `AGENTS.md` 的引用。
-> 计划与架构见 [`development-plan.md`](development-plan.md)。
+> 代码和文档里的 `ADR-NNN` 是项目内部架构决策记录的编号，记录本身不在公开仓库里；需要知道的结论都写在引用它的地方。
 
 ---
 
@@ -28,7 +28,8 @@ summary: "仓库目录分类与归属、持久/临时文件生命周期、命名
 
 ```
 Sydrix_RT/
-├── AGENTS.md  CLAUDE.md  GEMINI.md  README.md      # 根目录只放入口文档和构建清单
+├── AGENTS.md  CLAUDE.md  GEMINI.md  README.md  README.zh-CN.md
+├── LICENSE  CHANGELOG.md  CHANGELOG.zh-CN.md       # 根目录只放入口文档和构建清单
 ├── CMakeLists.txt  CMakePresets.json                # C++ 后端构建
 ├── Cargo.toml  Cargo.lock  rust-toolchain.toml      # Rust 工作区
 ├── .clang-format  rustfmt.toml  .editorconfig  .gitignore
@@ -75,20 +76,17 @@ Sydrix_RT/
 ├── tests/                      # 跨语言集成 / 端到端测试
 │   └── golden/                 #   模型级对拍用例定义（不含大数据）
 │
-├── scripts/                    # 仓库维护脚本：dev（统一入口）、check_layers.py（引擎模块依赖检查）、sync_kb.py、fmt/lint
+├── scripts/                    # 仓库维护脚本：dev（统一入口）、package.sh（打预编译包，附 third_party_licenses.py 收集的许可证）、check_layers.py（引擎模块依赖检查）
 ├── third_party/                # vendored 依赖（metal-cpp 等），记录版本和来源，禁止本地修改
 │
 ├── docs/
-│   ├── dev/                    #   开发计划、开发规范等工程治理文档
-│   │   └── handoffs/           #     会话交接记录 YYYY-MM-DD-<topic>.md（只增不改）
+│   ├── guide/                  #   使用指南：快速上手、部署服务、配置；英文是默认版本，中文是 <名字>.zh-CN.md，两份一起改
+│   ├── assets/                 #   README 用的图：架构图（SVG，明暗两色、中英两版）
+│   ├── dev/                    #   开发规范、扩展与移植等工程治理文档
 │   ├── brand/                  #   标志：每套一个目录（SVG 原件 + 导出的 PNG），README.md 写明当前用哪套
-│   ├── specs/                  #   接口与格式规范：c-abi.md、sdx-format.md、arch-descriptor.md
+│   ├── specs/                  #   接口与格式规范：c-abi、sdx-format、arch-descriptor、schedule、ane-artifacts
 │   ├── skills/                 #   给 AI agent 用的技能，每个一个目录：SKILL.md + references/；.claude/skills/ 里是指向这里的链接
-│   └── kb/                     #   知识库（规则见 AGENTS.md）
-│       ├── docs/               #     Google Drive 镜像（只读，同步会覆盖）
-│       ├── thesis/notes/       #     论文阅读笔记
-│       ├── thesis/raw/         #     PDF 缓存（gitignored）
-│       └── decisions/          #     ADR 与基准报告
+│   └── kb/                     #   [本地] 内部知识库，不公开；有这个目录时先读它的 AGENTS.md
 │
 ├── .agents/  .claude/  .cargo/ # agent 配置；.cargo/config.toml 把 Cargo 输出指到 build/cargo
 │
@@ -124,7 +122,6 @@ core ← resource, sampling ←────────────────�
 | 评测历史 | `tools/bench/baselines/eval-history.jsonl` | ✅ | ❌ | 只追加，每行一个模型；`scripts/dev eval --record` 写入，带故障注入的数据不记 |
 | 构建产物 | `build/` | ❌ | ✅ | 目标文件、`.metallib`、Cargo target |
 | 临时区 | `.scratch/` | ❌ | ✅ | 见下方子目录 |
-| 论文 PDF 缓存 | `docs/kb/thesis/raw/` | ❌ | ✅ | 由同步脚本维护 |
 | 模型与转换产物 | `$SYDRIX_HOME`（默认 `~/.sydrix/`）：`models/<model-id>/<quant>.sdx`（旁边可放 `card.toml`，改设置或加模型不必重新编译）、`calib/<chip>/<model-id>/`（代价表、ANE 子图）、`hf-cache/`、`cache/`、`tools/<name>/<version>/`（对照工具的源码构建，如 llama.cpp，ADR-006） | ❌（仓库外） | 可以重新生成 | 权重、`.sdx`、校准结果、下载缓存、对照工具 |
 | Python 环境 | `tools/.venv/`（`uv.lock` 要进 git） | ❌ | ✅ | `scripts/dev py-sync` 重建 |
 
@@ -143,7 +140,7 @@ core ← resource, sampling ←────────────────�
 
 **从临时到持久的晋升规则**：
 
-- 实验结论 → 写进 `docs/kb/decisions/bench-<topic>.md` 或 ADR，只保留结论、方法和关键数据表；原始数据留在 `.scratch/`。
+- 实验结论 → 写进正式文档（有内部知识库时写进它的 `decisions/`），只保留结论、方法和关键数据表；原始数据留在 `.scratch/`。
 - 实验代码有用 → 整理后放进正式目录（`tools/`、`engine/tests/` 等），并补上测试。不要把 `.scratch/experiments/` 里的代码直接引用到正式代码。
 - 草稿笔记 → 有长期价值的，改写成带 frontmatter 的文档放进 `docs/`，否则丢弃。
 
@@ -190,7 +187,7 @@ core ← resource, sampling ←────────────────�
 - 所有 `.metal` 在构建期编译成一个 `sydrix.metallib`，运行期不做源码编译。
 - 共享的类型和常量放在 `common/*.h`，CPU 和 GPU 两侧共用同一份定义。
 - 每个 kernel 必须在 `engine/tests/` 有对拍测试（与 CPU 参考实现比较，给出容差），并在文件头注释写明：输入输出布局、线程组形状、适用的 M 范围（GEMV / GEMM）。
-- 性能相关参数（线程组大小、tile 尺寸）不写死，统一来自模型的调度描述符（[ADR-024](../kb/decisions/adr-024-schedule-descriptor.md)）或 function constants。
+- 性能相关参数（线程组大小、tile 尺寸）不写死，统一来自模型的调度描述符（ADR-024）或 function constants。
 
 ### 5.3 Rust（crates/）
 
@@ -218,15 +215,11 @@ core ← resource, sampling ←────────────────�
 | 文档类型 | 位置 | 何时写 |
 | :--- | :--- | :--- |
 | 开发治理（计划、规范） | `docs/dev/` | 计划变更时更新，`updated` 字段要同步 |
-| 会话交接 | `docs/dev/handoffs/YYYY-MM-DD-<topic>.md` | 一个阶段完成、或长会话结束换人/换会话时；写成当时的快照，之后不改，有新进展就写新的一份 |
+| 使用指南 | `docs/guide/` | 用户看得到的行为、命令或设置变了；中英两份一起改 |
+| 更新日志 | `CHANGELOG.md`、`CHANGELOG.zh-CN.md` | 每次发布 |
 | 接口 / 格式规范 | `docs/specs/` | 接口落地前定稿；改接口必须同一次提交改规范 |
-| 架构决策 | `docs/kb/decisions/adr-NNN-*.md` | 做出影响多个模块的、或难以回退的决定时 |
-| 基准报告 | `docs/kb/decisions/bench-*.md` | 每个阶段的退出验收、每次重要优化前后 |
-| 论文笔记 | `docs/kb/thesis/notes/` | 依据某篇论文做设计之前 |
-| Drive 镜像 | `docs/kb/docs/` | 只由同步流程写入，**禁止手改** |
 
-- 所有 `docs/` 下的 Markdown 都要有 YAML frontmatter。`docs/kb/` 按 `AGENTS.md` §5；`docs/dev/` 和 `docs/specs/` 至少包含 `title`、`slug`、`source: "local"`、`status`（`draft`/`accepted`/`superseded`）、`updated`、`tags`、`summary`。
-- 新增或修改文档后，在 `docs/kb/INDEX.md` 的对应表格登记。
+- 所有 `docs/` 下的 Markdown 都要有 YAML frontmatter。至少包含 `title`、`slug`、`source: "local"`、`status`（`draft`/`accepted`/`superseded`）、`updated`、`tags`、`summary`。
 - ADR 模板：背景 → 决策 → 备选方案 → 后果 → 关联（计划章节、论文、基准）。被替代的 ADR 不删除，状态改为 `superseded` 并链接到新 ADR。
 - 基准报告必须写明：机器（型号、GPU 核数、macOS 版本）、档位、commit、模型和量化、对比对象的版本、重复次数、原始数据所在的 `.scratch/` 路径。
 
@@ -240,14 +233,14 @@ core ← resource, sampling ←────────────────�
 | 引擎单测 | 格式解析、StatePool、零分配断言、描述符校验 | `engine/tests/` | 每次提交 |
 | Rust 单测 | 模板、工具调用解析、token mask、协议序列化 | 各 crate 内 `#[cfg(test)]` / `tests/` | 每次提交 |
 | 模型冒烟 | 固定问题（英文事实、中文事实、代码补全、聊天问答）贪心解码，检查答案 | `crates/sydrix-server/src/smoke.rs`；`sydrix smoke --all`，`cargo test` 也会跑 | **每个**新模型 / 尺寸 / 量化文件，以及每次提交 |
-| 模型 Golden 对拍 | 逐层激活和 logits 与 HF transformers 对齐；只在新架构 / 新 Block / 新量化类型第一次出现时新增用例，用最小模型或截断层数的模型（[ADR-003](../kb/decisions/adr-003-validation-tiers.md)） | `tests/golden/`（数据在 `.scratch/golden/`） | 改 kernel / Block / 转换器时，以及阶段验收时 |
+| 模型 Golden 对拍 | 逐层激活和 logits 与 HF transformers 对齐；只在新架构 / 新 Block / 新量化类型第一次出现时新增用例，用最小模型或截断层数的模型（ADR-003） | `tests/golden/`（数据在 `.scratch/golden/`） | 改 kernel / Block / 转换器时，以及阶段验收时 |
 | 端到端 | 服务端 + pi 风格多轮请求回放（含工具调用、流式、前缀复用） | `crates/*/tests/`（如 `crates/sydrix/tests/engine_e2e.rs`） | 改前端或 C ABI 时，以及阶段验收时 |
 | 推理效率 | 校准后的引擎跑整段真实对话（`scenarios.json`），看总时间、损失排序和回答内容 | `tools/eval/`，`scripts/dev eval` | 性能相关改动、阶段验收时 |
 | 模型能力 | 22 道代理任务：写代码、修 bug、加功能、查问题、动手执行、按说明书做；隐藏检查只看留下的文件 | `tools/eval/agent_tasks/`，`scripts/dev agent` | 选模型、改聊天格式或工具调用之后 |
 | 真的 pi | 装好的 pi 用 `configs/pi/` 的配置接一个按需加载的服务：其中 14 道代理任务，加一段放不进上下文、必须压缩的长对话；数 pi 读不懂的调用和漏进回答的标记 | `tools/eval/pi_eval.py`，`scripts/dev pi` | 接入模型、改聊天格式或 `configs/pi/`、升级 pi 之后 |
 | 性能回归 | tg128 / pp512 与 `tools/bench/baselines/` 比较，退化 > 5% 报警；只用来发现退化 | `tools/bench/` | 性能相关改动、阶段验收时 |
 
-- **推理效率只看校准后的真实推理结果**：除了算子的基础单元测试，框架快不快一律由校准后的引擎跑完整段对话来判断。单个 kernel、单个提示词长度或 tok/s 只用来解释原因，不作结论。评测摘要写着「These times do not stand for the calibrated framework」时，这次的时间不能引用（[ADR-013 ⑨](../kb/decisions/adr-013-evaluation-v2.md)）。
+- **推理效率只看校准后的真实推理结果**：除了算子的基础单元测试，框架快不快一律由校准后的引擎跑完整段对话来判断。单个 kernel、单个提示词长度或 tok/s 只用来解释原因，不作结论。评测摘要写着「These times do not stand for the calibrated framework」时，这次的时间不能引用（ADR-013 ⑨）。
 - 质量主要看回答的意思和任务是否完成；与纯 GPU 的数值相似度只供参考，不单独作为门槛。
 - 默认容差（P1 校准后写入 ADR）：f16 逐层余弦相似度 ≥ 0.999；kernel 对拍 f16 最大相对误差 ≤ 1e-2，f32 ≤ 1e-4。
 - 测试不依赖网络。需要模型权重的测试在 `$SYDRIX_HOME` 没有对应模型时自动跳过，并给出明确提示。
@@ -270,10 +263,10 @@ core ← resource, sampling ←────────────────�
 
 ## 9. AI agent 行为约束
 
-1. 动手前先读 `AGENTS.md` → `docs/kb/INDEX.md` → 本规范；涉及阶段目标时读 `development-plan.md`。
+1. 动手前先读 `AGENTS.md` → 本规范。
 2. **临时产物只写 `.scratch/` 或 agent 自己的会话临时目录**。禁止在根目录或源码目录生成 `test.cpp`、`tmp.py`、`notes.md`、`output.txt`、`*_backup.*`、`*_old.*`、`*_v2.*` 这类文件。
 3. 不擅自新增顶层目录；需要新目录时，先修改本规范 §2 并在说明中写明理由。
 4. 实验结论要按 §3 的晋升规则写进文档，不要只留在对话里。
-5. 不修改 `docs/kb/docs/`（Drive 镜像）和 `third_party/`。
+5. 不修改 `third_party/`。
 6. **Claude 的 subagent 一律使用 Haiku 模型**（调用时显式传 `model: "haiku"`；`.claude/settings.json` 也把 `CLAUDE_CODE_SUBAGENT_MODEL` 默认设为 haiku）。**思考强度不设上限**，不要为了省成本调低 effort。细则见 `CLAUDE.md`。
-7. 结束一项工作前自查：`git status` 里没有未归类的新文件；新文档已在 `INDEX.md` 登记；接口改动已同步到 `docs/specs/`。
+7. 结束一项工作前自查：`git status` 里没有未归类的新文件；接口改动已同步到 `docs/specs/`。

@@ -56,7 +56,7 @@ pub fn pi_item(root: Option<&Path>, id: &str, window: u32) -> Item {
         "add the model to configs/pi/models.json: id, name, contextWindow (the card's \
          max_context), maxTokens, reasoning",
         "add compaction.modelOverrides[\"sydrix/<id>\"] to configs/pi/settings.json (reserveTokens \
-         above maxTokens, development-plan.md 3.3)",
+         above maxTokens, docs/dev/extending.md)",
     ];
     match entry {
         None => Item::todo(

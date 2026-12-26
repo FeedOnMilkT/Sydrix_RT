@@ -4,7 +4,7 @@
 >
 > - **Source of Truth (Google Drive)**: [`本地推理引擎研发资料`](https://drive.google.com/drive/folders/1lTLFEP6lAkLHRUUQgHMHPXjDmONOUlPw) (`1lTLFEP6lAkLHRUUQgHMHPXjDmONOUlPw`)
 > - **Sync Manifest**: [`docs/kb/.sync-manifest.json`](.sync-manifest.json)
-> - **Maintenance Rules**: [`AGENTS.md`](../../AGENTS.md)
+> - **Maintenance Rules**: [`AGENTS.md`](AGENTS.md) in this directory
 > - **Last Synced**: `2026-12-07`
 
 ---
@@ -74,9 +74,10 @@
 
 ---
 
-## 4. Project Engineering Docs (`docs/dev/`, `docs/specs/`, `docs/brand/`)
+## 4. Project Engineering Docs (`docs/guide/`, `docs/dev/`, `docs/specs/`, `docs/brand/`)
 
 - Not part of Drive sync. Read these before writing code or creating files.
+- **Published**: `docs/guide/`, `docs/specs/`, `docs/skills/`, `docs/brand/`, `docs/assets/`, and in `docs/dev/` only `development-conventions.md` and `extending.md`. The plan, the OKRs and the handoffs are internal, like this directory.
 
 | Local File | Topic | Status | Summary |
 | :--- | :--- | :--- | :--- |
@@ -87,6 +88,10 @@
 | [`../dev/p7-okr.md`](../dev/p7-okr.md) | P7 OKR | `draft` | Qwen3.5-4B 和 Nemotron-3-Nano-4B 的努力方向：稠密模型的解码按带宽定（≤ 16.0 / 15.5 ms 每 token），prefill 两个单元一起 ≥ 1500 tok/s；同时把接入模型做成别人能照着做的流程和 skill；退出标准仍以开发计划为准。 |
 | [`../dev/framework-okr.md`](../dev/framework-okr.md) | 框架 OKR | `draft` | 接入 A 时 B 的命令流和速度都不变、接入新模型只加文件、变慢在提交之前被拦下；附 P7 两次变慢的根源、做法和每一项的得分。 |
 | [`../dev/extending.md`](../dev/extending.md) | 扩展与移植指南 | `accepted` | 每种扩展（芯片、档位、dtype、Block、模型家族、对话格式）改哪一处表；换一台 Mac 的步骤（测试 → `scripts/dev tune-gpu` → 加一行参数）；内核契约与可调参数；目前限制（只在 M2 Pro 实测，不支持 iOS）。 |
+| [`../guide/quick-start.md`](../guide/quick-start.md) / [中文](../guide/quick-start.zh-CN.md) | 快速上手 | `accepted` | 从一台新 Mac 到校准好的模型：安装、下载、转换、检查、校准、启动。 |
+| [`../guide/serving.md`](../guide/serving.md) / [中文](../guide/serving.zh-CN.md) | 部署服务 | `accepted` | 模型何时加载和释放、接口字段、接入 pi 和其他客户端、登录时启动、排查问题。 |
+| [`../guide/configuration.md`](../guide/configuration.md) / [中文](../guide/configuration.zh-CN.md) | 配置 | `accepted` | 模型卡、资源档位、内存限制、描述符、环境变量、文件位置。 |
+| [`../skills/quick-start/SKILL.md`](../skills/quick-start/SKILL.md) | 技能：部署和开发 | `accepted` | 给 AI agent 照着做：检查机器、编译、第一个模型、校准、服务、开发循环。 |
 | [`../skills/onboard-model/SKILL.md`](../skills/onboard-model/SKILL.md) | 技能：接入自己的模型 | `accepted` | 给用户和 AI agent 照着做：先判断能不能跑（`sydrix check`），再转换、写模型卡、接 pi、对拍、校准、调速；每一步都有命令和通过标准，附新架构、性能和踩坑三份参考。`.claude/skills/onboard-model` 指向它。 |
 | [`../dev/handoffs/2026-12-26-p7-complete.md`](../dev/handoffs/2026-12-26-p7-complete.md) | 交接 2026-12-26：P7 收尾，两个 4B 模型和框架整理都进了 `main` | `accepted` | 两个会话的共同收尾：换模型的验证（五个模型两两互换、真 pi 同一段对话）、各模型的速度和得分、合并后的验证快照、无收益的内核尝试、剩下的事。**最新交接，接手先读。** |
 | [`../dev/handoffs/2026-12-26-framework-isolation.md`](../dev/handoffs/2026-12-26-framework-isolation.md) | 交接 2026-12-26：每个模型一份描述符，接入 A 不再拖慢 B | `accepted` | 四个模型的整段对话都不比接入 P7 之前慢；代码位置、接入和校准的步骤、验证快照、校准规则踩过的坑、没做完的事（ANE 分工还在旧文件里、接入演练、守门）。 |

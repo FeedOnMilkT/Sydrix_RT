@@ -1,4 +1,4 @@
-"""ANE half of the roofline microbenchmark (development-plan.md §5.2, P0).
+"""ANE half of the roofline microbenchmark.
 
 The Neural Engine is only reachable through Core ML, so every measurement here is a Core ML
 prediction of an ML Program made of 1x1 convolutions (the ANE-friendly form of a Linear layer,

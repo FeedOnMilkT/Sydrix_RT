@@ -1,4 +1,4 @@
-// sydrix_roofline — CPU/GPU roofline microbenchmark (development-plan.md §5.2, P0).
+// sydrix_roofline — CPU/GPU roofline microbenchmark.
 //
 //   sydrix_roofline solo    [--metallib PATH] [--gpu-bytes N] [--cpu-bytes N] [--no-gpu] [--no-cpu]
 //   sydrix_roofline contend [--metallib PATH] [--gpu] [--cpu-threads N] [--seconds S] [--bytes N]

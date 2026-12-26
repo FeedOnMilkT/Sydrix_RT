@@ -47,8 +47,8 @@ struct MatmulTuning {
   uint32_t gemm_min_rows;
 };
 
-// Measured on the M2 Pro with 16 GPU cores (docs/kb/decisions/bench-p2-gpu-m2pro.md), indexed by
-// format::index_of(dtype): f32, f16 (not tuned), q8_0, q4_k, q6_k, q5_0, q5_k.
+// Measured on the M2 Pro with 16 GPU cores, indexed by format::index_of(dtype):
+// f32, f16 (not tuned), q8_0, q4_k, q6_k, q5_0, q5_k.
 constexpr std::array<MatmulTuning, format::kDtypeCount> kMatmulDefaults = {
     {{4, 2, 3}, {4, 2, 3}, {4, 2, 4}, {2, 2, 7}, {2, 2, 7}, {2, 2, 4}, {2, 2, 7}}};
 

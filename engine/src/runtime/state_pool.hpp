@@ -15,7 +15,7 @@
 namespace sydrix::runtime {
 
 // Every buffer a session needs (per-layer Block state such as the KV cache, activations, Block
-// scratch, logits), allocated once at session creation (development-plan.md §3: zero allocation
+// scratch, logits), allocated once at session creation (zero allocation
 // on the decode path). Sizes come from the ExecutionPlan, i.e. from the Blocks' footprints, and
 // are reserved in the MemoryLedger before anything is allocated (ADR-007 ①).
 class StatePool {

@@ -1,5 +1,5 @@
-//! Text-world adapters (development-plan.md §4.1 layer 3): everything between OpenAI-style chat
-//! messages and engine token ids.
+//! Text-world adapters: everything between OpenAI-style chat messages and
+//! engine token ids.
 //!
 //! - [`tokenizer`]: HF `tokenizers` (the `tokenizer.json` copied next to the `.sdx`) and
 //!   [`tokenizer::Detokenizer`], UTF-8-safe incremental decoding for streaming

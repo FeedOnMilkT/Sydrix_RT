@@ -10,7 +10,7 @@ summary: "写入 .sdx 头部 arch 字段的规范化模型结构描述 v1：字�
 
 # ArchDescriptor 模型结构描述符 v1
 
-> 设计背景：development-plan.md §4。由 `crates/sydrix-convert/src/arch/<family>.rs` 从 HF `config.json` 生成，写进 `.sdx` 头部的 `arch` 字段（[sdx-format.md](sdx-format.md) §2）。引擎侧由 BlockRegistry 按 `kind` 查找 Block 实现。
+> 由 `crates/sydrix-convert/src/arch/<family>.rs` 从 HF `config.json` 生成，写进 `.sdx` 头部的 `arch` 字段（[sdx-format.md](sdx-format.md) §2）。引擎侧由 BlockRegistry 按 `kind` 查找 Block 实现。
 > 状态：**accepted**。v1 的顶层字段与 P1 需要的 kind（`gqa`、`dense_swiglu`）已定稿；登记表里其他 kind 的参数在对应阶段实现时补全——只追加参数，不改已有参数含义，所以不需要升 `arch_version`。
 
 ## 1. 原则
@@ -61,7 +61,7 @@ summary: "写入 .sdx 头部 arch 字段的规范化模型结构描述 v1：字�
 | 位置 | kind | 状态 | 首次需要 | 参数 |
 | :--- | :--- | :--- | :--- | :--- |
 | mixer | `gqa` | **定稿** | P1 Qwen3 | `n_heads`、`n_kv_heads`、`head_dim`、`qk_norm`（bool，每个 head 上做 RMSNorm）、`bias`（bool，QKV 是否带偏置，默认 `false`）、`output_gate`（bool，默认 `false`，P7 Qwen3.5 起：注意力的结果先逐元素乘 `sigmoid(g)` 再过 `attn.o`，`g` 与 q、k、v 同一次投影得到，宽 `n_heads·head_dim`） |
-| mixer | `swa` | 登记 | P5 Mellum | `gqa` 的全部参数 + `window`（int > 0）：位置 `t` 只看 `(t − window, t]`，即连同自己共 `window` 个位置。引擎据此只保留最近一段 KV（[ADR-016](../kb/decisions/adr-016-memory-for-both-units.md)） |
+| mixer | `swa` | 登记 | P5 Mellum | `gqa` 的全部参数 + `window`（int > 0）：位置 `t` 只看 `(t − window, t]`，即连同自己共 `window` 个位置。引擎据此只保留最近一段 KV（ADR-016） |
 | mixer | `mamba2` | 登记 | P7 Nemotron | 选择性状态空间模型，见 §4.6：`n_heads`、`head_dim`、`d_state`、`n_groups`、`conv_kernel`（int ≥ 2）、`conv_bias`（bool，默认 `false`）、`o_norm_offset`（float，默认 `0.0`，见下）。没有位置编码；循环状态 fp32 |
 | mixer | `gated_delta_net` | 登记 | P7 Qwen3.5 | 线性注意力（门控 delta 规则），与 `kda` 同族，见 §4.5：`n_heads`、`n_qk_heads`、`qk_layout`（字符串，默认 `"tiled"`，目前只有这一个值，见下；别的值引擎拒绝加载）、`head_dim`、`conv_kernel`（int ≥ 2）、`o_norm_offset`（float，默认 `0.0`，见下）。没有位置编码；循环状态 fp32 |
 | mixer | `kda` | 登记 | P6 Ling | 线性注意力（门控 delta 规则），见 §4.2：`n_heads`、`head_dim`、`conv_kernel`（int ≥ 2）、`decay_floor`（float < 0）、`o_norm_offset`（float，默认 `0.0`，见下）。没有位置编码；循环状态 fp32 |
@@ -113,7 +113,7 @@ score   = (nope_dim + R)^-0.5 · ( qn·kn + rope(qr)·rope(kr) )    # kr 由所�
 out     = attn.o · concat_h( sigmoid(g[h]) · Σ_t softmax(score)[t] · v[t] )
 ```
 
-需要缓存的只有 `c` 和 `rope(kr)`：每个位置 `kv_rank + R` 个值，与头数无关。`k_up` 以转置形式存放（`k_up_t`），因为 `qn·(k_up·c) = (k_upᵀ·qn)·c`：把查询变到潜在空间，就不必展开每个键。一次前向的 token 很多时，先展开反而更省，引擎按运算量选择（[ADR-019](../kb/decisions/adr-019-hybrid-moe-kernels.md) ①）；缓存的内容两种情况下相同。
+需要缓存的只有 `c` 和 `rope(kr)`：每个位置 `kv_rank + R` 个值，与头数无关。`k_up` 以转置形式存放（`k_up_t`），因为 `qn·(k_up·c) = (k_upᵀ·qn)·c`：把查询变到潜在空间，就不必展开每个键。一次前向的 token 很多时，先展开反而更省，引擎按运算量选择（ADR-019 ①）；缓存的内容两种情况下相同。
 
 ### 4.4 `moe` 的 `router`
 

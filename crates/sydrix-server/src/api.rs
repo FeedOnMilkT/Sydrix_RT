@@ -1,5 +1,5 @@
-//! OpenAI Chat Completions over HTTP (development-plan.md §3.3), as pi's `openai-completions`
-//! provider uses it: SSE streaming, `tools` / `tool_calls`, `finish_reason`,
+//! OpenAI Chat Completions over HTTP, as pi's `openai-completions` provider uses it: SSE
+//! streaming, `tools` / `tool_calls`, `finish_reason`,
 //! `stream_options.include_usage` (with `prompt_tokens_details.cached_tokens` = prefix KV
 //! reuse) and thinking as `reasoning_content` (switched by `chat_template_kwargs.enable_thinking`,
 //! `enable_thinking` or `reasoning_effort: "none"`).

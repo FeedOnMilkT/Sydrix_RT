@@ -13,8 +13,7 @@ namespace sydrix::backends::metal {
 
 namespace {
 
-// The defaults are measured on the M2 Pro with 16 GPU cores
-// (docs/kb/decisions/bench-p2-gpu-m2pro.md).
+// The defaults are measured on the M2 Pro with 16 GPU cores.
 struct AttentionTuning {
   // k_attention_decode: used up to this many query tokens. One simdgroup per this many keys scans
   // a query head, between the two bounds (wide heads lower the upper one, SDX_ATTN_MERGE_FLOATS).

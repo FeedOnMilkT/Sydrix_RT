@@ -1,4 +1,4 @@
-// Roofline microbenchmark kernels (development-plan.md §5.2). Not part of the engine metallib.
+// Roofline microbenchmark kernels. Not part of the engine metallib.
 //
 // Every kernel writes something derived from its work to `sink`, guarded or not, so the compiler
 // cannot drop the work. Inputs that the compiler could constant-fold are read from buffers.

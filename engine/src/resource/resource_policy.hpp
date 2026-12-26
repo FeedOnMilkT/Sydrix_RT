@@ -6,7 +6,7 @@ namespace sydrix::resource {
 
 enum class Profile : uint8_t { kDedicated = 0, kCompanion = 1 };
 
-// Everything a resource profile decides (development-plan.md §6.2), as data: the rest of the
+// Everything a resource profile decides, as data: the rest of the
 // engine reads these numbers and never asks which profile is active. Adding a profile = one enum
 // value + one case in resource_policy(). Sizes scale with the machine; on 16 GiB the companion
 // budget is 7 GiB.

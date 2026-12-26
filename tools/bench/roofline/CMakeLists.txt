@@ -1,4 +1,4 @@
-# sydrix_roofline: CPU/GPU roofline microbenchmark (development-plan.md §5.2). Build it with the
+# sydrix_roofline: CPU/GPU roofline microbenchmark. Build it with the
 # release preset for meaningful CPU numbers: `scripts/dev roofline` does that.
 set(SYDRIX_ROOFLINE_METALLIB "${CMAKE_CURRENT_BINARY_DIR}/roofline.metallib")
 sydrix_add_metallib(sydrix_roofline_metallib

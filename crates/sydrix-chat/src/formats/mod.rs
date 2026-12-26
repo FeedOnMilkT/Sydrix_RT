@@ -1,6 +1,6 @@
-//! Per-family output formats (development-plan.md §4.3 step 3), selected by the model card's
-//! `chat_format`: stop tokens, a streaming parser that splits generated text into reasoning,
-//! content and tool calls, and the grammar of a call.
+//! Per-family output formats, selected by the model card's `chat_format`: stop tokens, a
+//! streaming parser that splits generated text into reasoning, content and tool calls, and the
+//! grammar of a call.
 
 mod arguments;
 mod calls;

@@ -10,7 +10,7 @@ summary: "每个「模型 × 量化 × 芯片」一份 <.sdx 文件名>.schedule
 
 # 调度描述符的磁盘格式 v1
 
-> 实现：写入 `tools/bench/kernels/tune_gpu.py`（`sections`）和 `tools/ane/calibrate_products.py`（`neural_engine`），两者都经过 `tools/bench/schedule_file.py`，只换自己的部分；读取 `engine/src/format/schedule.cpp`（文件和参数的检查）、`engine/src/runtime/model_source.cpp`（在哪里找）。各节的参数由用它的模块自己声明：`elementwise` 和 `matmul` 在 `kernels.cpp`，`passes` 在 `gpu_forward.cpp`，其余在 `ops_<家族>.cpp`。设计理由见 [ADR-024](../kb/decisions/adr-024-schedule-descriptor.md)。
+> 实现：写入 `tools/bench/kernels/tune_gpu.py`（`sections`）和 `tools/ane/calibrate_products.py`（`neural_engine`），两者都经过 `tools/bench/schedule_file.py`，只换自己的部分；读取 `engine/src/format/schedule.cpp`（文件和参数的检查）、`engine/src/runtime/model_source.cpp`（在哪里找）。各节的参数由用它的模块自己声明：`elementwise` 和 `matmul` 在 `kernels.cpp`，`passes` 在 `gpu_forward.cpp`，其余在 `ops_<家族>.cpp`。设计理由见 ADR-024。
 
 ## 1. 位置
 
@@ -39,7 +39,7 @@ summary: "每个「模型 × 量化 × 芯片」一份 <.sdx 文件名>.schedule
 }
 ```
 
-引擎读 `format`、`version`、`sections` 和 `neural_engine`；`for`、`measured` 和 `neural_engine.about` 是给人和评测看的。`sections` 是 GPU 怎样干活，`neural_engine` 是 ANE 分走什么；没有后者就只用 GPU。它的字段见 [ane-artifacts.md §6](ane-artifacts.md)。
+引擎读 `format`、`version`、`sections` 和 `neural_engine`；`for`、`measured` 和 `neural_engine.about` 是给人和评测看的。`sections` 是 GPU 怎样干活，`neural_engine` 是 ANE 分走什么；没有后者就只用 GPU。它的字段见 [ane-artifacts.md §2](ane-artifacts.md)。
 
 - **节名就是模块名。** 一个模型只有它用到的节：没有专家的模型没有 `moe`。
 - **`matmul` 的一条适用于哪些矩阵，由它写出的 `dtype`、`rows`、`cols`、`groups`、`use` 决定**，没写的不限制。几条都适用时，后面的覆盖前面的。`tune-gpu` 写的文件里每个矩阵恰好一条，字段写全。
