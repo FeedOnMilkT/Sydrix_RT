@@ -1,35 +1,104 @@
----
-title: "ADR-007：不让整机卡死——内存记账、准入、压力看门狗与 GPU 时间片"
-slug: "adr-007-memory-ledger-and-awareness"
-source: "local"
-status: "accepted"
-updated: "2026-12-22"
-tags: [adr, memory, gpu, resource-governor, companion, c-abi, p2]
-summary: "硬目标：引擎在任何档位下都不能把整机拖到卡死。两条卡死机制都要管住：内存超量（GPU 用到的权重和 KV 是 wired、换不出去，压力全落到前台应用和 WindowServer 上）和 GPU 被长命令缓冲独占（P1 的 prefill 一个命令缓冲跑数秒）。手段：统一记账 + 按系统实际余量和保底线准入 + 每 250 ms 采样的压力 / 换页看门狗、分级降级到释放内存 + 命令缓冲时长上限 + 全机 GPU 重任务排队。附带修复 companion 预算从未生效的缺陷。"
----
+# 部署服务
 
- ADR-007：不让整机卡死——内存记账、准入、压力看门狗与 GPU 时间片
+[English](serving.md) · 简体中文
 
- 背景
+```bash
+sydrix serve                 # 所有已安装的模型，按需加载
+sydrix serve qwen3.5-4b      # 只服务一个模型，启动时就加载
+```
 
-开发机是 16 GB 的 M2 Pro 笔记本。2026-12-10 做 P2 实验时整机卡死过一次。事后查到的情况如下。
+服务监听 `http://127.0.0.1:8765`。它**没有身份验证**：请保持在本机地址上；要让别的机器访问，就在前面加一个带访问控制的代理。
 
-现场证据
-- 系统日志：16:50 前后，内核报告的可用内存降到 1431 页 × 16 KB ≈ 22 MB，基本为零。16:40–16:52 之间，内核为了腾内存杀掉近千个空闲进程（memorystatus: killing_idle_process）。全天共 1163 次，14:50 前后另有一次较小的高峰。没有发现 GPU 层面的「Impacting Interactivity」事件。
-- swap 已用 9.1 GB，总共 10 GB。机器刚经历过严重换页。
-- 平时开着的应用本来就占约 7 GB：VS Code 插件进程 2.9 GB、WindowServer 0.9 GB、飞书、Chrome、微信、Claude 等。
-- 当时同时在跑：一个 agent 的 8B 冒烟（权重 5 GB）、另一个 agent 的 llama-bench、我的引擎测试和两轮逐位对拍。
+## 模型何时加载
 
-两条卡死机制
+| | `sydrix serve` | `sydrix serve <模型>` |
+| :--- | :--- | :--- |
+| 加载 | 请求里写的模型，先释放上一个 | 指定的模型，启动时加载 |
+| 请求别的模型 | 切换过去 | 返回 `404` |
+| 释放内存 | 5 分钟没有请求之后 | `dedicated` 不释放，`companion` 5 分钟后释放 |
 
-1. 内存超量，而且超出的部分换不出去。 实验（单进程，mmap 进来的 2.4 GB 权重包成 no-copy buffer）显示：GPU 读过的 buffer 会被成块 wire，持续使用期间一直保持 wired，空闲约 10 秒后才被系统回收；只包装不读则不会 wire。所以推理时权重和 KV 实际上是钉在内存里的。总量超过 RAM 时，换页压力全部落到前台应用和 WindowServer 上，界面就卡住了。wire 的粒度是整个 buffer 还是只有碰到的页，全系统计数噪声太大，这次没测出来。
-2. GPU 被长命令缓冲独占。 P1 的 prefill 一次前向处理 512 个 token，全部放在一个命令缓冲里。4B 的 prefill 约 65 tok/s，一个块就要约 7.9 秒。这期间 WindowServer 很难拿到 GPU，即使内存充足，屏幕也像死了一样。几个进程同时提交长命令缓冲，情况更糟。
+`--unload-after <分钟>` 改变最后一行，`0` 表示一直保留。切换到大模型要 6–8 秒。同一时间只有一个模型、一个回答在进行，其余请求排队。
 
-现有代码的三个缺口
-- companion 预算从未生效。 crates/sydrix-server/src/worker.rs 一律用 RuntimeOptions::default()（dedicated）创建 Runtime。实测在 companion 下，4B q8_0 开 30000 上下文能加载成功；按 7 GiB 预算算，最多只能开约 21.9K。
-- 预算是静态的。 dedicated 取 recommendedMaxWorkingSetSize 的 90%，本机约 10.6 GiB，不看机器上别的进程占了多少。加上已经开着的约 7 GB 应用，必然超出 16 GB。
-- 记账靠手写加减，也没有任何运行时反馈。 add_resident / sub_resident 只有两处调用，引擎不知道系统处于什么状态。
+常用选项：
 
- 目标（按优先级）
+| 选项 | 作用 |
+| :--- | :--- |
+| `--profile companion` | 给别的工作留余地：最多占 GPU 40% 的时间，内存不到一半 |
+| `--ctx <token 数>` | 换一个上下文长度，不用模型卡里的 |
+| `--ane off` | 只用 GPU |
+| `--session-cache` | 把对话存盘，重启后不用重新处理提示词。文件不加密。只支持没有循环状态的模型，即 Mellum 和 Qwen3 |
+| `--host`、`--port` | 换地址 |
 
-1. 硬目标：不卡死。 只
+## 接口
+
+| 地址 | |
+| :--- | :--- |
+| `POST /v1/chat/completions` | OpenAI 对话接口，支持 `stream` |
+| `GET /v1/models` | 已安装的模型及其上下文长度 |
+| `GET /health` | 返回 `ok` |
+| `GET /sydrix/presence` | 客户端在可能提问期间保持的连接；最后一个断开后释放模型 |
+
+会用到的请求字段：`model`、`messages`、`tools`、`tool_choice`（只有 `"none"` 起作用）、`stream`、`stream_options`、`max_tokens` 或 `max_completion_tokens`、`temperature`、`top_p`、`top_k`、`min_p`、`repetition_penalty`、`seed`、`stop`。没写的取自模型卡。
+
+- **指定量化**：`"model": "qwen3.5-4b:q8_0"`。
+- **思考**默认打开。关闭用 `"enable_thinking": false`、`"reasoning_effort": "none"` 或 `"chat_template_kwargs": {"enable_thinking": false}`。
+- **不支持**：`n` 大于 1、图像、向量、旧的 completions 接口。
+
+| 状态码 | 含义 |
+| :--- | :--- |
+| `400`，`context_length_exceeded` | 对话超过了上下文长度 |
+| `404`，`model_not_found` | 这里没有这个模型，或服务是为别的模型启动的 |
+| `503`，带 `Retry-After` | 此刻内存不够，稍后再试 |
+
+## 接入编程代理
+
+**pi。** 把 [`configs/pi/models.json`](../../configs/pi/models.json) 里的 provider 加进 `~/.pi/agent/models.json`，把 [`configs/pi/settings.json`](../../configs/pi/settings.json) 里的压缩阈值加进 `~/.pi/agent/settings.json`，与已有内容合并，不要整个覆盖。两个[扩展](../../configs/pi/extensions/)可选：一个在 pi 关闭时释放模型，一个把工具返回的内容控制在本地模型装得下的长度。
+
+**其他 OpenAI 兼容客户端。** 地址填 `http://127.0.0.1:8765/v1`，API key 任意，模型 id 从 `/v1/models` 里选。
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8765/v1", api_key="local")
+reply = client.chat.completions.create(
+    model="qwen3.5-4b", messages=[{"role": "user", "content": "你好！"}]
+)
+print(reply.choices[0].message.content)
+```
+
+## 登录时启动
+
+存为 `~/Library/LaunchAgents/local.sydrix.serve.plist`，把路径换成你的 `sydrix` 的完整路径：
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>local.sydrix.serve</string>
+  <key>ProgramArguments</key>
+  <array><string>/path/to/sydrix</string><string>serve</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>StandardErrorPath</key><string>/tmp/sydrix.log</string>
+</dict>
+</plist>
+```
+
+```bash
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.sydrix.serve.plist
+```
+
+`launchctl bootout gui/$(id -u)/local.sydrix.serve` 停止它。没有加载模型时，服务几乎不占内存。
+
+## 排查问题
+
+| 现象 | 怎么办 |
+| :--- | :--- |
+| `DOES NOT FIT`、`503`，或拒绝加载 | 关掉大程序再试。`sydrix mem <模型>` 给出估算，`sydrix check <模型>` 说明到底能不能装下。不要绕过它：内存不够时整台 Mac 都会卡住。 |
+| 加载前一直等待 | 另一个 Sydrix 进程占着 GPU。`scripts/dev gpu-status` 列出它们，`scripts/dev gpu-stop` 结束它们。 |
+| 日志里有 `default schedule` | 这个模型还没有在这台 Mac 上测过：`scripts/dev tune-gpu`。 |
+| 日志说只用 GPU | 没有神经引擎的图，或内存放不下。原因写在同一行。 |
+| `metallib not found` | 缺少 `sydrix.metallib`。源码编译：装好 Metal Toolchain 再编译一次；预编译包：两个文件放在同一个文件夹。 |
+| macOS 拒绝打开程序 | 它是用浏览器下载的，且没有经过公证。改用 `gh` 下载，或自己编译。 |
+| `unsupported model_type`、`no Block implements …` | 还不支持这种架构，见[扩展与移植](../dev/extending.md)。 |
+| 回答不正常 | 运行 `sydrix smoke <模型>`。如果不通过，请提 issue，附上输出、芯片型号和 macOS 版本。 |

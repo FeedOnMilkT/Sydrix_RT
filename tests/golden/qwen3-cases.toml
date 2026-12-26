@@ -25,34 +25,32 @@ text = "fn align_up(value: u64, alignment: u64) -> u64 {\n"
 [[case]]
 name = "tf-devplan"
 kind = "teacher_forced"
-# Repo text at a fixed commit: reproducible, mixed Chinese / English / Markdown, no third-party text.
-git_commit = "815396e"
-path = "docs/dev/development-plan.md"
+# The texts are frozen copies of this repository's own documents and code: reproducible, no
+# third-party text. `file` is relative to this directory. This one mixes Chinese, English and
+# Markdown; its name is older than its content, and dumps are found by it.
+file = "texts/mixed.txt"
 max_tokens = 1024
 topk = 32
 
 # With tf-devplan, the texts on which prefill shared with the Neural Engine is judged (ADR-010).
-# `file` is relative to this directory; those texts are frozen.
 [[case]]
 name = "tf-en"
 kind = "teacher_forced"
-git_commit = "5e25cd3"
-path = "AGENTS.md"
+file = "texts/en.txt"
 max_tokens = 1024
 topk = 32
 
 [[case]]
 name = "tf-zh"
 kind = "teacher_forced"
-file = "texts/zh.txt"  # ADR-007 without its Markdown marks
+file = "texts/zh.txt"
 max_tokens = 1024
 topk = 32
 
 [[case]]
 name = "tf-code"
 kind = "teacher_forced"
-git_commit = "5e25cd3"
-path = "engine/src/resource/watchdog.cpp"
+file = "texts/code.txt"
 max_tokens = 1024
 topk = 32
 

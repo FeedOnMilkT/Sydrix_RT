@@ -95,12 +95,12 @@ def ask(url: str, body: Json) -> Json:
 
 
 def read_file(arguments: str) -> str:
-    """What the tool answers an agent: a file of this repository at the fixed commit."""
+    """What the tool answers an agent: a file of the corpus (texts.py)."""
     try:
         args = json.loads(arguments)
         limit = min(int(args.get("limit") or FILE_LINES), FILE_LINES)
         return texts.excerpt(str(args["path"]).lstrip("./"), 1, limit)
-    except (ValueError, KeyError, TypeError, AttributeError, subprocess.CalledProcessError):
+    except (ValueError, KeyError, TypeError, AttributeError, OSError):
         return "error: no such file"
 
 

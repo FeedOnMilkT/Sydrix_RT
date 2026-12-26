@@ -5,30 +5,29 @@ Three sets that share no file, so that nothing is judged on what it was tuned fo
   familiar  which experts of a mixture are busy (tools/ane/calibrate.py)
   spoken    what the prompts of the conversations consist of (run_eval.py). The time of a mixture
             of experts depends on what it reads: made-up tokens would route like no real prompt.
-All of it is this repository's own text at a fixed commit: code, Markdown, Chinese and English.
+All of it is this repository's own text: code, Markdown, Chinese and English. The files in corpus/
+are frozen copies of what they are named after, so that results stay comparable.
 """
 
 from __future__ import annotations
 
 import json
-import subprocess
 import tomllib
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-GOLDEN = REPO_ROOT / "tests" / "golden"
-COMMIT = "5e25cd3"
+GOLDEN = Path(__file__).resolve().parents[2] / "tests" / "golden"
+CORPUS = Path(__file__).resolve().parent / "corpus"
 FAMILIAR = (
     "crates/sydrix-server/src/worker.rs",
     "docs/dev/development-conventions.md",
     "tools/bench/stress/run_stress.py",
-    "docs/kb/thesis/notes/mlx-metal-kernels.md",
+    "docs/specs/arch-descriptor.md",
     "engine/src/capi/sydrix_capi.cpp",
     "docs/specs/c-abi.md",
 )
 SPOKEN = (
     "engine/src/runtime/session.cpp",
-    "docs/kb/decisions/adr-008-p2-gpu-kernels.md",
+    "docs/specs/sdx-format.md",
     "tools/bench/run_bench.py",
     "crates/sydrix-server/src/api.rs",
 )
@@ -38,14 +37,16 @@ SPOKEN_TOKENS = 1024
 Texts = dict[str, list[int]]
 
 
-def _at(commit: str, path: str) -> str:
-    cmd = ["git", "-C", str(REPO_ROOT), "show", f"{commit}:{path}"]
-    return subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+def _frozen(path: str) -> str:
+    file = (CORPUS / path).resolve()
+    if not file.is_relative_to(CORPUS):  # a model may ask for any path
+        raise FileNotFoundError(path)
+    return file.read_text(encoding="utf-8")
 
 
 def excerpt(path: str, first: int = 1, last: int | None = None) -> str:
-    """Lines `first` to `last` of one of this repository's files, for the tasks."""
-    return "\n".join(_at(COMMIT, path).splitlines()[first - 1 : last])
+    """Lines `first` to `last` of a file of the corpus, for the tasks."""
+    return "\n".join(_frozen(path).splitlines()[first - 1 : last])
 
 
 def _tokens(sdx: Path, texts: dict[str, tuple[str, int]]) -> Texts:
@@ -67,12 +68,7 @@ def judged(sdx: Path) -> Texts:
     return _tokens(
         sdx,
         {
-            c["name"]: (
-                (GOLDEN / c["file"]).read_text()
-                if "file" in c
-                else _at(c["git_commit"], c["path"]),
-                c["max_tokens"],
-            )
+            c["name"]: ((GOLDEN / c["file"]).read_text(encoding="utf-8"), c["max_tokens"])
             for c in cases
             if c["kind"] == "teacher_forced"
         },
@@ -80,11 +76,11 @@ def judged(sdx: Path) -> Texts:
 
 
 def familiar(sdx: Path) -> Texts:
-    return _tokens(sdx, {p: (_at(COMMIT, p), FAMILIAR_TOKENS) for p in FAMILIAR})
+    return _tokens(sdx, {p: (_frozen(p), FAMILIAR_TOKENS) for p in FAMILIAR})
 
 
 def spoken(sdx: Path) -> Texts:
-    return _tokens(sdx, {p: (_at(COMMIT, p), SPOKEN_TOKENS) for p in SPOKEN})
+    return _tokens(sdx, {p: (_frozen(p), SPOKEN_TOKENS) for p in SPOKEN})
 
 
 def write(path: Path, texts: Texts) -> Path:

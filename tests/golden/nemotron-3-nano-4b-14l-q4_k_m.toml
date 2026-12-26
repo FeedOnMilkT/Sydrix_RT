@@ -46,15 +46,13 @@ text = "fn align_up(value: u64, alignment: u64) -> u64 {\n"
 [[case]]
 name = "prefill-long"
 kind = "prefill"
-git_commit = "815396e"
-path = "docs/dev/development-plan.md"
+file = "texts/mixed.txt"
 max_tokens = 256
 
 # Long enough to run the Mamba-2 state through 1400 steps; per-position argmax / top-k only.
 [[case]]
 name = "tf-long"
 kind = "teacher_forced"
-git_commit = "815396e"
-path = "docs/dev/development-plan.md"  # mixed Chinese / English / Markdown, 9k+ tokens
+file = "texts/mixed.txt"
 max_tokens = 1400
 topk = 32

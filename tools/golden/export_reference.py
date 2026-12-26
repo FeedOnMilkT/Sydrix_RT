@@ -41,7 +41,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import subprocess
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -178,22 +177,10 @@ def run_prefill(model, tokenizer, case: dict) -> tuple[dict, dict]:
     return data, meta
 
 
-def git_show(commit: str, path: str) -> str:
-    return subprocess.run(
-        ["git", "show", f"{commit}:{path}"],
-        cwd=REPO_ROOT,
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout
-
-
 def case_text(case: dict) -> tuple[str, str]:
-    """(source, text) of a case that names a frozen repo file or a file at a git commit."""
-    if "file" in case:
-        source = f"tests/golden/{case['file']}"
-        return source, (REPO_ROOT / source).read_text()
-    return f"{case['git_commit']}:{case['path']}", git_show(case["git_commit"], case["path"])
+    """(source, text) of a case that names a frozen file."""
+    source = f"tests/golden/{case['file']}"
+    return source, (REPO_ROOT / source).read_text(encoding="utf-8")
 
 
 def run_teacher_forced(model, tokenizer, case: dict) -> tuple[dict, dict]:
