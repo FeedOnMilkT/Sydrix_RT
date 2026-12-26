@@ -13,7 +13,12 @@ fn main() {
     } else {
         "Debug"
     };
-    let dst = cmake::Config::new(&root)
+    let mut config = cmake::Config::new(&root);
+    println!("cargo:rerun-if-env-changed=SYDRIX_DEFAULT_METALLIB");
+    if let Ok(path) = std::env::var("SYDRIX_DEFAULT_METALLIB") {
+        config.define("SYDRIX_DEFAULT_METALLIB:STRING", path);
+    }
+    let dst = config
         .profile(profile)
         .define("SYDRIX_BUILD_TESTS", "OFF")
         .define("SYDRIX_BUILD_BENCH", "OFF")

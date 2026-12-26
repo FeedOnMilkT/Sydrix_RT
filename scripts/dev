@@ -45,6 +45,7 @@ usage: scripts/dev <command> [args]
   profile-ops ..  GPU time and bandwidth per kernel of one .sdx (tools/bench/kernels)
   tune-gpu ..  measure how the GPU kernels run a model fastest here and write its schedule
                (tools/bench/kernels/tune_gpu.py)
+  package      build the prebuilt package of a release in build/dist/ (scripts/package.sh)
   bench-deps   clone and build the pinned llama.cpp llama-bench under $SYDRIX_HOME/tools
   stress ..    run ADR-007 anti-freeze acceptance suite (tools/bench/stress/run_stress.py)
   profiles ..  what each resource profile costs the app in front
@@ -84,7 +85,7 @@ case "$cmd" in
       clang_format="$(xcrun --find clang-format)"
     fi
     if [[ -n "$clang_format" ]]; then
-      find engine tools -path tools/.venv -prune -o \( -name '*.cpp' -o -name '*.hpp' -o -name '*.h' -o -name '*.mm' -o -name '*.metal' \) \
+      find engine tools \( -path tools/.venv -o -path tools/eval/corpus \) -prune -o \( -name '*.cpp' -o -name '*.hpp' -o -name '*.h' -o -name '*.mm' -o -name '*.metal' \) \
         -print0 | xargs -0 "$clang_format" -i
     else
       echo "clang-format not installed; skipped C++ formatting" >&2
@@ -146,6 +147,7 @@ case "$cmd" in
     cmake --build --preset release --target sydrix_kernel_profile >/dev/null
     uv run --project tools python tools/bench/kernels/tune_gpu.py "$@"
     ;;
+  package) scripts/package.sh ;;
   bench-deps) bash tools/bench/compare/build_llama_cpp.sh "$@" ;;
   stress)
     cmake --preset dev >/dev/null

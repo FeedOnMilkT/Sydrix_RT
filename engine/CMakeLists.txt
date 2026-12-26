@@ -2,6 +2,8 @@
 # Metal shaders -> sydrix.metallib (sydrix_add_metallib is defined in the root CMakeLists.txt)
 # ---------------------------------------------------------------------------
 set(SYDRIX_METALLIB "${CMAKE_CURRENT_BINARY_DIR}/sydrix.metallib")
+# Where the engine looks when its caller names no file. The package for a release leaves it empty.
+set(SYDRIX_DEFAULT_METALLIB "${SYDRIX_METALLIB}" CACHE STRING "Default path of the GPU kernels")
 file(GLOB_RECURSE SYDRIX_SHADERS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.metal")
 file(GLOB_RECURSE SYDRIX_SHADER_HEADERS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.h")
 sydrix_add_metallib(sydrix_metallib
@@ -33,7 +35,7 @@ target_include_directories(sydrix
   PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/shaders")
 target_include_directories(sydrix SYSTEM PRIVATE "${PROJECT_SOURCE_DIR}/third_party/metal-cpp")
 target_compile_definitions(sydrix PRIVATE
-  SYDRIX_DEFAULT_METALLIB="${SYDRIX_METALLIB}"
+  SYDRIX_DEFAULT_METALLIB="${SYDRIX_DEFAULT_METALLIB}"
   SYDRIX_VERSION_STRING="${PROJECT_VERSION}")
 target_compile_options(sydrix PRIVATE -Wall -Wextra -Wpedantic $<$<BOOL:${SYDRIX_WERROR}>:-Werror>)
 set_source_files_properties(src/backends/ane/ane_probe.mm src/backends/ane/coreml_product_graph.mm

@@ -42,7 +42,9 @@ Result<MetalDevice*> MetalDevice::create(const std::string& metallib_path) {
       self->library_error_ = describe(error);
     }
   } else {
-    self->library_error_ = "metallib not found: " + metallib_path;
+    self->library_error_ = metallib_path.empty()
+                               ? "sydrix.metallib has to be in the same folder as the program"
+                               : "metallib not found: " + metallib_path;
   }
   return self;
 }

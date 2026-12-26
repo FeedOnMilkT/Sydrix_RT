@@ -2,7 +2,7 @@
 
 use std::marker::PhantomData;
 use std::os::raw::{c_char, c_void};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::time::Duration;
 
@@ -14,7 +14,7 @@ use crate::memory::{MemoryPlan, MemoryPressure, WatchdogLevel};
 use crate::model::{LoadOptions, Model};
 use crate::session::SessionOptions;
 
-/// Resource profile (development-plan.md §6).
+/// Resource profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Profile {
     #[default]
@@ -61,8 +61,9 @@ impl std::ops::BitOr for Units {
 pub struct RuntimeOptions {
     pub profile: Profile,
     pub units: Units,
-    /// `None` uses the metallib built alongside the engine.
-    pub metallib: Option<std::path::PathBuf>,
+    /// `None` uses `sydrix.metallib` next to the running program, as in the prebuilt package, or
+    /// else the one in the build directory.
+    pub metallib: Option<PathBuf>,
     /// Seconds to wait for the machine-wide GPU heavy-task slot (0 = `$SYDRIX_MEMORY_WAIT` or 0).
     pub memory_wait_seconds: u32,
     /// Least memory (MiB) left to the system when a model needs the rest; 0 = the profile's, which
@@ -173,6 +174,15 @@ pub struct HostPolicy {
     pub idle_release: Option<Duration>,
 }
 
+/// The kernels in the directory of a program, whose path may be a symbolic link to it.
+fn metallib_beside(program: &Path) -> Option<PathBuf> {
+    let path = program
+        .canonicalize()
+        .ok()?
+        .with_file_name("sydrix.metallib");
+    path.is_file().then_some(path)
+}
+
 /// Owning handle to an engine runtime.
 pub struct Runtime {
     raw: NonNull<sys::sdx_runtime>,
@@ -194,8 +204,9 @@ impl Runtime {
         }
         let metallib = options
             .metallib
-            .as_ref()
-            .map(|p| path_to_cstring(p))
+            .clone()
+            .or_else(|| metallib_beside(&std::env::current_exe().ok()?))
+            .map(|p| path_to_cstring(&p))
             .transpose()?;
         // SAFETY: zeroed is a valid bit pattern for this POD struct; init fills every field.
         let mut config: sys::sdx_runtime_config = unsafe { std::mem::zeroed() };
@@ -389,5 +400,26 @@ impl Drop for Runtime {
             sys::sdx_set_memory_callback(self.raw.as_ptr(), None, std::ptr::null_mut());
             sys::sdx_runtime_destroy(self.raw.as_ptr());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kernels_next_to_the_program_come_first() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("sydrix-beside-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("package"))?;
+        let program = dir.join("package/sydrix");
+        std::fs::write(&program, "")?;
+        assert_eq!(metallib_beside(&program), None);
+
+        let metallib = dir.join("package/sydrix.metallib");
+        std::fs::write(&metallib, "")?;
+        let link = dir.join("sydrix"); // as in a directory of $PATH
+        std::os::unix::fs::symlink(&program, &link)?;
+        assert_eq!(metallib_beside(&link), Some(metallib.canonicalize()?));
+        std::fs::remove_dir_all(dir)
     }
 }
