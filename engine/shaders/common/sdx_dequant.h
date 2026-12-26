@@ -18,13 +18,9 @@ using namespace metal;
 // Small integers to half without the convert instruction, which runs at a quarter of the ALU rate
 // on Apple GPUs while bitwise ops, half adds and half operands in f32 math run at full rate
 // (philipturner/metal-benchmarks). For v < 1024 the bit pattern 0x6400 | v is the half 1024 + v,
-// so both functions are exact. Only worth it where a kernel is ALU-bound: k_gemv_q4_k and _q6_k
+// so it is exact. Only worth it where a kernel is ALU-bound: k_gemv_q4_k and _q6_k
 // gain 3-5%, k_gemv_q8_0 and the k_gemm_* loaders nothing.
 static inline half4 sdx_u10_to_half(ushort4 v) { return as_type<half4>(v | 0x6400) - 1024.0h; }
-// 6-bit value minus 32 (q6_k).
-static inline half4 sdx_u6_minus32_to_half(ushort4 v) {
-  return as_type<half4>(v | 0x6400) - 1056.0h;
-}
 
 // f16 row of k weights. Weights at or beyond k read as 0, so a K tail (k % 32 != 0, any multiple
 // of 4) needs no special case in the caller.

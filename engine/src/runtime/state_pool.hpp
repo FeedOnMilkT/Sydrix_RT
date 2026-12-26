@@ -22,7 +22,6 @@ class StatePool {
  public:
   using Shape = StateShape;
   static constexpr uint32_t kRewind = kDefaultRewind;
-  static constexpr uint32_t kCarrySlots = kDefaultCarrySlots;
 
   // Bytes of everything but the per-position state: activations, Block scratch, logits, RoPE
   // table (independent of max_ctx).
