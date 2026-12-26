@@ -20,8 +20,9 @@ class GpuPacer {
   // steeply with experts, whose matrix tiles only fill up in large chunks.
   static constexpr size_t kSizeClasses = 12;
 
-  // `measured`: how long prefill passes take that are one chunk. Without it the first chunk is a
-  // small one, whose cost says how large the next may be. `budget_s` as below, at the start.
+  // `measured`: how long prefill passes take that are one chunk, with the weights in memory.
+  // Without it the first chunk is a small one, whose cost says how large the next may be.
+  // `budget_s` as below, at the start.
   GpuPacer(uint32_t n_layers, uint32_t max_rows, std::span<const format::PassTime> measured = {},
            double budget_s = 0.0);
 
@@ -58,6 +59,7 @@ class GpuPacer {
   uint32_t max_rows_;
   uint32_t prefill_chunk_;     // adapts from GPU timing
   bool overran_ = false;       // a command buffer did once: from then on chunks at most double
+  bool prefilled_ = false;     // a prefill pass has finished, so the weights are in memory
   uint32_t passes_alone_ = 0;  // prefill passes to go until sharing is tried again
   std::array<double, kSizeClasses> prefill_layer_tok_s_{};  // by size_class(chunk), 0 = unknown
   double shared_layer_tok_s_ = 0.0;
