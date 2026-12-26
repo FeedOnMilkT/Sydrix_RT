@@ -166,7 +166,8 @@ class Box:
             "(version 1)(allow default)(deny network*)(deny appleevent-send)"
             "(deny signal)(allow signal (target same-sandbox))"
             f"(deny process-exec {closed})"
-            '(deny file-read* (subpath "/Users") (subpath "/Volumes"))'
+            '(deny file-read* (subpath "/Users") (subpath "/Volumes")'
+            f' (subpath "{TASKS}"))'  # the solutions, wherever the repository is
             f'(allow file-read* (subpath "{self.root}"))(deny file-write*)(allow file-write* {own})'
             '(allow file-write* (literal "/dev/null") (literal "/dev/tty") (subpath "/dev/fd"))'
         )
