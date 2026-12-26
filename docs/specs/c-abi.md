@@ -173,7 +173,7 @@ size_t sdx_session_max_context(const sdx_session* session);
 
 - 每次 `decode` 只出一个 token，mask 可以每一步都不同。要一次生成多个 token 用 §4.3.1 的 `sdx_session_generate`；它也能让文字守住语法，而且不必每一步都算 mask。
 - `decode` 路径上的停止条件（EOS、停止串、最大长度）完全由前端判断；取消就是不再调用。`generate` 路径见 §4.3.1。
-- 前缀复用：前端比较新请求与 session 里已有的 token 序列，求最长公共前缀后 `truncate`，再从 `*out_kept` 开始 `prefill` 剩余部分。`*out_kept` 可能小于要求的长度，不能假定两者相等。
+- 前缀复用：前端比较新请求与 session 里已有的 token 序列，求最长公共前缀后 `truncate`，再从 `*out_kept` 开始 `prefill` 剩余部分。`*out_kept` 可能小于要求的长度，不能假定两者相等。有循环层的模型只能退回到留有状态的位置，每次 `prefill` 的末尾就是这样的位置；提示词末尾往往已经写了回复的开头（`<think>`），下一轮用户消息到来时模板会改写它，所以前端先 `prefill` 到用户消息的末尾，再 `prefill` 剩下的部分。
 - `*out_kept` 是实际保留的 token 数。有循环层的模型退到这之前最近的保留点，例如上一个提示词的末尾（ADR-018）；其他模型是 `keep_tokens`，或者 0。模型有滑动窗口层时，引擎只保留这些层最近的一段状态（ADR-016），退得太远就只能从头开始。从曾经的最大长度往回 1024 个 token 以内总能保留。`out_kept` 不能为 `NULL`。
 
 ### 4.3.0 状态的导出与导入（ADR-009；v4 加了 `out_window`、`out_whole`、`whole`）

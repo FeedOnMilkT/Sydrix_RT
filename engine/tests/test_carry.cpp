@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "runtime/carry_book.hpp"
+#include "runtime/state_layout.hpp"
 #include "support/engine_fixture.hpp"
 #include "test_harness.hpp"
 
@@ -141,6 +142,34 @@ TEST_CASE("carry: the ends of the last prompts are still held after long replies
     at = book.held(prompt_end + 20);
     CHECK(at == prompt_end);
     book.drop_after(at);
+  }
+}
+
+// The template writes the start of a reply anew, a few tokens before the end of the prompt. A front
+// end that prefills up to there first (c-abi.md §4.3) finds that place again after a whole turn of
+// tool calls; the end of the prompt, which is of no use then, does not take a slot from it. (The
+// ends of the later prompts do in the end: with 4 slots, after some 15 calls.)
+TEST_CASE("carry: a prompt in two parts can go back to where they meet") {
+  for (const size_t chunk : {256U, 2048U}) {
+    CarryBook book(sydrix::runtime::kDefaultCarrySlots);
+    size_t at = 0;
+    const auto prefill = [&](size_t to) {
+      while (at < to) {
+        const size_t n = std::min(chunk, to - at);
+        book.advance(at, at + n);
+        at += n;
+      }
+      book.mark(at);
+    };
+    prefill(1519);
+    prefill(1526);
+    for (int turn = 0; turn < 10; ++turn) {
+      for (int t = 0; t < 60; ++t, ++at) {
+        book.advance(at, at + 1);
+      }
+      prefill(at + 200);
+    }
+    CHECK(book.held(1522) == 1519);
   }
 }
 

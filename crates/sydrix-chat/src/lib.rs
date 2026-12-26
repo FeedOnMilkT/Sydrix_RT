@@ -100,6 +100,47 @@ impl ChatModel {
         Ok((text, ids))
     }
 
+    /// How many tokens of `prompt` stay as they are when the next user turn comes: those up to the
+    /// end of the last user message. What follows it, the start of the reply with its `<think>` and
+    /// the replies and tool results of this turn, many templates write anew by then, without the
+    /// reasoning. `None` if the template does not write the prompt so that it can be told.
+    ///
+    /// A model with a recurrent state can only go back to where the state was kept, so this is
+    /// where to keep it.
+    pub fn settled_tokens(
+        &self,
+        messages: &minijinja::Value,
+        options: &RenderOptions,
+        prompt: &[i32],
+    ) -> Result<Option<usize>> {
+        let all: Vec<minijinja::Value> = match messages.try_iter() {
+            Ok(all) => all.collect(),
+            Err(_) => return Ok(None),
+        };
+        let is_user = |m: &minijinja::Value| {
+            (m.get_attr("role").ok()).is_some_and(|role| role.as_str() == Some("user"))
+        };
+        let Some(last) = all.iter().rposition(is_user) else {
+            return Ok(None);
+        };
+        let head = RenderOptions {
+            add_generation_prompt: false,
+            ..options.clone()
+        };
+        let head = (self.template).render(&all[..=last].iter().cloned().collect(), &head)?;
+        let text = self.template.render(messages, options)?;
+        let Some(tail) = text.strip_prefix(head.as_str()) else {
+            return Ok(None);
+        };
+        // The tokens of the tail alone, if they are the ones at the end of the prompt: then none
+        // spans the place.
+        let tail = self.tokenizer.encode(tail)?;
+        Ok(prompt
+            .ends_with(&tail)
+            .then(|| prompt.len() - tail.len())
+            .filter(|&n| n != 0))
+    }
+
     /// The prompt tokens, the parser for the reply to them, and its guide. The parser is told what
     /// only the request knows: the tools, and whether the prompt has opened the reasoning itself.
     pub fn start_reply(

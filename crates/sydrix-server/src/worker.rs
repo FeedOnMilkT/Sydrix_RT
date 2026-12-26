@@ -5,6 +5,12 @@
 //! common prefix stays in the KV cache (`truncate`), only the rest is prefilled (c-abi.md §4.3).
 //! pi resends the whole conversation every turn, so this is what makes multi-turn cheap.
 //!
+//! A recurrent state goes back only to where the engine kept it, which is where a prefill ended
+//! (ADR-018). The end of a prompt is the wrong place for the next user turn: the template has begun
+//! the reply there, with a `<think>` that it leaves out once the turn is over. So the prompt of such
+//! a model is prefilled in two parts, the first up to the end of the user's message
+//! ([`ChatModel::settled_tokens`]).
+//!
 //! With a session cache ([`crate::cache`], ADR-009) the state of an idle session also goes to disk,
 //! and a prompt that continues a stored conversation starts from there. All of it happens between
 //! requests: generation does not know about it.
@@ -323,6 +329,8 @@ struct State<'m, 'c> {
     history: Vec<i32>,
     chat: &'c ChatModel,
     vocab_size: usize,
+    /// The session goes back only to where its state was kept.
+    recurrent: bool,
     max_context: usize,
     /// What `max_context` would be if there were enough memory.
     wanted_context: usize,
@@ -467,8 +475,12 @@ impl EngineThread {
                 if let Some(tx) = ready.take() {
                     let _ = tx.send(Ok((actual_context, info.placed_units)));
                 }
+                // The engine has no positions to export for such a state (c-abi.md §4.3).
+                let recurrent = matches!(session.state_info(),
+                    Err(e) if e.kind == ErrorKind::Unsupported);
                 let mut state = State {
                     session,
+                    recurrent,
                     history: Vec::new(),
                     chat: &chat,
                     vocab_size: info.vocab_size as usize,
@@ -682,8 +694,14 @@ impl State<'_, '_> {
     ) -> anyhow::Result<()> {
         let reply = self.chat.start_reply(&req.messages, &req.render)?;
         let (mut parser, guide) = (reply.parser, reply.guide);
+        let settled = if self.recurrent {
+            (self.chat).settled_tokens(&req.messages, &req.render, &reply.prompt)?
+        } else {
+            None
+        };
         self.generate(
             &reply.prompt,
+            settled.unwrap_or(0),
             &req.params,
             &req.events,
             parser.as_mut(),
@@ -695,15 +713,18 @@ impl State<'_, '_> {
     fn raw_job(&mut self, req: RawRequest, cache: Option<&mut SessionCache>) -> anyhow::Result<()> {
         let prompt = self.chat.tokenizer.encode(&req.prompt)?;
         let parser = &mut PassThrough;
-        self.generate(&prompt, &req.params, &req.events, parser, None, cache)
+        self.generate(&prompt, 0, &req.params, &req.events, parser, None, cache)
     }
 
     /// Prefills `prompt` (reusing the cached prefix) and generates until a stop condition; the
     /// text goes through `parser` (the chat format) and its events are streamed out. No token
-    /// comes in that `guide` refuses (ADR-022).
+    /// comes in that `guide` refuses (ADR-022). The session will be able to go back to the first
+    /// `settled` tokens of the prompt (0: no such place).
+    #[allow(clippy::too_many_arguments)]
     fn generate(
         &mut self,
         prompt: &[i32],
+        settled: usize,
         params: &GenParams,
         events: &UnboundedSender<GenEvent>,
         parser: &mut dyn OutputParser,
@@ -741,7 +762,9 @@ impl State<'_, '_> {
         }
         if keep < prompt.len() {
             let prefill = Instant::now();
-            if let Err(e) = self.session.prefill(&prompt[keep..]) {
+            let (first, rest) = prompt[keep..].split_at(settled.saturating_sub(keep));
+            let mut parts = [first, rest].into_iter().filter(|part| !part.is_empty());
+            if let Err(e) = parts.try_for_each(|part| self.session.prefill(part)) {
                 if e.kind == ErrorKind::MemoryPressure {
                     self.history.clear();
                     usage.cached_tokens = keep as u32;

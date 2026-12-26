@@ -629,6 +629,56 @@ fn a_new_user_turn_drops_the_reasoning_of_the_turns_before() -> TestResult {
     Ok(())
 }
 
+/// Where the engine keeps the recurrent state for the next user turn (`settled_tokens`): in the
+/// part of the prompt that is still the same by then, whether the prompt ends with the user's
+/// message or with the result of a tool, and not far from where the two part.
+#[test]
+fn the_settled_part_of_a_prompt_outlives_the_turn() -> TestResult {
+    for model in [QWEN, NEMOTRON] {
+        let Some(chat) = model.load()? else { continue };
+        for thinking in [true, false] {
+            let options = options(thinking)?;
+            let call = weather("Paris");
+            let reply = model.reply(thinking, "I need the weather.", "Checking.", &[call]);
+            let first = format!("[{USER}]");
+            let called = assistant_message(&parse(&chat, &first, &options, &reply)?);
+            let result = r#"{"role": "tool", "tool_call_id": "call_1", "content": "Sunny"}"#;
+            let second = format!("[{USER}, {called}, {result}]");
+            let next = format!(
+                "[{USER}, {called}, {result}, {}, {}]",
+                r#"{"role": "assistant", "content": "It is sunny."}"#,
+                r#"{"role": "user", "content": "And Rome?"}"#
+            );
+            let (_, next) = chat.prompt_tokens(&json_to_value(&next)?, &options)?;
+            for history in [first, second] {
+                let case = format!("{} (thinking {thinking}): {history}", model.name);
+                let messages = json_to_value(&history)?;
+                let (_, prompt) = chat.prompt_tokens(&messages, &options)?;
+                let settled = chat
+                    .settled_tokens(&messages, &options, &prompt)?
+                    .ok_or("the template does not tell")?;
+                let same = prompt.iter().zip(&next).take_while(|(a, b)| a == b);
+                let same = same.count();
+                assert!(settled < prompt.len(), "{case}");
+                assert!(settled <= same, "{case}: {settled} of {same}");
+                let end = chat.tokenizer.decode(&prompt[settled - 1..settled])?;
+                assert_eq!(end, "\n", "{case}");
+                if model.name == QWEN.name {
+                    // `<|im_start|>assistant\n` is all that is read again.
+                    assert_eq!(same - settled, 3, "{case}");
+                }
+            }
+        }
+        // Nothing to go back to without a user's message.
+        let system = json_to_value(r#"[{"role": "assistant", "content": "Hi."}]"#)?;
+        assert_eq!(
+            chat.settled_tokens(&system, &options(false)?, &[1, 2])?,
+            None
+        );
+    }
+    Ok(())
+}
+
 /// The arguments of a call without its `</parameter>` reach the client as the model wrote them,
 /// and the client sends them back with every later request.
 #[test]
