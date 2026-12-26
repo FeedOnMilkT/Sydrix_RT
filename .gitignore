@@ -1,9 +1,13 @@
 # macOS
 .DS_Store
 
-# Knowledge base raw binary/PDF cache (synced from Google Drive thesis/)
-docs/kb/thesis/raw/*
-!docs/kb/thesis/raw/.gitkeep
+# Internal documents: kept on this machine only (docs/kb/AGENTS.md). Commits before 0.1.0-beta.1
+# still have them, so checking out one of those and coming back deletes the local copies.
+/docs/kb/
+/docs/dev/development-plan.md
+/docs/dev/*-okr.md
+/docs/dev/handoffs/
+/scripts/sync_kb.py
 
 # Build artifacts (C++ / Metal / CMake)
 build/
