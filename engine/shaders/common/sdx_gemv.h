@@ -339,7 +339,7 @@ struct GemvQ5K {
     p.h += row_step(rows, r, stride / 64);
   }
   static W load(thread const Row& p) {
-    constexpr uint kLow = 0x000F000Fu, kHigh = 0x00F000F0u;      // of bytes 0 and 2 of a word
+    constexpr uint kLow = 0x000F000Fu, kHigh = 0x00F000F0u;  // of bytes 0 and 2 of a word
     constexpr uint kFifth = 0x00100010u, kFifth16 = 0x01000100u;
     const uint2 lo = p.low.q[0];
     const uint2 hi = p.low.q[8];

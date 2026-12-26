@@ -64,9 +64,9 @@ kernel void k_embed_q5_k(device const int* tokens [[buffer(0)]],
                          device const half* dm [[buffer(6)]],
                          uint2 gid [[thread_position_in_grid]]) {
   const ulong b = (ulong)tokens[gid.y] * (p.width / 256);
-  store16(out, p, gid,
-          sdx_dequant_q5_k<float>(qs + b * 128, qh + b * 32, scales + b * 12, dm + b * 2,
-                                  gid.x * 16));
+  store16(
+      out, p, gid,
+      sdx_dequant_q5_k<float>(qs + b * 128, qh + b * 32, scales + b * 12, dm + b * 2, gid.x * 16));
 }
 
 kernel void k_embed_q6_k(device const int* tokens [[buffer(0)]],

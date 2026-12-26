@@ -83,7 +83,7 @@ std::vector<float> delta_net(std::span<const float> proj, size_t T, const DeltaN
 struct Mamba2 {
   size_t heads = 0, dim = 0, state = 0, groups = 0, taps = 0;
   std::span<const float> conv, conv_bias, decay_scale, dt_bias, skip,
-      o_norm;  // conv_bias: or empty
+      o_norm;                       // conv_bias: or empty
   float eps = 0.0F, offset = 0.0F;  // of the norm of the output
 };
 std::vector<float> mamba2(std::span<const float> proj, size_t T, const Mamba2& p);

@@ -77,7 +77,8 @@ std::vector<float> dequant_q5_0(const StoredTensor& t) {
   return v;
 }
 
-// q4_k and q5_k, which has a fifth bit in the plane qh: bit j of byte l for weight l of sub-block j.
+// q4_k and q5_k, which has a fifth bit in the plane qh: bit j of byte l for weight l of sub-block
+// j.
 std::vector<float> dequant_sub_blocks(const StoredTensor& t, const uint8_t* qh,
                                       const uint8_t* scales, const uint8_t* dm) {
   const uint8_t* qs = t.data;

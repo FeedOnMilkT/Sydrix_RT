@@ -20,6 +20,7 @@ using sydrix::runtime::GenerateOptions;
 using sydrix::runtime::GenerateResult;
 using sydrix::runtime::Session;
 using sydrix::runtime::SessionOptions;
+using sydrix::runtime::Verdict;
 using sydrix::sampling::SamplingParams;
 using sydrix::test::healthy_memory;
 using sydrix::test::kGiB;
@@ -27,7 +28,6 @@ using sydrix::test::load_tiny;
 using sydrix::test::make_session;
 using sydrix::test::TinyConfig;
 using sydrix::test::token_seq;
-using sydrix::runtime::Verdict;
 
 std::vector<float> copy_logits(const Session& s) {
   const auto l = s.pending_logits();

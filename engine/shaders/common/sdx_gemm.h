@@ -140,8 +140,7 @@ struct GemmQ5K {
       device const uchar4* h = (device const uchar4*)(qh + k0 / 256 * 32 + l);
       Weight4x4 r;
       for (ushort i = 0; i < 4; ++i) {
-        const ushort4 value =
-            ((ushort4(q[i]) >> shift) & 0xF) | (((ushort4(h[i]) >> j) & 1) << 4);
+        const ushort4 value = ((ushort4(q[i]) >> shift) & 0xF) | (((ushort4(h[i]) >> j) & 1) << 4);
         r[i] = vec<WeightT, 4>(float4(value) * unit - low);
       }
       return r;
@@ -149,8 +148,8 @@ struct GemmQ5K {
   };
   Row row(uint r) const {
     const ulong b = (ulong)r * (stride / 256);
-    return Row{qs + b * 128, qh + b * 32, (device const packed_uint3*)(scales + b * 12),
-               dm + b * 2, {}};
+    return Row{
+        qs + b * 128, qh + b * 32, (device const packed_uint3*)(scales + b * 12), dm + b * 2, {}};
   }
 };
 
