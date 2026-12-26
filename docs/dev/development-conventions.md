@@ -10,7 +10,7 @@ summary: "仓库目录分类与归属、持久/临时文件生命周期、命名
 
 # Sydrix_RT 开发规范
 
-> 适用于所有人和所有 AI agent（Claude、Gemini 等）。与 [`AGENTS.md`](../../AGENTS.md) 冲突时以 `AGENTS.md` 为准；修改本规范需同步更新 `AGENTS.md` 的引用。
+> 适用于所有人和所有 AI agent。与 [`AGENTS.md`](../../AGENTS.md) 冲突时以 `AGENTS.md` 为准；修改本规范需同步更新 `AGENTS.md` 的引用。
 > 代码和文档里的 `ADR-NNN` 是项目内部架构决策记录的编号，记录本身不随仓库发布；需要知道的结论都写在引用它的地方。
 
 ---
@@ -28,11 +28,11 @@ summary: "仓库目录分类与归属、持久/临时文件生命周期、命名
 
 ```
 Sydrix_RT/
-├── AGENTS.md  CLAUDE.md  GEMINI.md  README.md  README.zh-CN.md
+├── AGENTS.md  README.md  README.zh-CN.md
 ├── LICENSE  CHANGELOG.md  CHANGELOG.zh-CN.md       # 根目录只放入口文档和构建清单
 ├── CMakeLists.txt  CMakePresets.json                # C++ 后端构建
 ├── Cargo.toml  Cargo.lock  rust-toolchain.toml      # Rust 工作区
-├── .clang-format  rustfmt.toml  .editorconfig  .gitignore
+├── .clang-format  .gitignore
 │
 ├── engine/                     # C++20 后端 libsydrix
 │   ├── include/sydrix/         #   公开 C ABI 头（唯一跨语言边界）
@@ -88,7 +88,7 @@ Sydrix_RT/
 │   ├── skills/                 #   给 AI agent 用的技能，每个一个目录：SKILL.md + references/；.claude/skills/ 里是指向这里的链接
 │   └── kb/                     #   [本地] 内部知识库，不公开；有这个目录时先读它的 AGENTS.md
 │
-├── .agents/  .claude/  .cargo/ # agent 配置；.cargo/config.toml 把 Cargo 输出指到 build/cargo
+├── .claude/skills/  .cargo/    # 技能的链接；.cargo/config.toml 把 Cargo 输出指到 build/cargo
 │
 ├── build/                      # [临时] CMake（build/dev、build/release）与 Cargo（build/cargo）输出
 └── .scratch/                   # [临时] 一切中间产物（§3）
@@ -268,5 +268,4 @@ core ← resource, sampling ←────────────────�
 3. 不擅自新增顶层目录；需要新目录时，先修改本规范 §2 并在说明中写明理由。
 4. 实验结论要按 §3 的晋升规则写进文档，不要只留在对话里。
 5. 不修改 `third_party/`。
-6. **Claude 的 subagent 一律使用 Haiku 模型**（调用时显式传 `model: "haiku"`；`.claude/settings.json` 也把 `CLAUDE_CODE_SUBAGENT_MODEL` 默认设为 haiku）。**思考强度不设上限**，不要为了省成本调低 effort。细则见 `CLAUDE.md`。
-7. 结束一项工作前自查：`git status` 里没有未归类的新文件；接口改动已同步到 `docs/specs/`。
+6. 结束一项工作前自查：`git status` 里没有未归类的新文件；接口改动已同步到 `docs/specs/`。

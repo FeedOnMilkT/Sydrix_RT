@@ -41,6 +41,7 @@ __pycache__/
 *.trace
 *.gputrace
 
-# Claude Code personal overrides and subagent worktrees
+# Personal rules and settings of an agent, and its worktrees
+/CLAUDE.local.md
 .claude/settings.local.json
 .claude/worktrees/
