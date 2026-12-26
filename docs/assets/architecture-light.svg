@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 658" font-family="-apple-system,BlinkMacSystemFont,'PingFang SC','Helvetica Neue','Noto Sans CJK SC',Arial,sans-serif" role="img" aria-label="Architecture of Sydrix_RT">
+<rect x="360.5" y="16.5" width="264.333" height="43" rx="8" fill="#FFFFFF" fill-opacity="0.85" stroke="#2F3640" stroke-opacity="0.13"/>
+<text x="492.667" y="43.5" font-size="15.5" font-weight="600" fill="#2F3640" text-anchor="middle">pi coding agent</text>
+<rect x="637.833" y="16.5" width="264.333" height="43" rx="8" fill="#FFFFFF" fill-opacity="0.85" stroke="#2F3640" stroke-opacity="0.13"/>
+<text x="770" y="43.5" font-size="15.5" font-weight="600" fill="#2F3640" text-anchor="middle">Any OpenAI-compatible client</text>
+<rect x="915.167" y="16.5" width="264.333" height="43" rx="8" fill="#FFFFFF" fill-opacity="0.85" stroke="#2F3640" stroke-opacity="0.13"/>
+<text x="1047.33" y="43.5" font-size="15.5" font-weight="600" fill="#2F3640" text-anchor="middle">sydrix CLI</text>
+<path d="M770 66V90M765.5 85.5L770 90L774.5 85.5" fill="none" stroke="#9AA5B1" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="360.5" y="96.5" width="819" height="125" rx="14" fill="#2F7F9E" fill-opacity="0.055" stroke="#2F3640" stroke-opacity="0.078"/>
+<text x="380" y="126" font-size="15.5" font-weight="600" fill="#2F3640">Front end<tspan dx="10" font-size="12.5" font-weight="400" fill="#76808D">Rust</tspan></text>
+<rect x="378.5" y="142.5" width="186" height="61" rx="8" fill="#FFFFFF" fill-opacity="0.85" stroke="#2F3640" stroke-opacity="0.13"/>
+<text x="471.5" y="169" font-size="15.5" font-weight="600" fill="#2F3640" text-anchor="middle">HTTP / SSE server</text>
+<text x="471.5" y="190" font-size="12.5" font-weight="400" fill="#76808D" text-anchor="middle">loads and frees on demand</text>
+<rect x="577.5" y="142.5" width="186" height="61" rx="8" fill="#FFFFFF" fill-opacity="0.85" stroke="#2F3640" stroke-opacity="0.13"/>
+<text x="670.5" y="169" font-size="15.5" font-weight="600" fill="#2F3640" text-anchor="middle">Chat and tool calls</text>
+<text x="670.5" y="190" font-size="12.5" font-weight="400" fill="#76808D" text-anchor="middle">templates · constraints</text>
+<rect x="776.5" y="142.5" width="186" height="61" rx="8" fill="#FFFFFF" fill-opacity="0.85" stroke="#2F3640" stroke-opacity="0.13"/>
+<text x="869.5" y="169" font-size="15.5" font-weight="600" fill="#2F3640" text-anchor="middle">Session cache</text>
+<text x="869.5" y="190" font-size="12.5" font-weight="400" fill="#76808D" text-anchor="middle">prefix reuse · on disk</text>
+<rect x="975.5" y="142.5" width="186" height="61" rx="8" fill="#FFFFFF" fill-opacity="0.85" stroke="#2F3640" stroke-opacity="0.13"/>
+<text x="1068.5" y="169" font-size="15.5" font-weight="600" fill="#2F3640" text-anchor="middle">Model cards</text>
+<text x="1068.5" y="190" font-size="12.5" font-weight="400" fill="#76808D" text-anchor="middle">TOML configuration</text>
+<path d="M770 228V266M765.5 261.5L770 266L774.5 261.5" fill="none" stroke="#9AA5B1" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="784" y="251" font-size="12.5" font-weight="400" fill="#76808D" text-anchor="start">C ABI, the only language boundary</text>
+<rect x="360.5" y="272.5" width="819" height="203" rx="14" fill="#2F7F9E" fill-opacity="0.055" stroke="#2F3640" stroke-opacity="0.078"/>
+<text x="380" y="302" font-size="15.5" font-weight="600" fill="#2F3640">Engine<tspan dx="10" font-size="12.5" font-weight="400" fill="#76808D">C++20, no branches on model names</tspan></text>
+<rect x="378.5" y="318.5" width="252.333" height="63" rx="8" fill="#14BEDF" fill-opacity="0.14" stroke="#14BEDF" stroke-opacity="0.55"/>
+<text x="504.667" y="346" font-size="15.5" font-weight="600" fill="#0A6F86" text-anchor="middle">Heterogeneous scheduling</text>
+<text x="504.667" y="367" font-size="12.5" font-weight="400" fill="#3E8798" text-anchor="middle">split and chunk size per descriptor</text>
+<rect x="643.833" y="318.5" width="252.333" height="63" rx="8" fill="#FFFFFF" fill-opacity="0.85" stroke="#2F3640" stroke-opacity="0.13"/>
+<text x="770" y="346" font-size="15.5" font-weight="600" fill="#2F3640" text-anchor="middle">Execution plan</text>
+<text x="770" y="367" font-size="12.5" font-weight="400" fill="#76808D" text-anchor="middle">architecture descriptor → Blocks</text>
+<rect x="909.167" y="318.5" width="252.333" height="63" rx="8" fill="#FFFFFF" fill-opacity="0.85" stroke="#2F3640" stroke-opacity="0.13"/>
+<text x="1035.33" y="346" font-size="15.5" font-weight="600" fill="#2F3640" text-anchor="middle">Memory ledger + watchdog</text>
+<text x="1035.33" y="367" font-size="12.5" font-weight="400" fill="#76808D" text-anchor="middle">admit · throttle · release</text>
+<rect x="378.5" y="394.5" width="252.333" height="63" rx="8" fill="#14BEDF" fill-opacity="0.14" stroke="#14BEDF" stroke-opacity="0.55"/>
+<text x="504.667" y="422" font-size="15.5" font-weight="600" fill="#0A6F86" text-anchor="middle">GPU · Metal</text>
+<text x="504.667" y="443" font-size="12.5" font-weight="400" fill="#3E8798" text-anchor="middle">decode, and most of prefill</text>
+<rect x="643.833" y="394.5" width="252.333" height="63" rx="8" fill="#14BEDF" fill-opacity="0.14" stroke="#14BEDF" stroke-opacity="0.55"/>
+<text x="770" y="422" font-size="15.5" font-weight="600" fill="#0A6F86" text-anchor="middle">ANE · Core ML</text>
+<text x="770" y="443" font-size="12.5" font-weight="400" fill="#3E8798" text-anchor="middle">shares the big products of prefill</text>
+<rect x="909.167" y="394.5" width="252.333" height="63" rx="8" fill="#FFFFFF" fill-opacity="0.85" stroke="#2F3640" stroke-opacity="0.13"/>
+<text x="1035.33" y="422" font-size="15.5" font-weight="600" fill="#2F3640" text-anchor="middle">CPU</text>
+<text x="1035.33" y="443" font-size="12.5" font-weight="400" fill="#76808D" text-anchor="middle">encodes commands · drives the ANE</text>
+<path d="M770 482V510M765.5 505.5L770 510L774.5 505.5" fill="none" stroke="#9AA5B1" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="360.5" y="516.5" width="819" height="125" rx="14" fill="#2F7F9E" fill-opacity="0.055" stroke="#2F3640" stroke-opacity="0.078"/>
+<text x="380" y="546" font-size="15.5" font-weight="600" fill="#2F3640">Unified memory<tspan dx="10" font-size="12.5" font-weight="400" fill="#76808D">shared by CPU, GPU and ANE</tspan></text>
+<rect x="378.5" y="562.5" width="252.333" height="61" rx="8" fill="#FFFFFF" fill-opacity="0.85" stroke="#2F3640" stroke-opacity="0.13"/>
+<text x="504.667" y="589" font-size="15.5" font-weight="600" fill="#2F3640" text-anchor="middle">Weights</text>
+<text x="504.667" y="610" font-size="12.5" font-weight="400" fill="#76808D" text-anchor="middle">mmap of .sdx, a single copy</text>
+<rect x="643.833" y="562.5" width="252.333" height="61" rx="8" fill="#FFFFFF" fill-opacity="0.85" stroke="#2F3640" stroke-opacity="0.13"/>
+<text x="770" y="589" font-size="15.5" font-weight="600" fill="#2F3640" text-anchor="middle">Session state</text>
+<text x="770" y="610" font-size="12.5" font-weight="400" fill="#76808D" text-anchor="middle">KV and recurrent state</text>
+<rect x="909.167" y="562.5" width="252.333" height="61" rx="8" fill="#FFFFFF" fill-opacity="0.85" stroke="#2F3640" stroke-opacity="0.13"/>
+<text x="1035.33" y="589" font-size="15.5" font-weight="600" fill="#2F3640" text-anchor="middle">Hand-over buffers</text>
+<text x="1035.33" y="610" font-size="12.5" font-weight="400" fill="#76808D" text-anchor="middle">GPU ↔ ANE</text>
+<rect x="20.5" y="96.5" width="275" height="545" rx="14" fill="#2F7F9E" fill-opacity="0.055" stroke="#2F3640" stroke-opacity="0.078"/>
+<text x="40" y="126" font-size="15.5" font-weight="600" fill="#2F3640">Set-up<tspan dx="10" font-size="12.5" font-weight="400" fill="#76808D">once per Mac and model</tspan></text>
+<rect x="38.5" y="142.5" width="239" height="55" rx="8" fill="#FFFFFF" fill-opacity="0.85" stroke="#2F3640" stroke-opacity="0.13"/>
+<text x="158" y="166" font-size="15.5" font-weight="600" fill="#2F3640" text-anchor="middle">tune-gpu</text>
+<text x="158" y="187" font-size="12.5" font-weight="400" fill="#76808D" text-anchor="middle">how the GPU runs it fastest</text>
+<path d="M158 202V218M153.5 213.5L158 218L162.5 213.5" fill="none" stroke="#9AA5B1" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="38.5" y="222.5" width="239" height="55" rx="8" fill="#FFFFFF" fill-opacity="0.85" stroke="#2F3640" stroke-opacity="0.13"/>
+<text x="158" y="246" font-size="15.5" font-weight="600" fill="#2F3640" text-anchor="middle">ane-calibrate</text>
+<text x="158" y="267" font-size="12.5" font-weight="400" fill="#76808D" text-anchor="middle">the fastest GPU / ANE split</text>
+<path d="M158 283V313M153.5 308.5L158 313L162.5 308.5" fill="none" stroke="#9AA5B1" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="38.5" y="318.5" width="239" height="63" rx="8" fill="#14BEDF" fill-opacity="0.14" stroke="#14BEDF" stroke-opacity="0.55"/>
+<text x="158" y="346" font-size="15.5" font-weight="600" fill="#0A6F86" text-anchor="middle">Schedule descriptor</text>
+<text x="158" y="367" font-size="12.5" font-weight="400" fill="#3E8798" text-anchor="middle">&lt;quant&gt;.schedule.json</text>
+<path d="M283 350H372M367.5 345.5L372 350L367.5 354.5" fill="none" stroke="#14BEDF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="38.5" y="420.5" width="239" height="41" rx="8" fill="#FFFFFF" fill-opacity="0.85" stroke="#2F3640" stroke-opacity="0.13"/>
+<text x="158" y="446.5" font-size="15.5" font-weight="600" fill="#2F3640" text-anchor="middle">GGUF (quantized)</text>
+<path d="M158 466V480M153.5 475.5L158 480L162.5 475.5" fill="none" stroke="#9AA5B1" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="38.5" y="484.5" width="239" height="53" rx="8" fill="#FFFFFF" fill-opacity="0.85" stroke="#2F3640" stroke-opacity="0.13"/>
+<text x="158" y="507" font-size="15.5" font-weight="600" fill="#2F3640" text-anchor="middle">sydrix convert</text>
+<text x="158" y="528" font-size="12.5" font-weight="400" fill="#76808D" text-anchor="middle">keeps every quantized bit</text>
+<path d="M158 542V558M153.5 553.5L158 558L162.5 553.5" fill="none" stroke="#9AA5B1" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="38.5" y="562.5" width="239" height="61" rx="8" fill="#FFFFFF" fill-opacity="0.85" stroke="#2F3640" stroke-opacity="0.13"/>
+<text x="158" y="589" font-size="15.5" font-weight="600" fill="#2F3640" text-anchor="middle">.sdx</text>
+<text x="158" y="610" font-size="12.5" font-weight="400" fill="#76808D" text-anchor="middle">weights + architecture</text>
+<path d="M283 593H372M367.5 588.5L372 593L367.5 597.5" fill="none" stroke="#9AA5B1" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
