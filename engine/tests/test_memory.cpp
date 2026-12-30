@@ -1,10 +1,13 @@
 // MemoryLedger, admission and session sizing (ADR-007 ①-③).
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <mutex>
 #include <optional>
@@ -49,6 +52,27 @@ sydrix::resource::SystemMemorySnapshot fake_machine(uint64_t reclaimable) {
   snap.total_bytes = 16 * kGiB;
   snap.reclaimable_bytes = reclaimable;
   return snap;
+}
+
+// The size that follows `label` in the text of an error, in MiB; -1 without one.
+double mib_after(const std::string& text, const std::string& label) {
+  const size_t at = text.find(label);
+  if (at == std::string::npos) {
+    return -1.0;
+  }
+  char* unit = nullptr;
+  const double value = std::strtod(text.c_str() + at + label.size(), &unit);
+  return std::strncmp(unit, " GiB", 4) == 0 ? value * 1024.0 : value;
+}
+
+// Whether what a refusal calls available is what the rest of its text leaves: reclaimable less
+// headroom, pending and peers. The text rounds each to 0.01 GiB.
+bool adds_up(const std::string& text) {
+  const auto part = [&](const char* label) { return std::max(0.0, mib_after(text, label)); };
+  const double left =
+      part("system reclaimable ") - part(" - headroom ") - part(" - pending ") - part(" - peers ");
+  return text.find("system reclaimable ") != std::string::npos &&
+         std::abs(part("but only ") - std::max(0.0, left)) <= 30.0;
 }
 
 // A SizeFn that takes the given parts whatever is available.
@@ -621,6 +645,48 @@ TEST_CASE("memory: grant restores the headroom if it grants nothing, and keeps i
   CHECK(ledger.headroom_bytes() == 2 * kGiB);
 }
 
+TEST_CASE("memory: a refusal shows the numbers that it was judged by") {
+  auto fake = fake_machine(4 * kGiB);
+  uint64_t peer_bytes = 512 * kMiB;
+  MemoryLedger ledger(10 * kGiB);
+  ledger.set_system_policy([&]() { return fake; }, 2 * kGiB, 1 * kGiB);
+  ledger.set_peer_reserved_probe([&]() { return peer_bytes; });
+
+  // The caller's own size function refuses, as those of a model and a session do.
+  const Room room{.bytes = 3 * kGiB, .need = Need::kEssential};
+  AdmissionView seen;
+  const auto refuse = [&](const AdmissionView& v) {
+    seen = v;
+    return Result<std::vector<Part>>(Status(Code::kOutOfMemory, ""));
+  };
+  CHECK(!ledger.grant("weights", room, refuse).is_ok());
+  // The grant went down to the least headroom, and the full one is back since.
+  CHECK(ledger.headroom_bytes() == 2 * kGiB);
+  const Status refused = ledger.refusal("a model", room.bytes, seen);
+  CHECK(refused.code() == Code::kOutOfMemory);
+  CHECK(refused.message() ==
+        "a model needs 3.00 GiB but only 2.50 GiB is available (nothing held of budget 10.00 GiB; "
+        "system reclaimable 4.00 GiB - headroom 1.00 GiB - peers 512 MiB)");
+  CHECK(adds_up(refused.message()));
+
+  // The same from the grant itself, next to something that the system has not handed out yet.
+  peer_bytes = 0;
+  auto held = ledger.reserve(MemCategory::kWeights, 1 * kGiB, "weights");
+  REQUIRE(held.is_ok());
+  const auto more = ledger.grant("state", room, take({{MemCategory::kState, 3 * kGiB}}));
+  CHECK(!more.is_ok());
+  CHECK(more.status().message().find(" - pending 1.00 GiB") != std::string::npos);
+  CHECK(adds_up(more.status().message()));
+
+  // Growth that the watchdog stopped: nothing is available whatever is free, so the text says why.
+  ledger.set_growth_veto(true, "swap grows");
+  CHECK(!ledger.grant("state", room, refuse).is_ok());
+  CHECK(seen.available == 0);
+  CHECK(
+      ledger.refusal("a session", room.bytes, seen).message().find("growth blocked: swap grows") !=
+      std::string::npos);
+}
+
 TEST_CASE("memory: grant lets what is useful go only down to the higher minimum") {
   auto fake = fake_machine(5 * kGiB + 512 * kMiB);
   MemoryLedger ledger(10 * kGiB);
@@ -968,6 +1034,18 @@ TEST_CASE("memory: a model is refused one byte short of its weights and first se
   CHECK(refused.status().message().find("weights of") != std::string::npos);
   CHECK(ledger.usage().total == 0);
   CHECK(rt->gpu()->current_allocated_bytes() == device_before);
+
+  // Short of what the system has instead: the text counts with the headroom of the admission, which
+  // is the least one, not with the full one that is back after it.
+  ledger.set_budget(1 * kGiB);
+  uint64_t reclaimable = 1 * kGiB + essential - 1;
+  ledger.set_system_policy([&]() { return fake_machine(reclaimable); }, 2 * kGiB, 1 * kGiB);
+  ledger.set_peer_reserved_probe([]() { return uint64_t{0}; });
+  const auto crowded = Model::load(*rt, path, {});
+  CHECK(crowded.status().code() == Code::kOutOfMemory);
+  CHECK(crowded.status().message().find(" - headroom 1.00 GiB") != std::string::npos);
+  CHECK(adds_up(crowded.status().message()));
+  reclaimable = 12 * kGiB;
 
   ledger.set_budget(essential);
   auto model = Model::load(*rt, path, {});

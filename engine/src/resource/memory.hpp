@@ -215,8 +215,12 @@ class MemoryLedger {
   [[nodiscard]] uint64_t headroom_bytes() const;
   void set_budget(uint64_t budget);
 
-  // "weights 3.98 GiB + state 2.25 GiB + ... of budget 10.6 GiB", for error messages and logs.
+  // "weights 3.98 GiB + state 2.25 GiB + ... of budget 10.6 GiB", for error messages and logs. It
+  // looks again: an error about a grant takes refusal(), or its numbers do not add up.
   [[nodiscard]] std::string describe() const;
+  // The error for `bytes` that `v`, what the size function of a grant was shown, has no room for.
+  // For a caller whose size function refuses and says more than grant() does by itself.
+  [[nodiscard]] Status refusal(std::string_view what, uint64_t bytes, const AdmissionView& v) const;
 
  private:
   friend class Reservation;
@@ -235,7 +239,6 @@ class MemoryLedger {
   void set_headroom(AdmissionView& v, uint64_t headroom) const;
   [[nodiscard]] bool vetoed_locked() const { return growth_veto_ && usage_.peak != 0; }
   [[nodiscard]] std::string describe_locked(const AdmissionView& view) const;
-  // The error for `bytes` that `v` has no room for.
   [[nodiscard]] Status refusal_locked(std::string_view what, uint64_t bytes,
                                       const AdmissionView& v) const;
 

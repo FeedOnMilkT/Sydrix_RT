@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <optional>
 #include <thread>
 #include <utility>
 
@@ -80,14 +81,12 @@ Result<std::unique_ptr<Model>> Model::load(Runtime& runtime, const std::filesyst
     wait_for_room(ledger, essential, kPressureSettleSeconds);
   }
   const resource::MemoryLedger::Room room{.bytes = essential, .need = resource::Need::kEssential};
-  uint64_t available = 0;
-  bool refused = false;
+  std::optional<resource::AdmissionView> refused;
   auto granted = ledger.grant(
       "weights of " + source.header.model_id, room,
       [&](const resource::AdmissionView& v) -> Result<std::vector<resource::MemoryLedger::Part>> {
         if (v.available < essential) {
-          available = v.available;
-          refused = true;
+          refused = v;
           return Status(Code::kOutOfMemory, "");
         }
         return std::vector<resource::MemoryLedger::Part>{
@@ -97,13 +96,9 @@ Result<std::unique_ptr<Model>> Model::load(Runtime& runtime, const std::filesyst
     if (!refused) {
       return granted.status();
     }
-    // Under the ledger's lock it could not describe itself.
-    return Status(Code::kOutOfMemory, "weights of " + source.header.model_id + " (" +
-                                          resource::format_bytes(weight_bytes) +
-                                          ") and the session that goes with " + "them need " +
-                                          resource::format_bytes(essential) + " but only " +
-                                          resource::format_bytes(available) + " is available (" +
-                                          ledger.describe() + ")");
+    return ledger.refusal("loading the weights of " + source.header.model_id + " (" +
+                              resource::format_bytes(weight_bytes) + ") and a first session",
+                          essential, *refused);
   }
 
   const auto throttled = [&runtime] {

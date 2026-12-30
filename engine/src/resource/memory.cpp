@@ -269,6 +269,11 @@ Status MemoryLedger::refusal_locked(std::string_view what, uint64_t bytes,
   return Status(Code::kOutOfMemory, std::move(msg));
 }
 
+Status MemoryLedger::refusal(std::string_view what, uint64_t bytes, const AdmissionView& v) const {
+  std::lock_guard lock(mu_);
+  return refusal_locked(what, bytes, v);
+}
+
 Result<std::vector<Reservation>> MemoryLedger::grant(std::string_view what, const Room& room,
                                                      const SizeFn& size) {
   std::vector<Reservation> granted;
