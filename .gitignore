@@ -5,6 +5,7 @@
 # still have them, so checking out one of those and coming back deletes the local copies.
 /docs/kb/
 /docs/dev/development-plan.md
+/docs/dev/improvement-plan.md
 /docs/dev/*-okr.md
 /docs/dev/handoffs/
 /scripts/sync_kb.py
