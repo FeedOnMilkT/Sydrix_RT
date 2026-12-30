@@ -14,6 +14,10 @@ Always in force, also while holding:
 - `--max-mb` is a hard cap on allocation, and `--max-seconds` a wall-clock limit.
 Near the threshold the step shrinks to 32 MB so the stop point is not overshot.
 
+`--random-share` makes each 16 KiB page part random and part zeros, so that macOS compresses it to
+about that share (the squeeze scenario uses 0.4). `--hold-until-signal` keeps the balloon at the
+threshold until SIGTERM, instead of letting go after `--hold-sec`.
+
 The balloon then exits cleanly, as it does on SIGTERM, so it can never freeze the machine.
 """
 
@@ -36,6 +40,7 @@ MAX_SWAP_GROWTH_LIMIT_MB = 1536.0  # the engine's L3 needs more than 1 GiB
 NEAR_THRESHOLD_MB = 512.0
 FINE_STEP_MB = 32
 FILL_BLOCK_BYTES = 1024 * 1024
+PAGE_BYTES = 16 * 1024  # macOS compresses memory page by page
 
 # Reasons that release all memory at once. Everything else holds for --hold-sec first.
 RELEASE_REASONS = frozenset({"critical", "swap", "signal"})
@@ -44,6 +49,18 @@ RELEASE_REASONS = frozenset({"critical", "swap", "signal"})
 def _on_signal(_sig: int, _frame: object) -> None:
     global _STOP
     _STOP = True
+
+
+def fill_block(random_share: float) -> bytes:
+    """One FILL_BLOCK_BYTES block: in every 16 KiB page the first `random_share` is random data and
+    the rest zeros, so the page compresses to about that share. 1.0 is all random data."""
+    if not 0.0 < random_share <= 1.0:
+        raise ValueError(f"random share must be in (0, 1], not {random_share}")
+    if random_share == 1.0:
+        return os.urandom(FILL_BLOCK_BYTES)
+    random_bytes = round(PAGE_BYTES * random_share)
+    page = os.urandom(random_bytes) + bytes(PAGE_BYTES - random_bytes)
+    return page * (FILL_BLOCK_BYTES // PAGE_BYTES)
 
 
 def vm_stat_mb(*labels: str) -> float:
@@ -150,14 +167,27 @@ def main() -> int:
     )
     parser.add_argument("--swap-limit-mb", type=float, default=SWAP_GROWTH_LIMIT_MB)
     parser.add_argument("--hold-sec", type=float, default=3.0, help="hold time after stopping")
+    parser.add_argument(
+        "--hold-until-signal",
+        action="store_true",
+        help="after reaching the level, keep holding until SIGTERM (or a release reason)",
+    )
+    parser.add_argument(
+        "--random-share",
+        type=float,
+        default=1.0,
+        help="share of each 16 KiB page that is random data, the rest zeros (default 1.0)",
+    )
     args = parser.parse_args()
+    if not 0.0 < args.random_share <= 1.0:
+        parser.error("--random-share must be in (0, 1]")
 
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
 
     # Random data: macOS compresses idle zero pages to almost nothing, so a zero-filled balloon
     # takes no memory from the system. Compression works per page, so one repeated block is enough.
-    fill = os.urandom(FILL_BLOCK_BYTES)
+    fill = fill_block(args.random_share)
     chunks: list[bytearray] = []
     allocated_mb = 0
     swap_start_mb = probe_swap_used_mb()
@@ -203,7 +233,7 @@ def main() -> int:
             time.sleep(args.interval_ms / 1000.0)
         reason = found[0]
         holding = True
-        deadline = time.monotonic() + args.hold_sec
+        deadline = float("inf") if args.hold_until_signal else time.monotonic() + args.hold_sec
         while reason not in RELEASE_REASONS and time.monotonic() < deadline:
             time.sleep(0.1)
             if (now := check(level)[0]) in RELEASE_REASONS:

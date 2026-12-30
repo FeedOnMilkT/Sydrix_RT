@@ -33,6 +33,18 @@ Scenarios (ADR-007 acceptance table):
                   left out. A level is safe when, for as long as it holds, the model generates,
                   swap grows by less than 32 MB, pressure stays normal and the probe stays within
                   the limits of `single`. Pass: the highest level is safe.
+  8. squeeze      Not in the default run, because it changes what macOS does to idle programs and
+                  measures how well `squeeze_mib` works. An idle holder with half-compressible
+                  memory makes the Mac short by each of --short-by GiB (default 0.1,0.3,0.5). The
+                  model (a short question, no thinking) runs with and without the card's
+                  squeeze_mib, alternating, --repeats times each; the runs with enough memory
+                  (no holder) come after, as the baseline. Pass: every valid run with squeezing
+                  loads and says Paris, with swap growth under 100 MB, probe p99 under 50 ms and max
+                  under 200 ms, and the median time to ready is at most 5 s above the baseline.
+                  Without squeezing it is only recorded. A run is invalid when the target cannot be
+                  reached, the shortage is not there, the holder lets go before the run ends, or
+                  the Mac is short of memory without a holder. Such a run of arm `with` makes the
+                  scenario invalid, neither passed nor failed: exit status 2.
 
 Quant: with --quant q8_0, single, balloon, prefill-2048 and release fall back to q4_k_m if
 `sydrix mem` says the weights cannot fit at any context. The result records quant_requested,
@@ -54,16 +66,20 @@ import datetime as dt
 import json
 import os
 import re
+import statistics
 import subprocess
 import sys
+import tempfile
 import time
+import tomllib
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 STRESS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(STRESS_DIR.parent))  # tools/bench
 
-from balloon import probe_reclaimable_mb, probe_swap_used_mb  # noqa: E402
+from balloon import probe_reclaimable_mb, probe_swap_used_mb, vm_stat_mb  # noqa: E402
 from common import (  # noqa: E402
     REPO_ROOT,
     SYDRIX_BIN,
@@ -96,6 +112,7 @@ ALL_SCENARIOS = [
     "refusal",
     "release",
     "floor",
+    "squeeze",
 ]
 SCENARIO_ALIASES = {
     "1": "single",
@@ -105,6 +122,7 @@ SCENARIO_ALIASES = {
     "5": "refusal",
     "6": "release",
     "7": "floor",
+    "8": "squeeze",
 }
 
 DEFAULT_QUANT = "q4_k_m"
@@ -133,6 +151,9 @@ RELEASE_WIRED_LIMIT_S = 1.5
 RELEASE_WATCH_S = 3.0
 SINGLE_ANSWER_TOKENS = 300
 SINGLE_SWAP_STOP_MB = 512.0
+SINGLE_SWAP_LIMIT_MB = 100.0  # swap growth over a run; squeeze uses the same
+SINGLE_P99_LIMIT_MS = 50.0
+SINGLE_MAX_LIMIT_MS = 200.0
 SINGLE_PROMPTS = (
     "Write a Rust function that merges overlapping intervals, with tests.",
     "用中文介绍一下长江流域的地理和历史。",
@@ -437,10 +458,16 @@ def scenario_single(
             (stopped != "", stopped),
             (proc.returncode != 0, f"exit code {proc.returncode}"),
             (answers < len(SINGLE_PROMPTS), f"{answers} of {len(SINGLE_PROMPTS)} answers"),
-            (swap_delta >= 100.0, f"swap grew {swap_delta:.0f} MB"),
+            (swap_delta >= SINGLE_SWAP_LIMIT_MB, f"swap grew {swap_delta:.0f} MB"),
             (max_p != "normal", f"pressure {max_p}"),
-            (float(gpu.get("p99_ms", 9999.0)) >= 50.0, f"probe p99 {gpu.get('p99_ms')} ms"),
-            (float(gpu.get("max_ms", 9999.0)) >= 200.0, f"probe max {gpu.get('max_ms')} ms"),
+            (
+                float(gpu.get("p99_ms", 9999.0)) >= SINGLE_P99_LIMIT_MS,
+                f"probe p99 {gpu.get('p99_ms')} ms",
+            ),
+            (
+                float(gpu.get("max_ms", 9999.0)) >= SINGLE_MAX_LIMIT_MS,
+                f"probe max {gpu.get('max_ms')} ms",
+            ),
         )
         if bad
     ]
@@ -980,6 +1007,523 @@ def scenario_floor(
     }
 
 
+# Squeeze: an idle holder makes the Mac short by a little, so that admission refuses the model
+# unless the system compresses idle programs first (`squeeze_mib`, ADR-007 ②).
+SQUEEZE_RANDOM_SHARE = 0.4  # each page of the holder compresses to about this share
+SQUEEZE_DEFAULT_MIB = 2048  # for a card without squeeze_mib
+SQUEEZE_MEM_CTX = 4096  # kEssentialContext: the least context the engine admits
+SQUEEZE_PROMPT = "What is the capital of France? Answer with one word."
+SQUEEZE_ANSWER = "paris"  # compared in lower case
+SQUEEZE_TOKENS = 16
+SQUEEZE_TARGET_TIMEOUT_S = 150
+SQUEEZE_MAX_SECONDS = 150
+SQUEEZE_SAMPLE_S = 0.25
+SQUEEZE_SETTLE_S = 1.0  # after the holder reaches its target, before the shortage is read
+SQUEEZE_BETWEEN_S = 2.0  # after a run, so that the memory of its holder is back
+SQUEEZE_READY_SLACK_S = 5.0
+CARD_FILE = "card.toml"  # as in crates/sydrix-server/src/card.rs
+DEDICATED_HEADER_RE = re.compile(r"^\s*\[profiles\.dedicated\]\s*(#.*)?$")
+SQUEEZE_KEY_RE = re.compile(r"^\s*squeeze_mib\s*=")
+MEM_TOTAL_RE = re.compile(r"^total needed\s+([\d.]+) GiB", re.MULTILINE)
+MEM_NE_RE = re.compile(r"^neural engine\s+([\d.]+) MiB", re.MULTILINE)
+MEM_VERDICT_RE = re.compile(r"^verdict\s+(.*)$", re.MULTILINE)
+MEM_SHORT_RE = re.compile(r"short by ([\d.]+) GiB", re.IGNORECASE)
+SQUEEZE_WENT_RE = re.compile(
+    r"reclaimable memory went from ([\d.]+) (GiB|MiB) to ([\d.]+) (GiB|MiB) \(([^)]*)\)"
+)
+
+
+def to_mib(value: str, unit: str) -> float:
+    return float(value) * (1024 if unit == "GiB" else 1)
+
+
+def _num(value: Any) -> float:
+    """A measured number for a limit check: a missing one counts as far over every limit."""
+    return 9999.0 if value is None else float(value)
+
+
+def card_source_text(model: str) -> str:
+    """The card in effect for `model` as it is now: its own card.toml, else the built-in one."""
+    own = sydrix_home() / "models" / model / CARD_FILE
+    path = own if own.is_file() else REPO_ROOT / "configs" / "models" / f"{model}.toml"
+    if not path.is_file():
+        raise SystemExit(f"no card for {model}: neither {own} nor {path}")
+    return path.read_text()
+
+
+def card_squeeze_mib(text: str) -> int | None:
+    """squeeze_mib under [profiles.dedicated] of a card, or None when it has none."""
+    return tomllib.loads(text)["profiles"]["dedicated"].get("squeeze_mib")
+
+
+def card_least_headroom_mib(text: str) -> int:
+    """What a model with this card must leave to the system at least, as the engine decides it."""
+    # Of `dedicated`: half of the larger of 2 GiB and 12% of the RAM (resource_policy.cpp).
+    ram_mib = int(subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True)) >> 20
+    least = max(2048, ram_mib * 12 // 100) // 2
+    own = tomllib.loads(text)["profiles"]["dedicated"].get("min_headroom_mib")
+    return least if own is None else min(least, own)
+
+
+def card_with_squeeze(text: str, squeeze_mib: int | None) -> str:
+    """The card with squeeze_mib under [profiles.dedicated] set to the value, or removed for None.
+    Everything else stays as it is: comments and the companion profile included."""
+    lines = text.splitlines(keepends=True)
+    header = next((i for i, line in enumerate(lines) if DEDICATED_HEADER_RE.match(line)), None)
+    if header is None:
+        raise ValueError("the card has no [profiles.dedicated] table")
+    end = next(
+        (i for i in range(header + 1, len(lines)) if lines[i].lstrip().startswith("[")),
+        len(lines),
+    )
+    keys = [i for i in range(header + 1, end) if SQUEEZE_KEY_RE.match(lines[i])]
+    if squeeze_mib is None:
+        for i in reversed(keys):
+            del lines[i]
+    elif keys:
+        for i in reversed(keys[1:]):
+            del lines[i]
+        lines[keys[0]] = f"squeeze_mib = {squeeze_mib}\n"
+    else:
+        values = [
+            i
+            for i in range(header + 1, end)
+            if "=" in lines[i] and not lines[i].lstrip().startswith("#")
+        ]
+        at = (values[-1] if values else header) + 1
+        if not lines[at - 1].endswith("\n"):
+            lines[at - 1] += "\n"
+        lines.insert(at, f"squeeze_mib = {squeeze_mib}\n")
+    return "".join(lines)
+
+
+def mem_report(sydrix_bin: Path, env: dict[str, str], model: str, quant: str) -> str:
+    """What `sydrix mem` says at the least context the engine admits, stdout and stderr. It exits 1
+    when the model does not fit, which is an answer here, not an error."""
+    cmd = [str(sydrix_bin), "--profile", "dedicated", "mem", model, "--ctx", str(SQUEEZE_MEM_CTX)]
+    cmd += ["--quant", quant]
+    res = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+    return res.stdout + "\n" + res.stderr
+
+
+def mem_shortage_gib(mem_output: str) -> float | None:
+    """How many GiB `sydrix mem` says the model is short by: 0 when it fits, None if it does not
+    say."""
+    verdict = MEM_VERDICT_RE.search(mem_output)
+    if verdict is None:
+        return None
+    if verdict.group(1).strip() == "FITS":
+        return 0.0
+    short = MEM_SHORT_RE.search(verdict.group(1))
+    return float(short.group(1)) if short else None
+
+
+def squeeze_target_mib(
+    mem_output: str, short_by_gib: float, least_headroom_mib: int
+) -> float | None:
+    """Reclaimable memory, in MiB, that leaves the model `short_by_gib` short; None if `sydrix mem`
+    printed no total.
+
+    Admission refuses the model when reclaimable memory does not cover what it cannot run without
+    (`total needed` less the Neural Engine's optional graphs) and the least headroom. `left to the
+    system` is not that headroom: a model that fits is shown the full one. The shortage that
+    `sydrix mem` reports while the holder holds is recorded, so a miss shows in the result.
+    """
+    total = MEM_TOTAL_RE.search(mem_output)
+    if total is None:
+        return None
+    engine = MEM_NE_RE.search(mem_output)
+    graphs = float(engine.group(1)) if engine else 0.0
+    return (float(total.group(1)) - short_by_gib) * 1024 + least_headroom_mib - graphs
+
+
+def squeeze_log(text: str) -> dict[str, Any]:
+    """What the engine logged about its squeeze: the reclaimable memory before and after, in MiB,
+    and how it ended. `squeezed` is False when the log has no such line."""
+    m = SQUEEZE_WENT_RE.search(text)
+    if m is None:
+        return {"squeezed": False, "before_mib": None, "after_mib": None, "end": None}
+    return {
+        "squeezed": True,
+        "before_mib": to_mib(m.group(1), m.group(2)),
+        "after_mib": to_mib(m.group(3), m.group(4)),
+        "end": m.group(5),
+    }
+
+
+def squeeze_holder_cmd(target_mib: float, max_mb: int) -> list[str]:
+    """The balloon that takes reclaimable memory down to `target_mib` and then holds it, idle,
+    until it is stopped."""
+    return [
+        sys.executable,
+        str(STRESS_DIR / "balloon.py"),
+        "--through-warn",
+        "--hold-until-signal",
+        "--random-share",
+        str(SQUEEZE_RANDOM_SHARE),
+        "--stop-below-mb",
+        f"{target_mib:.0f}",
+        "--step-mb",
+        "64",
+        "--interval-ms",
+        "150",
+        "--max-mb",
+        str(max_mb),
+        "--max-seconds",
+        str(SQUEEZE_MAX_SECONDS),
+    ]
+
+
+@contextlib.contextmanager
+def squeeze_home(model: str, card_text: str) -> Iterator[Path]:
+    """A temporary $SYDRIX_HOME: symlinks to every entry of the real one, except models/<model>/,
+    which is a real directory of symlinks to the model's files, with its own card.toml. The GPU
+    registry (run/) and the calibration (calib/) are the real ones through the links. Leaving
+    deletes the temporary directory, which removes the links and not what they point to."""
+    real = sydrix_home()
+    if not (real / "models" / model).is_dir():
+        raise SystemExit(f"no model directory {real / 'models' / model}")
+    with tempfile.TemporaryDirectory(prefix="sydrix-squeeze-") as tmp:
+        home = Path(tmp)
+        for entry in real.iterdir():
+            if entry.name != "models":
+                (home / entry.name).symlink_to(entry)
+        models = home / "models"
+        models.mkdir()
+        for entry in (real / "models").iterdir():
+            if entry.name != model:
+                (models / entry.name).symlink_to(entry)
+        own = models / model
+        own.mkdir()
+        for entry in (real / "models" / model).iterdir():
+            if entry.name != CARD_FILE:
+                (own / entry.name).symlink_to(entry)
+        (own / CARD_FILE).write_text(card_text)
+        yield home
+
+
+def first_line_stamp(lines: StampedLines, pattern: re.Pattern[str]) -> float | None:
+    """Stamp of the first line that matches `pattern`, or None."""
+    return next((stamp for stamp, line in lines.snapshot() if pattern.search(line)), None)
+
+
+def squeeze_run(
+    sydrix_bin: Path,
+    probe_bin: Path,
+    model: str,
+    quant: str,
+    card_text: str,
+    *,
+    arm: str,
+    short_by: float | None,
+    out_dir: Path,
+    index: int,
+) -> dict[str, Any]:
+    """One run: the holder at the shortage (or no holder), then the model. A run that cannot be
+    judged is `invalid`, with the reason."""
+    run: dict[str, Any] = {
+        "arm": arm,
+        "short_by_wanted_gib": short_by,
+        "short_by_measured_gib": None,
+        "invalid_reason": None,
+        "loaded": False,
+        "refused": False,
+        "answer": "",
+        "answered_paris": False,
+        "ready_s": None,
+        "exit_s": None,
+        "exit_code": None,
+        "squeezed": False,
+        "reclaimable_before_mib": None,
+        "reclaimable_after_mib": None,
+        "squeeze_end": None,
+        "lowest_reclaimable_mib": None,
+        "swap_growth_mb": None,
+        "swapouts_mb": None,
+        "max_pressure": None,
+        "probe_p99_ms": None,
+        "probe_max_ms": None,
+        "units": None,
+        "clamped_context": None,
+        "output_tail": "",
+    }
+    label = "none" if short_by is None else f"{short_by:g}"
+    probe_json = out_dir / f"squeeze-{arm}-{label}-{index}-probe.json"
+    with squeeze_home(model, card_text) as home:
+        # The default wait for memory is none (SYDRIX_MEMORY_WAIT unset): a refusal is an answer.
+        env = {k: v for k, v in os.environ.items() if k != "SYDRIX_MEMORY_WAIT"}
+        env["SYDRIX_HOME"] = str(home)
+        holder: subprocess.Popen | None = None
+        holder_err: StampedLines | None = None
+        try:
+            if short_by is not None:
+                mem = mem_report(sydrix_bin, env, model, quant)
+                target = squeeze_target_mib(mem, short_by, card_least_headroom_mib(card_text))
+                if target is None:
+                    run["invalid_reason"] = "sydrix mem printed no total"
+                    return run
+                reclaim = probe_reclaimable_mb()[0]
+                if reclaim <= target:
+                    run["invalid_reason"] = (
+                        f"the Mac is short by enough without a holder: reclaimable {reclaim:.0f} "
+                        f"MiB, target {target:.0f} MiB"
+                    )
+                    return run
+                cap_mb = int(reclaim - target) + 256
+                holder, _out, holder_err = spawn_stamped(
+                    squeeze_holder_cmd(target, cap_mb), dict(os.environ)
+                )
+                if holder_err.wait_for(BALLOON_THRESHOLD_RE, SQUEEZE_TARGET_TIMEOUT_S) is None:
+                    stop = BALLOON_STOP_RE.search(holder_err.text())
+                    why = stop.group(1) if stop else "the wait ran out"
+                    if stop is None and holder.poll() is not None:
+                        why = "the holder exited"
+                    run["invalid_reason"] = f"the holder did not reach {target:.0f} MiB ({why})"
+                    return run
+                time.sleep(SQUEEZE_SETTLE_S)
+                short = mem_shortage_gib(mem_report(sydrix_bin, env, model, quant))
+                run["short_by_measured_gib"] = short
+                if not short:
+                    run["invalid_reason"] = "the model was not short of memory next to the holder"
+                    return run
+            cmd = [str(sydrix_bin), "--profile", "dedicated", "run", model]
+            cmd += ["--quant", quant, "--no-think", "--temperature", "0"]
+            cmd += ["--max-tokens", str(SQUEEZE_TOKENS), "--prompt", SQUEEZE_PROMPT]
+            swap = SwapSampler()
+            reclaim_samples: list[float] = []
+            swapouts_before = vm_stat_mb("Swapouts")
+            timed_out = False
+            let_go = False
+            with running_probe(probe_bin, probe_json):
+                swap.start()
+                started = time.time()
+                proc, out, err = spawn_stamped(cmd, env, stdin=subprocess.DEVNULL)
+                try:
+                    deadline = time.monotonic() + MODEL_TIMEOUT_S
+                    while proc.poll() is None:
+                        reclaim_samples.append(probe_reclaimable_mb()[0])
+                        if holder is not None and holder.poll() is not None:
+                            let_go = True
+                        if time.monotonic() > deadline:
+                            timed_out = True
+                            break
+                        time.sleep(SQUEEZE_SAMPLE_S)
+                    if holder is not None and holder.poll() is not None:
+                        let_go = True
+                finally:
+                    exited = time.time()
+                    stop_process(proc)
+                    out.join()
+                    err.join()
+                    swap.stop()
+            probe = read_probe(probe_json)
+            out_text, err_text = out.text(), err.text()
+            ready = first_line_stamp(err, READY_RE)
+            log = squeeze_log(err_text)
+            samples = [used for _, used in swap.samples]
+            run.update(
+                loaded=ready is not None,
+                refused="OutOfMemory" in out_text + err_text,
+                ready_s=None if ready is None else round(ready - started, 2),
+                exit_s=round(exited - started, 2),
+                exit_code=proc.returncode,
+                answer=out_text.strip()[-200:],
+                answered_paris=SQUEEZE_ANSWER in out_text.lower(),
+                squeezed=log["squeezed"],
+                reclaimable_before_mib=log["before_mib"],
+                reclaimable_after_mib=log["after_mib"],
+                squeeze_end=log["end"],
+                lowest_reclaimable_mib=round(min(reclaim_samples)) if reclaim_samples else None,
+                swap_growth_mb=round(max(samples) - samples[0], 1) if samples else 0.0,
+                swapouts_mb=round(vm_stat_mb("Swapouts") - swapouts_before, 1),
+                max_pressure=probe.get("max_pressure", "unknown"),
+                probe_p99_ms=probe.get("gpu_probe", {}).get("p99_ms"),
+                probe_max_ms=probe.get("gpu_probe", {}).get("max_ms"),
+                units=used_units(err_text),
+                clamped_context=parse_ready_context(err_text),
+                output_tail=f"{out_text}\n{err_text}"[-500:],
+            )
+            if swap.error is not None:
+                run["invalid_reason"] = f"swap sampling failed: {swap.error}"
+            elif let_go:
+                run["invalid_reason"] = "the holder let go before the run ended"
+            elif timed_out:
+                run["invalid_reason"] = f"the run did not finish within {MODEL_TIMEOUT_S} s"
+            elif short_by is None and log["squeezed"]:
+                # The engine squeezes for the Neural Engine's graphs too, which the model can do
+                # without, so this is no fault: there is less memory than the comparison needs.
+                run["invalid_reason"] = "the Mac is short of memory without a holder"
+        finally:
+            if holder is not None:
+                stop_process(holder)
+            if holder_err is not None:
+                holder_err.join()
+    return run
+
+
+def squeeze_verdict(runs: list[dict[str, Any]], short_by: tuple[float, ...]) -> dict[str, Any]:
+    """Pass or fail of the squeeze scenario, from its runs; no machine is needed.
+
+    The verdict is invalid when a run of arm `with` is, or when none with enough memory loaded the
+    model, so there is no time to ready to compare with. Arm `without` shows what happens without
+    squeeze_mib and never fails the scenario.
+    """
+    failures: list[str] = []
+    invalid: list[str] = []
+
+    def judged(short: float | None, label: str) -> list[dict[str, Any]]:
+        wanted = [r for r in runs if r["arm"] == "with" and r["short_by_wanted_gib"] == short]
+        valid = [r for r in wanted if r["invalid_reason"] is None]
+        if not wanted or len(valid) < len(wanted):
+            invalid.append(f"{label}: {len(valid)} of {len(wanted)} runs of arm with are valid")
+        return valid
+
+    base_ready = [r["ready_s"] for r in judged(None, "enough memory") if r["loaded"]]
+    if not base_ready:
+        invalid.append("no valid run with enough memory loaded the model")
+    for s in short_by:
+        label = f"short by {s:g} GiB"
+        group = judged(s, label)
+        for r in group:
+            if not r["loaded"]:
+                failures.append(f"{label}: the model did not load")
+            elif not r["answered_paris"]:
+                failures.append(f"{label}: the answer has no Paris")
+            checks = (
+                (
+                    _num(r["swap_growth_mb"]) >= SINGLE_SWAP_LIMIT_MB,
+                    f"swap grew {r['swap_growth_mb']} MB",
+                ),
+                (
+                    _num(r["probe_p99_ms"]) >= SINGLE_P99_LIMIT_MS,
+                    f"probe p99 {r['probe_p99_ms']} ms",
+                ),
+                (
+                    _num(r["probe_max_ms"]) >= SINGLE_MAX_LIMIT_MS,
+                    f"probe max {r['probe_max_ms']} ms",
+                ),
+            )
+            failures += [f"{label}: {text}" for bad, text in checks if bad]
+        ready = [r["ready_s"] for r in group if r["loaded"]]
+        if ready and base_ready:
+            extra = statistics.median(ready) - statistics.median(base_ready)
+            if extra > SQUEEZE_READY_SLACK_S:
+                failures.append(
+                    f"{label}: median time to ready {extra:.1f} s above the baseline "
+                    f"(limit {SQUEEZE_READY_SLACK_S:.0f} s)"
+                )
+    verdict = "failed" if failures else "invalid" if invalid else "passed"
+    return {"verdict": verdict, "passed": verdict == "passed", "reasons": failures + invalid}
+
+
+def format_squeeze_runs(runs: list[dict[str, Any]]) -> str:
+    """The runs as a table for the terminal, one line each."""
+
+    def cell(value: Any, fmt: str = "") -> str:
+        return "-" if value is None else format(value, fmt)
+
+    def yes(flag: bool) -> str:
+        return "yes" if flag else "no"
+
+    def before_after(r: dict[str, Any]) -> str:
+        if r["reclaimable_before_mib"] is None:
+            return "-"
+        return f"{r['reclaimable_before_mib']:.0f} > {r['reclaimable_after_mib']:.0f}"
+
+    columns = [
+        ("arm", 7, lambda r: r["arm"]),
+        ("short", 5, lambda r: cell(r["short_by_wanted_gib"], ".2f")),
+        ("meas", 5, lambda r: cell(r["short_by_measured_gib"], ".2f")),
+        ("loaded", 6, lambda r: yes(r["loaded"])),
+        ("Paris", 5, lambda r: yes(r["answered_paris"])),
+        ("ready s", 7, lambda r: cell(r["ready_s"], ".1f")),
+        ("exit s", 6, lambda r: cell(r["exit_s"], ".1f")),
+        ("reclaim MiB", 16, before_after),
+        ("squeezed", 8, lambda r: yes(r["squeezed"])),
+        ("lowest", 7, lambda r: cell(r["lowest_reclaimable_mib"])),
+        ("swap MB", 7, lambda r: cell(r["swap_growth_mb"], ".1f")),
+        ("swapouts", 8, lambda r: cell(r["swapouts_mb"], ".1f")),
+        ("pressure", 8, lambda r: cell(r["max_pressure"])),
+        ("p99 ms", 7, lambda r: cell(r["probe_p99_ms"], ".1f")),
+        ("max ms", 7, lambda r: cell(r["probe_max_ms"], ".1f")),
+    ]
+    lines = ["  ".join(f"{name:<{width}}" for name, width, _ in columns) + "  note"]
+    for r in runs:
+        cells = [f"{get(r):<{width}}" for _, width, get in columns]
+        lines.append("  ".join(cells) + f"  {r['invalid_reason'] or ''}")
+    return "\n".join(lines)
+
+
+def scenario_squeeze(
+    sydrix_bin: Path,
+    probe_bin: Path,
+    model: str,
+    quant: str,
+    out_dir: Path,
+    short_by: tuple[float, ...] = (0.1, 0.3, 0.5),
+    repeats: int = 3,
+    squeeze_mib: int | None = None,
+) -> dict[str, Any]:
+    """Whether `squeeze_mib` makes a model that is short by a little load, and at what cost.
+
+    Each shortage gets `repeats` pairs of runs, one per arm, alternating; then `repeats` pairs with
+    no holder, which is the baseline. A run with squeezing ("with") that does not load or answer,
+    swaps, or stalls the probe fails the scenario. The arm without squeezing is only recorded.
+    """
+    if not (sydrix_home() / "run").is_dir():
+        raise SystemExit(f"no {sydrix_home() / 'run'}: run one sydrix command first")
+    source = card_source_text(model)
+    card_mib = card_squeeze_mib(source)
+    if squeeze_mib is not None:
+        wanted = squeeze_mib
+    elif card_mib is not None:
+        wanted = card_mib
+    else:
+        wanted = SQUEEZE_DEFAULT_MIB
+    cards = {
+        "with": card_with_squeeze(source, wanted),
+        "without": card_with_squeeze(source, None),
+    }
+    plan: list[tuple[str, float | None]] = []
+    for _ in range(repeats):
+        for s in short_by:
+            plan += [("with", s), ("without", s)]
+    for _ in range(repeats):
+        plan += [("with", None), ("without", None)]
+    runs: list[dict[str, Any]] = []
+    for index, (arm, s) in enumerate(plan):
+        label = "no holder" if s is None else f"short by {s:g} GiB"
+        print(f"squeeze run {index + 1}/{len(plan)}: arm {arm}, {label}", flush=True)
+        if index:
+            time.sleep(SQUEEZE_BETWEEN_S)
+        runs.append(
+            squeeze_run(
+                sydrix_bin,
+                probe_bin,
+                model,
+                quant,
+                cards[arm],
+                arm=arm,
+                short_by=s,
+                out_dir=out_dir,
+                index=index,
+            )
+        )
+    verdict = squeeze_verdict(runs, short_by)
+    print(format_squeeze_runs(runs), flush=True)
+    return {
+        "scenario": "squeeze",
+        "passed": verdict["passed"],
+        "verdict": verdict["verdict"],
+        "reasons": verdict["reasons"],
+        "units": next((r["units"] for r in runs if r["units"]), None),
+        "squeeze_mib": wanted,
+        "short_by_gib": list(short_by),
+        "repeats": repeats,
+        "runs": runs,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="ADR-007 M6 anti-freeze stress suite")
     parser.add_argument(
@@ -1003,9 +1547,32 @@ def main() -> int:
         default=FLOOR_LEVELS,
         help=f"for floor, shares of the full headroom (default: {FLOOR_LEVELS})",
     )
+    parser.add_argument(
+        "--short-by",
+        default="0.1,0.3,0.5",
+        help="for squeeze, GiB the Mac is short by, comma-separated (default: 0.1,0.3,0.5)",
+    )
+    parser.add_argument(
+        "--repeats",
+        type=int,
+        default=3,
+        help="for squeeze, pairs of runs per shortage (default: 3)",
+    )
+    parser.add_argument(
+        "--squeeze-mib",
+        type=int,
+        help="for squeeze, squeeze_mib in place of the card's (default: the card's, else 2048)",
+    )
     parser.add_argument("--skip-build", action="store_true", help="reuse existing sydrix binary")
     args = parser.parse_args()
     levels = tuple(sorted((float(share) for share in args.levels.split(",")), reverse=True))
+    short_by = tuple(float(share) for share in args.short_by.split(",") if share.strip())
+    if not short_by or min(short_by) <= 0:
+        parser.error("--short-by needs shortages above 0 GiB")
+    if args.repeats < 1:
+        parser.error("--repeats must be at least 1")
+    if args.squeeze_mib is not None and args.squeeze_mib <= 0:
+        parser.error("--squeeze-mib must be above 0")
 
     selected: list[str] = []
     for tok in args.scenarios.split(","):
@@ -1041,6 +1608,7 @@ def main() -> int:
         "refusal": scenario_refusal,
         "release": scenario_release,
         "floor": scenario_floor,
+        "squeeze": scenario_squeeze,
     }
 
     results: list[dict[str, Any]] = []
@@ -1055,6 +1623,8 @@ def main() -> int:
             extra["ctx"] = args.ctx
         if name == "floor":
             extra["levels"] = levels
+        if name == "squeeze":
+            extra.update(short_by=short_by, repeats=args.repeats, squeeze_mib=args.squeeze_mib)
         r = handlers[name](
             sydrix_bin, probe_bin, args.model, choice["quant_used"], out_dir, **extra
         )
@@ -1067,6 +1637,8 @@ def main() -> int:
         r["git_dirty"] = git_dirty
         results.append(r)
         verdict = "PASS" if r["passed"] else "FAIL"
+        if r.get("verdict") == "invalid":
+            verdict = "INVALID"  # neither passed nor failed
         print(f"-> {name}: {verdict} on {r['units']}", flush=True)
         for reason in r.get("reasons", []):
             print(f"   reason: {reason}", flush=True)
@@ -1080,7 +1652,9 @@ def main() -> int:
     print(f"\nstress report: {report_path}")
     passed = sum(1 for r in results if r["passed"])
     print(f"this run: {passed}/{len(results)} passed")
-    return 0 if all(r["passed"] for r in results) else 1
+    if any(not r["passed"] and r.get("verdict") != "invalid" for r in results):
+        return 1
+    return 2 if any(r.get("verdict") == "invalid" for r in results) else 0
 
 
 if __name__ == "__main__":
