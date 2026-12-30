@@ -330,6 +330,7 @@ unsafe extern "C" {
     -> sdx_status;
 
     pub fn sdx_sampling_init(sampling: *mut sdx_sampling);
+    pub fn sdx_sampling_check(sampling: *const sdx_sampling) -> sdx_status;
     pub fn sdx_session_options_init(options: *mut sdx_session_options);
     pub fn sdx_session_create(
         model: *mut sdx_model,

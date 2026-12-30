@@ -269,7 +269,10 @@ typedef struct sdx_sampling {
 } sdx_sampling;
 
 void sdx_sampling_init(sdx_sampling* sampling);  /* greedy */
+sdx_status sdx_sampling_check(const sdx_sampling* sampling);
 ```
+
+`sdx_sampling_check` 用 `decode` 和 `generate` 的同一套规则检查取值，不合格时返回 `SDX_ERR_INVALID_ARGUMENT`，`sdx_last_error` 写明是哪一项、允许什么范围。它不需要 runtime，所以前端可以在加载模型之前拒绝一个请求，也不必把规则抄一遍。
 
 mask 先于温度和截断应用。处理顺序：mask → 重复惩罚（HF 式，history 中每个不同 token 只罚一次）→ `temperature == 0` 时取 argmax（并列取最小 id），否则温度 → top-k → top-p → min-p → 用 `seed` 初始化的 splitmix64 抽样。
 

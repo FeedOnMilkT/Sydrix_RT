@@ -348,6 +348,17 @@ void sdx_sampling_init(sdx_sampling* sampling) {
   sampling->seed = 0;
 }
 
+sdx_status sdx_sampling_check(const sdx_sampling* sampling) {
+  return guarded("sdx_sampling_check", [&]() -> sdx_status {
+    sdx_sampling s;
+    sdx_sampling_init(&s);
+    if (sampling == nullptr || !read_struct(sampling, s)) {
+      return invalid("sdx_sampling_check: null or struct_size too small (call sdx_sampling_init)");
+    }
+    return report(sydrix::sampling::validate(to_params(s)));
+  });
+}
+
 void sdx_session_options_init(sdx_session_options* options) {
   if (options == nullptr) {
     return;

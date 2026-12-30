@@ -6,7 +6,7 @@ English · [简体中文](CHANGELOG.zh-CN.md)
 
 ### C ABI
 
-- Added `sdx_session_prefill_while`. The version stays 7.
+- Added `sdx_session_prefill_while` and `sdx_sampling_check`. The version stays 7.
 
 ## 0.1.0-beta.1 — 2026-12-26
 
