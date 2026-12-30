@@ -32,7 +32,7 @@ Result<std::unique_ptr<Session>> Session::create(Model& model, const SessionOpti
   // ledger anything: the texts of the errors are made once the grant has returned.
   struct Found {
     StatePool::Sizing sized;
-    uint64_t available = 0;
+    resource::AdmissionView view;
     bool no_fit = false;  // not even the context that is the least to ask for fits
     bool yield = false;   // it would, without what the Neural Engine holds
   } found;
@@ -48,7 +48,7 @@ Result<std::unique_ptr<Session>> Session::create(Model& model, const SessionOpti
             return sized.status();
           }
           found.sized = sized.value();
-          found.available = v.available;
+          found.view = v;
           found.yield = sharing && found.sized.fit_context < std::max(1U, options.max_context);
           found.no_fit = !found.yield && !found.sized.fits;
           if (found.yield || found.no_fit) {
@@ -68,16 +68,18 @@ Result<std::unique_ptr<Session>> Session::create(Model& model, const SessionOpti
       return granted.status();
     }
     if (options.max_context == 0) {
-      return Status(Code::kOutOfMemory, "no memory left for a session (" + ledger.describe() + ")");
+      return ledger.refusal("a session", room.bytes, found.view);
     }
-    return Status(Code::kOutOfMemory,
-                  "max_context " + std::to_string(options.max_context) + " needs state " +
-                      resource::format_bytes(StatePool::state_bytes(plan, wanted)) + " (up to " +
-                      resource::format_bytes(plan.state_bytes_per_position) + " per position) + " +
-                      resource::format_bytes(StatePool::fixed_bytes(plan, wanted)) +
-                      " activations, but only " + resource::format_bytes(found.available) +
-                      " is available (" + ledger.describe() + "); at most " +
-                      std::to_string(found.sized.fit_context) + " positions fit");
+    const uint64_t state = StatePool::state_bytes(plan, wanted);
+    const uint64_t fixed = StatePool::fixed_bytes(plan, wanted);
+    const Status refused =
+        ledger.refusal("max_context " + std::to_string(options.max_context) + " (state " +
+                           resource::format_bytes(state) + ", up to " +
+                           resource::format_bytes(plan.state_bytes_per_position) +
+                           " per position, + activations " + resource::format_bytes(fixed) + ")",
+                       state + fixed, found.view);
+    return Status(refused.code(), refused.message() + "; at most " +
+                                      std::to_string(found.sized.fit_context) + " positions fit");
   }
   const StatePool::Shape shape = found.sized.shape;
   if (options.max_context > shape.max_ctx) {
