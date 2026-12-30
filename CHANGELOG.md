@@ -13,6 +13,16 @@ English · [简体中文](CHANGELOG.zh-CN.md)
 - `SIGTERM` and Ctrl-C end running answers, free the memory and exit with 0.
 - After a failure of the engine the next request loads the model again, and a stream that was cut off ends with an error.
 
+### Memory
+
+- **Changed:** when memory is a little short for Qwen3.5-4B, `serve` and `run` first ask macOS to compress memory of idle programs, as they do for Mellum and Ling, instead of refusing at once. No program is ended. `squeeze_mib` in the model card sets how much.
+- When a model or a conversation is refused for lack of memory, the numbers in the message add up. The headroom shown was the usual one, not the lower one that the decision was made with. If the watchdog stopped the growth, the message says why.
+
+### Development
+
+- `scripts/dev test` runs every suite even if one fails, and ends with a list of the tests that were skipped, and why.
+- GitHub runs lint and tests for every pull request.
+
 ### C ABI
 
 - Added `sdx_session_prefill_while` and `sdx_sampling_check`. The version stays 7.
