@@ -561,33 +561,8 @@ fn mellum_error_paths() -> TestResult {
 
 // ---- Ling: KDA + gated MLA, dense then MoE with a shared expert, f32 conv kernels ----
 
-const Q5_0_ID: u32 = 6;
 const F16: u32 = 1;
 const LING_FILE: &str = "Tiny-Ling-Q4_K_M.gguf";
-
-/// What llama.cpp's Q4_K_M mix does to Ling, in miniature: Q4_K, except attn_v (Q6_K in block
-/// 0), ffn_down and its shared expert (Q6_K except in block 2), the output (Q6_K) and the
-/// transposed `attn_k_b` (Q5_0).
-fn ling_q4_k_m(name: &str) -> u32 {
-    let block: u32 = name
-        .strip_prefix("blk.")
-        .and_then(|r| r.split('.').next())
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(0);
-    if name.contains("ffn_gate_inp") || name.contains("ssm_conv1d") {
-        0 // the router and the conv kernels stay F32
-    } else if name.contains("attn_k_b") {
-        Q5_0_ID
-    } else if name.contains("attn_v.weight") {
-        if block == 0 { Q6_K } else { Q4_K }
-    } else if name.contains("ffn_down") {
-        if block == 2 { Q4_K } else { Q6_K }
-    } else if name == "output.weight" {
-        Q6_K
-    } else {
-        Q4_K
-    }
-}
 
 fn write_ling_repos(
     root: &Path,
@@ -650,7 +625,7 @@ fn ling_gguf_converts_bit_exactly() -> TestResult {
     let (e, f, h) = (d.experts as usize, d.expert_ff as usize, d.hidden);
     let hd = d.heads * d.head_dim;
     let root = tmp("gguf-ling");
-    let raw = write_ling_repos(&root, d, &ling_q4_k_m)?;
+    let raw = write_ling_repos(&root, d, &TinyLing::q4_k_m)?;
     let out = root.join("out").join("q4_k_m.sdx");
     let report = convert(&ling_opts(&root, &out, None)?)?;
     assert_eq!(report.quant, "Q4_K_M");
@@ -826,7 +801,7 @@ fn ling_error_paths() -> TestResult {
         if name == "blk.1.ffn_up_shexp.weight" {
             Q8_0
         } else {
-            ling_q4_k_m(name)
+            TinyLing::q4_k_m(name)
         }
     };
     write_ling_repos(&root, d, &mixed)?;
@@ -839,7 +814,7 @@ fn ling_error_paths() -> TestResult {
         if name == "blk.0.ssm_conv1d_k.weight" {
             F16
         } else {
-            ling_q4_k_m(name)
+            TinyLing::q4_k_m(name)
         }
     };
     write_ling_repos(&root, d, &half_conv)?;

@@ -2,7 +2,8 @@
 //! the request names.
 //!
 //! The machine holds one model at a time. Another one is loaded only after the engine thread of the
-//! last has answered what it was already asked and has given its memory back.
+//! last has answered what it was already asked and has given its memory back. An engine thread that
+//! ended by itself, by a bug, is replaced in the same way when the next request comes.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -79,20 +80,22 @@ pub enum Refusal {
 /// the engine thread.
 pub type Loaded = OwnedMappedMutexGuard<Option<Worker>, Worker>;
 
+#[derive(Clone)]
 pub struct ModelHost {
     current: Arc<Mutex<Option<Worker>>>,
-    /// `None`: only the model that the server was started with.
-    models: Option<Arc<dyn Models>>,
+    models: Arc<dyn Models>,
+    /// The model that the server was started with, if it serves no other.
+    only: Option<Arc<ResolvedModel>>,
     profile: sydrix::Profile,
 }
 
 impl ModelHost {
-    /// Serves `worker` and nothing else.
-    pub fn fixed(worker: Worker) -> Self {
+    /// Serves `worker`, which was loaded with `options`, and nothing else.
+    pub fn fixed(worker: Worker, options: WorkerOptions) -> Self {
+        let profile = options.profile;
         Self {
-            current: Arc::new(Mutex::new(Some(worker))),
-            models: None,
-            profile: sydrix::Profile::default(),
+            profile,
+            ..Self::choosing(Arc::new(Store(options)), Some(worker))
         }
     }
 
@@ -100,14 +103,15 @@ impl ModelHost {
     pub fn on_demand(options: WorkerOptions) -> Self {
         Self {
             profile: options.profile,
-            ..Self::choosing(Arc::new(Store(options)))
+            ..Self::choosing(Arc::new(Store(options)), None)
         }
     }
 
-    fn choosing(models: Arc<dyn Models>) -> Self {
+    fn choosing(models: Arc<dyn Models>, only: Option<Worker>) -> Self {
         Self {
-            current: Arc::new(Mutex::new(None)),
-            models: Some(models),
+            only: only.as_ref().map(|w| Arc::clone(&w.model)),
+            current: Arc::new(Mutex::new(only)),
+            models,
             profile: sydrix::Profile::default(),
         }
     }
@@ -115,35 +119,49 @@ impl ModelHost {
     /// The model called `asked` (`<id>` or `<id>:<quant>`), or the loaded one if the request names
     /// none. If another one is loaded, that one goes first. Requests come in here in order.
     pub async fn model(&self, asked: Option<&str>) -> Result<Loaded, Refusal> {
+        let meant = |model: &ResolvedModel| asked.is_none_or(|name| model.is_called(name));
         let mut current = Arc::clone(&self.current).lock_owned().await;
         current = match OwnedMutexGuard::try_map(current, |w| {
-            w.as_mut()
-                .filter(|w| asked.is_none_or(|name| w.model.is_called(name)))
+            w.as_mut().filter(|w| w.is_running() && meant(&w.model))
         }) {
             Ok(loaded) => return Ok(loaded),
             Err(other) => other,
         };
-        let Some(asked) = asked.map(str::to_string) else {
-            return Err(Refusal::Unnamed);
+        let asked = asked.map(str::to_string);
+        // Known without a look into the store: the only model, or the one whose thread has ended.
+        let known = match (&self.only, asked) {
+            (Some(only), Some(asked)) if !meant(only) => {
+                let serves = only.card.model.id.clone();
+                return Err(Refusal::NotServed { asked, serves });
+            }
+            (Some(only), _) => Ok(Arc::clone(only)),
+            (None, asked) => match (current.as_ref().filter(|w| meant(&w.model)), asked) {
+                (Some(ended), _) => Ok(Arc::clone(&ended.model)),
+                (None, Some(asked)) => Err(asked),
+                (None, None) => return Err(Refusal::Unnamed),
+            },
         };
-        let Some(models) = self.models.clone() else {
-            let serves = current.as_ref().map(|w| w.model.card.model.id.clone());
-            return Err(Refusal::NotServed {
-                asked,
-                serves: serves.unwrap_or_default(),
-            });
-        };
+        let models = Arc::clone(&self.models);
         // The blocking task keeps the lock and runs to its end even if the client goes away
         // meanwhile. Otherwise the next request could load a second model next to this one.
         let switch = tokio::task::spawn_blocking(move || {
             let failed = |e: anyhow::Error| Refusal::Load(GenError::from_anyhow(&e));
-            let Some(model) = models.find(&asked).map_err(failed)? else {
-                return Err(Refusal::Unknown { asked });
+            let model = match known {
+                Ok(model) => Arc::unwrap_or_clone(model),
+                Err(asked) => match models.find(&asked).map_err(failed)? {
+                    Some(model) => model,
+                    None => return Err(Refusal::Unknown { asked }),
+                },
             };
             let last = current.take();
             let after_another = last.is_some();
             if let Some(last) = last {
-                eprintln!("leaving  {}", last.model.name);
+                let how = if last.is_running() {
+                    ""
+                } else {
+                    ", which failed"
+                };
+                eprintln!("leaving  {}{how}", last.model.name);
                 last.stop();
             }
             *current = Some(models.load(model, after_another).map_err(failed)?);
@@ -162,6 +180,14 @@ impl ModelHost {
         }
     }
 
+    /// Frees the memory of the loaded model for good, after what it was asked and after a load that
+    /// is under way. For a server that takes no more requests.
+    pub async fn stop(&self) {
+        if let Some(worker) = self.current.lock().await.take() {
+            let _ = tokio::task::spawn_blocking(move || worker.stop()).await;
+        }
+    }
+
     /// Name, file and context of every model that a request may name. A loaded model has the context
     /// that it really got; while one is being loaded, all have that of their cards.
     pub fn list(&self) -> anyhow::Result<Vec<Listed>> {
@@ -171,21 +197,18 @@ impl ModelHost {
             file: w.model.name.clone(),
             context: w.max_context,
         });
-        if self.models.is_none() {
-            return Ok(loaded.into_iter().collect());
+        let listed = |model: &ResolvedModel| match &loaded {
+            Some(l) if l.id == model.card.model.id => l.clone(),
+            _ => Listed {
+                context: model.card.profiles.get(self.profile).max_context,
+                id: model.card.model.id.clone(),
+                file: model.name.clone(),
+            },
+        };
+        match &self.only {
+            Some(only) => Ok(vec![listed(only)]),
+            None => Ok(card::available()?.iter().map(listed).collect()),
         }
-        let mut all = Vec::new();
-        for model in card::available()? {
-            all.push(match &loaded {
-                Some(l) if l.id == model.card.model.id => l.clone(),
-                _ => Listed {
-                    context: model.card.profiles.get(self.profile).max_context,
-                    id: model.card.model.id,
-                    file: model.name,
-                },
-            });
-        }
-        Ok(all)
     }
 }
 
@@ -204,6 +227,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::worker::Job;
 
     type Log = Arc<StdMutex<Vec<String>>>;
 
@@ -231,7 +255,9 @@ mod tests {
             note(&self.0, format!("ready {id}"));
             let log = Arc::clone(&self.0);
             Ok(Worker::with_thread(model, move |jobs| {
-                while jobs.recv().is_ok() {}
+                while let Ok(job) = jobs.recv() {
+                    assert!(!matches!(job, Job::Panic), "told to");
+                }
                 std::thread::sleep(Duration::from_millis(50));
                 note(&log, format!("gone {id}"));
             }))
@@ -240,7 +266,7 @@ mod tests {
 
     fn host() -> (Arc<ModelHost>, Log) {
         let log = Log::default();
-        let host = ModelHost::choosing(Arc::new(Fake(Arc::clone(&log))));
+        let host = ModelHost::choosing(Arc::new(Fake(Arc::clone(&log))), None);
         (Arc::new(host), log)
     }
 
@@ -318,8 +344,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_server_for_one_model_refuses_the_others() -> anyhow::Result<()> {
-        let worker = Worker::with_thread(ResolvedModel::named("a")?, |_| {});
-        let host = ModelHost::fixed(worker);
+        let fake = Fake(Log::default());
+        let worker = fake.load(ResolvedModel::named("a")?, false)?;
+        let host = ModelHost::choosing(Arc::new(fake), Some(worker));
         assert_eq!(ask(&host, None).await.ok().as_deref(), Some("a"));
         assert!(matches!(
             ask(&host, Some("b")).await,
@@ -327,5 +354,64 @@ mod tests {
         ));
         assert_eq!(host.list()?.len(), 1);
         Ok(())
+    }
+
+    /// The thread of the loaded model ends by a bug.
+    async fn kill(host: &ModelHost) {
+        if let Some(worker) = host.current.lock().await.as_ref() {
+            worker.kill();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_engine_that_failed_is_loaded_again() {
+        let (host, log) = host();
+        assert!(ask(&host, Some("a")).await.is_ok());
+        kill(&host).await;
+        assert_eq!(ask(&host, Some("a")).await.ok().as_deref(), Some("a"));
+        kill(&host).await;
+        // Without a name it is still the one that was loaded.
+        assert_eq!(ask(&host, None).await.ok().as_deref(), Some("a"));
+        kill(&host).await;
+        assert_eq!(ask(&host, Some("b")).await.ok().as_deref(), Some("b"));
+        let log = lines(&log);
+        let loads: Vec<_> = log.iter().filter(|l| l.starts_with("load")).collect();
+        assert_eq!(
+            loads,
+            [
+                "load a",
+                "load a after another",
+                "load a after another",
+                "load b after another"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_for_one_model_loads_it_again_too() -> anyhow::Result<()> {
+        let log = Log::default();
+        let fake = Fake(Arc::clone(&log));
+        let worker = fake.load(ResolvedModel::named("a")?, false)?;
+        let host = ModelHost::choosing(Arc::new(fake), Some(worker));
+        kill(&host).await;
+        assert_eq!(host.list()?.len(), 1);
+        assert_eq!(ask(&host, None).await.ok().as_deref(), Some("a"));
+        kill(&host).await;
+        assert!(matches!(
+            ask(&host, Some("b")).await,
+            Err(Refusal::NotServed { serves, .. }) if serves == "a"
+        ));
+        assert_eq!(ask(&host, Some("a:q4")).await.ok().as_deref(), Some("a"));
+        assert_eq!(lines(&log).iter().filter(|l| *l == "ready a").count(), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stopping_waits_until_the_model_is_gone() {
+        let (host, log) = host();
+        host.stop().await; // nothing is loaded
+        assert!(ask(&host, Some("a")).await.is_ok());
+        host.stop().await;
+        assert_eq!(lines(&log).last().map(String::as_str), Some("gone a"));
     }
 }

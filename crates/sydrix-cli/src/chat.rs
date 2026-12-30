@@ -254,13 +254,13 @@ pub fn serve(
             let worker = start_worker(&ModelArgs {
                 model,
                 quant,
-                options,
+                options: options.clone(),
             })?;
             eprintln!(
                 "serving  {} on http://{address}:{port}/v1",
                 worker.model.name
             );
-            ModelHost::fixed(worker)
+            ModelHost::fixed(worker, options)
         }
         None => {
             options.idle_release.get_or_insert(UNLOAD_AFTER);

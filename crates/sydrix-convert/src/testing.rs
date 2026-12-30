@@ -495,6 +495,33 @@ impl TinyLing {
         (i + 1).is_multiple_of(4)
     }
 
+    /// The GGML type of each matrix in what llama.cpp's Q4_K_M mix does to Ling, in miniature:
+    /// Q4_K, except attn_v (Q6_K in block 0), ffn_down and its shared expert (Q6_K except in block
+    /// 2), the output (Q6_K) and the transposed `attn_k_b` (Q5_0).
+    pub fn q4_k_m(name: &str) -> u32 {
+        const Q5_0: u32 = 6;
+        const Q4_K: u32 = 12;
+        const Q6_K: u32 = 14;
+        let block: u32 = name
+            .strip_prefix("blk.")
+            .and_then(|r| r.split('.').next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0);
+        if name.contains("ffn_gate_inp") || name.contains("ssm_conv1d") {
+            0 // the router and the conv kernels stay F32
+        } else if name.contains("attn_k_b") {
+            Q5_0
+        } else if name.contains("attn_v.weight") {
+            if block == 0 { Q6_K } else { Q4_K }
+        } else if name.contains("ffn_down") {
+            if block == 2 { Q4_K } else { Q6_K }
+        } else if name == "output.weight" {
+            Q6_K
+        } else {
+            Q4_K
+        }
+    }
+
     /// The base repo's HF `config.json` (as inclusionAI ships it, without `layer_types`).
     pub fn config(&self) -> serde_json::Value {
         // Two halves: one `json!` of this size exceeds the macro recursion limit.

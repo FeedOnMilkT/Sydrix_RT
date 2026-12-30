@@ -26,7 +26,9 @@ use sydrix::{
     ErrorKind, GenerateOptions, HostPolicy, LoadOptions, Runtime, RuntimeOptions, Sampling,
     SessionOptions, Verdict, WatchdogLevel,
 };
-use sydrix_chat::{CallGuide, ChatModel, Detokenizer, OutputEvent, OutputParser, RenderOptions};
+use sydrix_chat::{
+    CallGuide, ChatError, ChatModel, Detokenizer, OutputEvent, OutputParser, RenderOptions,
+};
 use sydrix_session_store::common_prefix;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -107,6 +109,8 @@ pub enum GenEvent {
 pub enum GenErrorKind {
     /// The prompt does not fit the session's context: the client's request is at fault.
     ContextOverflow,
+    /// So it is here: a value out of range, or messages that the model's template refuses.
+    InvalidRequest,
     /// The model or its session does not fit next to other programs right now: worth another try.
     OutOfMemory,
     /// Anything else that went wrong while serving the request.
@@ -126,6 +130,8 @@ impl GenError {
         let engine = e.downcast_ref::<sydrix::Error>().map(|e| e.kind);
         let kind = if e.downcast_ref::<ContextOverflow>().is_some() {
             GenErrorKind::ContextOverflow
+        } else if e.downcast_ref::<InvalidRequest>().is_some() {
+            GenErrorKind::InvalidRequest
         } else if engine == Some(sydrix::ErrorKind::OutOfMemory) {
             GenErrorKind::OutOfMemory
         } else {
@@ -172,6 +178,18 @@ impl std::fmt::Display for ContextOverflow {
 
 impl std::error::Error for ContextOverflow {}
 
+/// What is wrong with a request; carried like [`ContextOverflow`].
+#[derive(Debug)]
+struct InvalidRequest(String);
+
+impl std::fmt::Display for InvalidRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InvalidRequest {}
+
 pub(crate) enum Job {
     Chat(ChatRequest),
     Raw(RawRequest),
@@ -179,6 +197,20 @@ pub(crate) enum Job {
     Unload,
     /// The memory watchdog changed its level: wakes the engine thread when it is idle.
     Watchdog,
+    /// Ends the engine thread as a bug would.
+    #[cfg(test)]
+    Panic,
+}
+
+impl Job {
+    /// A request whose client has left before its turn came.
+    fn is_abandoned(&self) -> bool {
+        match self {
+            Self::Chat(req) => req.events.is_closed(),
+            Self::Raw(req) => req.events.is_closed(),
+            _ => false,
+        }
+    }
 }
 
 /// Handle to the engine thread, which ends when this is dropped.
@@ -276,6 +308,20 @@ impl Worker {
     pub fn unload(&self) {
         // A thread that has stopped holds nothing.
         let _ = self.jobs.send(Job::Unload);
+    }
+
+    /// Whether the engine thread is still there. It ends before the `Worker` does only by a bug.
+    pub fn is_running(&self) -> bool {
+        !self.thread.is_finished()
+    }
+
+    /// Ends the engine thread as a bug would, and waits for that.
+    #[cfg(test)]
+    pub(crate) fn kill(&self) {
+        let _ = self.jobs.send(Job::Panic);
+        while self.is_running() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// Ends the engine thread and waits until its memory and the GPU slot are free. It answers the
@@ -503,6 +549,8 @@ impl EngineThread {
                         },
                     };
                     let (events, result) = match job {
+                        // Its prompt would take the place of a conversation that goes on.
+                        job if job.is_abandoned() => continue,
                         Job::Chat(req) => {
                             let events = req.events.clone();
                             (events, state.chat_job(req, cache.as_mut()))
@@ -512,12 +560,17 @@ impl EngineThread {
                             (events, state.raw_job(req, cache.as_mut()))
                         }
                         Job::Unload | Job::Watchdog => continue,
+                        #[cfg(test)]
+                        Job::Panic => panic!("told to"),
                     };
                     if let Err(e) = result {
                         let error = GenError::from_anyhow(&e);
-                        // An oversized prompt is rejected before the session is touched, so
-                        // the cached prefix stays valid for the next request.
-                        if error.kind != GenErrorKind::ContextOverflow {
+                        // A request at fault is refused before the session is touched, so the
+                        // cached prefix stays valid for the next one.
+                        if !matches!(
+                            error.kind,
+                            GenErrorKind::ContextOverflow | GenErrorKind::InvalidRequest
+                        ) {
                             state.history.clear();
                             let _ = state.session.truncate(0);
                         }
@@ -650,6 +703,7 @@ fn next_job(jobs: &Receiver<Job>) -> Option<Job> {
     loop {
         match jobs.recv().ok()? {
             Job::Watchdog => {}
+            job if job.is_abandoned() => {}
             job => return Some(job),
         }
     }
@@ -669,7 +723,7 @@ fn send_job_error(job: Job, e: &anyhow::Error) {
     let events = match job {
         Job::Chat(req) => req.events,
         Job::Raw(req) => req.events,
-        Job::Unload | Job::Watchdog => return,
+        _ => return,
     };
     let _ = events.send(GenEvent::Error(GenError::from_anyhow(e)));
 }
@@ -692,7 +746,11 @@ impl State<'_, '_> {
         req: ChatRequest,
         cache: Option<&mut SessionCache>,
     ) -> anyhow::Result<()> {
-        let reply = self.chat.start_reply(&req.messages, &req.render)?;
+        let reply = (self.chat.start_reply(&req.messages, &req.render)).map_err(|e| match e {
+            // Templates refuse what they cannot write, such as a conversation without a user.
+            ChatError::Template(_) => InvalidRequest(e.to_string()).into(),
+            e => anyhow::Error::from(e),
+        })?;
         let (mut parser, guide) = (reply.parser, reply.guide);
         let settled = if self.recurrent {
             (self.chat).settled_tokens(&req.messages, &req.render, &reply.prompt)?
@@ -732,8 +790,9 @@ impl State<'_, '_> {
         mut cache: Option<&mut SessionCache>,
     ) -> anyhow::Result<()> {
         if prompt.is_empty() {
-            anyhow::bail!("empty prompt");
+            return Err(InvalidRequest("empty prompt".into()).into());
         }
+        (params.sampling.check()).map_err(|e| InvalidRequest(e.message))?;
         if prompt.len() >= self.max_context {
             return Err(ContextOverflow {
                 prompt_tokens: prompt.len(),
@@ -764,20 +823,26 @@ impl State<'_, '_> {
             let prefill = Instant::now();
             let (first, rest) = prompt[keep..].split_at(settled.saturating_sub(keep));
             let mut parts = [first, rest].into_iter().filter(|part| !part.is_empty());
-            if let Err(e) = parts.try_for_each(|part| self.session.prefill(part)) {
-                if e.kind == ErrorKind::MemoryPressure {
-                    self.history.clear();
-                    usage.cached_tokens = keep as u32;
-                    usage.prefill_seconds = t0.elapsed().as_secs_f64();
-                    let _ = events.send(GenEvent::Done {
-                        finish: FinishReason::MemoryPressure,
-                        usage,
-                    });
-                    return Ok(());
-                }
-                return Err(e.into());
+            let result = parts.try_for_each(|part| {
+                (self.session.prefill_while(part, || !events.is_closed())).map(drop)
+            });
+            // However far it got: that much of the prompt is in the engine, and the next request can
+            // go on from there.
+            let done = self.session.n_tokens();
+            self.history.clear();
+            self.history.extend_from_slice(&prompt[..done]);
+            let ended = match result {
+                Err(e) if e.kind == ErrorKind::MemoryPressure => Some(FinishReason::MemoryPressure),
+                Err(e) => return Err(e.into()),
+                Ok(()) if done < prompt.len() => Some(FinishReason::Cancelled),
+                Ok(()) => None,
+            };
+            if let Some(finish) = ended {
+                usage.cached_tokens = keep as u32;
+                usage.prefill_seconds = t0.elapsed().as_secs_f64();
+                let _ = events.send(GenEvent::Done { finish, usage });
+                return Ok(());
             }
-            self.history.extend_from_slice(&prompt[keep..]);
             if let Some(cache) = cache.as_mut() {
                 cache.note_prefill(prompt.len() - keep, prefill.elapsed());
             }
@@ -923,6 +988,7 @@ impl State<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{self, Tiny};
 
     #[test]
     fn context_overflow_is_told_apart_from_other_errors() {
@@ -999,6 +1065,140 @@ mod tests {
         assert!(tx.send(Job::Watchdog).is_ok());
         drop(tx);
         assert!(next_request(&rx).is_none());
+    }
+
+    fn chat_request(
+        messages: &serde_json::Value,
+        sampling: Sampling,
+        events: UnboundedSender<GenEvent>,
+    ) -> anyhow::Result<ChatRequest> {
+        Ok(ChatRequest {
+            messages: serde_json::from_value(messages.clone())?,
+            render: RenderOptions {
+                add_generation_prompt: true,
+                ..RenderOptions::default()
+            },
+            params: GenParams {
+                sampling,
+                max_tokens: Some(8),
+                stop: Vec::new(),
+            },
+            events,
+        })
+    }
+
+    fn user(text: &str) -> serde_json::Value {
+        serde_json::json!([{"role": "user", "content": text}])
+    }
+
+    /// The answer, without its text's meaning, or why there is none.
+    fn answer(
+        worker: &Worker,
+        messages: &serde_json::Value,
+        sampling: Sampling,
+    ) -> anyhow::Result<Result<(String, Usage), GenError>> {
+        let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        worker.chat(chat_request(messages, sampling, events)?)?;
+        let mut said = String::new();
+        loop {
+            match rx.blocking_recv().context("the engine thread is gone")? {
+                GenEvent::Started => {}
+                GenEvent::Output(output) => said += &format!("{output:?}"),
+                GenEvent::Done { usage, .. } => return Ok(Ok((said, usage))),
+                GenEvent::Error(e) => return Ok(Err(e)),
+            }
+        }
+    }
+
+    const KINDS: [Tiny; 2] = [Tiny::Attention, Tiny::Recurrent];
+
+    #[test]
+    fn a_wrong_request_is_refused_and_leaves_the_conversation_in_the_cache() -> anyhow::Result<()> {
+        for kind in KINDS {
+            let worker = testing::worker(kind)?;
+            let talk = user(&"Tell me about the sea. ".repeat(40));
+            let greedy = Sampling::default();
+            let (said, first) = answer(&worker, &talk, greedy)?.map_err(anyhow::Error::msg)?;
+            assert_eq!(first.cached_tokens, 0);
+            let wrong = [
+                (
+                    &talk,
+                    Sampling {
+                        top_p: 0.0,
+                        temperature: 1.0,
+                        ..greedy
+                    },
+                    "top_p",
+                ),
+                (
+                    &talk,
+                    Sampling {
+                        temperature: -1.0,
+                        ..greedy
+                    },
+                    "temperature",
+                ),
+                (
+                    &user("Something else"),
+                    Sampling {
+                        min_p: 2.0,
+                        ..greedy
+                    },
+                    "min_p",
+                ),
+                (&serde_json::json!([]), greedy, "no messages"),
+            ];
+            for (messages, sampling, why) in wrong {
+                let refused = answer(&worker, messages, sampling)?.err().context(why)?;
+                assert_eq!(refused.kind, GenErrorKind::InvalidRequest, "{refused}");
+                assert!(refused.message.contains(why), "{refused}");
+                let (again, usage) = answer(&worker, &talk, greedy)?.map_err(anyhow::Error::msg)?;
+                assert_eq!(again, said, "{kind:?} after {why}");
+                // With recurrent layers perhaps not the few tokens that begin the reply.
+                let read = usage.prompt_tokens - usage.cached_tokens;
+                assert!(read < 16, "{kind:?} after {why}: {read} tokens again");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_request_whose_client_left_the_queue_does_nothing() -> anyhow::Result<()> {
+        let worker = testing::worker(Tiny::Attention)?;
+        let talk = user(&"Tell me about the sea. ".repeat(40));
+        let greedy = Sampling::default();
+        answer(&worker, &talk, greedy)?.map_err(anyhow::Error::msg)?;
+        let (events, rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(rx);
+        worker.chat(chat_request(&user(&"other ".repeat(500)), greedy, events)?)?;
+        let (_, usage) = answer(&worker, &talk, greedy)?.map_err(anyhow::Error::msg)?;
+        assert_eq!(usage.cached_tokens, usage.prompt_tokens);
+        Ok(())
+    }
+
+    #[test]
+    fn a_prompt_that_was_given_up_goes_on_where_it_stopped() -> anyhow::Result<()> {
+        let long = user(&"The quick brown fox jumps over the lazy dog. ".repeat(300));
+        let greedy = Sampling::default();
+        for kind in KINDS {
+            let (expected, whole) =
+                answer(&testing::worker(kind)?, &long, greedy)?.map_err(anyhow::Error::msg)?;
+            let worker = testing::worker(kind)?;
+            let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            worker.chat(chat_request(&long, greedy, events)?)?;
+            assert!(matches!(rx.blocking_recv(), Some(GenEvent::Started)));
+            std::thread::sleep(Duration::from_secs_f64(whole.prefill_seconds / 4.0));
+            drop(rx);
+            // Wherever it stopped, the answer is the one that it would have been.
+            let (said, usage) = answer(&worker, &long, greedy)?.map_err(anyhow::Error::msg)?;
+            assert_eq!(said, expected, "{kind:?}");
+            assert!(usage.cached_tokens > 0, "{kind:?}: nothing was kept");
+            assert!(
+                usage.cached_tokens < usage.prompt_tokens,
+                "{kind:?}: it was not given up"
+            );
+        }
+        Ok(())
     }
 
     /// What this process holds, as the engine told the other processes; 0 when it holds nothing.
