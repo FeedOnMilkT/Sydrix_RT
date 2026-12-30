@@ -9,6 +9,7 @@ English · [简体中文](CHANGELOG.zh-CN.md)
 - A client that leaves no longer keeps the model busy: the processing of its prompt stops, and what is done of it stays in the cache.
 - A request with a wrong value is refused with `400` and no longer clears the cache of the conversation before it.
 - **Changed:** fields that the server does not support and that would change the answer, such as `response_format` with a JSON schema or `tool_choice: "required"`, are refused with `400`. They used to be ignored.
+- **Changed:** requests from web pages of other sites and under unknown host names are refused with `403`. `--allow-host` lets the name of a proxy through.
 - `SIGTERM` and Ctrl-C end running answers, free the memory and exit with 0.
 - After a failure of the engine the next request loads the model again, and a stream that was cut off ends with an error.
 

@@ -241,13 +241,15 @@ pub fn all_models(profile: sydrix::Profile) -> anyhow::Result<Vec<ModelArgs>> {
 /// How long a model that a request loaded stays without another request.
 const UNLOAD_AFTER: Duration = Duration::from_secs(5 * 60);
 
-/// Serves `model`, or without one whatever the requests name, one model at a time.
+/// Serves `model`, or without one whatever the requests name, one model at a time. `names`: what
+/// the server is called besides `address`.
 pub fn serve(
     model: Option<String>,
     quant: Option<String>,
     mut options: WorkerOptions,
     address: &str,
     port: u16,
+    names: &[String],
 ) -> anyhow::Result<()> {
     let models = match model {
         Some(model) => {
@@ -281,5 +283,5 @@ pub fn serve(
         .enable_all()
         .build()
         .context("starting tokio")?;
-    rt.block_on(sydrix_server::api::serve(models, address, port))
+    rt.block_on(sydrix_server::api::serve(models, address, port, names))
 }

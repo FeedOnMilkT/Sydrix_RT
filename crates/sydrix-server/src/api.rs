@@ -30,6 +30,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::sync::watch;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
+use crate::gate::Gate;
 use crate::host::{ModelHost, Refusal};
 use crate::worker::{
     ChatRequest, FinishReason, GenError, GenErrorKind, GenEvent, GenParams, Usage,
@@ -37,6 +38,7 @@ use crate::worker::{
 
 struct AppState {
     host: ModelHost,
+    gate: Gate,
     next_id: AtomicU64,
     /// Programs that hold `/sydrix/presence` open.
     present: AtomicUsize,
@@ -49,9 +51,10 @@ struct AppState {
 const COMES_BACK: Duration = Duration::from_secs(3);
 
 /// The server gives up all replies once the sender of `closing` is gone.
-fn router(models: ModelHost, closing: watch::Receiver<()>) -> Router {
+fn router(models: ModelHost, gate: Gate, closing: watch::Receiver<()>) -> Router {
     let state = Arc::new(AppState {
         host: models,
+        gate,
         next_id: AtomicU64::new(1),
         present: AtomicUsize::new(0),
         closing,
@@ -67,8 +70,11 @@ fn router(models: ModelHost, closing: watch::Receiver<()>) -> Router {
         .with_state(state)
 }
 
-/// Answers for as long as the server runs.
+/// Answers what the gate lets in, for as long as the server runs.
 async fn admit(State(state): State<Arc<AppState>>, request: Request, next: Next) -> Response {
+    if let Some(why) = state.gate.refusal(request.headers()) {
+        return error(StatusCode::FORBIDDEN, why);
+    }
     let mut closing = state.closing.clone();
     tokio::select! {
         response = next.run(request) => response,
@@ -96,9 +102,15 @@ impl Signals {
     }
 }
 
-/// Serves on `address` until a signal comes. Then what is being answered is given up, and this
-/// returns once the memory of the model is free. A second signal does not wait for that.
-pub async fn serve(models: ModelHost, address: &str, port: u16) -> anyhow::Result<()> {
+/// Serves on `address`, also under `names` (see [`Gate`]), until a signal comes. Then what is being
+/// answered is given up, and this returns once the memory of the model is free. A second signal
+/// does not wait for that.
+pub async fn serve(
+    models: ModelHost,
+    address: &str,
+    port: u16,
+    names: &[String],
+) -> anyhow::Result<()> {
     let mut signals = Signals::new()?;
     let listener = tokio::net::TcpListener::bind((address, port)).await?;
     let asked_to_stop = async move {
@@ -109,7 +121,7 @@ pub async fn serve(models: ModelHost, address: &str, port: u16) -> anyhow::Resul
             std::process::exit(1);
         });
     };
-    serve_until(asked_to_stop, listener, models).await
+    serve_until(asked_to_stop, listener, models, Gate::new(address, names)).await
 }
 
 /// How long the clients have to take their last bytes.
@@ -119,11 +131,12 @@ async fn serve_until(
     asked_to_stop: impl Future<Output = ()> + Send + 'static,
     listener: tokio::net::TcpListener,
     models: ModelHost,
+    gate: Gate,
 ) -> anyhow::Result<()> {
     let (open, closing) = watch::channel(());
     let mut closed = closing.clone();
-    let served =
-        axum::serve(listener, router(models.clone(), closing)).with_graceful_shutdown(async move {
+    let served = axum::serve(listener, router(models.clone(), gate, closing))
+        .with_graceful_shutdown(async move {
             asked_to_stop.await;
             drop(open);
         });
@@ -951,6 +964,7 @@ mod tests {
         let (open, closing) = watch::channel(());
         let state = AppState {
             host: ModelHost::fixed(worker, crate::worker::WorkerOptions::default()),
+            gate: Gate::default(),
             next_id: AtomicU64::new(1),
             present: AtomicUsize::new(0),
             closing,
@@ -1040,7 +1054,8 @@ mod tests {
         let stopped = async {
             let _ = stopped.await;
         };
-        let done = tokio::spawn(serve_until(stopped, listener, host.clone()));
+        let gate = Gate::new("127.0.0.1", &[]);
+        let done = tokio::spawn(serve_until(stopped, listener, host.clone(), gate));
         Ok(Served {
             address,
             stop,
@@ -1147,6 +1162,26 @@ mod tests {
         ] {
             let (status, reply) = server.ask("", &question(&more)).await?;
             assert_eq!(status, 200, "{more}: {reply}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn web_pages_get_no_answer() -> anyhow::Result<()> {
+        let server = served().await?;
+        let body = question(&json!({}));
+        for headers in [
+            "Host: evil.example\r\n",
+            "Origin: https://evil.example\r\nContent-Type: text/plain\r\n",
+            "Origin: null\r\n",
+            "Sec-Fetch-Site: cross-site\r\n",
+        ] {
+            let (status, reply) = server.ask(headers, &body).await?;
+            assert_eq!(status, 403, "{headers}: {reply}");
+        }
+        for headers in ["", "Origin: http://localhost:3000\r\n"] {
+            let (status, reply) = server.ask(headers, &body).await?;
+            assert_eq!(status, 200, "{headers}: {reply}");
         }
         Ok(())
     }

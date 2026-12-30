@@ -19,6 +19,8 @@ sydrix serve qwen3.5-4b      # one model, loaded right away
 
 The server listens on `http://127.0.0.1:8765`. It has **no authentication**: keep it on the local address, and put a proxy with access control in front of it if other machines have to reach it.
 
+Web pages cannot use it: a request is refused with `403` if it comes from a page of another site, or under a host name that the server does not know. Pages served from this Mac (`http://localhost:…`) are let through. If a proxy passes on its own name, allow it with `--allow-host <name>`.
+
 Ctrl-C and `SIGTERM` stop the server: running answers end with an error, and the memory is freed. A second signal ends it at once.
 
 ## When models are loaded
@@ -40,6 +42,7 @@ Useful options:
 | `--ane off` | GPU alone |
 | `--session-cache` | keeps conversations on disk, so that they continue without a new prefill after a restart. Not encrypted. Only for models without recurrent state, which are Mellum and Qwen3 |
 | `--host`, `--port` | another address |
+| `--allow-host <name>` | another name by which clients reach the server, such as a proxy's; can be given more than once |
 
 ## API
 
@@ -63,6 +66,7 @@ In a stream, a tool call comes in pieces, as from OpenAI: the first has its `id`
 | :--- | :--- |
 | `400` | something in the request is wrong or not supported; the message names it |
 | `400`, `context_length_exceeded` | the conversation is longer than the context |
+| `403` | the request comes from a web page of another site, or under an unknown host name; see `--allow-host` |
 | `404`, `model_not_found` | no such model here, or the server was started for another one |
 | `503` with `Retry-After` | not enough memory at the moment, or the engine failed; try again |
 | `503`, "the server is stopping" | it was told to stop |
