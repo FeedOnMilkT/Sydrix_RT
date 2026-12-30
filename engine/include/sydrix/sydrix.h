@@ -180,6 +180,11 @@ typedef struct sdx_sampling {
 
 void sdx_sampling_init(sdx_sampling* sampling); /* greedy */
 
+/* SDX_ERR_INVALID_ARGUMENT if decode and generate would refuse these values; sdx_last_error says
+ * which one and what it may be. Needs no runtime, so a request can be checked before its model is
+ * loaded. */
+sdx_status sdx_sampling_check(const sdx_sampling* sampling);
+
 void sdx_session_options_init(sdx_session_options* options);
 sdx_status sdx_session_create(sdx_model* model, const sdx_session_options* options /* NULL ok */,
                               sdx_session** out_session);

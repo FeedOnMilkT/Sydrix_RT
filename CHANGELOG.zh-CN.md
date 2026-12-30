@@ -6,7 +6,7 @@
 
 ### C ABI
 
-- 新增 `sdx_session_prefill_while`。版本号仍是 7。
+- 新增 `sdx_session_prefill_while` 和 `sdx_sampling_check`。版本号仍是 7。
 
 ## 0.1.0-beta.1 — 2026-12-26
 

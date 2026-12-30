@@ -72,6 +72,12 @@ impl Default for Sampling {
 }
 
 impl Sampling {
+    /// `ErrorKind::InvalidArgument`, naming the value, if `decode` and `generate` would refuse it.
+    pub fn check(&self) -> Result<()> {
+        // SAFETY: the pointer is valid for the call.
+        check(unsafe { sys::sdx_sampling_check(&self.to_raw()) })
+    }
+
     fn to_raw(self) -> sys::sdx_sampling {
         let mut s = sys::sdx_sampling::default();
         // SAFETY: s is a valid, writable sdx_sampling.

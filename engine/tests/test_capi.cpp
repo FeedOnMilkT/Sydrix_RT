@@ -73,6 +73,19 @@ TEST_CASE("capi: GPU selftest kernel") {
   sdx_runtime_destroy(rt);
 }
 
+TEST_CASE("capi: sampling values are checked without a runtime") {
+  sdx_sampling s;
+  sdx_sampling_init(&s);
+  CHECK(sdx_sampling_check(&s) == SDX_OK);
+  CHECK(sdx_sampling_check(nullptr) == SDX_ERR_INVALID_ARGUMENT);
+  s.top_p = 0.0F;
+  CHECK(sdx_sampling_check(&s) == SDX_ERR_INVALID_ARGUMENT);
+  CHECK(std::strstr(sdx_last_error(), "top_p") != nullptr);
+  s.top_p = 1.0F;
+  s.struct_size = 4;
+  CHECK(sdx_sampling_check(&s) == SDX_ERR_INVALID_ARGUMENT);
+}
+
 // sdx_session_prefill_while on a session that may have any history: leaves it empty.
 static void check_prefill_while(sdx_session* s, const std::vector<int32_t>& tokens) {
   size_t done = 99;
