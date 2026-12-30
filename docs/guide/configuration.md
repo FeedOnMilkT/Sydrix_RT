@@ -46,12 +46,12 @@ max_context = 8192
 
 `sydrix check <model>` tells you whether a card is right. A misspelt name in `[model]` or `[profiles]` is an error, not a silent default.
 
-Two more settings of a profile exist for models that need nearly the whole machine:
+Two more settings of a profile help a model to start when memory is short:
 
 | Setting | Meaning |
 | :--- | :--- |
-| `min_headroom_mib` | the least memory left to the system when the model needs the rest. The default with 16 GB is 1 GiB. Lower means that a larger model starts, and that the Mac is closer to stalling. |
-| `squeeze_mib` | before loading, ask macOS to compress up to this much memory of idle programs. No program is ended. |
+| `min_headroom_mib` | the least memory left to the system when the model needs the rest. The default with 16 GB is 1 GiB. Lower means that a larger model starts, and that the Mac is closer to stalling: only for models that need nearly the whole machine. |
+| `squeeze_mib` | when memory is short, `serve` and `run` first ask macOS to compress up to this much memory of idle programs. No program is ended, and with enough memory nothing happens. |
 
 ## Profiles
 
