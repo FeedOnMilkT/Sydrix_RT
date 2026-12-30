@@ -158,7 +158,8 @@ uint32_t Session::layers_per_cb(const GpuPacer::Pass& pass) const {
   return pacer_.layers_per_cb(pass, model_.runtime().max_command_buffer_us() * 1e-6);
 }
 
-void Session::record_timing(const GpuPacer::Pass& pass, const backends::metal::GpuTiming& timing) {
+void Session::record_timing(const GpuPacer::Pass& pass, const backends::metal::GpuTiming& timing,
+                            bool whole) {
   auto& rt = model_.runtime();
   auto& stats = rt.stats();
   stats.gpu_seconds += timing.gpu_seconds - timing.event_wait_seconds;
@@ -167,7 +168,7 @@ void Session::record_timing(const GpuPacer::Pass& pass, const backends::metal::G
   stats.max_cb_gpu_seconds = std::max(stats.max_cb_gpu_seconds, timing.max_cb_gpu_seconds);
   stats.cb_gap_seconds += timing.cb_gap_seconds;
   stats.command_buffer_count += timing.cb_count;
-  if (pacer_.observe(pass, timing, rt.max_command_buffer_us() * 1e-6)) {
+  if (whole && pacer_.observe(pass, timing, rt.max_command_buffer_us() * 1e-6)) {
     log::warn("GPU watchdog: command buffer took " +
               std::to_string(static_cast<uint64_t>(timing.max_cb_gpu_seconds * 1e3)) +
               " ms (limit " + std::to_string(rt.max_command_buffer_us() / 1000) + " ms" +
@@ -205,7 +206,8 @@ Status Session::pressure_error(const char* what) const {
           std::string(what) + ": " + std::string(model_.runtime().watchdog().state().reason)};
 }
 
-Status Session::forward(std::span<const int32_t> tokens, Logits logits, const Step& step) {
+Status Session::forward(std::span<const int32_t> tokens, Logits logits, const Step& step,
+                        GoOn* go_on) {
   const auto& [_, products, product_set] = step;
   const auto& st = pool_->gpu_state();
   const auto rows = static_cast<uint32_t>(tokens.size());
@@ -224,6 +226,7 @@ Status Session::forward(std::span<const int32_t> tokens, Logits logits, const St
   if (products != nullptr) {
     options.products = products.get();
     options.product_set = product_set;
+    options.go_on = go_on;
     options.chunk_rows =
         tap_ != nullptr ? products->tokens(product_set) : products->chunk_rows(product_set, rows);
     pass = {
@@ -247,7 +250,7 @@ Status Session::forward(std::span<const int32_t> tokens, Logits logits, const St
   if (products != nullptr) {
     model_.runtime().stats().ane_seconds += products->take_busy_seconds();
   }
-  record_timing(pass, timing);
+  record_timing(pass, timing, /*whole=*/s.is_ok() || go_on == nullptr || !go_on->said_no());
   if (!s.is_ok()) {
     carry_.drop_after(pos0);
     return s;
@@ -302,7 +305,7 @@ Session::Step Session::next_pass(size_t remaining) const {
   return shared;
 }
 
-Status Session::prefill(std::span<const int32_t> tokens) {
+Status Session::prefill(std::span<const int32_t> tokens, GoOn go_on) {
   if (auto s = check_state(); !s.is_ok()) {
     return s;
   }
@@ -310,25 +313,29 @@ Status Session::prefill(std::span<const int32_t> tokens) {
     return s;
   }
   const double t0 = core::monotonic_seconds();
-  if (auto s = run_prompt(tokens); !s.is_ok()) {
+  const size_t before = history_.size();
+  if (auto s = run_prompt(tokens, go_on); !s.is_ok()) {
     return s;
   }
-  carry_.mark(history_.size());
+  const size_t done = history_.size() - before;
+  if (done == tokens.size()) {  // nobody comes back to where a prompt was given up
+    carry_.mark(history_.size());
+  }
   auto& stats = model_.runtime().stats();
-  stats.prefill_tokens += tokens.size();
+  stats.prefill_tokens += done;
   stats.prefill_seconds += core::monotonic_seconds() - t0;
   return Status::ok();
 }
 
-Status Session::run_prompt(std::span<const int32_t> tokens) {
-  for (size_t i = 0; i < tokens.size();) {
+Status Session::run_prompt(std::span<const int32_t> tokens, GoOn go_on) {
+  for (size_t i = 0; i < tokens.size() && go_on.ask();) {
     if (auto s = wait_out_pressure(); !s.is_ok()) {
       return s;
     }
     const Step step = next_pass(tokens.size() - i);
     const Logits logits = i + step.tokens == tokens.size() ? Logits::kLast : Logits::kNone;
-    if (auto s = forward(tokens.subspan(i, step.tokens), logits, step); !s.is_ok()) {
-      return s;
+    if (auto s = forward(tokens.subspan(i, step.tokens), logits, step, &go_on); !s.is_ok()) {
+      return go_on.said_no() ? Status::ok() : s;
     }
     i += step.tokens;
   }

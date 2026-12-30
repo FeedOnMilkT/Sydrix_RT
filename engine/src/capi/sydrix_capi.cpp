@@ -393,6 +393,36 @@ sdx_status sdx_session_prefill(sdx_session* session, const int32_t* tokens, size
   });
 }
 
+sdx_status sdx_session_prefill_while(sdx_session* session, const int32_t* tokens, size_t n_tokens,
+                                     sdx_go_on_fn go_on, void* user, size_t* out_n_tokens) {
+  if (out_n_tokens != nullptr) {
+    *out_n_tokens = 0;
+  }
+  return guarded("sdx_session_prefill_while", [&]() -> sdx_status {
+    if (session == nullptr || (tokens == nullptr && n_tokens != 0) || out_n_tokens == nullptr) {
+      return invalid("sdx_session_prefill_while: null argument");
+    }
+    struct Asked {
+      sdx_go_on_fn go_on;
+      void* user;
+    } asked{go_on, user};
+    sydrix::runtime::GoOn ask;
+    if (go_on != nullptr) {
+      ask = {[](void* p) {
+               const auto* a = static_cast<const Asked*>(p);
+               return a->go_on(a->user) != 0;
+             },
+             &asked};
+    }
+    auto& s = *session->impl;
+    const size_t before = s.n_tokens();
+    const auto status = s.prefill(std::span<const int32_t>(tokens, n_tokens), ask);
+    // At L3 the engine has released the state, and nothing is left of what was there before either.
+    *out_n_tokens = s.n_tokens() > before ? s.n_tokens() - before : 0;
+    return report(status);
+  });
+}
+
 sdx_status sdx_session_decode(sdx_session* session, const sdx_sampling* sampling,
                               const uint32_t* allowed_mask, size_t mask_words, int32_t* out_token) {
   return guarded("sdx_session_decode", [&]() -> sdx_status {

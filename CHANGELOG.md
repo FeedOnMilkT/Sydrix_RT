@@ -2,6 +2,12 @@
 
 English · [简体中文](CHANGELOG.zh-CN.md)
 
+## Unreleased
+
+### C ABI
+
+- Added `sdx_session_prefill_while`. The version stays 7.
+
 ## 0.1.0-beta.1 — 2026-12-26
 
 The first public version. Written for and measured on an M2 Pro with 16 GB.

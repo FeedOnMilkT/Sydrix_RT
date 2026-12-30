@@ -121,8 +121,10 @@ class Session {
   Session(const Session&) = delete;
   Session& operator=(const Session&) = delete;
 
-  // kContextFull leaves the session unchanged; kInvalidArgument for out-of-vocab ids.
-  Status prefill(std::span<const int32_t> tokens);
+  // kContextFull leaves the session unchanged; kInvalidArgument for out-of-vocab ids. Once `go_on`
+  // says no, the tokens of the passes that are done are in the session and the others are not; as
+  // after truncate(), the next draw computes the logits of the last one.
+  Status prefill(std::span<const int32_t> tokens, GoOn go_on = {});
 
   // Teacher-forced evaluation: like prefill, but computes logits for every token and hands them
   // to `fn` chunk by chunk (needs max_logit_rows > 1 for efficiency).
@@ -218,8 +220,9 @@ class Session {
   [[nodiscard]] Status pressure_error(const char* what) const;
   Status wait_out_pressure();
   [[nodiscard]] uint32_t layers_per_cb(const GpuPacer::Pass& pass) const;
-  // Adds a finished pass to the statistics and lets the pacer learn from it.
-  void record_timing(const GpuPacer::Pass& pass, const backends::metal::GpuTiming& timing);
+  // Adds a pass to the statistics and, if it ran to its end, lets the pacer learn from it.
+  void record_timing(const GpuPacer::Pass& pass, const backends::metal::GpuTiming& timing,
+                     bool whole = true);
   // The next pass of a prefill with `remaining` tokens left, and what shares it.
   struct Step {
     size_t tokens = 0;
@@ -231,9 +234,11 @@ class Session {
   [[nodiscard]] Step product_pass(size_t remaining) const;
   [[nodiscard]] Step next_pass(size_t remaining) const;
   // One pass over all `tokens`, shared as `step` says.
-  Status forward(std::span<const int32_t> tokens, Logits logits, const Step& step);
+  // An error after `go_on` has said no is the pass that was given up; the session is as before it.
+  Status forward(std::span<const int32_t> tokens, Logits logits, const Step& step,
+                 GoOn* go_on = nullptr);
   // The passes of prefill().
-  Status run_prompt(std::span<const int32_t> tokens);
+  Status run_prompt(std::span<const int32_t> tokens, GoOn go_on = {});
   Status ensure_logits();
   // Applied between two steps (ADR-007 ④): pauses at L1 and L2 as long as the resource policy
   // says; true at L3, when the caller must release the state.

@@ -73,6 +73,29 @@ TEST_CASE("capi: GPU selftest kernel") {
   sdx_runtime_destroy(rt);
 }
 
+// sdx_session_prefill_while on a session that may have any history: leaves it empty.
+static void check_prefill_while(sdx_session* s, const std::vector<int32_t>& tokens) {
+  size_t done = 99;
+  CHECK(sdx_session_truncate(s, 0, &done) == SDX_OK);
+  int asked = 0;
+  const auto count = [](void* user) { return ++*static_cast<int*>(user); };
+  const auto refuse = [](void*) { return 0; };
+  done = 99;
+  CHECK(sdx_session_prefill_while(s, tokens.data(), tokens.size(), refuse, nullptr, &done) ==
+        SDX_OK);
+  CHECK(done == 0 && sdx_session_n_tokens(s) == 0);
+  CHECK(sdx_session_prefill_while(s, tokens.data(), tokens.size(), count, &asked, &done) == SDX_OK);
+  CHECK(asked == 1);  // one pass
+  CHECK(done == tokens.size() && sdx_session_n_tokens(s) == tokens.size());
+  const std::vector<int32_t> too_many(sdx_session_max_context(s), 1);
+  CHECK(sdx_session_prefill_while(s, too_many.data(), too_many.size(), nullptr, nullptr, &done) ==
+        SDX_ERR_CONTEXT_FULL);
+  CHECK(done == 0 && sdx_session_n_tokens(s) == tokens.size());
+  CHECK(sdx_session_prefill_while(s, tokens.data(), 1, nullptr, nullptr, nullptr) ==
+        SDX_ERR_INVALID_ARGUMENT);
+  CHECK(sdx_session_truncate(s, 0, &done) == SDX_OK);
+}
+
 TEST_CASE("capi: session lifecycle, greedy decode and stats") {
   size_t kept = 0;
   TinyConfig c;
@@ -132,10 +155,11 @@ TEST_CASE("capi: session lifecycle, greedy decode and stats") {
   CHECK(a == b);
   hot.top_p = 0.0F;
   CHECK(sdx_session_decode(s, &hot, nullptr, 0, &b) == SDX_ERR_INVALID_ARGUMENT);
+  check_prefill_while(s, tokens);
 
   sdx_stats stats;
   CHECK(sdx_runtime_stats(rt, &stats, 1) == SDX_OK);
-  CHECK(stats.prefill_tokens == 10);
+  CHECK(stats.prefill_tokens == 10 + 10);  // the second by check_prefill_while
   CHECK(stats.decode_tokens == 4);
   CHECK(stats.resident_bytes > 0);
   CHECK(stats.unit_busy_fraction[1] > 0.0);

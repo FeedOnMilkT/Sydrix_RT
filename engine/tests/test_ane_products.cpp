@@ -541,6 +541,36 @@ TEST_CASE("ane products: a failing call and a result that is not finite leave it
   }
 }
 
+TEST_CASE("ane products: a pass that is given up leaves the session as it was") {
+  const TinyConfig c = mixture(SdxDtype::kQ4K, SdxDtype::kQ8_0);
+  auto fx = load_pair(c, "products_give_up", manifest({product_set(c, kTokens, kTokens, 1, 2)}));
+  if (!fx) {
+    SKIP("GPU runtime / metallib / Neural Engine unavailable");
+  }
+  const auto tokens = token_seq(kExact + 2 * kTokens, c.vocab, 9);
+  const auto prompt = std::span(tokens);
+  const auto want = prefill(*fx->shared, tokens, kExact);
+  g_runs = 0;
+  prefill(*fx->shared, tokens, kExact);
+  const int whole = g_runs;
+  // Before the pass, and before each of its layers.
+  for (uint32_t before = 0; before <= c.n_layers; ++before) {
+    auto s = make_session(*fx->shared, 512);
+    REQUIRE(s != nullptr);
+    REQUIRE(s->prefill(prompt.first(kExact)).is_ok());
+    uint32_t left = before;
+    g_runs = 0;
+    CHECK(s->prefill(prompt.subspan(kExact),
+                     {[](void* n) { return (*static_cast<uint32_t*>(n))-- > 0; }, &left})
+              .is_ok());
+    CHECK(g_runs < whole);
+    CHECK(s->n_tokens() == kExact);
+    CHECK(fx->shared->products() != nullptr);  // nothing has failed
+    REQUIRE(s->prefill(prompt.subspan(kExact)).is_ok());
+    CHECK(std::ranges::equal(s->pending_logits(), want));
+  }
+}
+
 TEST_CASE("ane products: they may take the headroom down to its minimum") {
   constexpr uint64_t kMiB = 1ULL << 20;
   const TinyConfig c = mixture(SdxDtype::kQ8_0, SdxDtype::kQ8_0);

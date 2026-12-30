@@ -379,6 +379,9 @@ Status GpuForward::run_lanes(const GpuState& s, uint32_t rows, uint32_t pos0,
     size_t calls = 0;
     size_t calls_before = 0;
     for (uint32_t li = 0; li < layers; ++li) {
+      if (options.go_on != nullptr && !options.go_on->ask()) {
+        return Status(Code::kInternal, "the pass was given up");
+      }
       for (uint32_t i = 0; i < count; ++i) {
         if (auto st = lanes[i]->layer(li); !st.is_ok()) {
           return st;
