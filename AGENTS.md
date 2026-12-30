@@ -16,7 +16,7 @@ Sydrix_RT is an LLM inference engine for Apple Silicon: a C++20 and Metal engine
 
 ```bash
 scripts/dev build    # engine and Rust workspace
-scripts/dev test     # everything; tests of models that are not installed are skipped
+scripts/dev test     # everything; ends with a list of what was skipped, such as tests of absent models
 scripts/dev lint
 scripts/dev guard    # after a change of the engine: did an installed model get slower?
 ```

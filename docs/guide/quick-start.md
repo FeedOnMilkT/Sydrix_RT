@@ -115,7 +115,7 @@ More in [Serving](serving.md) and [Configuration](configuration.md).
 
 ```bash
 scripts/dev build     # engine (debug) and Rust workspace
-scripts/dev test      # every test; those that need an absent model are skipped
+scripts/dev test      # every test; ends with a list of those that were skipped, and why
 scripts/dev lint
 scripts/dev help      # everything else
 ```

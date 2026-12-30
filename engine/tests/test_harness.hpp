@@ -56,7 +56,8 @@ inline void report_skip(const char* reason, bool hardware) {
     ++failures();
     return;
   }
-  std::fprintf(stderr, "  SKIP: %s\n", reason);
+  // scripts/run_tests.py reads this kind to group skips; keep the format in step with it.
+  std::fprintf(stderr, "  SKIP (%s): %s\n", hardware ? "hardware" : "not installed", reason);
   ++skips();
 }
 

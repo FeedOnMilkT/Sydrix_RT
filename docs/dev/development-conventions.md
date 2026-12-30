@@ -244,7 +244,8 @@ core ← resource, sampling ←────────────────�
 - 质量主要看回答的意思和任务是否完成；与纯 GPU 的数值相似度只供参考，不单独作为门槛。
 - 默认容差（P1 校准后写入 ADR）：f16 逐层余弦相似度 ≥ 0.999；kernel 对拍 f16 最大相对误差 ≤ 1e-2，f32 ≤ 1e-4。
 - 测试不依赖网络。需要模型权重的测试在 `$SYDRIX_HOME` 没有对应模型时自动跳过，并给出明确提示。
-- 引擎测试的汇总行会给出跳过的数量。在有 GPU 的机器上加 `SYDRIX_REQUIRE_GPU=1`，因为缺 GPU 或 metallib 而跳过的用例会算作失败；缺模型文件仍然只算跳过。
+- `scripts/dev test` 跑完全部测试（一处失败不会中断后面的），结尾列出跳过的测试，分成「缺硬件」「内存不足」和「没有安装」三类；每一组的完整输出在 `build/test-logs/`。Rust 测试用 `skip: <原因>` 打印（前两类写 `skip (hardware): …` 和 `skip (not enough memory): …`），C++ 用 `SKIP` 或 `SKIP_ASSET`，这样才会被列出来。
+- 在有 GPU 的机器上加 `SYDRIX_REQUIRE_GPU=1`，因为缺 GPU 或 metallib 而跳过的用例会算作失败；缺模型文件仍然只算跳过。
 - 比较浮点结果用 `engine/tests/support/compare.hpp`，不要手写 `std::max(diff, fabs(...))`：后者遇到 NaN 会当作没有误差。
 - C++ 测试使用自带的极简测试框架（`engine/tests/test_harness.hpp`），不依赖外部下载；要换成 GoogleTest 等框架需要写 ADR。
 - 统一入口是 `scripts/dev`。常用命令：`build`、`test`、`fmt`、`lint`、`roofline`、`clean`；全部命令和用法运行 `scripts/dev help` 查看。
