@@ -3,7 +3,7 @@ title: "Serving"
 slug: "serving"
 source: "local"
 status: "accepted"
-updated: "2026-12-26"
+updated: "2026-12-30"
 tags: [guide, server, api, deployment, agent, troubleshooting]
 summary: "Running sydrix serve: how models load and unload, the API and its fields, use with pi and other clients, starting it at login, and what to do when something goes wrong."
 ---
@@ -18,6 +18,8 @@ sydrix serve qwen3.5-4b      # one model, loaded right away
 ```
 
 The server listens on `http://127.0.0.1:8765`. It has **no authentication**: keep it on the local address, and put a proxy with access control in front of it if other machines have to reach it.
+
+Ctrl-C and `SIGTERM` stop the server: running answers end with an error, and the memory is freed. A second signal ends it at once.
 
 ## When models are loaded
 
@@ -48,19 +50,22 @@ Useful options:
 | `GET /health` | `ok` |
 | `GET /sydrix/presence` | a connection that a client holds while it may ask something; when the last one closes, the model is freed |
 
-Fields of a request that are used: `model`, `messages`, `tools`, `tool_choice` (only `"none"` has an effect), `stream`, `stream_options`, `max_tokens` or `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `seed`, `stop`. What a request leaves out comes from the model card.
+Fields of a request that are used: `model`, `messages`, `tools`, `tool_choice` (`"auto"` or `"none"`), `stream`, `stream_options`, `max_tokens` or `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `seed`, `stop`. What a request leaves out comes from the model card.
 
 In a stream, a tool call comes in pieces, as from OpenAI: the first has its `id` and name, the others more of its `arguments`. Arguments that are not whole when the stream ends (`finish_reason` `length`, or a call that the model wrote badly) are never valid JSON, so check them before running a call.
 
 - **A specific quantization**: `"model": "qwen3.5-4b:q8_0"`.
 - **Thinking** is on by default. Turn it off with `"enable_thinking": false`, `"reasoning_effort": "none"` or `"chat_template_kwargs": {"enable_thinking": false}`.
-- **Not supported**: `n` above 1, images, embeddings, the older completions endpoint.
+- **Not supported**: `n` above 1, a `tool_choice` that forces a call, `parallel_tool_calls: false`, `response_format` other than text, `logprobs`, `logit_bias`, frequency and presence penalties, images, embeddings, the older completions endpoint. Fields that would change the answer are refused with `400`; those that would not, such as `user` or `store`, are ignored.
+- **A client that leaves** frees the model for the next request, also while its prompt is still being processed.
 
 | Status | Meaning |
 | :--- | :--- |
+| `400` | something in the request is wrong or not supported; the message names it |
 | `400`, `context_length_exceeded` | the conversation is longer than the context |
 | `404`, `model_not_found` | no such model here, or the server was started for another one |
-| `503` with `Retry-After` | not enough memory at the moment; try again |
+| `503` with `Retry-After` | not enough memory at the moment, or the engine failed; try again |
+| `503`, "the server is stopping" | it was told to stop |
 
 ## Use with agents
 

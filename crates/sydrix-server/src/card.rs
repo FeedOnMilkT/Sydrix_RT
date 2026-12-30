@@ -131,6 +131,17 @@ impl ResolvedModel {
         name == self.card.model.id || name == self.name
     }
 
+    /// The files in `dir`, called `<id>:tiny`.
+    #[cfg(test)]
+    pub fn in_dir(id: &str, dir: PathBuf) -> anyhow::Result<Self> {
+        Ok(Self {
+            sdx: dir.join("tiny.sdx"),
+            dir,
+            name: format!("{id}:tiny"),
+            ..Self::named(id)?
+        })
+    }
+
     /// A model without files.
     #[cfg(test)]
     pub fn named(id: &str) -> anyhow::Result<Self> {

@@ -3,7 +3,7 @@ title: "部署服务"
 slug: "serving-zh-cn"
 source: "local"
 status: "accepted"
-updated: "2026-12-26"
+updated: "2026-12-30"
 tags: [guide, server, api, deployment, agent, troubleshooting]
 summary: "运行 sydrix serve：模型何时加载和释放、接口与字段、接入 pi 和其他客户端、登录时启动，以及出问题时怎么办。"
 ---
@@ -18,6 +18,8 @@ sydrix serve qwen3.5-4b      # 只服务一个模型，启动时就加载
 ```
 
 服务监听 `http://127.0.0.1:8765`。它**没有身份验证**：请保持在本机地址上；要让别的机器访问，就在前面加一个带访问控制的代理。
+
+Ctrl-C 和 `SIGTERM` 会停止服务：正在进行的回答以错误结束，内存随之释放。再发一次信号会立刻退出。
 
 ## 模型何时加载
 
@@ -48,19 +50,22 @@ sydrix serve qwen3.5-4b      # 只服务一个模型，启动时就加载
 | `GET /health` | 返回 `ok` |
 | `GET /sydrix/presence` | 客户端在可能提问期间保持的连接；最后一个断开后释放模型 |
 
-会用到的请求字段：`model`、`messages`、`tools`、`tool_choice`（只有 `"none"` 起作用）、`stream`、`stream_options`、`max_tokens` 或 `max_completion_tokens`、`temperature`、`top_p`、`top_k`、`min_p`、`repetition_penalty`、`seed`、`stop`。没写的取自模型卡。
+会用到的请求字段：`model`、`messages`、`tools`、`tool_choice`（`"auto"` 或 `"none"`）、`stream`、`stream_options`、`max_tokens` 或 `max_completion_tokens`、`temperature`、`top_p`、`top_k`、`min_p`、`repetition_penalty`、`seed`、`stop`。没写的取自模型卡。
 
 流式输出时，工具调用分段发送，和 OpenAI 一样：第一段带 `id` 和名字，后面各段是 `arguments` 的续文。流结束时参数不完整（`finish_reason` 为 `length`，或模型把调用写坏了），它就一定不是合法的 JSON，所以执行之前要先检查。
 
 - **指定量化**：`"model": "qwen3.5-4b:q8_0"`。
 - **思考**默认打开。关闭用 `"enable_thinking": false`、`"reasoning_effort": "none"` 或 `"chat_template_kwargs": {"enable_thinking": false}`。
-- **不支持**：`n` 大于 1、图像、向量、旧的 completions 接口。
+- **不支持**：`n` 大于 1、强制调用工具的 `tool_choice`、`parallel_tool_calls: false`、文本以外的 `response_format`、`logprobs`、`logit_bias`、频率惩罚和存在惩罚、图像、向量、旧的 completions 接口。会改变回答的字段返回 `400`；不影响回答的字段（如 `user`、`store`）会被忽略。
+- **客户端离开之后**，模型就让给下一个请求，提示词还没处理完时也一样。
 
 | 状态码 | 含义 |
 | :--- | :--- |
+| `400` | 请求里有错误的或不支持的内容，错误信息会指出是哪一项 |
 | `400`，`context_length_exceeded` | 对话超过了上下文长度 |
 | `404`，`model_not_found` | 这里没有这个模型，或服务是为别的模型启动的 |
-| `503`，带 `Retry-After` | 此刻内存不够，稍后再试 |
+| `503`，带 `Retry-After` | 此刻内存不够，或引擎出错，稍后再试 |
+| `503`，"the server is stopping" | 服务正在停止 |
 
 ## 接入编程代理
 

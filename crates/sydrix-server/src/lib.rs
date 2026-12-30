@@ -15,4 +15,6 @@ pub mod card;
 pub mod host;
 pub mod smoke;
 pub mod stop;
+#[cfg(test)]
+mod testing;
 pub mod worker;

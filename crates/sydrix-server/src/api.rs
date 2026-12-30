@@ -4,15 +4,17 @@
 //! reuse) and thinking as `reasoning_content` (switched by `chat_template_kwargs.enable_thinking`,
 //! `enable_thinking` or `reasoning_effort: "none"`).
 //!
-//! One model, one session: requests queue in the worker and run in order.
+//! One model, one session: requests queue in the worker and run in order. One whose client leaves,
+//! or that the server stops under, is given up, whether it waits, reads its prompt or answers.
 
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{StatusCode, header};
+use axum::middleware::{Next, from_fn_with_state};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -23,6 +25,7 @@ use serde_json::{Value, json};
 use sydrix::{Sampling, WatchdogLevel};
 use sydrix_chat::template::json_to_value;
 use sydrix_chat::{OutputEvent, RenderOptions, ToolCall};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::sync::watch;
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -45,8 +48,8 @@ struct AppState {
 /// another session.
 const COMES_BACK: Duration = Duration::from_secs(3);
 
-/// The server stops taking part in open-ended replies once the sender of `closing` is gone.
-pub fn router(models: ModelHost, closing: watch::Receiver<()>) -> Router {
+/// The server gives up all replies once the sender of `closing` is gone.
+fn router(models: ModelHost, closing: watch::Receiver<()>) -> Router {
     let state = Arc::new(AppState {
         host: models,
         next_id: AtomicU64::new(1),
@@ -60,18 +63,79 @@ pub fn router(models: ModelHost, closing: watch::Receiver<()>) -> Router {
         .route("/health", get(|| async { "ok" }))
         // pi resends the whole conversation every turn.
         .layer(DefaultBodyLimit::max(256 << 20))
+        .layer(from_fn_with_state(Arc::clone(&state), admit))
         .with_state(state)
 }
 
-pub async fn serve(models: ModelHost, host: &str, port: u16) -> anyhow::Result<()> {
-    let listener = tokio::net::TcpListener::bind((host, port)).await?;
+/// Answers for as long as the server runs.
+async fn admit(State(state): State<Arc<AppState>>, request: Request, next: Next) -> Response {
+    let mut closing = state.closing.clone();
+    tokio::select! {
+        response = next.run(request) => response,
+        _ = closing.changed() => server_error(StatusCode::SERVICE_UNAVAILABLE, STOPPING),
+    }
+}
+
+/// Ctrl-C, or SIGTERM: what launchd and `kill` send.
+struct Signals(Signal, Signal);
+
+impl Signals {
+    fn new() -> std::io::Result<Self> {
+        let on = |kind| signal(kind);
+        Ok(Self(
+            on(SignalKind::interrupt())?,
+            on(SignalKind::terminate())?,
+        ))
+    }
+
+    async fn next(&mut self) {
+        tokio::select! {
+            _ = self.0.recv() => {}
+            _ = self.1.recv() => {}
+        }
+    }
+}
+
+/// Serves on `address` until a signal comes. Then what is being answered is given up, and this
+/// returns once the memory of the model is free. A second signal does not wait for that.
+pub async fn serve(models: ModelHost, address: &str, port: u16) -> anyhow::Result<()> {
+    let mut signals = Signals::new()?;
+    let listener = tokio::net::TcpListener::bind((address, port)).await?;
+    let asked_to_stop = async move {
+        signals.next().await;
+        eprintln!("stopping");
+        tokio::spawn(async move {
+            signals.next().await;
+            std::process::exit(1);
+        });
+    };
+    serve_until(asked_to_stop, listener, models).await
+}
+
+/// How long the clients have to take their last bytes.
+const LAST_BYTES: Duration = Duration::from_secs(1);
+
+async fn serve_until(
+    asked_to_stop: impl Future<Output = ()> + Send + 'static,
+    listener: tokio::net::TcpListener,
+    models: ModelHost,
+) -> anyhow::Result<()> {
     let (open, closing) = watch::channel(());
-    axum::serve(listener, router(models, closing))
-        .with_graceful_shutdown(async move {
-            let _ = tokio::signal::ctrl_c().await;
+    let mut closed = closing.clone();
+    let served =
+        axum::serve(listener, router(models.clone(), closing)).with_graceful_shutdown(async move {
+            asked_to_stop.await;
             drop(open);
-        })
-        .await?;
+        });
+    let overdue = async {
+        let _ = closed.changed().await;
+        tokio::time::sleep(LAST_BYTES).await;
+    };
+    tokio::select! {
+        served = served.into_future() => served?,
+        () = overdue => {}
+    }
+    models.stop().await;
     Ok(())
 }
 
@@ -85,6 +149,19 @@ fn error(status: StatusCode, message: impl Into<String>) -> Response {
     let body = json!({"error": {"message": message.into(), "type": "invalid_request_error"}});
     (status, Json(body)).into_response()
 }
+
+/// Not the client's mistake.
+fn server_error(status: StatusCode, message: impl Into<String>) -> Response {
+    (status, Json(server_error_body(message))).into_response()
+}
+
+fn server_error_body(message: impl Into<String>) -> Value {
+    json!({"error": {"message": message.into(), "type": "server_error"}})
+}
+
+const STOPPING: &str = "the server is stopping";
+/// The engine thread has ended by a bug; the next request starts another one.
+const ENGINE_FAILED: &str = "the engine failed; try again";
 
 /// Why no model answers a request. A name that is not served is an error: another model's answer
 /// would pass for one of the model that was asked for.
@@ -119,8 +196,8 @@ fn refusal_response(refusal: &Refusal) -> Response {
 }
 
 /// How a failed request is reported, in OpenAI's error shape: an oversized prompt is the
-/// client's mistake (400, `context_length_exceeded`), a lack of memory passes (503), anything else
-/// is ours (500).
+/// client's mistake (400, `context_length_exceeded`) like any other wrong request, a lack of memory
+/// passes (503), anything else is ours (500).
 fn gen_error_parts(e: &GenError) -> (StatusCode, Value) {
     match e.kind {
         GenErrorKind::ContextOverflow => (
@@ -132,13 +209,17 @@ fn gen_error_parts(e: &GenError) -> (StatusCode, Value) {
                 "code": "context_length_exceeded",
             }}),
         ),
+        GenErrorKind::InvalidRequest => (
+            StatusCode::BAD_REQUEST,
+            json!({"error": {"message": e.message, "type": "invalid_request_error"}}),
+        ),
         GenErrorKind::OutOfMemory => (
             StatusCode::SERVICE_UNAVAILABLE,
-            json!({"error": {"message": e.message, "type": "server_error"}}),
+            server_error_body(&e.message),
         ),
         GenErrorKind::Internal => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            json!({"error": {"message": e.message, "type": "server_error"}}),
+            server_error_body(&e.message),
         ),
     }
 }
@@ -155,12 +236,16 @@ fn gen_error_response(e: &GenError) -> Response {
 const RETRY_LATER: [(header::HeaderName, &str); 1] = [(header::RETRY_AFTER, "5")];
 
 fn memory_pressure_503(level: WatchdogLevel) -> Response {
-    let body = json!({
-        "error": {
-            "message": format!("server busy under memory pressure ({})", level.as_str()),
-            "type": "server_error"
-        }
-    });
+    let body = server_error_body(format!(
+        "server busy under memory pressure ({})",
+        level.as_str()
+    ));
+    (StatusCode::SERVICE_UNAVAILABLE, RETRY_LATER, Json(body)).into_response()
+}
+
+/// For a request that the engine thread had not begun when it ended: another try will do.
+fn engine_failed_503() -> Response {
+    let body = server_error_body(ENGINE_FAILED);
     (StatusCode::SERVICE_UNAVAILABLE, RETRY_LATER, Json(body)).into_response()
 }
 
@@ -221,7 +306,7 @@ struct StreamOptions {
     include_usage: bool,
 }
 
-/// The fields we act on; anything else in the body is ignored.
+/// The fields we act on, and what else is in the body.
 #[derive(Deserialize)]
 struct CompletionRequest {
     #[serde(default)]
@@ -256,6 +341,68 @@ struct CompletionRequest {
     enable_thinking: Option<bool>,
     #[serde(default)]
     reasoning_effort: Option<String>,
+    #[serde(flatten)]
+    others: serde_json::Map<String, Value>,
+}
+
+type AsksForNothing = fn(&Value) -> bool;
+
+/// Fields that would change the answer if we acted on them, and whether a value asks for nothing
+/// but what everybody gets. Without a word about them the client would take the answer for one that
+/// it is not, such as JSON after its schema. All others are ignored: some clients send fields that
+/// only their own service knows (`store`, `user`, `prompt_cache_key`).
+const UNSUPPORTED: &[(&str, AsksForNothing)] = &[
+    ("response_format", |v| v["type"] == "text"),
+    ("parallel_tool_calls", |v| *v == true),
+    ("logprobs", |v| *v == false),
+    ("top_logprobs", |v| v.as_f64() == Some(0.0)),
+    ("frequency_penalty", |v| v.as_f64() == Some(0.0)),
+    ("presence_penalty", |v| v.as_f64() == Some(0.0)),
+    ("logit_bias", |v| *v == json!({})),
+    ("functions", |v| *v == json!([])),
+    ("function_call", |v| *v == "auto" || *v == "none"),
+    ("modalities", |v| *v == json!(["text"])),
+    ("audio", |_| false),
+    ("web_search_options", |_| false),
+    // Of llama.cpp and vLLM: more ways to ask for a form of the answer.
+    ("grammar", |_| false),
+    ("json_schema", |_| false),
+    ("structured_outputs", |_| false),
+    ("guided_json", |_| false),
+    ("guided_regex", |_| false),
+    ("guided_choice", |_| false),
+    ("guided_grammar", |_| false),
+];
+
+impl CompletionRequest {
+    /// The field that asks for something that this server does not do, and what it says about it.
+    fn unsupported(&self) -> Option<(&'static str, &'static str)> {
+        if self.n.is_some_and(|n| n != 1) {
+            return Some(("n", "only n = 1 is supported"));
+        }
+        if !(self.tool_choice.as_ref()).is_none_or(|v| *v == "auto" || *v == "none") {
+            let message = "only \"auto\" and \"none\" are supported; the model decides which tools \
+                           it calls";
+            return Some(("tool_choice", message));
+        }
+        let asks = |name: &str, nothing: AsksForNothing| {
+            (self.others.get(name)).is_some_and(|v| !v.is_null() && !nothing(v))
+        };
+        let (name, _) = (UNSUPPORTED.iter()).find(|(name, nothing)| asks(name, *nothing))?;
+        Some((name, "this server does not support it; leave it out"))
+    }
+
+    /// What the request says about sampling, and `base` for the rest.
+    fn sampling(&self, base: &Sampling) -> Sampling {
+        Sampling {
+            temperature: self.temperature.unwrap_or(base.temperature),
+            top_p: self.top_p.unwrap_or(base.top_p),
+            top_k: self.top_k.unwrap_or(base.top_k),
+            min_p: self.min_p.unwrap_or(base.min_p),
+            repetition_penalty: self.repetition_penalty.unwrap_or(base.repetition_penalty),
+            seed: self.seed.unwrap_or(base.seed),
+        }
+    }
 }
 
 /// Message text: a string, or the text parts of a content array joined by newlines.
@@ -283,6 +430,9 @@ fn text_of(content: &Value) -> Result<Value, String> {
 /// arrays become text, tool-call `arguments` strings become objects (the template writes them
 /// with `tojson`, i.e. the way the model itself writes them, so the KV prefix stays reusable).
 fn template_messages(messages: &[Value]) -> Result<minijinja::Value, String> {
+    if messages.is_empty() {
+        return Err("messages: there has to be at least one".into());
+    }
     let mut out = Vec::with_capacity(messages.len());
     for (i, m) in messages.iter().enumerate() {
         let Value::Object(obj) = m else {
@@ -364,8 +514,16 @@ async fn chat_completions(State(state): State<Arc<AppState>>, body: axum::body::
         Ok(r) => r,
         Err(e) => return error(StatusCode::BAD_REQUEST, format!("bad request body: {e}")),
     };
-    if req.n.is_some_and(|n| n != 1) {
-        return error(StatusCode::BAD_REQUEST, "only n = 1 is supported");
+    if let Some((param, why)) = req.unsupported() {
+        let body = json!({"error": {
+            "message": format!("{param}: {why}"),
+            "type": "invalid_request_error",
+            "param": param,
+        }});
+        return (StatusCode::BAD_REQUEST, Json(body)).into_response();
+    }
+    if let Err(e) = req.sampling(&Sampling::default()).check() {
+        return error(StatusCode::BAD_REQUEST, e.message);
     }
     let messages = match template_messages(&req.messages) {
         Ok(m) => m,
@@ -381,7 +539,7 @@ async fn chat_completions(State(state): State<Arc<AppState>>, body: axum::body::
         _ => None,
     };
 
-    let kwargs = req.chat_template_kwargs.unwrap_or_default();
+    let kwargs = req.chat_template_kwargs.clone().unwrap_or_default();
     let thinking = kwargs
         .get("enable_thinking")
         .and_then(Value::as_bool)
@@ -420,14 +578,14 @@ async fn chat_completions(State(state): State<Arc<AppState>>, body: axum::body::
     } else {
         card.sampling.no_think.unwrap_or(card.sampling.think)
     };
-    let sampling = Sampling {
-        temperature: req.temperature.unwrap_or(base.temperature),
-        top_p: req.top_p.unwrap_or(base.top_p),
-        top_k: req.top_k.unwrap_or(base.top_k),
-        min_p: req.min_p.unwrap_or(base.min_p),
-        repetition_penalty: req.repetition_penalty.unwrap_or(1.0),
-        seed: req.seed.unwrap_or_else(|| now() ^ 0x5DEE_CE66),
-    };
+    let sampling = req.sampling(&Sampling {
+        temperature: base.temperature,
+        top_p: base.top_p,
+        top_k: base.top_k,
+        min_p: base.min_p,
+        seed: now() ^ 0x5DEE_CE66,
+        ..Sampling::default()
+    });
     let params = GenParams {
         sampling,
         max_tokens: req.max_completion_tokens.or(req.max_tokens),
@@ -449,15 +607,15 @@ async fn chat_completions(State(state): State<Arc<AppState>>, body: axum::body::
         params,
         events: tx,
     };
-    if let Err(e) = worker.chat(request) {
-        return error(StatusCode::SERVICE_UNAVAILABLE, e.to_string());
+    if worker.chat(request).is_err() {
+        return engine_failed_503();
     }
     let model = req.model.unwrap_or_else(|| card.model.id.clone());
     drop(worker);
     let id = format!("chatcmpl-{}", state.next_id.fetch_add(1, Ordering::Relaxed));
     let include_usage = req.stream_options.is_some_and(|o| o.include_usage);
     if req.stream {
-        stream_response(rx, id, model, include_usage).await
+        stream_response(rx, id, model, include_usage, state.closing.clone()).await
     } else {
         full_response(rx, id, model).await
     }
@@ -486,12 +644,16 @@ async fn stream_response(
     id: String,
     model: String,
     include_usage: bool,
+    mut closing: watch::Receiver<()>,
 ) -> Response {
-    let first = rx.recv().await;
-    if let Some(GenEvent::Error(e)) = &first {
-        eprintln!("{id}: error: {e}");
-        return gen_error_response(e);
-    }
+    let first = match rx.recv().await {
+        Some(GenEvent::Error(e)) => {
+            eprintln!("{id}: error: {e}");
+            return gen_error_response(&e);
+        }
+        None => return engine_failed_503(),
+        first => first,
+    };
     let (out_tx, out_rx) = unbounded_channel::<Result<Event, Infallible>>();
     let created = now();
     tokio::spawn(async move {
@@ -511,7 +673,12 @@ async fn stream_response(
         }
         let mut calls = 0usize;
         let mut next = first;
-        while let Some(ev) = next {
+        loop {
+            let Some(ev) = next else {
+                eprintln!("{id}: error: {ENGINE_FAILED}");
+                send(server_error_body(ENGINE_FAILED));
+                break;
+            };
             let ok = match ev {
                 GenEvent::Started => true,
                 GenEvent::Output(OutputEvent::Reasoning(t)) => {
@@ -556,7 +723,15 @@ async fn stream_response(
             if !ok {
                 return; // client gone: dropping rx cancels generation
             }
-            next = rx.recv().await;
+            next = tokio::select! {
+                next = rx.recv() => next,
+                // While the prompt is read there is nothing to send that would tell.
+                () = out_tx.closed() => return,
+                _ = closing.changed() => {
+                    send(server_error_body(STOPPING));
+                    break;
+                }
+            };
         }
         let _ = out_tx.send(Ok(Event::default().data("[DONE]")));
     });
@@ -569,9 +744,10 @@ async fn full_response(mut rx: UnboundedReceiver<GenEvent>, id: String, model: S
     let mut content = String::new();
     let mut reasoning = String::new();
     let mut calls: Vec<ToolCall> = Vec::new();
+    let mut started = false;
     while let Some(ev) = rx.recv().await {
         match ev {
-            GenEvent::Started => {}
+            GenEvent::Started => started = true,
             GenEvent::Output(OutputEvent::Reasoning(t)) => reasoning.push_str(&t),
             GenEvent::Output(OutputEvent::Content(t)) => content.push_str(&t),
             GenEvent::Output(OutputEvent::ToolCall(c)) => calls.push(c),
@@ -613,12 +789,21 @@ async fn full_response(mut rx: UnboundedReceiver<GenEvent>, id: String, model: S
             }
         }
     }
-    error(StatusCode::INTERNAL_SERVER_ERROR, "engine thread stopped")
+    eprintln!("{id}: error: {ENGINE_FAILED}");
+    if started {
+        // Perhaps because of this very request.
+        return server_error(StatusCode::INTERNAL_SERVER_ERROR, ENGINE_FAILED);
+    }
+    engine_failed_503()
 }
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
     use super::*;
+    use crate::testing;
 
     #[test]
     fn messages_are_normalized_for_the_template() -> Result<(), String> {
@@ -700,6 +885,13 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
+    /// A stream of a server that does not stop.
+    async fn stream(events: UnboundedReceiver<GenEvent>) -> Response {
+        let (open, closing) = watch::channel(());
+        std::mem::forget(open);
+        stream_response(events, "chatcmpl-1".into(), "m".into(), true, closing).await
+    }
+
     #[tokio::test]
     async fn a_stream_is_refused_before_it_starts() {
         for (kind, status) in [
@@ -709,7 +901,7 @@ mod tests {
         ] {
             let (tx, rx) = unbounded_channel();
             let _ = tx.send(GenEvent::Error(gen_error(kind)));
-            let resp = stream_response(rx, "chatcmpl-1".into(), "m".into(), true).await;
+            let resp = stream(rx).await;
             assert_eq!(resp.status(), status);
         }
     }
@@ -728,7 +920,7 @@ mod tests {
         ] {
             let _ = tx.send(ev);
         }
-        let resp = stream_response(rx, "chatcmpl-1".into(), "m".into(), true).await;
+        let resp = stream(rx).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
             .await
@@ -758,7 +950,7 @@ mod tests {
         });
         let (open, closing) = watch::channel(());
         let state = AppState {
-            host: ModelHost::fixed(worker),
+            host: ModelHost::fixed(worker, crate::worker::WorkerOptions::default()),
             next_id: AtomicU64::new(1),
             present: AtomicUsize::new(0),
             closing,
@@ -829,5 +1021,248 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("5")
         );
+    }
+
+    /// A server on a port of its own, with an engine that has a tiny model.
+    struct Served {
+        address: std::net::SocketAddr,
+        stop: tokio::sync::oneshot::Sender<()>,
+        done: tokio::task::JoinHandle<anyhow::Result<()>>,
+        host: ModelHost,
+    }
+
+    async fn served() -> anyhow::Result<Served> {
+        let worker = tokio::task::spawn_blocking(|| testing::worker(testing::Tiny::Attention));
+        let host = ModelHost::fixed(worker.await??, testing::options());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let address = listener.local_addr()?;
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let stopped = async {
+            let _ = stopped.await;
+        };
+        let done = tokio::spawn(serve_until(stopped, listener, host.clone()));
+        Ok(Served {
+            address,
+            stop,
+            done,
+            host,
+        })
+    }
+
+    impl Served {
+        /// A connection on which the request has been sent.
+        async fn send(&self, headers: &str, body: &str) -> anyhow::Result<TcpStream> {
+            let mut connection = TcpStream::connect(self.address).await?;
+            let host = if headers.to_lowercase().contains("host:") {
+                String::new()
+            } else {
+                format!("Host: {}\r\n", self.address)
+            };
+            let request = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\n{host}{headers}Connection: close\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            connection.write_all(request.as_bytes()).await?;
+            Ok(connection)
+        }
+
+        /// Status and everything after it.
+        async fn ask(&self, headers: &str, body: &Value) -> anyhow::Result<(u16, String)> {
+            let mut connection = self.send(headers, &body.to_string()).await?;
+            let mut reply = String::new();
+            let all = connection.read_to_string(&mut reply);
+            tokio::time::timeout(Duration::from_secs(60), all).await??;
+            let status = reply.split(' ').nth(1).and_then(|s| s.parse().ok());
+            Ok((status.ok_or(anyhow::anyhow!("no status: {reply}"))?, reply))
+        }
+    }
+
+    /// `more` on top of a short question.
+    fn question(more: &Value) -> Value {
+        let mut body = json!({
+            "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4, "temperature": 0,
+        });
+        if let (Some(body), Some(more)) = (body.as_object_mut(), more.as_object()) {
+            body.extend(more.clone());
+        }
+        body
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_request_asks_for_is_done_or_refused() -> anyhow::Result<()> {
+        let server = served().await?;
+        let schema = json!({"type": "json_schema", "json_schema": {"name": "a", "schema": {}}});
+        let named = json!({"type": "function", "function": {"name": "f"}});
+        for (field, value) in [
+            ("response_format", schema),
+            ("response_format", json!({"type": "json_object"})),
+            ("tool_choice", json!("required")),
+            ("tool_choice", named),
+            ("parallel_tool_calls", json!(false)),
+            ("logprobs", json!(true)),
+            ("top_logprobs", json!(3)),
+            ("frequency_penalty", json!(0.5)),
+            ("presence_penalty", json!(-1)),
+            ("logit_bias", json!({"5": 10})),
+            ("functions", json!([{"name": "f"}])),
+            ("function_call", json!({"name": "f"})),
+            ("modalities", json!(["text", "audio"])),
+            ("audio", json!({"voice": "alloy"})),
+            ("web_search_options", json!({})),
+            ("grammar", json!("root ::= \"a\"")),
+            ("json_schema", json!({})),
+            ("structured_outputs", json!({"json": {}})),
+            ("guided_json", json!({})),
+            ("guided_regex", json!("a+")),
+            ("guided_choice", json!(["a"])),
+            ("guided_grammar", json!("x")),
+            ("n", json!(2)),
+            ("temperature", json!(-1)),
+            ("temperature", json!(1e300)),
+            ("top_p", json!(0)),
+            ("top_p", json!(1.5)),
+            ("min_p", json!(2)),
+            ("repetition_penalty", json!(0)),
+            ("messages", json!([])),
+        ] {
+            let (status, reply) = server.ask("", &question(&json!({field: value}))).await?;
+            assert_eq!(status, 400, "{field}: {reply}");
+            assert!(reply.contains(field), "{field}: {reply}");
+            assert!(reply.contains("invalid_request_error"), "{field}: {reply}");
+        }
+        // What pi sends, what the OpenAI client may, and all of the above where they ask for nothing.
+        for more in [
+            json!({"chat_template_kwargs": {"enable_thinking": false}, "store": false}),
+            json!({"prompt_cache_key": "a", "prompt_cache_retention": "24h", "user": "u"}),
+            json!({"metadata": {"a": "b"}, "service_tier": "auto", "reasoning_effort": "low"}),
+            json!({"stream_options": null, "stop": null, "seed": 1, "top_k": 5, "tools": []}),
+            json!({"tools": [{"type": "function", "function": {
+                "name": "f", "parameters": {"type": "object", "properties": {"z": {}, "a": {}}}}}],
+                "tool_choice": "auto", "parallel_tool_calls": true}),
+            json!({"response_format": {"type": "text"}, "logprobs": false, "top_logprobs": null,
+                "frequency_penalty": 0, "presence_penalty": 0.0, "logit_bias": {},
+                "functions": null, "function_call": "none", "modalities": ["text"],
+                "audio": null, "n": 1, "tool_choice": "none", "guided_json": null}),
+        ] {
+            let (status, reply) = server.ask("", &question(&more)).await?;
+            assert_eq!(status, 200, "{more}: {reply}");
+        }
+        Ok(())
+    }
+
+    /// A question whose prompt takes the tiny model a while.
+    fn long_question(stream: bool) -> Value {
+        let text = "The quick brown fox jumps over the lazy dog. ".repeat(300);
+        let messages = json!([{"role": "user", "content": text}]);
+        question(&json!({"messages": messages, "stream": stream}))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_client_that_leaves_takes_its_request_with_it() -> anyhow::Result<()> {
+        let server = served().await?;
+        let started = std::time::Instant::now();
+        server.ask("", &long_question(false)).await?;
+        let whole = started.elapsed();
+        for stream in [false, true] {
+            // A new beginning, so that nothing of it is in the cache.
+            let mut body = long_question(stream);
+            body["messages"][0]["role"] = json!(format!("user{stream}"));
+            let connection = server.send("", &body.to_string()).await?;
+            tokio::time::sleep(whole / 4).await;
+            drop(connection);
+            // The next one is answered long before the other would have been read. What was read of
+            // it is still there.
+            let (status, reply) = server.ask("", &body_without_stream(&body)).await?;
+            assert_eq!(status, 200, "{reply}");
+            let usage: Value = reply
+                .split_once("\"usage\":")
+                .and_then(|(_, usage)| serde_json::from_str(usage.strip_suffix('}')?).ok())
+                .ok_or(anyhow::anyhow!("no usage: {reply}"))?;
+            let cached = usage["prompt_tokens_details"]["cached_tokens"].as_u64();
+            let prompt = usage["prompt_tokens"].as_u64();
+            assert!(
+                cached > Some(0) && cached < prompt,
+                "stream {stream}: {usage}"
+            );
+        }
+        Ok(())
+    }
+
+    fn body_without_stream(body: &Value) -> Value {
+        let mut body = body.clone();
+        body["stream"] = json!(false);
+        body
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_server_stops_while_it_answers() -> anyhow::Result<()> {
+        for stream in [false, true] {
+            let server = served().await?;
+            let body = question(&json!({"max_tokens": 16000, "stream": stream}));
+            let mut connection = server.send("", &body.to_string()).await?;
+            if stream {
+                // The first words are there.
+                let mut some = [0; 512];
+                assert!(connection.read(&mut some).await? > 0);
+            } else {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            let asked = std::time::Instant::now();
+            let _ = server.stop.send(());
+            tokio::time::timeout(Duration::from_secs(10), server.done).await???;
+            assert!(
+                asked.elapsed() < Duration::from_secs(3),
+                "{:?}",
+                asked.elapsed()
+            );
+            let mut rest = String::new();
+            connection.read_to_string(&mut rest).await?;
+            assert!(rest.contains(STOPPING), "stream {stream}: {rest}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn after_the_engine_failed_the_next_request_is_answered() -> anyhow::Result<()> {
+        let server = served().await?;
+        let body = question(&json!({}));
+        assert_eq!(server.ask("", &body).await?.0, 200);
+        let worker = server.host.model(None).await;
+        let worker = worker.map_err(|r| anyhow::anyhow!("{r:?}"))?;
+        tokio::task::block_in_place(|| worker.kill());
+        drop(worker);
+        let (status, reply) = server.ask("", &body).await?;
+        assert_eq!(status, 200, "{reply}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_the_engine_does_not_end_is_an_error() -> anyhow::Result<()> {
+        let cut = |events: Vec<GenEvent>| {
+            let (tx, rx) = unbounded_channel();
+            for event in events {
+                let _ = tx.send(event);
+            }
+            rx
+        };
+        let begun = || {
+            let word = GenEvent::Output(OutputEvent::Content("one".into()));
+            cut(vec![GenEvent::Started, word])
+        };
+        let whole = |rx| full_response(rx, "chatcmpl-1".into(), "m".into());
+        assert_eq!(whole(begun()).await.status(), 500);
+        // One that had not begun is worth another try.
+        for reply in [whole(cut(vec![])).await, stream(cut(vec![])).await] {
+            assert_eq!(reply.status(), 503);
+            assert!(reply.headers().contains_key(header::RETRY_AFTER));
+        }
+        let reply = stream(begun()).await;
+        assert_eq!(reply.status(), 200);
+        let body = axum::body::to_bytes(reply.into_body(), 1 << 20).await?;
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("\"error\""), "{text}");
+        assert!(!text.contains("\"stop\""), "{text}");
+        Ok(())
     }
 }
