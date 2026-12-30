@@ -139,6 +139,11 @@ enum Command {
         host: String,
         #[arg(long, default_value_t = 8765)]
         port: u16,
+        /// Another name by which clients reach this server, such as that of a proxy in front of it.
+        /// Requests under names that are not known are refused: they could come from a web page.
+        /// Can be given more than once.
+        #[arg(long, value_name = "NAME")]
+        allow_host: Vec<String>,
     },
     /// Conversations stored by --session-cache.
     Cache {
@@ -322,13 +327,14 @@ fn main() -> anyhow::Result<()> {
             unload_after,
             host,
             port,
+            allow_host,
         } => {
             let mut options = worker_options(ctx, ane, cache);
             options.idle_release = unload_after.map(|minutes| match minutes {
                 0 => Duration::MAX,
                 m => Duration::from_secs(60 * u64::from(m)),
             });
-            chat::serve(model, quant, options, &host, port)?;
+            chat::serve(model, quant, options, &host, port, &allow_host)?;
         }
         Command::Info => {
             let rt = sydrix::Runtime::new(&options).context("creating runtime")?;
