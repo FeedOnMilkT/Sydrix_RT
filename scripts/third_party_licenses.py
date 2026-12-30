@@ -39,7 +39,11 @@ def crates() -> list[tuple[str, str, Path]]:
             if any(k["kind"] is None for k in d["dep_kinds"])  # not of builds or tests
         ]
     return sorted(
-        (f"{p['name']} {p['version']}", p["license"] or "see below", Path(p["manifest_path"]).parent)
+        (
+            f"{p['name']} {p['version']}",
+            p["license"] or "see below",
+            Path(p["manifest_path"]).parent,
+        )
         for p in (packages[i] for i in seen)
         if p["source"]  # not this workspace
     )

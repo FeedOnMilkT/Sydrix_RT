@@ -42,7 +42,9 @@ fn runtime_reports_units_and_runs_selftest() -> Result<(), Box<dyn std::error::E
     );
     match rt.selftest() {
         Ok(()) => {}
-        Err(e) if e.kind == sydrix::ErrorKind::Unsupported => eprintln!("skip selftest: {e}"),
+        Err(e) if e.kind == sydrix::ErrorKind::Unsupported => {
+            eprintln!("skip (hardware): selftest: {e}")
+        }
         Err(e) => return Err(e.into()),
     }
     Ok(())

@@ -115,7 +115,7 @@ curl http://127.0.0.1:8765/v1/chat/completions -H 'Content-Type: application/jso
 
 ```bash
 scripts/dev build     # 引擎（调试版）和 Rust 工作区
-scripts/dev test      # 全部测试；缺模型的会跳过
+scripts/dev test      # 全部测试；结尾列出跳过的测试和原因
 scripts/dev lint
 scripts/dev help      # 其他命令
 ```

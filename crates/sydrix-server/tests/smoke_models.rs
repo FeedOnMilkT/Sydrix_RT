@@ -46,7 +46,7 @@ fn converted_models_answer_the_smoke_questions() -> anyhow::Result<()> {
                     Some(refusal) => {
                         let reason =
                             format!("{name} refused by memory admission: {}", refusal.message);
-                        eprintln!("skip: {reason}");
+                        eprintln!("skip (not enough memory): {reason}");
                         skipped.push(reason);
                         continue;
                     }

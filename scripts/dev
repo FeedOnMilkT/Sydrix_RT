@@ -13,7 +13,9 @@ usage() {
 usage: scripts/dev <command> [args]
 
   build        configure + build the C++ engine (build/dev) and the Rust workspace
-  test         run engine tests (ctest) and Rust tests
+  test         build the engine, then run all suites (scripts/run_tests.py): ctest, cargo test and
+               the Python tests; prints the passed, skipped and failed counts and every skipped
+               test with its reason; logs in build/test-logs/
   fmt          format Rust, Python (and C++ if clang-format is installed)
   lint         clippy -D warnings, ruff check, engine module layering
   py-sync      create/update the Python tooling env (tools/.venv) with uv
@@ -68,15 +70,12 @@ case "$cmd" in
   test)
     cmake --preset dev >/dev/null
     cmake --build --preset dev
-    ctest --preset dev
-    cargo test --workspace
-    uv run --project tools python -m unittest discover -s tools/ane
-    uv run --project tools python -m unittest discover -s tools/eval
-    uv run --project tools python -m unittest discover -s tools/bench/kernels
+    python3 scripts/run_tests.py
     ;;
   fmt)
     cargo fmt --all
     uv run --project tools ruff format tools
+    uv run --project tools ruff format --config tools/pyproject.toml scripts
     # Prefer a clang-format on PATH; otherwise use the one shipped in the Xcode toolchain.
     clang_format=""
     if command -v clang-format >/dev/null; then
@@ -95,6 +94,8 @@ case "$cmd" in
     python3 scripts/check_layers.py
     cargo clippy --workspace --all-targets -- -D warnings
     uv run --project tools ruff check tools
+    # With --config the excluded paths count from here, so this cannot be one command.
+    uv run --project tools ruff check --config tools/pyproject.toml scripts
     uv run --project tools python tools/eval/guard.py --check
     ;;
   py-sync) uv sync --project tools ;;
