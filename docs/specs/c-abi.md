@@ -3,7 +3,7 @@ title: "Sydrix C ABI"
 slug: "c-abi"
 source: "local"
 status: "accepted"
-updated: "2026-12-26"
+updated: "2026-12-30"
 tags: [spec, c-abi, ffi]
 summary: "C++ 引擎与 Rust 前端之间唯一的跨语言边界：设计规则、版本规则、P0 已实现函数与 P1 签名（模型加载、会话、prefill/decode、采样、调控、统计，P1.3–1.5 已实现）、v3 的多 token sdx_session_generate（GPU 采样、两级流水线）、v5 的内存改动（估算带加载选项、统计分项含 Neural Engine、sdx_session_release）、v6 的拒收与首个 token 的 mask（让工具调用守住格式）及当前实现限制。"
 ---
@@ -159,6 +159,11 @@ void sdx_session_destroy(sdx_session* session);
  * split a long prompt to stay responsive. SDX_ERR_CONTEXT_FULL leaves the session unchanged. */
 sdx_status sdx_session_prefill(sdx_session* session, const int32_t* tokens, size_t n_tokens);
 
+/* The same, but it can be given up: go_on (NULL = always go on) returns 0 for no. */
+typedef int (*sdx_go_on_fn)(void* user);
+sdx_status sdx_session_prefill_while(sdx_session* session, const int32_t* tokens, size_t n_tokens,
+                                     sdx_go_on_fn go_on, void* user, size_t* out_n_tokens);
+
 /* Samples ONE token from the pending logits, appends it and runs its forward pass.
  * allowed_mask: NULL = unconstrained; otherwise a bitmap of ceil(vocab_size / 32) words,
  * bit (t % 32) of word (t / 32) set = token t allowed (computed by sydrix-guide). */
@@ -173,6 +178,8 @@ size_t sdx_session_max_context(const sdx_session* session);
 
 - 每次 `decode` 只出一个 token，mask 可以每一步都不同。要一次生成多个 token 用 §4.3.1 的 `sdx_session_generate`；它也能让文字守住语法，而且不必每一步都算 mask。
 - `decode` 路径上的停止条件（EOS、停止串、最大长度）完全由前端判断；取消就是不再调用。`generate` 路径见 §4.3.1。
+- **中途放弃 prefill** 用 `sdx_session_prefill_while`（追加的函数，版本号不变）。引擎在每次前向之前问一次 `go_on`；和神经引擎合跑的一次前向可能要几秒，所以每层之间也问。一旦回答 0，就不再问，返回 `SDX_OK`：已经跑完的前向留在上下文里，跑到一半的那一次作废。`*out_n_tokens` 是留下的 token 数，出错时也会写，不能为 `NULL`。少于 `n_tokens` 时可以接着 `prefill` 剩下的，或 `truncate` 之后换别的；直接 `decode` 会先重算最后一个 token 的 logits。
+- `go_on` 在调用线程上执行，不能回调同一个 session，也不能让异常或 panic 穿过它。不要用“在外面把提示词切成小块”代替它：有循环层的模型把每次 `prefill` 的末尾当作可以退回的位置，数量有限，切块会把有用的位置挤掉。
 - 前缀复用：前端比较新请求与 session 里已有的 token 序列，求最长公共前缀后 `truncate`，再从 `*out_kept` 开始 `prefill` 剩余部分。`*out_kept` 可能小于要求的长度，不能假定两者相等。有循环层的模型只能退回到留有状态的位置，每次 `prefill` 的末尾就是这样的位置；提示词末尾往往已经写了回复的开头（`<think>`），下一轮用户消息到来时模板会改写它，所以前端先 `prefill` 到用户消息的末尾，再 `prefill` 剩下的部分。
 - `*out_kept` 是实际保留的 token 数。有循环层的模型退到这之前最近的保留点，例如上一个提示词的末尾（ADR-018）；其他模型是 `keep_tokens`，或者 0。模型有滑动窗口层时，引擎只保留这些层最近的一段状态（ADR-016），退得太远就只能从头开始。从曾经的最大长度往回 1024 个 token 以内总能保留。`out_kept` 不能为 `NULL`。
 

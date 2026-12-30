@@ -78,6 +78,25 @@ struct GpuState {
 
 enum class Logits : uint8_t { kNone, kLast, kAll };
 
+// Asks whether somebody still wants what is being computed; the default is always wanted. After a
+// no it stays with that.
+class GoOn {
+ public:
+  GoOn() = default;
+  GoOn(bool (*fn)(void* user), void* user) : fn_(fn), user_(user) {}
+
+  [[nodiscard]] bool ask() {
+    said_no_ = said_no_ || (fn_ != nullptr && !fn_(user_));
+    return !said_no_;
+  }
+  [[nodiscard]] bool said_no() const { return said_no_; }
+
+ private:
+  bool (*fn_)(void*) = nullptr;
+  void* user_ = nullptr;
+  bool said_no_ = false;
+};
+
 // How one GpuForward::run() call executes; only `products` changes the results.
 struct RunOptions {
   Logits logits = Logits::kLast;
@@ -92,6 +111,9 @@ struct RunOptions {
   // With products: rows per chunk, 0 = all in one. While the Neural Engine works for one chunk, the
   // GPU goes on with the other. A tap needs a single chunk.
   uint32_t chunk_rows = 0;
+  // With products, a pass takes seconds and is encoded while it runs: asked before every layer, and
+  // a no ends the pass with an error. A pass of the GPU alone is all encoded before it starts.
+  GoOn* go_on = nullptr;
 };
 
 // One step of generate(): draw a token from `logits_in` on the GPU, then run that token.

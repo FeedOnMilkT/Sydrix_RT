@@ -2,6 +2,12 @@
 
 [English](CHANGELOG.md) · 简体中文
 
+## 未发布
+
+### C ABI
+
+- 新增 `sdx_session_prefill_while`。版本号仍是 7。
+
 ## 0.1.0-beta.1 — 2026-12-26
 
 第一个公开版本。只为 M2 Pro（16 GB）编写和实测过。

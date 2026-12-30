@@ -216,6 +216,53 @@ TEST_CASE("carry: a session goes back and continues like one that never went on"
   check_goes_back(hybrid_of("mamba2", 56), "carry_back_mamba.sdx");
 }
 
+// A prompt given up after some passes, then sent again: as if nobody had left.
+static void check_goes_on_after_giving_up(const TinyConfig& c, const std::string& file_name) {
+  auto fx = load_tiny(c, file_name);
+  if (!fx) {
+    SKIP("GPU runtime / metallib unavailable");
+  }
+  const auto prompt = token_seq(300, 96, 5);
+  auto a = make_session(*fx->model, 1024, 64);
+  auto b = make_session(*fx->model, 1024, 64);
+  REQUIRE(a && b);
+  int passes_left = 2;
+  const sydrix::runtime::GoOn two_passes{
+      [](void* left) { return (*static_cast<int*>(left))-- > 0; }, &passes_left};
+  REQUIRE(a->prefill(prompt, two_passes).is_ok());
+  const size_t done = a->n_tokens();
+  CHECK(done == 128);
+  CHECK(a->pending_logits().empty());
+
+  // The session is good as it is, too: it computes the logits of its last token again.
+  REQUIRE(b->prefill(std::span(prompt).first(done)).is_ok());
+  CHECK(generate(*a, 20) == generate(*b, 20));
+
+  const auto kept = a->truncate(done);
+  REQUIRE(kept.is_ok());
+  REQUIRE(a->prefill(std::span(prompt).subspan(kept.value())).is_ok());
+  REQUIRE(b->truncate(0).is_ok());
+  REQUIRE(b->prefill(prompt).is_ok());
+  CHECK(generate(*a, 40) == generate(*b, 40));
+
+  // Nobody there from the start: nothing changes, not even the logits that are pending.
+  const size_t before = a->n_tokens();
+  const std::vector<float> logits(a->pending_logits().begin(), a->pending_logits().end());
+  passes_left = 0;
+  REQUIRE(a->prefill(prompt, two_passes).is_ok());
+  CHECK(a->n_tokens() == before);
+  CHECK(!logits.empty() && std::ranges::equal(a->pending_logits(), logits));
+}
+
+TEST_CASE("carry: a prompt that was given up goes on where it stopped") {
+  TinyConfig attention;
+  attention.context_length = 1024;
+  check_goes_on_after_giving_up(attention, "give_up_attention.sdx");
+  check_goes_on_after_giving_up(hybrid(), "give_up_hybrid.sdx");
+  check_goes_on_after_giving_up(hybrid_of("gated_delta_net", 54), "give_up_delta.sdx");
+  check_goes_on_after_giving_up(hybrid_of("mamba2", 56), "give_up_mamba.sdx");
+}
+
 TEST_CASE("carry: a session with recurrent state says that it cannot be exported") {
   auto fx = load_tiny(hybrid(), "carry_export.sdx");
   if (!fx) {

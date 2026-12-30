@@ -189,6 +189,19 @@ void sdx_session_destroy(sdx_session* session);
  * for the next decode call. SDX_ERR_CONTEXT_FULL leaves the session unchanged. */
 sdx_status sdx_session_prefill(sdx_session* session, const int32_t* tokens, size_t n_tokens);
 
+/* Whether to go on; 0 = no. Runs on the calling thread; must not call back into the session, and
+ * must not let an exception or panic unwind through it. */
+typedef int (*sdx_go_on_fn)(void* user);
+
+/* sdx_session_prefill that can be given up: go_on (NULL = always go on) is asked before every
+ * forward pass, and between the layers of one that is shared with the Neural Engine, which can take
+ * seconds. Once it says no the call returns SDX_OK; the tokens of the passes that are done stay in
+ * the context, and those of the pass that was given up do not. *out_n_tokens, also set on an error,
+ * is how many of `tokens` stay. If it is fewer than n_tokens, prefill the rest, or something else
+ * after a truncate; decode would first compute the logits of the last token. */
+sdx_status sdx_session_prefill_while(sdx_session* session, const int32_t* tokens, size_t n_tokens,
+                                     sdx_go_on_fn go_on, void* user, size_t* out_n_tokens);
+
 /* Samples ONE token from the pending logits, appends it and runs its forward pass.
  * allowed_mask: NULL = unconstrained; otherwise a bitmap of ceil(vocab_size / 32) words,
  * bit (t % 32) of word (t / 32) set = token t allowed. */

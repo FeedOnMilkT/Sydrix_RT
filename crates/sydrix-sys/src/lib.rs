@@ -206,6 +206,10 @@ pub const SDX_TOKEN_GO_ON: sdx_token_verdict = 0;
 pub const SDX_TOKEN_STOP: sdx_token_verdict = 1;
 pub const SDX_TOKEN_REFUSE: sdx_token_verdict = 2;
 
+/// Asked during a prefill, between passes and between the layers of long ones, whether to go on;
+/// 0 = no.
+pub type sdx_go_on_fn = Option<unsafe extern "C" fn(user: *mut c_void) -> c_int>;
+
 /// Called with every token that was drawn; returns an `sdx_token_verdict`.
 pub type sdx_token_fn = Option<unsafe extern "C" fn(token: i32, user: *mut c_void) -> c_int>;
 
@@ -337,6 +341,14 @@ unsafe extern "C" {
         session: *mut sdx_session,
         tokens: *const i32,
         n_tokens: usize,
+    ) -> sdx_status;
+    pub fn sdx_session_prefill_while(
+        session: *mut sdx_session,
+        tokens: *const i32,
+        n_tokens: usize,
+        go_on: sdx_go_on_fn,
+        user: *mut c_void,
+        out_n_tokens: *mut usize,
     ) -> sdx_status;
     pub fn sdx_session_decode(
         session: *mut sdx_session,

@@ -170,7 +170,7 @@ pub struct Generated {
     pub finish: FinishReason,
 }
 
-/// The closure of a `generate` call and the panic it may have raised.
+/// The closure of an engine call and the panic it may have raised.
 struct Callback<F> {
     f: F,
     panic: Option<Box<dyn Any + Send>>,
@@ -197,6 +197,19 @@ unsafe extern "C" fn token_trampoline<F: FnMut(i32) -> Verdict>(
     }
 }
 
+/// The same for the closure of `prefill_while`.
+unsafe extern "C" fn go_on_trampoline<F: FnMut() -> bool>(user: *mut c_void) -> c_int {
+    // SAFETY: as in `token_trampoline`, with the `Callback<F>` of `prefill_while`.
+    let state = unsafe { &mut *user.cast::<Callback<F>>() };
+    match catch_unwind(AssertUnwindSafe(|| (state.f)())) {
+        Ok(go_on) => c_int::from(go_on),
+        Err(payload) => {
+            state.panic = Some(payload);
+            0
+        }
+    }
+}
+
 /// What the bytes of [`Session::export_state`] are.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StateInfo {
@@ -219,6 +232,34 @@ impl Session<'_> {
     pub fn prefill(&mut self, tokens: &[i32]) -> Result<()> {
         // SAFETY: live session, exclusively borrowed; the slice is valid for its length.
         check(unsafe { sys::sdx_session_prefill(self.raw.as_ptr(), tokens.as_ptr(), tokens.len()) })
+    }
+
+    /// `prefill` that can be given up: `go_on` is asked before every forward pass and within long
+    /// ones, and once it says no, the tokens of the passes that are not done are left out. Returns
+    /// how many are in the session; after an error [`Session::n_tokens`] says so.
+    pub fn prefill_while<F: FnMut() -> bool>(&mut self, tokens: &[i32], go_on: F) -> Result<usize> {
+        let mut state = Callback {
+            f: go_on,
+            panic: None,
+        };
+        let mut done = 0;
+        // SAFETY: live session, exclusively borrowed; the slice and `state` outlive the call, the
+        // output is writable, and the trampoline never unwinds.
+        let status = unsafe {
+            sys::sdx_session_prefill_while(
+                self.raw.as_ptr(),
+                tokens.as_ptr(),
+                tokens.len(),
+                Some(go_on_trampoline::<F>),
+                (&raw mut state).cast::<c_void>(),
+                &mut done,
+            )
+        };
+        if let Some(payload) = state.panic.take() {
+            resume_unwind(payload);
+        }
+        check(status)?;
+        Ok(done)
     }
 
     /// Samples one token from the pending logits, appends it and runs it.
