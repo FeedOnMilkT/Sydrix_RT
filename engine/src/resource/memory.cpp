@@ -138,7 +138,7 @@ void Reservation::mark_taken(double until) {
   if (ledger_ == nullptr) {
     return;
   }
-  const double before = held_->taken_until.exchange(until, std::memory_order_relaxed);
+  const double before = held_->taken_until.exchange(until, std::memory_order_acq_rel);
   if (before == until) {
     return;
   }

@@ -164,6 +164,45 @@ TEST_CASE("weight store: under pressure the keeper lets go, and the time drops t
   CHECK(fx.ledger.self_uncommitted() == 0);
 }
 
+// The keeper wakes up with the use, lets go at once and says 9 s, while used() says 30 s. Whichever
+// comes last, 9 s have to remain; one store shows it only now and then.
+TEST_CASE("weight store: a keeper that lets go during a use is not overruled") {
+  auto rt = make_runtime_without_kernels();
+  if (!rt) {
+    SKIP("GPU runtime / metallib unavailable");
+  }
+  std::atomic<double> now{200.0};
+  Fixture fx(now);
+  REQUIRE(fx.prepare("weight_store_race.sdx"));
+  int overruled = 0;
+  for (int i = 0; i < 200; ++i) {
+    now = 200.0;
+    auto reserved = fx.ledger.reserve(MemCategory::kWeights, fx.bytes, "weights");
+    REQUIRE(reserved.is_ok());
+    WeightStore::Options options;
+    options.keep_seconds = 30.0;
+    options.throttled = [] { return true; };
+    options.clock = [&now] { return now.load(); };
+    auto opened = WeightStore::open(*rt->gpu(), fx.path, fx.header, fx.weights_end,
+                                    std::move(reserved.value()), options);
+    REQUIRE(opened.is_ok());
+    if (!opened.value()->keeping()) {
+      SKIP("no residency sets before macOS 15");
+    }
+    opened.value()->used();
+    now = 210.0;  // past 209, not past 230
+    bool let_go = false;
+    for (int wait = 0; wait < 300 && !let_go; ++wait) {
+      let_go = fx.ledger.self_uncommitted() == fx.bytes;
+      if (!let_go) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    }
+    overruled += let_go ? 0 : 1;
+  }
+  CHECK(overruled == 0);
+}
+
 TEST_CASE("weight store: the ledger gets everything back when it is destroyed") {
   auto rt = make_runtime_without_kernels();
   if (!rt) {

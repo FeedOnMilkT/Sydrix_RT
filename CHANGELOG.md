@@ -19,6 +19,7 @@ English · [简体中文](CHANGELOG.zh-CN.md)
 
 - **Changed:** when memory is a little short for Qwen3.5-4B, `serve` and `run` first ask macOS to compress memory of idle programs, as they do for Mellum and Ling, instead of refusing at once. No program is ended. `squeeze_mib` in the model card sets how much.
 - When a model or a conversation is refused for lack of memory, the numbers in the message add up. The headroom shown was the usual one, not the lower one that the decision was made with. If the watchdog stopped the growth, the message says why.
+- When the weights were let go under memory pressure at the very moment they were used, the memory they took was counted for up to 30 s instead of 9 s, and something else could be refused in that time.
 
 ### Engine
 
