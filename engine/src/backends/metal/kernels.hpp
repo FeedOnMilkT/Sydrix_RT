@@ -29,7 +29,9 @@ struct MatmulKernel {
 // moe_sorts() decides instead.
 struct MatmulKernels {
   MatmulKernel gemv;          // M < gemm_min_rows, one dispatch per input row
-  MatmulKernel gemv_half[2];  // for half inputs: one token, and two with one read of the weights
+  // For half inputs: one token, and 2 to kHalfTokens with one read of the weights.
+  static constexpr uint32_t kHalfTokens = 4;
+  MatmulKernel gemv_half[kHalfTokens];
   MatmulKernel gemm[SDX_GEMM_SHAPES];  // M >= gemm_min_rows, by tile shape
   // From few_min_rows to SDX_GEMM_FEW_TOKENS rows (k_gemm_few_*): dense matrices only, null for
   // the others.

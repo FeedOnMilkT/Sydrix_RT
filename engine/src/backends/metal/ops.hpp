@@ -41,11 +41,13 @@ struct Int8Rows {
 class MetalOps {
  public:
   // half_inputs: what matmul() and the MoE ops read (the outputs of the norms, attention() and
-  // swiglu()) is half in buffers laid out for f32 (sdx_half_input.h). At most kHalfInputRows rows.
+  // swiglu()) is half in buffers laid out for f32 (sdx_half_input.h). At most kHalfInputRowsMax rows;
+  // which Blocks take more than kHalfInputRows is up to them (BlockFootprint::half_input_rows).
   MetalOps(CommandStream& stream, const Kernels& kernels, WeightSource weights,
            bool half_inputs = false)
       : stream_(stream), k_(kernels), weights_(weights), half_inputs_(half_inputs) {}
-  static constexpr uint32_t kHalfInputRows = 2;
+  static constexpr uint32_t kHalfInputRows = 2;     // every Block takes this many
+  static constexpr uint32_t kHalfInputRowsMax = 4;  // the kernels of Kernels have this many
   MetalOps(const MetalOps&) = delete;
   MetalOps& operator=(const MetalOps&) = delete;
 
@@ -71,7 +73,7 @@ class MetalOps {
   void sigmoid_gate(BufView x, BufView gate, uint32_t rows, uint32_t width, uint32_t gate_stride);
   // out[rows, width] = silu(gate) * up, with gate_up rows [gate | up] of 2 * width
   void swiglu(BufView gate_up, BufView out, uint32_t rows, uint32_t width);
-  // out[rows, width] = max(x, 0)^2, a matmul input: x == out only with more than kHalfInputRows.
+  // out[rows, width] = max(x, 0)^2, a matmul input: x == out only with more than kHalfInputRowsMax.
   void relu2(BufView x, BufView out, uint32_t rows, uint32_t width);
   // Quantized weights as int8 rows for a unit that takes its weights at run time: all of `w`
   // (`k` columns), or the matrices of `n` picked experts, stacked, from `picked` on.

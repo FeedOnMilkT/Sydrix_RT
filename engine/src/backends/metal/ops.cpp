@@ -60,6 +60,8 @@ void MetalOps::embed(BufView tokens, const format::WeightRef& table, uint32_t vo
   e->dispatchThreads(MTL::Size(threads, rows, 1), line(threads));
 }
 
+static_assert(MetalOps::kHalfInputRowsMax == MatmulKernels::kHalfTokens);
+
 const MatmulKernel& MetalOps::few_rows(const MatmulKernels& kernels, uint32_t rows) const {
   return half_inputs_ ? kernels.gemv_half[rows - 1] : kernels.gemv;
 }

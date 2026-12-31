@@ -62,7 +62,7 @@
 #define SDX_FC_MATMUL_Y_STRIDE 3
 #define SDX_FC_MATMUL_W_STRIDE 7   // with the other SDX_FC_MATMUL_*
 #define SDX_FC_HALF_INPUT 8        // 1: matmul inputs are half (sdx_half_input.h), default f32
-#define SDX_FC_GEMV_TOKENS 9       // *_gemv_*: tokens per weight read, 1 (default) or 2
+#define SDX_FC_GEMV_TOKENS 9       // *_gemv_*: tokens per weight read, 1 (default) to 4
 #define SDX_FC_GEMM_SHAPE 10       // *_gemm_*: tile shape, default 0
 #define SDX_FC_MATMUL_X_STRIDE 11  // with the other SDX_FC_MATMUL_*
 #define SDX_FC_MATMUL_GROUPS 12

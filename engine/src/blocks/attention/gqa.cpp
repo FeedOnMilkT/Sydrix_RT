@@ -93,6 +93,7 @@ BlockFootprint GqaBlock::footprint() const {
       .state_bytes_per_position = 2ULL * h.kv_width() * sizeof(uint16_t),
       .state_run_bytes = h.head_dim * sizeof(uint16_t),
       .state_window = p_.window == SDX_ATTN_NO_WINDOW ? 0 : p_.window,
+      .half_input_rows = backends::metal::MetalOps::kHalfInputRowsMax,
       .rope = p_.rope,
   };
 }

@@ -19,7 +19,7 @@ using namespace metal;
 
 // Output rows per simdgroup.
 constant uint kRows [[function_constant(SDX_FC_GEMV_ROWS)]];
-// Tokens per weight read; 2 needs half inputs.
+// Tokens per weight read, 1 to 4; more than 1 needs half inputs.
 constant uint kTokensSet [[function_constant(SDX_FC_GEMV_TOKENS)]];
 constant bool kTwoTokens = is_function_constant_defined(kTokensSet) && kTokensSet == 2;
 
@@ -498,6 +498,35 @@ static inline void gemv_add2(Loader w, device const float* x, ulong at_a, ulong 
       const typename Loader::W weights = Loader::load(row);
       sum_a[r] += Loader::term(xa, weights);
       sum_b[r] += Loader::term(xb, weights);
+      w.next(row, rows, r);
+    }
+  }
+}
+
+// Up to four tokens (3 and 4 are the passes of speculative decoding) in a single pass over the
+// weights, half inputs only: every weight is decoded once and used for all of them. The first token
+// is at `x`, the others `x_stride` values on.
+template <uint N, typename Loader>
+static inline void gemv_addn(Loader w, device const float* x, uint x_stride, GemvRows rows, uint k,
+                             uint lane, thread float* sum_a, thread float* sum_b, thread float* sum_c,
+                             thread float* sum_d) {
+  device const half* xh = (device const half*)x;
+  for (uint g = lane / Loader::kLanes; g < k / Loader::kGroup; g += 32 / Loader::kLanes) {
+    const typename Loader::template X<half> xa(xh, g, lane);
+    const typename Loader::template X<half> xb(xh + x_stride, g, lane);
+    const typename Loader::template X<half> xc(xh + (N > 2 ? 2 * x_stride : 0), g, lane);
+    const typename Loader::template X<half> xd(xh + (N > 3 ? 3 * x_stride : 0), g, lane);
+    typename Loader::Row row = w.row(rows.first + rows.at(0), g, lane);
+    for (uint r = 0; r < kRows; ++r) {
+      const typename Loader::W weights = Loader::load(row);
+      sum_a[r] += Loader::term(xa, weights);
+      sum_b[r] += Loader::term(xb, weights);
+      if (N > 2) {
+        sum_c[r] += Loader::term(xc, weights);
+      }
+      if (N > 3) {
+        sum_d[r] += Loader::term(xd, weights);
+      }
       w.next(row, rows, r);
     }
   }

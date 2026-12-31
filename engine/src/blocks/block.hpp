@@ -37,6 +37,10 @@ struct BlockFootprint {
   // Tokens of a forward chunk from which on more of them make the Block no faster per token; 0 = as
   // many as suit any matrix. The engine may choose fewer.
   uint32_t full_speed_rows = 0;
+  // Most tokens of a pass for which the Block takes its inputs as half (sdx_half_input.h), 2 to
+  // MetalOps::kHalfInputRowsMax: the matmuls of such a pass read their weights once. A pass is
+  // half only up to the least of all its Blocks.
+  uint32_t half_input_rows = backends::metal::MetalOps::kHalfInputRows;
   // Rotary table the Block reads (rotary_dim 0 = none).
   core::RopeDesc rope;
 

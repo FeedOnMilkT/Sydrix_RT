@@ -31,7 +31,9 @@ class DenseBlock final : public Block {
                                                const core::ArchDescriptor& arch);
 
   [[nodiscard]] std::string_view kind() const override { return kKind; }
-  [[nodiscard]] BlockFootprint footprint() const override { return {}; }
+  [[nodiscard]] BlockFootprint footprint() const override {
+    return {.half_input_rows = backends::metal::MetalOps::kHalfInputRowsMax};
+  }
   Status bind(WeightBinder& binder, const std::string& layer) override;
   void encode(backends::metal::MetalOps& ops, const BlockIo& io) const override;
   [[nodiscard]] uint64_t scratch_bytes(uint32_t rows) const override;

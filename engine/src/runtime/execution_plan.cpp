@@ -265,6 +265,7 @@ void account(LayerPlan& L, ExecutionPlan& plan) {
   L.each_block([&](const blocks::Block& b) {
     const auto fp = b.footprint();
     plan.carry_bytes += fp.carry_bytes;
+    plan.half_input_rows = std::min(plan.half_input_rows, fp.half_input_rows);
     plan.prefill_rows = std::max(plan.prefill_rows, std::min(fp.full_speed_rows, kMaxPrefillRows));
   });
   if (L.mixer == nullptr) {

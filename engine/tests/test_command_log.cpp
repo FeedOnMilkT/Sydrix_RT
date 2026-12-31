@@ -51,6 +51,7 @@ TEST_CASE("command log: every Block has the GPU do what its record says") {
     record.add("40 tokens", prefill(0, 40));
     record.add("5 more", prefill(40, 5));
     record.add("1 more", prefill(45, 1));
+    record.add("3 more", prefill(46, 3));  // half inputs, three tokens to a read of the weights
     record.add("2 drawn on the GPU", [&] {
       sydrix::runtime::GenerateOptions o;
       o.max_tokens = 2;

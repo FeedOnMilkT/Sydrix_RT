@@ -49,6 +49,7 @@ P6 接 Ling-3.0-tiny 时走的顺序。引擎里不出现模型名；每一步�
    | 临时空间 | `scratch_bytes(rows)`；用一个布局函数和 `Regions` 切分，`encode()` 切真的缓冲、`scratch_bytes()` 只计数（`counted_bytes()`），所以不会有第二份公式；各 Block 轮流用同一块，大小取要得最多的那一个。随行数增长的部分按组算（每组有上限，如 delta net 的 `kGroupBytes`），一次预填充分几组做，不随上下文线性长大 |
    | 把 token 分给专家 | `routes()` 说明选择结果放在哪里，校准和评测由此知道哪些专家最忙 |
    | 更大的分块才能填满矩阵瓦片 | `full_speed_rows` |
+   | 3 到 4 个 token 的前向也接 half 输入（权重只读一遍） | `half_input_rows`（默认 2，最多 `MetalOps::kHalfInputRowsMax`）；声明前要用 `check_model` 的 3、4 个 token 的前向对拍；整个模型取各 Block 的最小值 |
    | 专用内核 | 新增一对 `ops_<家族>.{hpp,cpp}`（一个 `OpFamily`：内核、参数、编码函数）和着色器的共用头文件 `sdx_params_<家族>.h`；`bind()` 里调 `binder.uses(k…Ops)`。没有 Block 用到的家族不编译，也不占描述符 |
    | 每个头各乘一块的矩阵 | `binder.grouped()` 和 `MetalOps::grouped_matmul()` |
 
@@ -83,7 +84,7 @@ P6 接 Ling-3.0-tiny 时走的顺序。引擎里不出现模型名；每一步�
 | | 在哪里 | 换芯片时 |
 | :--- | :--- | :--- |
 | **契约**：SIMD 组宽 32、GEMM 瓦片的三种形状、注意力瓦片等 | `engine/shaders/common/sdx_shared.h`，只有一个家族用的在 `sdx_params_<家族>.h` | 不改。加载时检查（`Kernels::load`） |
-| **可调**：每种矩阵的 GEMV 形状（`rows_per_sg`、`sgs_per_tg`）、GEMV / GEMM 切换行数和少量 token 的内核从几行起用（`few_min_rows`）、按专家排序的最少行数、注意力的 SIMD 组数和换用矩阵内核的上下文长度、矩阵的几部分是否并排跑 | 模型的调度描述符 | `tune-gpu` |
+| **可调**：每种矩阵的 GEMV 形状（`rows_per_sg`、`sgs_per_tg`）、GEMV / GEMM 切换行数和少量 token 的内核从几行起用（`few_min_rows`）、3 到 4 个 token 的 GEMV 形状（`rows_per_sg_x3`、`rows_per_sg_x4`）、按专家排序的最少行数、注意力的 SIMD 组数和换用矩阵内核的上下文长度、矩阵的几部分是否并排跑 | 模型的调度描述符 | `tune-gpu` |
 | **策略**：预算、命令缓冲时长、GPU 占空比、压力下的停顿、空闲释放 | `ResourcePolicy` | 按内存自动缩放 |
 
 新芯片有全新硬件能力（如 M5 的 GPU 神经加速器）时，调参数不够，需要新内核：在 `engine/shaders/` 加内核，在 `Kernels::load` 里按设备能力选用。`MetalOps` 以上的代码不用动。

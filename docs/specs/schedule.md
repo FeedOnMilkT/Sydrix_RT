@@ -46,6 +46,7 @@ summary: "每个「模型 × 量化 × 芯片」一份 <.sdx 文件名>.schedule
 - `rows` 和 `cols` 都是 0 的一条，是 ANE 分走一部分行以后留给 GPU 的那些：形状要到 ANE 校准之后才知道，所以只按数据类型记。
 - `use`：`dense`、`expert_gate_up`、`expert_down`。
 - `matmul` 的 `gemm_min_rows` 和 `few_min_rows`：行数（一次前向的 token 数）从 `gemm_min_rows` 起用 32 个 token 一块的 GEMM；`few_min_rows`（默认 3，只对 `dense` 有效，没写就取默认值）起到 8 行为止用专为少量 token 做的一块（每个 simdgroup 32 行权重乘 8 个 token，权重只读一遍），在这个范围内它优先于前两者。写成很大的数就关掉它。
+- `matmul` 的 `rows_per_sg_x3`、`rows_per_sg_x4`（只对 `dense` 有效，没写就取默认值）：3 个和 4 个 token 的前向（输入是 half，权重只读一遍）里，GEMV 每个 simdgroup 算几行。只有各 Block 都声明能接 3 到 4 行 half 输入时才用（`BlockFootprint::half_input_rows`，有专家层的模型不声明）。
 - `passes.side_by_side`：1 表示一个 token 的前向里，一个矩阵的几部分并排跑，代价是其他算子之间各要一道屏障。
 - `passes.prefill_ms`：`[[tokens, ms], …]`，`tokens` 递增。纯 GPU 在上下文开头、整个前向是一块时的用时。会话据此算出第一块多大：一层的用时不超过命令缓冲时限的八成，时限取自当时的档位。没有这张表，第一块是 64 个 token，量到用时以后再放大。之后仍然按实际用时调整。
 - **先 GPU，后 ANE。** ANE 校准时引擎按 `sections` 干活，所以 `tune-gpu` 要先跑；它改了参数以后，`neural_engine` 里的时间就旧了，工具会提醒重跑 `ane-calibrate`。
@@ -58,7 +59,7 @@ summary: "每个「模型 × 量化 × 芯片」一份 <.sdx 文件名>.schedule
 | :--- | :--- |
 | `section`、`where` | 改哪一节；`matmul` 里改名字和值都与 `where` 相同的所有条目 |
 | `names` | 一起改的参数 |
-| `find: "fastest"` | `candidates` 的每一项给出 `names` 的全部值；在 `context` 个 token 的上下文后面 decode，取最快的 |
+| `find: "fastest"` | `candidates` 的每一项给出 `names` 的全部值；在 `context` 个 token 的上下文后面 decode，取最快的。有 `rows` 时量的是一次 `rows` 个 token 的前向（每个 token 要 logits），没有就是一个 token |
 | `find: "times"` | 不找最快的，只量：`candidates` 里每个 token 数的一次前向要多久，写成 `[[tokens, ms], …]`。取决于其他所有参数，所以最后量 |
 | `find: "threshold"` | `candidates` 是从小到大的规模：`size` 为 `rows` 时是一次前向的 token 数，为 `context` 时是上下文长度。找从哪个规模起，另一种做法更快 |
 

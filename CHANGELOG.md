@@ -24,7 +24,7 @@ English · [简体中文](CHANGELOG.zh-CN.md)
 ### Engine
 
 - A GPU that cannot run the engine, such as that of a virtual machine, is named as the reason before any memory is freed for the model, and `sydrix selftest` reports it. The self-test used to pass there.
-- A forward pass of 3 to 8 tokens, as speculative decoding makes, reads the weights once and takes about half the time (Qwen3.5-4B: 4 tokens 62.6 to 43.4 ms, 8 tokens 89.0 to 45.0 ms). The schedule field `few_min_rows` of `matmul` sets from how many rows; schedules written before keep working.
+- A forward pass of 3 to 8 tokens, as speculative decoding makes, reads the weights once and takes about half the time (Qwen3.5-4B: 3 tokens 47.8 to 26.6 ms, 4 tokens 62.3 to 37.5 ms, 8 tokens 88.9 to 45.0 ms). Models without mixture-of-experts layers take up to 4 tokens with half inputs and the matrices read once; from 5 tokens a tile made for few tokens does it. The schedule fields `few_min_rows`, `rows_per_sg_x3` and `rows_per_sg_x4` of `matmul` tune it; schedules written before keep working.
 
 ### Development
 
