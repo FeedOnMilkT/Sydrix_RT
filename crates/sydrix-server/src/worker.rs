@@ -90,6 +90,9 @@ pub struct Usage {
     pub completion_tokens: u32,
     pub prefill_seconds: f64,
     pub decode_seconds: f64,
+    /// Tokens that were guessed, and how many of those were right (`WorkerOptions::drafts`).
+    pub drafted_tokens: u32,
+    pub right_drafts: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -236,6 +239,8 @@ pub struct WorkerOptions {
     pub memory_wait_seconds: u32,
     /// Sharing prefill with the Neural Engine.
     pub ane: sydrix::AneWeights,
+    /// Guess tokens that repeat the context (`sydrix::SessionOptions::drafts`).
+    pub drafts: bool,
     /// Keeps the state of idle sessions on disk; `None` creates no files and no thread.
     pub cache: Option<CacheOptions>,
     /// Release all memory after this long without a request; `None` = as the profile says.
@@ -278,6 +283,7 @@ impl Worker {
             session: SessionOptions {
                 max_context: requested_context,
                 allow_clamp_context: allow_clamp,
+                drafts: options.drafts,
                 ..SessionOptions::default()
             },
             watchdog_level: Arc::clone(&watchdog_level),
@@ -863,6 +869,7 @@ impl State<'_, '_> {
         };
         let mut detok = Detokenizer::new();
         let mut matcher = StopMatcher::new(&params.stop);
+        let drafts = self.session.drafts()?;
         let t1 = Instant::now();
         // Why the callback stopped generation (stop string, client gone), and what went wrong in
         // it. The engine reports those as "callback"; stop tokens, the token limit and the full
@@ -978,6 +985,9 @@ impl State<'_, '_> {
             emit(parser.finish());
         }
         usage.decode_seconds = t1.elapsed().as_secs_f64();
+        let now = self.session.drafts()?;
+        usage.drafted_tokens = (now.tried - drafts.tried) as u32;
+        usage.right_drafts = (now.right - drafts.right) as u32;
         let finish = if finish == FinishReason::Stop && saw_tool_call {
             FinishReason::ToolCalls
         } else {
@@ -1164,6 +1174,32 @@ mod tests {
                 let read = usage.prompt_tokens - usage.cached_tokens;
                 assert!(read < 16, "{kind:?} after {why}: {read} tokens again");
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn drafts_do_not_change_the_answer() -> anyhow::Result<()> {
+        if !testing::engine_runs()? {
+            return Ok(());
+        }
+        for kind in KINDS {
+            let mut said = Vec::new();
+            for drafts in [false, true] {
+                let options = WorkerOptions {
+                    drafts,
+                    ..testing::options()
+                };
+                let worker = Worker::start(testing::model(kind)?, &options)?;
+                let greedy = Sampling::default();
+                let talk = user(&"Tell me about the sea. ".repeat(40));
+                let (text, usage) = answer(&worker, &talk, greedy)?.map_err(anyhow::Error::msg)?;
+                assert!(usage.right_drafts <= usage.drafted_tokens);
+                assert!(drafts || usage.drafted_tokens == 0);
+                said.push((text, usage.completion_tokens));
+                worker.stop();
+            }
+            assert_eq!(said[0], said[1], "{kind:?}");
         }
         Ok(())
     }
