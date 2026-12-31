@@ -55,6 +55,10 @@ Result<std::unique_ptr<Model>> Model::load(Runtime& runtime, const std::filesyst
     return found.status();
   }
   ModelSource source = std::move(found.value());
+  // Before other programs are squeezed for a model that cannot run.
+  if (auto st = gpu->runs_kernels(); !st.is_ok()) {
+    return st;
+  }
 
   // Acquire the machine-wide GPU heavy-task slot before mapping weights (ADR-007 ⑥).
   auto slot = runtime.coordinator().acquire_gpu_slot(runtime.memory_wait_seconds());

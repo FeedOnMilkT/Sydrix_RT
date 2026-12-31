@@ -264,7 +264,8 @@ impl Runtime {
         })
     }
 
-    /// Runs the GPU smoke kernel. `ErrorKind::Unsupported` if the GPU or metallib is absent.
+    /// Runs the GPU smoke kernel. `ErrorKind::Unsupported` if the engine's kernels cannot run here:
+    /// no GPU, no metallib, or a GPU without simdgroup matrices, as in a virtual machine.
     pub fn selftest(&mut self) -> Result<()> {
         // SAFETY: self.raw is a live runtime handle, exclusively borrowed.
         check(unsafe { sys::sdx_runtime_selftest(self.raw.as_ptr()) })

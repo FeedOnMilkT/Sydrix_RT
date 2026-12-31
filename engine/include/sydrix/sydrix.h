@@ -87,7 +87,9 @@ sdx_status sdx_runtime_create(const sdx_runtime_config* config, sdx_runtime** ou
 void sdx_runtime_destroy(sdx_runtime* runtime);
 sdx_status sdx_runtime_device_info(const sdx_runtime* runtime, sdx_device_info* out_info);
 
-/* Runs a tiny GPU kernel and checks the result. SDX_ERR_UNSUPPORTED if no metallib is available. */
+/* Runs a tiny GPU kernel and checks the result. SDX_ERR_UNSUPPORTED if the engine's kernels cannot
+ * run: there is no metallib, or the GPU has no simdgroup matrices (before the M1, and the "Apple
+ * Paravirtual device" of virtual machines). sdx_model_load refuses for the same reasons. */
 sdx_status sdx_runtime_selftest(sdx_runtime* runtime);
 
 /* Validates the fixed-size preamble of a .sdx file (docs/specs/sdx-format.md). */

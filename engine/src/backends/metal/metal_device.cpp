@@ -57,6 +57,17 @@ uint64_t MetalDevice::recommended_working_set_bytes() const {
   return device_->recommendedMaxWorkingSetSize();
 }
 
+Status MetalDevice::runs_kernels() const {
+  if (!library_) {
+    return Status(Code::kUnsupported, "GPU kernels unavailable: " + library_error_);
+  }
+  if (!device_->supportsFamily(MTL::GPUFamilyApple7)) {
+    return Status(Code::kUnsupported,
+                  name() + " has no simdgroup matrices; an Apple M1 or newer is required");
+  }
+  return Status::ok();
+}
+
 Result<MTL::ComputePipelineState*> MetalDevice::pipeline(const std::string& name,
                                                          std::span<const Constant> constants) {
   std::string key = name;
@@ -151,8 +162,8 @@ Result<NS::SharedPtr<MTL::CounterSampleBuffer>> MetalDevice::new_timestamp_buffe
 }
 
 Status MetalDevice::selftest() {
-  if (!library_) {
-    return Status(Code::kUnsupported, "GPU selftest unavailable: " + library_error_);
+  if (auto st = runs_kernels(); !st.is_ok()) {
+    return st;
   }
   AutoreleaseScope pool;
   NS::Error* error = nullptr;

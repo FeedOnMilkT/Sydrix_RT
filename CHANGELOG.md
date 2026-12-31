@@ -18,6 +18,10 @@ English · [简体中文](CHANGELOG.zh-CN.md)
 - **Changed:** when memory is a little short for Qwen3.5-4B, `serve` and `run` first ask macOS to compress memory of idle programs, as they do for Mellum and Ling, instead of refusing at once. No program is ended. `squeeze_mib` in the model card sets how much.
 - When a model or a conversation is refused for lack of memory, the numbers in the message add up. The headroom shown was the usual one, not the lower one that the decision was made with. If the watchdog stopped the growth, the message says why.
 
+### Engine
+
+- A GPU that cannot run the engine, such as that of a virtual machine, is named as the reason before any memory is freed for the model, and `sydrix selftest` reports it. The self-test used to pass there.
+
 ### Development
 
 - `scripts/dev test` runs every suite even if one fails, and ends with a list of the tests that were skipped, and why.
