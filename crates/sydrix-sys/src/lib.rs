@@ -130,6 +130,7 @@ pub const SDX_KV_F16: sdx_kv_dtype = 1;
 pub const SDX_KV_Q8: sdx_kv_dtype = 2;
 
 pub const SDX_SESSION_CLAMP_CONTEXT: u32 = 1 << 0;
+pub const SDX_SESSION_DRAFTS: u32 = 1 << 1;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -377,6 +378,12 @@ unsafe extern "C" {
     ) -> sdx_status;
     pub fn sdx_session_n_tokens(session: *const sdx_session) -> usize;
     pub fn sdx_session_max_context(session: *const sdx_session) -> usize;
+    pub fn sdx_session_drafts(
+        session: *const sdx_session,
+        out_passes: *mut u64,
+        out_tried: *mut u64,
+        out_right: *mut u64,
+    ) -> sdx_status;
     pub fn sdx_session_state_info(
         session: *const sdx_session,
         out_bytes_per_token: *mut u64,

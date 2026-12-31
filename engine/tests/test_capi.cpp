@@ -506,6 +506,67 @@ TEST_CASE("capi: sdx_session_release gives the state back and keeps the model") 
   sdx_runtime_destroy(rt);
 }
 
+TEST_CASE("capi: drafts are a flag of the session, and it counts them") {
+  TinyConfig c;
+  const auto path = sydrix::test::write_tiny_model(c, "capi_drafts.sdx");
+  sdx_runtime_config cfg;
+  sdx_runtime_config_init(&cfg);
+  sdx_runtime* rt = nullptr;
+  REQUIRE(sdx_runtime_create(&cfg, &rt) == SDX_OK);
+  sdx_model* model = nullptr;
+  const auto load_st = sdx_model_load(rt, path.c_str(), nullptr, &model);
+  if (load_st == SDX_ERR_UNSUPPORTED) {  // no metallib; any other error is a real failure
+    sdx_runtime_destroy(rt);
+    SKIP("metallib not built");
+  }
+  REQUIRE(load_st == SDX_OK);
+  // Greedy text of a tiny model soon repeats itself, which is what can be guessed.
+  constexpr uint32_t kTokens = 60;
+  const auto prompt = token_seq(10, c.vocab, 4);
+  std::vector<std::vector<int32_t>> texts;
+  for (const uint32_t flags : {0U, SDX_SESSION_DRAFTS}) {
+    sdx_session_options so;
+    sdx_session_options_init(&so);
+    so.max_context = 96;
+    so.flags = flags;
+    sdx_memory_plan plan;
+    sdx_memory_plan_init(&plan);
+    REQUIRE(sdx_memory_estimate(rt, path.c_str(), nullptr, &so, &plan) == SDX_OK);
+    sdx_session* s = nullptr;
+    REQUIRE(sdx_session_create(model, &so, &s) == SDX_OK);
+    sdx_stats st;
+    REQUIRE(sdx_runtime_stats(rt, &st, 0) == SDX_OK);
+    CHECK(st.state_bytes == plan.state_bytes && st.activations_bytes == plan.activations_bytes);
+    REQUIRE(sdx_session_prefill(s, prompt.data(), prompt.size()) == SDX_OK);
+    sdx_generate_options go;
+    sdx_generate_options_init(&go);
+    go.max_tokens = kTokens;
+    auto& text = texts.emplace_back();
+    go.user = &text;
+    go.on_token = [](int32_t token, void* user) -> int {
+      static_cast<std::vector<int32_t>*>(user)->push_back(token);
+      return SDX_TOKEN_GO_ON;
+    };
+    REQUIRE(sdx_session_generate(s, &go, nullptr, nullptr) == SDX_OK);
+    uint64_t passes = 1;
+    uint64_t tried = 1;
+    uint64_t right = 1;
+    CHECK(sdx_session_drafts(s, &passes, &tried, nullptr) == SDX_ERR_INVALID_ARGUMENT);
+    CHECK(sdx_session_drafts(nullptr, &passes, &tried, &right) == SDX_ERR_INVALID_ARGUMENT);
+    REQUIRE(sdx_session_drafts(s, &passes, &tried, &right) == SDX_OK);
+    if (flags == 0) {
+      CHECK(passes == 0 && tried == 0 && right == 0);
+    } else {
+      CHECK(tried >= right && right > 0 && passes < kTokens);
+    }
+    sdx_session_destroy(s);
+  }
+  CHECK(texts[0].size() == kTokens);
+  CHECK(texts[0] == texts[1]);
+  sdx_model_destroy(model);
+  sdx_runtime_destroy(rt);
+}
+
 TEST_CASE("capi: the state of a session with recurrent layers goes to another one") {
   TinyConfig c;
   c.mixers = {"kda", "gated_mla"};

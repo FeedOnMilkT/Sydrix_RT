@@ -27,6 +27,20 @@ pub struct SessionOptions {
     pub kv_dtype: KvDtype,
     /// When `max_context > 0`, clamp down to fit with a warning instead of failing (ADR-007 ③).
     pub allow_clamp_context: bool,
+    /// [`Session::generate`] guesses tokens that repeat the context and checks several in one
+    /// forward pass (ADR-025). The text is the same but for candidates that are nearly tied.
+    /// Ignored for a model that cannot take back a wrong guess.
+    pub drafts: bool,
+}
+
+/// What came of [`SessionOptions::drafts`] since the session was created.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DraftStats {
+    /// Forward passes of [`Session::generate`].
+    pub passes: u64,
+    /// Tokens that were guessed.
+    pub tried: u64,
+    pub right: u64,
 }
 
 impl SessionOptions {
@@ -42,6 +56,9 @@ impl SessionOptions {
         };
         if self.allow_clamp_context {
             opts.flags |= sys::SDX_SESSION_CLAMP_CONTEXT;
+        }
+        if self.drafts {
+            opts.flags |= sys::SDX_SESSION_DRAFTS;
         }
         opts
     }
@@ -360,6 +377,21 @@ impl Session<'_> {
     pub fn max_context(&self) -> u32 {
         // SAFETY: live session handle.
         unsafe { sys::sdx_session_max_context(self.raw.as_ptr()) as u32 }
+    }
+
+    /// All 0 without [`SessionOptions::drafts`].
+    pub fn drafts(&self) -> Result<DraftStats> {
+        let mut stats = DraftStats::default();
+        // SAFETY: live session; the outputs are writable.
+        check(unsafe {
+            sys::sdx_session_drafts(
+                self.raw.as_ptr(),
+                &mut stats.passes,
+                &mut stats.tried,
+                &mut stats.right,
+            )
+        })?;
+        Ok(stats)
     }
 
     /// Size and meaning of the state [`Session::export_state`] copies.

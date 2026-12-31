@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use sydrix::{
-    ErrorKind, FinishReason, GenerateOptions, LoadOptions, Runtime, RuntimeOptions, Sampling,
-    SessionOptions, Verdict,
+    DraftStats, ErrorKind, FinishReason, GenerateOptions, LoadOptions, Runtime, RuntimeOptions,
+    Sampling, SessionOptions, Verdict,
 };
 use sydrix_convert::testing::{Hub, TinyQwen3};
 use sydrix_format::sdx::{Dtype, read_header};
@@ -522,6 +522,22 @@ fn generate_matches_decode_through_the_engine() -> TestResult {
         )?;
         assert_eq!(tokens, decode_n(&mut b, &hot, 12)?, "top_k {top_k}");
     }
+
+    // Drafts change nothing but the number of passes: what a tiny model writes repeats itself.
+    let mut b = fresh()?;
+    let (want, _) = collect(&mut b, &GenerateOptions::default())?;
+    assert_eq!(b.drafts()?, DraftStats::default());
+    let mut a = model.session(&SessionOptions {
+        drafts: true,
+        ..options.clone()
+    })?;
+    a.prefill(&prompt)?;
+    let (tokens, generated) = collect(&mut a, &GenerateOptions::default())?;
+    assert_eq!(tokens, want);
+    assert_eq!(generated.finish, FinishReason::ContextFull);
+    let drafts = a.drafts()?;
+    assert!(drafts.right > 0 && drafts.right <= drafts.tried, "{drafts:?}");
+    assert!(drafts.passes < tokens.len() as u64, "{drafts:?}");
 
     // Invalid sampling parameters are an error and leave the session alone.
     let mut a = fresh()?;

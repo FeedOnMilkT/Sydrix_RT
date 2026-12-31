@@ -3,9 +3,9 @@ title: "Sydrix C ABI"
 slug: "c-abi"
 source: "local"
 status: "accepted"
-updated: "2026-12-30"
+updated: "2027-01-01"
 tags: [spec, c-abi, ffi]
-summary: "C++ 引擎与 Rust 前端之间唯一的跨语言边界：设计规则、版本规则、P0 已实现函数与 P1 签名（模型加载、会话、prefill/decode、采样、调控、统计，P1.3–1.5 已实现）、v3 的多 token sdx_session_generate（GPU 采样、两级流水线）、v5 的内存改动（估算带加载选项、统计分项含 Neural Engine、sdx_session_release）、v6 的拒收与首个 token 的 mask（让工具调用守住格式）及当前实现限制。"
+summary: "C++ 引擎与 Rust 前端之间唯一的跨语言边界：设计规则、版本规则、P0 已实现函数与 P1 签名（模型加载、会话、prefill/decode、采样、调控、统计，P1.3–1.5 已实现）、v3 的多 token sdx_session_generate（GPU 采样、两级流水线）、v5 的内存改动（估算带加载选项、统计分项含 Neural Engine、sdx_session_release）、v6 的拒收与首个 token 的 mask（让工具调用守住格式）、草稿（投机解码）及当前实现限制。"
 ---
 
 # Sydrix C ABI
@@ -148,7 +148,7 @@ typedef struct sdx_session_options {
   uint32_t struct_size;
   uint32_t max_context;    /* 0 = min(model context_length, what fits) */
   sdx_kv_dtype kv_dtype;   /* DEFAULT = f16 on both profiles; SDX_KV_Q8 is UNSUPPORTED for now */
-  uint32_t flags;          /* SDX_SESSION_CLAMP_CONTEXT = 1u << 0 */
+  uint32_t flags;          /* SDX_SESSION_CLAMP_CONTEXT = 1u << 0, SDX_SESSION_DRAFTS = 1u << 1 */
 } sdx_session_options;
 
 void sdx_session_options_init(sdx_session_options* options);
@@ -253,7 +253,7 @@ sdx_status sdx_session_generate(sdx_session* session, const sdx_generate_options
 - **拒收的开销**：流水线里已经在跑的下一步作废，待用 logits 还在，不重算。有循环层的模型例外：一次回复里第一次拒收时，之前的循环状态可能已被下一步覆盖，引擎从最近的保留点重算。带 `first_mask` 的调用会多留一个状态，之后的拒收就不用重算。
 - 给 session 挂了 tap 或 profiler（仅内部测试）时也走逐步同步路径。
 - **看门狗与统计**：每步之间按 `decode` 的规则查看门狗（L1 companion 让步、L2 降速、L3 释放并以 `MEMORY_PRESSURE` 返回），命令缓冲时长上限照常生效。`decode_tokens` 按被接受的 token 计，`decode_seconds` 是整个循环的墙钟时间（含回调），`gpu_seconds`、命令缓冲数与最大时长含被丢弃的那一步。
-- **内部**：每一步的结果是一个很小的 token 区间（现在恒为 1 个），回调按 token 逐个触发，为 P5 的投机解码（一步接受多个 token）预留；那时只改引擎内部，不改本接口。
+- **草稿**：session 带 `SDX_SESSION_DRAFTS` 时，一次前向可以接受多个 token，回调仍按 token 逐个触发，见 §4.3.3。
 
 ### 4.3.2 释放会话的状态（ABI v5，ADR-020 ⑦）
 
@@ -264,6 +264,22 @@ sdx_status sdx_session_release(sdx_session* session);
 - 一次放掉会话的状态（KV、激活、待用 logits）和 ANE 的图，模型仍然加载。这和生成途中到 L3 时引擎自己做的是同一件事：`sdx_session_generate` 以 `SDX_FINISH_MEMORY_PRESSURE` 返回之前，引擎已经调用过同一个内部入口。前端在**空闲**时遇到 L3（`sdx_set_memory_callback`），就在丢掉会话之前调用它，这样两条路径留下的是同一个状态。权重放不放仍由前端按档位（`sdx_host_policy`）决定。
 - 之后历史为空，`sdx_session_n_tokens` 返回 0；需要状态的调用（`prefill`、`decode`、`state_export`、`state_import`）返回 `SDX_ERR_MEMORY_PRESSURE`，`generate` 返回 `SDX_OK`、0 个 token、`SDX_FINISH_MEMORY_PRESSURE`。要继续就销毁这个会话再建一个新的；新会话建好后，ANE 的图在内存够时按原来的数量重新加载，**不重新加载模型**。图坏了（引擎已经弃用）则不会恢复，直到模型重新加载。
 - 调用两次没有问题，第二次什么也不做。`session` 为 `NULL` 返回 `SDX_ERR_INVALID_ARGUMENT`。和其他会话函数一样，只能在没有别的线程使用这个会话时调用，所以不能在 `generate` 的回调里调用；引擎自己的释放发生在引擎线程上，看门狗线程只发信号。
+
+### 4.3.3 草稿（投机解码，ADR-025；追加的标志和函数，版本号不变）
+
+```c
+#define SDX_SESSION_DRAFTS (1u << 1)
+sdx_status sdx_session_drafts(const sdx_session* session, uint64_t* out_passes, uint64_t* out_tried,
+                              uint64_t* out_right);
+```
+
+- 带这个标志的 session，`sdx_session_generate` 会猜接下来的 token：找最后 3 个 token 上一次出现的地方，抄后面的最多 2 个，和已知的那个 token 一起跑一次前向，再逐个核对。适合重复上文的文字，例如改代码、按读到的内容写文件。猜不猜、猜几个，由这个 session 里猜中的比例和 GPU 实测的耗时决定，不合算就不猜。`decode` 和 `prefill` 不受影响。
+- **文字不变**：每个位置都用自己的 logits 和自己的随机数（`step_seed(seed, 位置)`）照常采样，猜测只决定哪些位置一起算。只有一种例外：两个候选几乎并列时，一次算几个 token 的舍入不同，可能选中另一个，和换一种 prefill 分块一样。
+- **语义不变**：停止 token、拒收、回调停止、`max_tokens`、上下文上限和内存压力都按 token 判断，返回之后的历史、状态和待用 logits 与没有猜过一样。一次拒收不会让有循环层的模型重算提示词。
+- **哪些模型能用**：猜错之后要能退回。KV 缓存会被覆盖，不用退；循环层要由 Block 提供退回的办法（`gated_delta_net`、`kda` 有，`mamba2` 没有）；前向 2 到 3 个 token 时权重也必须只读一遍（有专家层的模型不行）。不能用的模型忽略这个标志，不报错。
+- 走逐步同步路径时（见上）不猜。
+- 多用的内存都在创建 session 时分配并计入 `fixed_bytes()`，`sdx_memory_estimate` 看同一个标志。
+- `sdx_session_drafts` 给出 session 创建以来 `generate` 的前向次数、猜过的 token 数和猜中的数量；没有这个标志时都是 0。
 
 ### 4.4 采样
 

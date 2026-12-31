@@ -17,7 +17,8 @@ pub use memory::{MemoryPlan, MemoryPressure, WatchdogLevel};
 pub use model::{AneWeights, LoadOptions, Model, ModelInfo};
 pub use runtime::{DeviceInfo, HostPolicy, Pacing, Profile, Runtime, RuntimeOptions, Stats, Units};
 pub use session::{
-    FinishReason, GenerateOptions, Generated, KvDtype, Sampling, Session, SessionOptions, Verdict,
+    DraftStats, FinishReason, GenerateOptions, Generated, KvDtype, Sampling, Session,
+    SessionOptions, Verdict,
 };
 
 use convert::{owned_string, path_to_cstring};

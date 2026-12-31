@@ -106,6 +106,7 @@ sydrix::runtime::SessionOptions to_session_options(const sdx_session_options& o)
   so.max_context = o.max_context;
   so.kv_dtype = static_cast<sydrix::runtime::KvDtype>(o.kv_dtype);
   so.allow_clamp_context = (o.flags & SDX_SESSION_CLAMP_CONTEXT) != 0;
+  so.drafts = (o.flags & SDX_SESSION_DRAFTS) != 0;
   return so;
 }
 
@@ -549,6 +550,21 @@ size_t sdx_session_n_tokens(const sdx_session* session) {
 
 size_t sdx_session_max_context(const sdx_session* session) {
   return session == nullptr ? 0 : session->impl->max_context();
+}
+
+sdx_status sdx_session_drafts(const sdx_session* session, uint64_t* out_passes, uint64_t* out_tried,
+                              uint64_t* out_right) {
+  return guarded("sdx_session_drafts", [&]() -> sdx_status {
+    if (session == nullptr || out_passes == nullptr || out_tried == nullptr ||
+        out_right == nullptr) {
+      return invalid("sdx_session_drafts: null argument");
+    }
+    const sydrix::runtime::DraftStats& stats = session->impl->draft_stats();
+    *out_passes = stats.passes;
+    *out_tried = stats.tried;
+    *out_right = stats.right;
+    return SDX_OK;
+  });
 }
 
 sdx_status sdx_session_state_info(const sdx_session* session, uint64_t* out_bytes_per_token,

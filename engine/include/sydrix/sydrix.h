@@ -159,6 +159,11 @@ typedef struct sdx_session sdx_session;
 typedef enum sdx_kv_dtype { SDX_KV_DEFAULT = 0, SDX_KV_F16 = 1, SDX_KV_Q8 = 2 } sdx_kv_dtype;
 
 #define SDX_SESSION_CLAMP_CONTEXT (1u << 0) /* clamp max_context to fit with a warning */
+/* sdx_session_generate guesses tokens that repeat the context and checks several in one forward
+ * pass. The text is the one that would have come without it, but for candidates that are nearly
+ * tied: passes of different sizes round differently. Needs a few MiB more; a model that cannot take
+ * back a wrong guess ignores the flag. */
+#define SDX_SESSION_DRAFTS (1u << 1)
 
 typedef struct sdx_session_options {
   uint32_t struct_size;
@@ -281,6 +286,11 @@ sdx_status sdx_session_truncate(sdx_session* session, size_t keep_tokens, size_t
 sdx_status sdx_session_kept(const sdx_session* session, size_t keep_tokens, size_t* out_kept);
 size_t sdx_session_n_tokens(const sdx_session* session);
 size_t sdx_session_max_context(const sdx_session* session);
+/* What came of SDX_SESSION_DRAFTS since the session was created: forward passes of
+ * sdx_session_generate, tokens that were guessed, and how many of those were right. All 0 without
+ * the flag. */
+sdx_status sdx_session_drafts(const sdx_session* session, uint64_t* out_passes, uint64_t* out_tried,
+                              uint64_t* out_right);
 
 /* The state of tokens as bytes, to keep a conversation outside of the session (ADR-009). The engine
  * only copies: it knows nothing of files, and none of this runs during generation.
