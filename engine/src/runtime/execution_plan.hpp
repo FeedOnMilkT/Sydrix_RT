@@ -24,6 +24,9 @@ struct LayerPlan {
   std::unique_ptr<blocks::Block> ffn;
   uint64_t state_bytes_per_position = 0;  // mixer state, then ffn state
   uint32_t rope_offset = 0;               // where the mixer's table starts in rope_inv_freq()
+  // Where the layer's part of what is kept of a pass starts, in bytes for each token of the pass:
+  // the mixer's, then the FFN's (BlockFootprint::kept_bytes_per_token).
+  uint64_t kept_offset = 0;
 
   // `fn(const Block&)` for each Block of the layer, the mixer first.
   template <typename Fn>
@@ -41,6 +44,9 @@ struct LayerPlan {
 // Block asks for them, and the GpuPacer shortens those that keep the GPU from other programs.
 inline constexpr uint32_t kMinPrefillRows = 512;
 inline constexpr uint32_t kMaxPrefillRows = 1024;
+// A pass with drafts is the next token and up to two more. A third draft costs Qwen3.5-4B more time
+// than it saves: 1.35x with two and 1.34x with three on the replies of an agent (ADR-025).
+inline constexpr uint32_t kMaxDraftRows = 3;
 
 // Fixed at load time: Blocks created from the ArchDescriptor, every
 // weight bound to its place in the file, and the sizes StatePool needs (summed / maxed over the
@@ -59,11 +65,15 @@ struct ExecutionPlan {
   uint64_t weights_end = 0;
   uint64_t state_bytes_per_position = 0;  // every layer
   uint64_t carry_bytes = 0;               // recurrent state of every layer
+  uint64_t kept_bytes_per_token = 0;      // every layer
   std::vector<core::RopeDesc> ropes;      // distinct rotary tables
   // Most tokens of a chunk, unless a session asks for others. Blocks can raise it.
   uint32_t prefill_rows = kMinPrefillRows;
   // Most tokens of a pass whose matmul inputs are half: what all Blocks take.
   uint32_t half_input_rows = backends::metal::MetalOps::kHalfInputRowsMax;
+  // Most tokens of a pass that may turn out to be wrong from some place on (ADR-025): those that
+  // read the weights once, if every recurrent state can be brought back to that place. 1: none.
+  uint32_t draft_rows = 1;
 
   // For any chunk of 1 ... `rows` tokens: the Blocks run one after another in the same buffer, so
   // it is as large as the neediest one asks for (Block::scratch_bytes()), which can be another one

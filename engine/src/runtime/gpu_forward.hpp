@@ -66,14 +66,19 @@ struct GpuState {
   MTL::Buffer* block_out = nullptr;         // [pass_rows, hidden]
   MTL::Buffer* scratch = nullptr;           // Block scratch, what the plan asks for
   MTL::Buffer* logits = nullptr;            // [max_logit_rows, vocab]
-  MTL::Buffer* logits_alt = nullptr;        // [kGenSlots, vocab]: take turns with logits row 0
+  // [max(kGenSlots, draft_rows), vocab]: take turns with logits row 0
+  MTL::Buffer* logits_alt = nullptr;
   MTL::Buffer* gen_tokens = nullptr;        // int32 [kGenSlots * kGenSlotWords]: sampled tokens
   MTL::Buffer* sample_scratch = nullptr;    // SdxCand [SDX_SAMPLE_GROUPS * SDX_SAMPLE_MAX_K]
   MTL::Buffer* rope_inv_freq = nullptr;     // f32, runtime::rope_inv_freq()
+  // With draft_rows > 1 only:
+  MTL::Buffer* kept = nullptr;         // [draft_rows] of every Block that keeps rows (LayerPlan)
+  MTL::Buffer* draft_index = nullptr;  // of DraftIndex; the GPU does not use it
   std::span<const LayerState> layer_state;  // per layer
   uint32_t max_ctx = 0;   // positions a pass may reach, at least the context of the session
   uint32_t max_rows = 0;  // of one chunk
   uint32_t max_logit_rows = 0;
+  uint32_t draft_rows = 1;  // of a pass with drafts
 };
 
 enum class Logits : uint8_t { kNone, kLast, kAll };
@@ -125,6 +130,28 @@ struct SampledStep {
   CarrySlots carry;
 };
 
+// One pass of generate() with drafts (ADR-025). Its parts, each of which can be missing: bring the
+// recurrent state back to where the pass before was right; run tokens; draw one from each row of
+// logits. The other way around than SampledStep, so that the CPU knows the next token as soon as
+// this one has been run, and what to guess after it.
+struct DraftPass {
+  // The pass at `pos0` that `carry` was for has left its rows in GpuState::kept, and only the first
+  // `rows` count: carry.out becomes the state after them. 0 rows: it stays as it is.
+  struct Rewind {
+    CarrySlots carry;
+    uint32_t pos0 = 0;
+    uint32_t rows = 0;
+  };
+  Rewind rewind;
+  backends::metal::BufView tokens;  // int32 [rows]
+  uint32_t rows = 0;                // GpuState::draft_rows at most
+  uint32_t pos0 = 0;
+  CarrySlots carry;
+  backends::metal::BufView logits;         // f32 [rows, vocab]; what is drawn from without rows
+  backends::metal::BufView drawn;          // int32 [draws.size()]
+  std::span<const SdxSampleParams> draws;  // for the first rows of `logits`
+};
+
 // Runs the ExecutionPlan on the GPU: embedding, then per layer its mixer and its FFN, whichever it
 // has, each as { x += what the Block before left; norm; Block }, then the output head. Model
 // structure lives in the Blocks, kernels and launch geometry in MetalOps. Immutable after
@@ -149,6 +176,11 @@ class GpuForward {
   Status submit_sampled(const GpuState& state, const SampledStep& step, uint32_t pos0,
                         uint32_t layers_per_cb, backends::metal::PendingCbs& out) const;
 
+  // The same for a pass with drafts. It may be submitted while the one before it is still running if
+  // that one draws the token that it runs.
+  Status submit(const GpuState& state, const DraftPass& pass, uint32_t layers_per_cb,
+                backends::metal::PendingCbs& out) const;
+
   // What it runs with: the given schedule, completed by the defaults.
   [[nodiscard]] const format::Schedule& schedule() const { return schedule_; }
   // How long passes of one chunk take; empty if calibration has not measured it.
@@ -171,6 +203,7 @@ class GpuForward {
     CarrySlots carry;
     backends::metal::BufView tokens;  // int32 [rows]
     backends::metal::BufView logits;  // the wanted rows
+    bool keeps = false;               // what replay() needs, in GpuState::kept
   };
 
   // Encodes a whole pass as one chunk. The caller ends the stream; only a tap syncs it in between.

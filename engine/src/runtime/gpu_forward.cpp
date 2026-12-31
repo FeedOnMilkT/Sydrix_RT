@@ -216,6 +216,19 @@ class GpuForward::Lane {
     return Status::ok();
   }
 
+  // Brings the recurrent state of the layer to where it was after the chunk's rows, from what an
+  // earlier pass kept of them.
+  void replay(uint32_t li) {
+    const auto& L = plan_.layers[li];
+    const auto& layout = s_.layer_state[li].layout;
+    if (layout.mixer.carry_bytes != 0) {
+      L.mixer->replay(ops_, io(li, layout.mixer));
+    }
+    if (layout.ffn.carry_bytes != 0) {
+      L.ffn->replay(ops_, io(li, layout.ffn));
+    }
+  }
+
   Status head() {
     if (out_rows_ == 0) {
       return Status::ok();
@@ -301,11 +314,25 @@ class GpuForward::Lane {
             .state = BufView{held.buffer}.bytes_at(block.offset),
             .carry_in = carry(c_.index == 0 ? pass_.carry.in : pass_.carry.out),
             .carry_out = carry(pass_.carry.out),
+            .kept = kept(li, &block == &held.layout.ffn),
             .rope_inv_freq = BufView{s_.rope_inv_freq}.f32_at(plan_.layers[li].rope_offset),
             .rows = c_.rows,
             .pos0 = pass_.pos0 + c_.first,
             .state_capacity = block.capacity,
             .unit = unit_};
+  }
+
+  // Where the mixer or the FFN of a layer keeps its rows for replay(), if it does.
+  [[nodiscard]] BufView kept(uint32_t li, bool ffn) const {
+    const auto& L = plan_.layers[li];
+    const auto bytes = [](const std::unique_ptr<blocks::Block>& b) {
+      return b != nullptr ? b->footprint().kept_bytes_per_token : 0;
+    };
+    if (!pass_.keeps || bytes(ffn ? L.ffn : L.mixer) == 0) {
+      return {};
+    }
+    return BufView{s_.kept}.bytes_at(s_.draft_rows *
+                                     (L.kept_offset + (ffn ? bytes(L.mixer) : 0)));
   }
 
   // xn = norm(x) for the rows from `skip` on, after the add of what the step before left in `out`
@@ -439,6 +466,38 @@ Status GpuForward::submit_sampled(const GpuState& s, const SampledStep& step, ui
   ops.sample(step.logits_in, {s.sample_scratch}, step.token_slot, step.sample);
   const Status st =
       encode(stream, ops, s, 1, {pos0, step.carry, step.token_slot, step.logits_out}, {});
+  stream.submit(out);
+  return st;
+}
+
+Status GpuForward::submit(const GpuState& s, const DraftPass& pass, uint32_t layers_per_cb,
+                          PendingCbs& out) const {
+  if (pass.rows > s.draft_rows || pass.rewind.rows > s.draft_rows ||
+      pass.pos0 + pass.rows > s.max_ctx || (pass.rows != 0 && pass.draws.size() > pass.rows)) {
+    return {Code::kInternal, "GpuForward::submit: rows/positions exceed the StatePool"};
+  }
+  AutoreleaseScope pool;  // the command buffers are autoreleased; `out` retains them
+  CommandStream stream(gpu_.queue(), {.side_by_side = side_by_side_ != 0,
+                                      .layers_per_cb = layers_per_cb,
+                                      .log = gpu_.command_log()});
+  MetalOps ops(stream, kernels_, weights_, plan_.arch.final_norm);
+  if (const auto& back = pass.rewind; back.rows != 0) {
+    Lane lane(plan_, s, {.rows = back.rows}, {.pos0 = back.pos0, .carry = back.carry, .keeps = true},
+              {}, stream, ops, nullptr);
+    for (uint32_t li = 0; li < plan_.layers.size(); ++li) {
+      lane.replay(li);
+    }
+  }
+  Status st = Status::ok();
+  if (pass.rows != 0) {
+    st = encode(stream, ops, s, pass.rows,
+                {pass.pos0, pass.carry, pass.tokens, pass.logits, /*keeps=*/pass.rows > 1},
+                {.logits = Logits::kAll});
+  }
+  for (size_t i = 0; i < pass.draws.size() && st.is_ok(); ++i) {
+    ops.sample(pass.logits.f32_at(i * plan_.arch.vocab_size), {s.sample_scratch},
+               pass.drawn.bytes_at(i * sizeof(int32_t)), pass.draws[i]);
+  }
   stream.submit(out);
   return st;
 }

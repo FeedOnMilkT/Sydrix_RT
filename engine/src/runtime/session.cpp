@@ -12,6 +12,18 @@
 
 namespace sydrix::runtime {
 
+namespace {
+
+// Empty in a session without drafts.
+std::span<uint32_t> draft_table(const GpuState& st) {
+  return st.draft_index == nullptr
+             ? std::span<uint32_t>()
+             : std::span(static_cast<uint32_t*>(st.draft_index->contents()),
+                         DraftIndex::kBytes / sizeof(uint32_t));
+}
+
+}  // namespace
+
 Result<std::unique_ptr<Session>> Session::create(Model& model, const SessionOptions& options) {
   const auto& plan = model.plan();
   auto& rt = model.runtime();
@@ -108,7 +120,8 @@ Session::Session(Model& model, std::unique_ptr<StatePool> pool, const StatePool:
       max_ctx_(shape.max_ctx),
       exact_first_tokens_(options.exact_first_tokens),
       pacer_(static_cast<uint32_t>(model.plan().layers.size()), shape.max_rows,
-             model.forward().prefill_times(), model.runtime().max_command_buffer_us() * 1e-6) {
+             model.forward().prefill_times(), model.runtime().max_command_buffer_us() * 1e-6),
+      draft_index_(draft_table(pool_->gpu_state())) {
   history_.reserve(max_ctx_);
 }
 
@@ -487,6 +500,7 @@ Result<size_t> Session::truncate(size_t keep_tokens) {
     logits_valid_ = false;
   }
   carry_.drop_after(kept);
+  draft_index_.drop_after(kept);
   if (kept == 0) {
     written_ = 0;
     whole_from_ = 0;
@@ -498,6 +512,7 @@ void Session::release_state() {
   pool_.reset();
   history_.clear();
   carry_.drop_after(0);
+  draft_index_.drop_after(0);
   incoming_ = {};
   written_ = 0;
   whole_from_ = 0;

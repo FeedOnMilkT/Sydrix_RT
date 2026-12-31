@@ -53,6 +53,7 @@ class DeltaNetBlock final : public Block {
   [[nodiscard]] BlockFootprint footprint() const override;
   Status bind(WeightBinder& binder, const std::string& layer) override;
   void encode(backends::metal::MetalOps& ops, const BlockIo& io) const override;
+  void replay(backends::metal::MetalOps& ops, const BlockIo& io) const override;
   [[nodiscard]] uint64_t scratch_bytes(uint32_t rows) const override;
 
   [[nodiscard]] const DeltaNetParams& params() const { return p_; }

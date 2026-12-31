@@ -93,6 +93,8 @@ BlockFootprint DeltaNetBlock::footprint() const {
       // A [head_dim, head_dim] matrix per head and the rows that the convolutions look back at,
       // with a q and a k for every head (k_delta_net.metal).
       .carry_bytes = (width * p_.head_dim + (p_.conv_kernel - 1) * 3 * width) * sizeof(float),
+      // The projected row: all that the kernels read of a token.
+      .kept_bytes_per_token = p_.proj_width() * sizeof(float),
       .half_input_rows = backends::metal::MetalOps::kHalfInputRowsMax,
   };
 }
@@ -143,7 +145,8 @@ Status DeltaNetBlock::bind(WeightBinder& binder, const std::string& layer) {
 
 void DeltaNetBlock::encode(backends::metal::MetalOps& ops, const BlockIo& io) const {
   Regions regions(io.scratch);
-  const auto [proj, y, scratch] = layout(io.rows, regions);
+  const auto [own_proj, y, scratch] = layout(io.rows, regions);
+  const auto proj = io.kept.buf != nullptr ? io.kept : own_proj;
 
   product(ops, io, io.in, w_.proj, proj, p_.proj_width(), hidden_);
   if (io.unit != nullptr) {
@@ -155,6 +158,13 @@ void DeltaNetBlock::encode(backends::metal::MetalOps& ops, const BlockIo& io) co
     io.unit->end_state();
   }
   product(ops, io, y, w_.o, io.out, hidden_, p_.width());
+}
+
+void DeltaNetBlock::replay(backends::metal::MetalOps& ops, const BlockIo& io) const {
+  Regions regions(io.scratch);
+  const auto [_, y, scratch] = layout(io.rows, regions);  // y: computed again, and not needed
+  delta_net(ops, io.kept, w_.state, io.carry_in, io.carry_out, scratch, y, spec_, io.rows,
+            io.pos0 == 0);
 }
 
 }  // namespace sydrix::blocks

@@ -34,6 +34,10 @@ struct BlockFootprint {
   // BlockIo::carry_in and writes the new one to carry_out, so that the engine can keep the old one
   // to go back to (ADR-018).
   uint64_t carry_bytes = 0;
+  // What the Block can keep of every token of a pass (BlockIo::kept) to compute the recurrent state
+  // after fewer of them with replay(), without its weights. 0: it cannot, so a model with this
+  // Block takes no drafts (ADR-025).
+  uint64_t kept_bytes_per_token = 0;
   // Tokens of a forward chunk from which on more of them make the Block no faster per token; 0 = as
   // many as suit any matrix. The engine may choose fewer.
   uint32_t full_speed_rows = 0;
@@ -111,6 +115,8 @@ struct BlockIo {
   // two may be the same.
   backends::metal::BufView carry_in;
   backends::metal::BufView carry_out;
+  // BlockFootprint::kept_bytes_per_token for each of the rows; null if nobody will replay() them.
+  backends::metal::BufView kept;
   backends::metal::BufView rope_inv_freq;  // f32 [rotary_dim / 2]
   uint32_t rows = 0;
   uint32_t pos0 = 0;
@@ -139,6 +145,10 @@ class Block {
   // start with, "layers.3." for example.
   virtual Status bind(WeightBinder& binder, const std::string& layer) = 0;
   virtual void encode(backends::metal::MetalOps& ops, const BlockIo& io) const = 0;
+  // Writes to carry_out the recurrent state after the first io.rows tokens of an earlier pass that
+  // started at io.pos0 from the state in carry_in and left io.kept. in and out are not used. Only of
+  // Blocks with kept_bytes_per_token.
+  virtual void replay(backends::metal::MetalOps& /*ops*/, const BlockIo& /*io*/) const {}
   // Bytes of BlockIo::scratch that encode() of any chunk of 1 ... `rows` tokens, at any position,
   // may use. One scratch is shared by every Block, since Blocks run one after another. Comes from
   // the same layout function as the regions that encode() cuts.

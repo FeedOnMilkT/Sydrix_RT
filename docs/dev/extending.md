@@ -50,6 +50,7 @@ P6 接 Ling-3.0-tiny 时走的顺序。引擎里不出现模型名；每一步�
    | 把 token 分给专家 | `routes()` 说明选择结果放在哪里，校准和评测由此知道哪些专家最忙 |
    | 更大的分块才能填满矩阵瓦片 | `full_speed_rows` |
    | 3 到 4 个 token 的前向也接 half 输入（权重只读一遍） | `half_input_rows`（默认 2，最多 `MetalOps::kHalfInputRowsMax`）；声明前要用 `check_model` 的 3、4 个 token 的前向对拍；整个模型取各 Block 的最小值 |
+   | 猜错的 token 能退回（投机解码） | 只有循环状态需要：`kept_bytes_per_token` 说明每个 token 留多少中间结果，`encode()` 把它写到 `BlockIo::kept`（没有时照旧写临时空间），`replay()` 用它从旧状态重算前几行，不读权重。有循环状态而没有 `replay()` 的模型不起草（ADR-025） |
    | 专用内核 | 新增一对 `ops_<家族>.{hpp,cpp}`（一个 `OpFamily`：内核、参数、编码函数）和着色器的共用头文件 `sdx_params_<家族>.h`；`bind()` 里调 `binder.uses(k…Ops)`。没有 Block 用到的家族不编译，也不占描述符 |
    | 每个头各乘一块的矩阵 | `binder.grouped()` 和 `MetalOps::grouped_matmul()` |
 
