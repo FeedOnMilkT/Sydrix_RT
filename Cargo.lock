@@ -1094,7 +1094,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "sydrix"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "serde_json",
  "sydrix-convert",
@@ -1105,7 +1105,7 @@ dependencies = [
 
 [[package]]
 name = "sydrix-chat"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "minijinja",
  "minijinja-contrib",
@@ -1117,7 +1117,7 @@ dependencies = [
 
 [[package]]
 name = "sydrix-cli"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -1134,7 +1134,7 @@ dependencies = [
 
 [[package]]
 name = "sydrix-convert"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "half",
  "memmap2",
@@ -1148,7 +1148,7 @@ dependencies = [
 
 [[package]]
 name = "sydrix-format"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "serde_json",
  "thiserror",
@@ -1157,14 +1157,14 @@ dependencies = [
 
 [[package]]
 name = "sydrix-guide"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "sydrix-server"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -1183,7 +1183,7 @@ dependencies = [
 
 [[package]]
 name = "sydrix-session-store"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "rustix",
  "serde",
@@ -1193,7 +1193,7 @@ dependencies = [
 
 [[package]]
 name = "sydrix-sys"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "cmake",
 ]
