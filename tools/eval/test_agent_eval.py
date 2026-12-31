@@ -124,6 +124,12 @@ class Serving(unittest.TestCase):
         self.assertEqual(thinking.keys(), plain.keys())
         self.assertNotEqual(thinking, plain)
 
+    def test_the_same_model_with_other_arguments(self):
+        other = {"name": "a --drafts", "of": "a", "quant": "q", "serve_args": "--drafts --ane off"}
+        argv, _, _ = agent_eval.how_to_serve(other, 4096, True)
+        self.assertEqual(argv[1:], ["serve", "a", "--quant", "q", "--ctx", "4096",
+                                    "--drafts", "--ane", "off"])  # fmt: skip
+
 
 if __name__ == "__main__":
     unittest.main()
