@@ -58,7 +58,7 @@ summary: "Sydrix 自有权重格式 v1：16 字节前导 + JSON 头 + 64 KiB 对
 | `arch` | object | ✅ | ArchDescriptor（[arch-descriptor.md](arch-descriptor.md)）。格式层只检查它是对象，内容由加载期 §6 校验 |
 | `tokenizer` | object | ✅ | v1 只允许 `{"embedded": false, "files": [string, ...]}`：分词器不进 `.sdx`，转换器把 `files` 里列出的文件原样复制到 `.sdx` 所在目录，Rust 前端从那里读取。引擎不读这个字段 |
 | `tensors` | array | ✅ | 张量条目，见 §2.3 |
-| `metadata` | object | ✅ | 自由键值，可为空对象。引擎忽略。`sydrix-convert` 写入：`quant`（源 GGUF 的量化类型名，如 `"Q8_0"`、`"Q4_K_M"`；只转换量化模型，ADR-004）；分词器文件不是从 `source` 那个仓库复制来时，`tokenizer_source: {"id", "revision"}` 记录实际来源（GGUF 仓库通常不带 `tokenizer.json`，转换器从原 HF 仓库取）；`sydrix requantize` 写出的文件另有 `requantized`，见 §2.7 |
+| `metadata` | object | ✅ | 自由键值，可为空对象。引擎忽略。`sydrix-convert` 写入：`quant`（源 GGUF 的量化类型名，如 `"Q8_0"`、`"Q4_K_M"`；只转换量化模型，ADR-004）；分词器文件不是从 `source` 那个仓库复制来时，`tokenizer_source: {"id", "revision"}` 记录实际来源（GGUF 仓库通常不带 `tokenizer.json`，转换器从原 HF 仓库取）；`sydrix requantize` 写出的文件另有 `requantized`，见 §2.7；`sydrix add-mtp` 写出的文件另有 `mtp_source: {"file"}`，是 MTP 块所在的 GGUF 的文件名：除了追加 `mtp.*` 张量和 `arch.heads`，它和原来的文件相同 |
 
 ### 2.3 张量条目
 

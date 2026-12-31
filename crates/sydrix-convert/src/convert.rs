@@ -482,6 +482,10 @@ fn compare_with_base(
         plan.arch["context_length"] = a.min(b).into();
         base_arch["context_length"] = a.min(b).into();
     }
+    // The configuration of some families does not tell whether a file has the MTP block.
+    if base_arch["heads"].get("mtp").is_none() {
+        base_arch["heads"]["mtp"] = plan.arch["heads"]["mtp"].clone();
+    }
     if base_arch != plan.arch {
         return Err(ConvertError::Check(format!(
             "{} describes a different model than the weights:\n  weights: {}\n  {}: {}",
@@ -597,6 +601,41 @@ fn header_of(
     }
     header.insert("metadata".into(), metadata);
     header
+}
+
+/// The tensors of a GGUF file whose names have a prefix, for a file that is made from another one.
+pub(crate) struct Part {
+    pub arch: Value,
+    pub specs: Vec<TensorSpec>,
+    weights: WeightSet,
+    segments: Vec<Segment>,
+}
+
+impl Part {
+    /// The whole file has to make sense as a model; only `prefixes` have to be of dtypes that are
+    /// stored.
+    pub fn open(gguf: &Path, prefixes: &[&str]) -> Result<Self, ConvertError> {
+        let (mut weights, header) = WeightSet::open_gguf(gguf)?;
+        let mapping = arch::gguf_mapping(&header)?;
+        weights.rename(mapping.rename)?;
+        let mut plan = arch::plan(&mapping.config)?;
+        check_plan(&plan, &weights, false)?;
+        plan.tensors
+            .retain(|t| prefixes.iter().any(|p| t.name.starts_with(p)));
+        let segments = segments(&plan, &weights)?;
+        Ok(Self {
+            arch: plan.arch,
+            specs: specs_of(&segments),
+            weights,
+            segments,
+        })
+    }
+
+    pub fn bytes_of(&self, name: &str) -> Result<Vec<u8>, ConvertError> {
+        let segment = self.segments.iter().find(|s| s.name == name);
+        let missing = || ConvertError::Check(format!("the GGUF file has no '{name}'"));
+        produce(segment.ok_or_else(missing)?, &self.weights)
+    }
 }
 
 /// Converts one snapshot. Output is deterministic: same snapshot + options + converter version

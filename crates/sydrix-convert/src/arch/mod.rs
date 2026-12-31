@@ -121,7 +121,8 @@ impl OutTensor {
 /// Everything the converter needs from a family module.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArchPlan {
-    /// The `arch` object of the `.sdx` header.
+    /// The `arch` object of the `.sdx` header. `heads.mtp` is absent if the configuration does not
+    /// tell whether the weights have the block; a GGUF file always does.
     pub arch: Value,
     /// Output tensors in file order.
     pub tensors: Vec<OutTensor>,

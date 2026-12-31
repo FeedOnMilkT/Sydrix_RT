@@ -3,7 +3,7 @@
 //! what a plan that leaves rows unused is told.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde_json::{Value as Json, json};
@@ -12,7 +12,7 @@ use sydrix_convert::dtype::split_blocks;
 use sydrix_convert::sdx::{Dtype, read_header};
 use sydrix_convert::source::resolve;
 use sydrix_convert::testing::{Hub, TensorDef, Value};
-use sydrix_convert::{ConvertOptions, convert};
+use sydrix_convert::{ConvertOptions, add_mtp, convert};
 
 type BoxError = Box<dyn std::error::Error>;
 type TestResult = Result<(), BoxError>;
@@ -90,22 +90,32 @@ fn new_root(m: &Tiny) -> PathBuf {
 
 fn run(m: &Tiny, max_layers: Option<u64>) -> Result<Converted, BoxError> {
     let root = new_root(m);
+    let converted = run_in(&root, m, max_layers);
     let _ = std::fs::remove_dir_all(&root);
-    let hub = Hub { root: &root };
+    converted
+}
+
+/// The converted file is `out/m.sdx` there, the GGUF file one of the repo `Test/GGUF`.
+fn run_in(root: &Path, m: &Tiny, max_layers: Option<u64>) -> Result<Converted, BoxError> {
+    let _ = std::fs::remove_dir_all(root);
+    let hub = Hub { root };
     hub.write_base_repo("Test/Base", SHA, &m.config)?;
     let raw = hub.write_gguf_repo("Test/GGUF", SHA, "m.gguf", &m.metadata, &m.tensors)?;
     let out = root.join("out/m.sdx");
     convert(&ConvertOptions {
-        snapshot: resolve("Test/GGUF", None, &root)?,
+        snapshot: resolve("Test/GGUF", None, root)?,
         gguf_file: "m.gguf".into(),
-        tokenizer_from: Some(resolve("Test/Base", None, &root)?),
+        tokenizer_from: Some(resolve("Test/Base", None, root)?),
         model_id: m.name.into(),
         out_path: out.clone(),
         max_layers,
     })?;
-    let header = read_header(&out)?;
-    let data = std::fs::read(&out)?[header.data_offset as usize..].to_vec();
-    let _ = std::fs::remove_dir_all(&root);
+    read(&out, raw)
+}
+
+fn read(sdx: &Path, raw: HashMap<String, Vec<u8>>) -> Result<Converted, BoxError> {
+    let header = read_header(sdx)?;
+    let data = std::fs::read(sdx)?[header.data_offset as usize..].to_vec();
     Ok(Converted {
         header: header.json,
         data,
@@ -121,16 +131,22 @@ const VOCAB: u64 = 8;
 const H: u64 = 256;
 
 /// Two delta nets (2 key heads, 4 value heads of 128), then full attention (2 heads, 1 for keys, of
-/// 256 dims), twice over.
-fn qwen35() -> Tiny {
+/// 256 dims), twice over. The MTP block is block 6.
+fn qwen35(mtp: bool) -> Tiny {
     let (qk, v, vh) = (256, 512, 4);
     let mut tensors: Vec<TensorDef> = vec![("token_embd.weight".into(), vec![VOCAB, H], Q6_K)];
-    for i in 0..6 {
+    for i in 0..6 + u64::from(mtp) {
         let mut add = |name: &str, shape: &[u64], ty: u32| {
             tensors.push((format!("blk.{i}.{name}"), shape.to_vec(), ty));
         };
         add("attn_norm.weight", &[H], F32);
-        if i % 3 == 2 {
+        if i == 6 {
+            add("nextn.eh_proj.weight", &[H, 2 * H], Q8_0);
+            add("nextn.enorm.weight", &[H], F32);
+            add("nextn.hnorm.weight", &[H], F32);
+            add("nextn.shared_head_norm.weight", &[H], F32);
+        }
+        if i % 3 == 2 || i == 6 {
             add("attn_q.weight", &[2 * 512, H], Q4_K);
             add("attn_k.weight", &[256, H], Q4_K);
             add("attn_v.weight", &[256, H], if i == 2 { Q6_K } else { Q4_K });
@@ -154,6 +170,7 @@ fn qwen35() -> Tiny {
         add("ffn_down.weight", &[H, 512], Q6_K);
     }
     tensors.push(("output_norm.weight".into(), vec![H], F32));
+    tensors.sort_by_key(|(name, ..)| name.starts_with("blk.6.")); // the others keep their data
     let kinds = ["linear_attention", "linear_attention", "full_attention"].repeat(2);
     Tiny {
         name: "qwen35",
@@ -177,7 +194,8 @@ fn qwen35() -> Tiny {
         metadata: vec![
             ("general.architecture", Value::Str("qwen35".into())),
             ("general.file_type", u(15)),
-            ("qwen35.block_count", u(6)),
+            ("qwen35.block_count", u(6 + u64::from(mtp))),
+            ("qwen35.nextn_predict_layers", u(u64::from(mtp))),
             ("qwen35.context_length", u(1024)),
             ("qwen35.embedding_length", u(H)),
             ("qwen35.feed_forward_length", u(512)),
@@ -199,8 +217,111 @@ fn qwen35() -> Tiny {
 }
 
 #[test]
+fn the_mtp_block_of_qwen35_comes_last() -> TestResult {
+    let without = run(&qwen35(false), None)?;
+    let m = run(&qwen35(true), None)?;
+    assert!(without.header["arch"]["heads"]["mtp"].is_null());
+    let arch = &m.header["arch"];
+    assert_eq!(arch["n_layers"], 6);
+    assert_eq!(arch["heads"]["mtp"]["layers"], json!([arch["layers"][2]]));
+
+    let names = |c: &Converted| -> Vec<String> {
+        let tensors = c.header["tensors"].as_array().into_iter().flatten();
+        tensors
+            .filter_map(|t| Some(t["name"].as_str()?.to_owned()))
+            .collect()
+    };
+    let (trunk, all) = (names(&without), names(&m));
+    assert_eq!(all[..trunk.len()], trunk[..]);
+    assert!(all[trunk.len()..].iter().all(|n| n.starts_with("mtp.0.")));
+
+    let raw = |name: &str| m.raw[&format!("blk.6.{name}.weight")].as_slice();
+    let eh = raw("nextn.eh_proj");
+    m.check("mtp.0.eh_proj", Dtype::Q8_0, &[H, 2 * H], eh)?;
+    for (name, source) in [
+        ("enorm", "nextn.enorm"),
+        ("hnorm", "nextn.hnorm"),
+        ("norm", "nextn.shared_head_norm"),
+        ("attn_norm", "attn_norm"),
+        ("ffn_norm", "post_attention_norm"),
+    ] {
+        m.check(&format!("mtp.0.{name}"), Dtype::F32, &[H], raw(source))?;
+    }
+    m.check("mtp.0.ffn.down", Dtype::Q6K, &[H, 512], raw("ffn_down"))?;
+    let cut = run(&qwen35(true), Some(3))?;
+    assert!(cut.header["arch"]["heads"]["mtp"].is_null());
+    Ok(())
+}
+
+/// The makers' file with the block has other tensors in other dtypes, some of which the engine does
+/// not store: only the block is taken from it.
+#[test]
+fn an_mtp_block_is_added_to_a_converted_model() -> TestResult {
+    let base = qwen35(false);
+    let mut with = qwen35(true);
+    for (name, _, ty) in &mut with.tensors {
+        if name.contains("ssm_alpha") || name.contains("ssm_beta") {
+            *ty = F32;
+        } else if name == "blk.0.ffn_down.weight" {
+            *ty = Q4_K;
+        }
+    }
+    let (root, more) = (new_root(&base), new_root(&with));
+    let old = run_in(&root, &base, None)?;
+    assert!(run_in(&more, &with, None).is_err()); // but it has written the GGUF file
+    let gguf = resolve("Test/GGUF", None, &more)?.dir.join("m.gguf");
+    let sdx = root.join("out/m.sdx");
+
+    let plan = add_mtp::plan(&sdx, &gguf)?;
+    let out = root.join("out/m_mtp.sdx");
+    add_mtp::run(&plan, &out, 0)?;
+    let new = read(&out, HashMap::new())?;
+    let whole = run(&qwen35(true), None)?;
+    let tensors = |c: &Converted| c.header["tensors"].as_array().cloned().unwrap_or_default();
+    let (before, after) = (tensors(&old), tensors(&new));
+    assert_eq!(before.len(), plan.tensor_count());
+    assert_eq!(after.len(), before.len() + plan.added().count());
+    for (i, t) in after.iter().enumerate() {
+        let name = t["name"].as_str().unwrap_or_default();
+        let from = if i < before.len() { &old } else { &whole };
+        assert!(new.tensor(name)? == from.tensor(name)?, "{name}");
+    }
+    assert_eq!(new.header["arch"], whole.header["arch"]);
+    assert_eq!(new.header["metadata"]["mtp_source"]["file"], "m.gguf");
+    assert_eq!(
+        new.header["metadata"]["quant"],
+        old.header["metadata"]["quant"]
+    );
+    assert_eq!(new.header["model_id"], old.header["model_id"]);
+
+    // Nothing is overwritten, and nothing is added twice or from a file without a block.
+    assert!(add_mtp::run(&plan, &out, 0).is_err());
+    let why = |r: Result<add_mtp::Plan, add_mtp::AddMtpError>| match r {
+        Ok(_) => String::new(),
+        Err(e) => e.to_string(),
+    };
+    assert!(why(add_mtp::plan(&out, &gguf)).contains("already"));
+    let own = resolve("Test/GGUF", None, &root)?.dir.join("m.gguf");
+    assert!(why(add_mtp::plan(&sdx, &own)).contains("no MTP block"));
+
+    // The same architecture with other weights.
+    let at = read_header(&sdx)?;
+    let norm = at.tensors().into_iter().find(|t| t.name == "output_norm");
+    let offset = at.data_offset + norm.ok_or("no output_norm")?.offset;
+    let mut bytes = std::fs::read(&sdx)?;
+    bytes[offset as usize] ^= 1;
+    let tuned = root.join("out/tuned.sdx");
+    std::fs::write(&tuned, bytes)?;
+    assert!(why(add_mtp::plan(&tuned, &gguf)).contains("other values"));
+    for root in [root, more] {
+        std::fs::remove_dir_all(root)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn qwen35_converts_bit_exactly() -> TestResult {
-    let m = run(&qwen35(), None)?;
+    let m = run(&qwen35(false), None)?;
     let layers = &m.header["arch"]["layers"];
     assert_eq!(
         layers[0]["mixer"],
@@ -439,7 +560,7 @@ fn nemotron_h_heads_may_be_given_per_layer() -> TestResult {
 
 #[test]
 fn truncation_keeps_the_kinds() -> TestResult {
-    for (m, n) in [(qwen35(), 3), (nemotron(), 3)] {
+    for (m, n) in [(qwen35(false), 3), (nemotron(), 3)] {
         let whole = run(&m, None)?;
         let cut = run(&m, Some(n))?;
         let layers = |c: &Converted| c.header["arch"]["layers"].as_array().cloned();
