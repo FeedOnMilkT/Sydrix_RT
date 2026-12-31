@@ -27,6 +27,8 @@ English · [简体中文](CHANGELOG.zh-CN.md)
 ### Models
 
 - `sydrix requantize` writes a copy of a converted file in which chosen `q8_0` tensors are quantized to `q5_0`, everything else byte for byte. **It loses precision**; conversion stays lossless. `--dry-run` shows the plan.
+- **Changed:** `mellum2.1-12b-thinking` uses the file `q4_k_m_d5` by default when it is installed. `sydrix requantize` makes it out of the makers' file; it takes 0.60 GiB less memory ([quick start](docs/guide/quick-start.md)). Without it nothing changes.
+- When the default file of a model is not installed and exactly one other is, `serve`, `run` and the other commands use that one instead of refusing.
 
 ### Development
 

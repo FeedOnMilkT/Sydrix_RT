@@ -10,7 +10,7 @@ import unittest.mock
 from pathlib import Path
 
 import tune_gpu  # noqa: F401  (puts tools/bench on the path)
-from common import REPO_ROOT, engine_command
+from common import REPO_ROOT, engine_command, model_file
 
 TOOL = Path("sydrix_eval_probe")
 
@@ -23,6 +23,18 @@ class EngineCommand(unittest.TestCase):
         env = unittest.mock.patch.dict(os.environ, {"SYDRIX_HOME": home.name})
         env.start()
         self.addCleanup(env.stop)
+
+    def test_the_file_that_sydrix_opens(self) -> None:
+        model = "mellum2.1-12b-thinking"
+        folder = self.home / "models" / model
+        folder.mkdir(parents=True)
+        self.assertEqual(model_file(model).stem, "q4_k_m_d5")  # nothing there: the card's default
+        (folder / "q4_k_m.sdx").touch()
+        self.assertEqual(model_file(model).stem, "q4_k_m")  # the only one
+        self.assertEqual(model_file(model, "q8_0").stem, "q8_0")  # one that was asked for
+        (folder / "q4_k_m_d5.sdx").touch()
+        self.assertEqual(model_file(model).stem, "q4_k_m_d5")
+        self.assertEqual(model_file("no-such-model").stem, "q4_k_m")
 
     def test_the_memory_that_the_card_leaves_to_the_system(self) -> None:
         for model in ("mellum2.1-12b-instruct", "mellum2.1-12b-thinking", "ling-3.0-tiny"):

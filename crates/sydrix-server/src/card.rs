@@ -184,7 +184,8 @@ pub fn available() -> anyhow::Result<Vec<ResolvedModel>> {
 }
 
 /// `model`: a `.sdx` path, or a model id (`qwen3-4b`) found under `$SYDRIX_HOME/models/<id>/`,
-/// with `quant` (`q8_0`) or the card's default quant.
+/// with `quant` (`q8_0`) or the card's default quant. When that one is not installed and only one
+/// other is, it is the other one.
 pub fn resolve(model: &str, quant: Option<&str>) -> anyhow::Result<ResolvedModel> {
     let as_path = Path::new(model);
     if as_path.extension().is_some_and(|e| e == "sdx") {
@@ -199,8 +200,13 @@ pub fn resolve(model: &str, quant: Option<&str>) -> anyhow::Result<ResolvedModel
 
 fn resolve_in(store: &ModelStore, id: &str, quant: Option<&str>) -> anyhow::Result<ResolvedModel> {
     let card = ModelCard::of(id, &store.model_dir(id))?;
-    let quant = quant.unwrap_or(&card.model.default_quant);
-    let sdx = store.sdx_path(id, quant);
+    let mut sdx = store.sdx_path(id, quant.unwrap_or(&card.model.default_quant));
+    if !sdx.is_file() {
+        let available = store.quants(id);
+        if let (None, [only]) = (quant, available.as_slice()) {
+            sdx = store.sdx_path(id, only);
+        }
+    }
     if !sdx.is_file() {
         let available = store.quants(id);
         bail!(
@@ -277,6 +283,33 @@ mod tests {
         // This one is found, and then it is no model.
         assert!(find_in(&store, "qwen3-0.6b").is_err());
         assert!(find_in(&store, "qwen3-0.6b:q4_k_m").is_err());
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn without_the_default_quant_the_only_one_is_taken() -> anyhow::Result<()> {
+        let root = std::env::temp_dir().join(format!("sydrix-only-{}", std::process::id()));
+        let store = ModelStore::at(root.join("models"));
+        let id = "mellum2.1-12b-thinking";
+        std::fs::create_dir_all(store.model_dir(id))?;
+        // None of these files is a model, so the error says which one was opened.
+        let taken = |quant: Option<&str>| match resolve_in(&store, id, quant) {
+            Ok(_) => "a model".to_string(),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(taken(None).contains("available quants: none"));
+        std::fs::write(store.sdx_path(id, "q4_k_m"), b"not a model")?;
+        assert!(taken(None).contains("q4_k_m.sdx"), "{}", taken(None));
+        assert!(!taken(None).contains("not found"), "{}", taken(None));
+        // One that was asked for is never replaced, and of several none is guessed.
+        assert!(taken(Some("q8_0")).contains("not found"));
+        std::fs::write(store.sdx_path(id, "q8_0"), b"not a model")?;
+        assert!(taken(None).contains("not found"), "{}", taken(None));
+        // The default wins as soon as it is there.
+        std::fs::write(store.sdx_path(id, "q4_k_m_d5"), b"not a model")?;
+        assert!(taken(None).contains("q4_k_m_d5.sdx"), "{}", taken(None));
+        assert!(!taken(None).contains("not found"), "{}", taken(None));
         std::fs::remove_dir_all(&root)?;
         Ok(())
     }

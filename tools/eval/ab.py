@@ -26,7 +26,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
 
 import texts  # noqa: E402
-from common import REPO_ROOT, engine_command, gpu_lock, sydrix_home  # noqa: E402
+from common import REPO_ROOT, engine_command, gpu_lock, model_file  # noqa: E402
 
 Json = dict[str, Any]
 
@@ -241,7 +241,7 @@ def run_ab(spec: str, model: str, pairs: int, rounds: int, out: Path, extra: str
            scenarios: Path = SCENARIOS) -> Json:  # fmt: skip
     """Runs the comparison; `spec` is a git ref or 'probe:<arguments of the candidate>'."""
     name, _, quant = model.partition("/")
-    path = sydrix_home() / "models" / name / f"{quant or 'q4_k_m'}.sdx"
+    path = model_file(name, quant)
     if not path.is_file():
         raise SystemExit(f"{path} is missing")
     out.mkdir(parents=True, exist_ok=True)

@@ -24,7 +24,7 @@ A card holds what cannot be read from the model file. Built-in cards are in [`co
 [model]
 id = "qwen3.5-4b"               # the same as the folder's name
 chat_format = "function_xml"    # how the model writes tool calls
-default_quant = "q4_k_m"        # when several files are installed
+default_quant = "q4_k_m"        # when several files are installed; a single one is always used
 
 [sampling]                      # when a request does not say
 temperature = 0.6

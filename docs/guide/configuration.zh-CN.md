@@ -24,7 +24,7 @@ summary: "不改代码就能设置的一切：模型卡、资源档位、内存�
 [model]
 id = "qwen3.5-4b"               # 与文件夹同名
 chat_format = "function_xml"    # 模型怎样写工具调用
-default_quant = "q4_k_m"        # 装了几个文件时用哪个
+default_quant = "q4_k_m"        # 装了几个文件时用哪个；只有一个时总是用它
 
 [sampling]                      # 请求里没写时用
 temperature = 0.6
