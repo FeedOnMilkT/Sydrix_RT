@@ -22,14 +22,31 @@ def sydrix_home() -> Path:
     return Path(os.environ.get("SYDRIX_HOME") or Path.home() / ".sydrix")
 
 
-def dedicated_profile(model: str) -> dict[str, Any]:
-    """[profiles.dedicated] of the model's card, empty without one. As in card.rs: card.toml next
-    to the model's files, else configs/models/<model>.toml."""
+def model_card(model: str) -> dict[str, Any]:
+    """The model's card, empty without one. As in card.rs: card.toml next to the model's files,
+    else configs/models/<model>.toml."""
     own = sydrix_home() / "models" / model / "card.toml"
     for path in (own, REPO_ROOT / "configs" / "models" / f"{model}.toml"):
         if path.is_file():
-            return tomllib.loads(path.read_text())["profiles"]["dedicated"]
+            return tomllib.loads(path.read_text())
     return {}
+
+
+def dedicated_profile(model: str) -> dict[str, Any]:
+    """[profiles.dedicated] of the model's card, empty without one."""
+    return model_card(model)["profiles"]["dedicated"] if model_card(model) else {}
+
+
+def model_file(model: str, quant: str = "") -> Path:
+    """The file that `sydrix serve <model>` opens, as in card.rs: `quant`, else the default of the
+    card, else, when that is not installed, the only one that is. It may not exist."""
+    folder = sydrix_home() / "models" / model
+    default = model_card(model).get("model", {}).get("default_quant", "q4_k_m")
+    path = folder / f"{quant or default}.sdx"
+    installed = list(folder.glob("*.sdx"))
+    if not quant and not path.is_file() and len(installed) == 1:
+        return installed[0]
+    return path
 
 
 def engine_command(binary: Path, sdx: Path, *options: str) -> list[str]:

@@ -17,7 +17,7 @@ from sdx_file import Sdx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
 import schedule_file  # noqa: E402
-from common import sydrix_home  # noqa: E402
+from common import model_file, sydrix_home  # noqa: E402
 
 
 def main() -> None:
@@ -37,7 +37,7 @@ def main() -> None:
     args = parser.parse_args()
 
     model_id, _, quant = args.model.partition(":")
-    sdx_path = sydrix_home() / "models" / model_id / f"{quant or 'q4_k_m'}.sdx"
+    sdx_path = model_file(model_id, quant)
     if not sdx_path.exists():
         sys.exit(f"{sdx_path} not found")
     model_id = Sdx(sdx_path).header["model_id"]

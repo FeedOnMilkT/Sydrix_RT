@@ -61,6 +61,7 @@ from common import (  # noqa: E402
     engine_command,
     git_revision,
     gpu_lock,
+    model_file,
     sydrix_home,
 )
 from pass_plan import at  # noqa: E402
@@ -144,11 +145,10 @@ class Neighbours(threading.Thread):
 def resolve(name: str) -> tuple[str, str, Path]:
     """(model id, quant, path) of "<id>[/<quant>]"."""
     model, _, quant = name.partition("/")
-    quant = quant or "q4_k_m"
-    path = sydrix_home() / "models" / model / f"{quant}.sdx"
+    path = model_file(model, quant)
     if not path.is_file():
         raise SystemExit(f"{path} is missing")
-    return model, quant, path
+    return model, path.stem, path
 
 
 def graphs_info(chip: str, model: str, quant: str, framework: str, bits: int) -> Json | None:

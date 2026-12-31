@@ -77,11 +77,13 @@ For any other model, ask first: `sydrix check <file.gguf> --tokenizer-from <repo
 Conversion keeps every tensor as it was. If a model is a little too large for your Mac, `sydrix requantize` writes a second file in which the tensors you name are quantized again; every other tensor is copied byte for byte. **This loses precision**, perhaps where the makers wanted more of it (llama.cpp gives some layers more bits on purpose): the new tensors are not what they shipped, so see what the model answers (`sydrix smoke`) before you rely on it. Only `q8_0` to `q5_0` exists.
 
 ```bash
-sydrix requantize mellum2.1-12b-thinking --tensors 'layers.*.ffn.experts.down' \
+sydrix requantize mellum2.1-12b-thinking --quant q4_k_m --tensors 'layers.*.ffn.experts.down' \
   --from q8_0 --to q5_0 --as q4_k_m_d5 --dry-run
 ```
 
 `--dry-run` writes nothing: it lists the tensors that would change, the size of the new file and whether the disk has room. Run it again without `--dry-run` to write `<model>/q4_k_m_d5.sdx` next to the old file (use `--out <path>.sdx` for another place; tokenizer files are copied along). It prints the relative RMS error of every tensor against the values it came from, next to that of llama.cpp's rule, which it never does worse than. A `*` in the pattern stands for one part of a name between dots, so the pattern above does not reach `mtp.0.ffn.experts.down`. Tensors that match but are not `--from` stay as they are. The old file is not touched, an existing file is never overwritten, the new one appears under its name only when it is complete, and the disk needs the size of the new file plus 2 GiB. It reads one tensor at a time, so it takes a few hundred MB of memory whatever the size of the file, and half of the cores.
+
+For `mellum2.1-12b-thinking` this very command is what its model card expects: once `q4_k_m_d5.sdx` is there it is used by default and takes 0.60 GiB less memory, and until then the makers' file is. Against that file it solved as many of our test tasks and answered Chinese questions of fact a little less often right, though not by more than chance explains; `--quant q4_k_m` still selects the makers' file.
 
 The new file is a quant of its own: `--quant q4_k_m_d5` selects it, and the calibration of step 4 belongs to each file, so it runs with the default settings until you calibrate it. The header records the step in `metadata.requantized` ([sdx-format.md](../specs/sdx-format.md)).
 

@@ -86,6 +86,7 @@ from common import (  # noqa: E402
     build_sydrix,
     dedicated_profile,
     git_revision,
+    model_file,
     sydrix_home,
 )
 from gpu_slot import locked_registry, reserved_memory  # noqa: E402
@@ -125,7 +126,6 @@ SCENARIO_ALIASES = {
     "8": "squeeze",
 }
 
-DEFAULT_QUANT = "q4_k_m"
 FALLBACK_QUANT = "q4_k_m"
 QUANT_FALLBACK_SCENARIOS = frozenset({"single", "balloon", "prefill-2048", "release"})
 
@@ -920,7 +920,7 @@ def scenario_floor(
         cmd += ["--quant", quant]
     cmd += ["--ctx", str(ctx or FLOOR_CTX), "--no-think"]
     cmd += ["--max-tokens", str(FLOOR_ANSWER_TOKENS)]
-    _, mem_output = mem_fit_context(sydrix_bin, model, quant or DEFAULT_QUANT)
+    _, mem_output = mem_fit_context(sydrix_bin, model, quant or model_file(model).stem)
     headroom = MEM_HEADROOM_RE.search(mem_output)
     if headroom is None:
         raise SystemExit(f"sydrix mem printed no headroom line:\n{mem_output}")
@@ -1529,7 +1529,7 @@ def main() -> int:
     parser.add_argument(
         "--model", help="model id or .sdx path (default: the largest installed one that fits)"
     )
-    parser.add_argument("--quant", help=f"quant variant of --model (default: {DEFAULT_QUANT})")
+    parser.add_argument("--quant", help="quant variant of --model (default: as sydrix)")
     parser.add_argument(
         "--scenarios",
         default="1,2,3,4,5",
@@ -1589,7 +1589,7 @@ def main() -> int:
     sydrix_bin = find_sydrix_binary(args.skip_build)
     if args.model is None:
         args.model, args.quant = largest_model(sydrix_bin)
-    args.quant = args.quant or DEFAULT_QUANT
+    args.quant = args.quant or model_file(args.model).stem
     print(f"model: {args.model} {args.quant}")
 
     today = dt.datetime.now().strftime("%Y%m%d")
