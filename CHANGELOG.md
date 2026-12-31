@@ -2,17 +2,20 @@
 
 English · [简体中文](CHANGELOG.zh-CN.md)
 
-## Unreleased
+## 0.1.0-beta.2 — 2026-12-31
+
+A server that recovers from what goes wrong with one request, less memory for Mellum, and faster passes of a few tokens. Converted models, calibrations and stored conversations of beta.1 keep working; what behaves differently is marked **Changed**.
 
 ### Server
 
+- The arguments of a tool call are streamed while the model writes them. A client used to show nothing until a long file was complete.
+- With models that have recurrent state, such as Qwen3.5-4B, a new message of the user continues from the cache. The whole conversation used to be read again, and still is after a turn with many tool calls (about 15).
 - A client that leaves no longer keeps the model busy: the processing of its prompt stops, and what is done of it stays in the cache.
 - A request with a wrong value is refused with `400` and no longer clears the cache of the conversation before it.
 - **Changed:** fields that the server does not support and that would change the answer, such as `response_format` with a JSON schema or `tool_choice: "required"`, are refused with `400`. They used to be ignored.
 - **Changed:** requests from web pages of other sites and under unknown host names are refused with `403`. `--allow-host` lets the name of a proxy through.
 - `SIGTERM` and Ctrl-C end running answers, free the memory and exit with 0.
 - After a failure of the engine the next request loads the model again, and a stream that was cut off ends with an error.
-
 - `--session-cache` now works for every model, also for those with recurrent state such as Qwen3.5-4B, Nemotron and Ling. Conversations stored before stay valid.
 
 ### Memory
@@ -24,7 +27,7 @@ English · [简体中文](CHANGELOG.zh-CN.md)
 ### Engine
 
 - A GPU that cannot run the engine, such as that of a virtual machine, is named as the reason before any memory is freed for the model, and `sydrix selftest` reports it. The self-test used to pass there.
-- A forward pass of 3 to 8 tokens, as speculative decoding makes, reads the weights once and takes about half the time (Qwen3.5-4B on an M2 Pro: 3 tokens 48.2 to 23.9 ms, 4 tokens 63.0 to 29.0 ms, 8 tokens 89.5 to 45.4 ms). Models without mixture-of-experts layers take up to 4 tokens with half inputs and the matrices read once; from 5 tokens a tile made for few tokens does it. The schedule fields `few_min_rows`, `rows_per_sg_x3` and `rows_per_sg_x4` of `matmul` tune it; schedules written before keep working.
+- A forward pass of 3 to 8 tokens reads each weight once and takes about half the time: 4 tokens of Qwen3.5-4B 29.0 instead of 63.0 ms on an M2 Pro. Prompts and normal decoding hardly make such passes; it is the groundwork for speculative decoding. The schedule fields `few_min_rows`, `rows_per_sg_x3` and `rows_per_sg_x4` of `matmul` tune it.
 - Matrices in q4_k and q5_k are read in a layout that needs fewer registers for each thread: decoding one token of Qwen3.5-4B or Mellum takes 2% less GPU time, a pass of two tokens 13% less.
 
 ### Models
