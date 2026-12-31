@@ -96,6 +96,7 @@ pub struct sdx_session {
 }
 
 pub const SDX_LOAD_VERIFY_CHECKSUMS: u32 = 1 << 0;
+pub const SDX_LOAD_DRAFT_HEAD: u32 = 1 << 1;
 
 /// `sdx_ane_weights`.
 pub const SDX_ANE_DEFAULT: u32 = 0;

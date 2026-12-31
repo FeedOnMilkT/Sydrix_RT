@@ -117,6 +117,9 @@ void sdx_set_log_callback(sdx_log_fn fn, void* user, sdx_log_level min_level);
 typedef struct sdx_model sdx_model;
 
 #define SDX_LOAD_VERIFY_CHECKSUMS (1u << 0) /* xxh64 of every tensor (slow) */
+/* Loads the MTP block of the file, if it has one, for sessions with SDX_SESSION_DRAFTS: they guess
+ * with it wherever the context has nothing to copy. Its weights count as those of the model. */
+#define SDX_LOAD_DRAFT_HEAD (1u << 1)
 
 /* Weights that the Neural Engine gets for its matrix products (ADR-015). It takes part in prefill
  * when graphs for that width exist for this model and chip (docs/specs/ane-artifacts.md);

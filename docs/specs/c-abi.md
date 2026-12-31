@@ -112,7 +112,8 @@ typedef enum sdx_ane_weights {   /* weights that the Neural Engine gets for its 
 
 typedef struct sdx_load_options {
   uint32_t struct_size;
-  uint32_t flags;          /* SDX_LOAD_VERIFY_CHECKSUMS = 1u << 0 (xxh64 of every tensor, slow) */
+  uint32_t flags;          /* SDX_LOAD_VERIFY_CHECKSUMS = 1u << 0 (xxh64 of every tensor, slow),
+                              SDX_LOAD_DRAFT_HEAD = 1u << 1 (§4.3.3) */
   const char* calib_dir;   /* NULL = $SYDRIX_HOME/calib/<chip-id>/<model-id>/ ; missing => GPU-only plan */
   uint32_t ane_weights;    /* sdx_ane_weights; unknown values are INVALID_ARGUMENT */
   uint32_t reserved;       /* 0 */
@@ -274,6 +275,7 @@ sdx_status sdx_session_drafts(const sdx_session* session, uint64_t* out_passes, 
 ```
 
 - 带这个标志的 session，`sdx_session_generate` 会猜接下来的 token：找最后 3 个 token 上一次出现的地方，抄后面的最多 2 个，和已知的那个 token 一起跑一次前向，再逐个核对。适合重复上文的文字，例如改代码、按读到的内容写文件。猜不猜、猜几个，由这个 session 里猜中的比例和 GPU 实测的耗时决定，不合算就不猜。`decode` 和 `prefill` 不受影响。
+- **MTP 块**（ADR-026）：加载时带 `SDX_LOAD_DRAFT_HEAD`、文件里又有 MTP 块（arch-descriptor.md §4.1）时，抄不到或抄得不够准的地方由它来猜，最多也是 2 个。它的权重和主干一起映射、计入 `weight_bytes`，没带标志时不映射。它只看自己跑过的最近 1024 个 token，不看提示词；只在词表的前 131072 个 token 里选。它的状态不导出，`state_export` 的格式不变。文件里没有 MTP 块时忽略这个标志。
 - **文字不变**：每个位置都用自己的 logits 和自己的随机数（`step_seed(seed, 位置)`）照常采样，猜测只决定哪些位置一起算。只有一种例外：两个候选几乎并列时，一次算几个 token 的舍入不同，可能选中另一个，和换一种 prefill 分块一样。
 - **语义不变**：停止 token、拒收、回调停止、`max_tokens`、上下文上限和内存压力都按 token 判断，返回之后的历史、状态和待用 logits 与没有猜过一样。一次拒收不会让有循环层的模型重算提示词。
 - **哪些模型能用**：猜错之后要能退回。KV 缓存会被覆盖，不用退；循环层要由 Block 提供退回的办法（`gated_delta_net`、`kda` 有，`mamba2` 没有）；前向 2 到 3 个 token 时权重也必须只读一遍（有专家层的模型不行）。不能用的模型忽略这个标志，不报错。

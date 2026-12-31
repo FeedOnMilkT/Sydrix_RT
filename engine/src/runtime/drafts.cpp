@@ -6,16 +6,17 @@ namespace sydrix::runtime {
 
 namespace {
 
-// What a session knows at its start: how often guesses were right in 81 recorded replies of an
-// agent, by the length of the match, for the first and the second token.
+// What a session knows at its start: how often guesses were right in recorded replies of an agent,
+// for the first and the second token. By the length of the match, then those of the draft head.
 struct Prior {
   uint32_t match;
   std::array<double, kMaxDraftRows - 1> chances;
 };
-constexpr std::array<Prior, 4> kPriors = {{{DraftIndex::kMatch, {0.62, 0.70}},
+constexpr std::array<Prior, 5> kPriors = {{{DraftIndex::kMatch, {0.62, 0.70}},
                                            {5, {0.73, 0.81}},
                                            {8, {0.82, 0.88}},
-                                           {16, {0.93, 0.94}}}};
+                                           {16, {0.93, 0.94}},
+                                           {0, {0.86, 0.82}}}};
 constexpr double kPriorWeight = 24.0;  // as if it had been tried so many times
 constexpr double kFade = 0.98;         // of what was learned, with every guess
 // What a pass with a guess takes besides its time on the GPU, in passes of one token: no other pass
@@ -23,6 +24,9 @@ constexpr double kFade = 0.98;         // of what was learned, with every guess
 constexpr double kOverhead = 0.06;
 // Passes of 2 and 3 tokens in those of one, until there has been one.
 constexpr std::array<double, kMaxDraftRows> kRowsCost = {1.0, 1.25, 1.5};
+// Of a guess of the draft head, the same. Its layer is one of 32, and half of the vocabulary's
+// matrix is read for every guess.
+constexpr double kHeadCost = 0.13;
 
 size_t place_of(const int32_t* t, size_t places) {
   static_assert(DraftIndex::kMatch == 3);
@@ -72,57 +76,83 @@ void DraftIndex::drop_after(size_t n) {
   }
 }
 
-DraftPolicy::DraftPolicy() {
-  static_assert(kPriors.size() == kKinds);
-  for (size_t k = 0; k < kKinds; ++k) {
-    kinds_[k].from = kPriors[k].match;
-  }
-}
+DraftPolicy::DraftPolicy() { static_assert(kPriors.size() == kHead + 1); }
 
-size_t DraftPolicy::kind_of(uint32_t match) const {
+size_t DraftPolicy::kind_of(const Draft& draft) {
+  if (draft.head) {
+    return kHead;
+  }
   size_t kind = 0;
-  while (kind + 1 < kKinds && match >= kinds_[kind + 1].from) {
+  while (kind + 1 < kMatches && draft.match >= kPriors[kind + 1].match) {
     ++kind;
   }
   return kind;
 }
 
 double DraftPolicy::chance(size_t kind, uint32_t place) const {
-  const Chance& c = kinds_[kind].chances[place];
+  const Chance& c = kinds_[kind][place];
   return (kPriors[kind].chances[place] * kPriorWeight + c.right) / (kPriorWeight + c.tried);
 }
 
-uint32_t DraftPolicy::length(uint32_t match, uint32_t most,
-                             std::span<const double, kMaxDraftRows> pass_seconds) const {
-  const size_t kind = kind_of(match);
-  const double one = pass_seconds[0] > 0.0 ? pass_seconds[0] : 1.0;
-  double best = 1.0;  // tokens in the time of a pass of one
-  uint32_t length = 0;
+DraftPolicy::Length DraftPolicy::best(size_t kind, uint32_t most, const PassSeconds& cost) const {
+  Length best;
   double tokens = 1.0;
   double all_right = 1.0;
   for (uint32_t n = 1; n <= std::min(most, kMaxDraftRows - 1); ++n) {
     all_right *= chance(kind, n - 1);
     tokens += all_right;
-    const bool known = pass_seconds[0] > 0.0 && pass_seconds[n] > 0.0;
-    const double cost = (known ? pass_seconds[n] / one : kRowsCost[n]) + kOverhead;
-    if (tokens / cost > best) {
-      best = tokens / cost;
-      length = n;
+    if (const double speed = tokens / (cost[n] + kOverhead); speed > best.speed) {
+      best = {n, speed};
     }
   }
-  return length;
+  return best;
 }
 
-void DraftPolicy::learn(uint32_t match, uint32_t count, uint32_t right) {
-  auto& chances = kinds_[kind_of(match)].chances;
-  for (uint32_t i = 0; i < std::min(count, right + 1); ++i) {
+Draft DraftPolicy::choose(const Draft& found, uint32_t most, const PassSeconds& plain,
+                          const PassSeconds* with_head) {
+  const double one = plain[0];
+  PassSeconds cost;
+  Length copied;
+  if (found.count != 0) {
+    for (uint32_t n = 0; n < kMaxDraftRows; ++n) {
+      cost[n] = one > 0.0 && plain[n] > 0.0 ? plain[n] / one : kRowsCost[n];
+    }
+    copied = best(kind_of(found), found.count, cost);
+  }
+  Length guessed;
+  if (with_head != nullptr) {
+    for (uint32_t n = 0; n < kMaxDraftRows; ++n) {
+      cost[n] =
+          one > 0.0 && (*with_head)[n] > 0.0 ? (*with_head)[n] / one : kRowsCost[n] + n * kHeadCost;
+    }
+    guessed = best(kHead, most, cost);
+  }
+  Draft draft = found;
+  draft.count = copied.count;
+  if (guessed.count != 0 && guessed.speed > copied.speed) {
+    return {.count = guessed.count, .head = true};
+  }
+  if (draft.count == 0) {
+    if (found.count != 0) {
+      fade(kind_of(found));
+    }
+    if (with_head != nullptr) {
+      fade(kHead);
+    }
+  }
+  return draft;
+}
+
+void DraftPolicy::learn(const Draft& draft, uint32_t right) {
+  auto& chances = kinds_[kind_of(draft)];
+  for (uint32_t i = 0; i < std::min(draft.count, right + 1); ++i) {
     chances[i].right = chances[i].right * kFade + (i < right ? 1.0 : 0.0);
     chances[i].tried = chances[i].tried * kFade + 1.0;
   }
 }
 
-void DraftPolicy::pass_up(uint32_t match) {
-  for (Chance& c : kinds_[kind_of(match)].chances) {
+void DraftPolicy::fade(size_t kind) {
+  for (Chance& c : kinds_[kind]) {
     c.right *= kFade;
     c.tried *= kFade;
   }

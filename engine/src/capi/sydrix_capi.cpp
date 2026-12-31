@@ -115,6 +115,7 @@ sydrix::runtime::SessionOptions to_session_options(const sdx_session_options& o)
 sydrix::Result<sydrix::runtime::LoadOptions> to_load_options(const sdx_load_options& o) {
   sydrix::runtime::LoadOptions lo;
   lo.verify_checksums = (o.flags & SDX_LOAD_VERIFY_CHECKSUMS) != 0;
+  lo.draft_head = (o.flags & SDX_LOAD_DRAFT_HEAD) != 0;
   if (o.calib_dir != nullptr) {
     lo.calib_dir = o.calib_dir;
   }

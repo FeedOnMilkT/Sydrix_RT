@@ -21,6 +21,16 @@ struct RefOutput {
 RefOutput ref_forward(const runtime::ExecutionPlan& plan, const uint8_t* file_base,
                       std::span<const int32_t> tokens, bool want_taps);
 
+// What ExecutionPlan::draft_head makes of rows that it was run for, one after another: `hidden` is
+// the normed output of the last layer for each of them, [T, hidden], and `next` the tokens after
+// them. A guess goes on from `hidden` of the row before.
+struct RefGuesses {
+  std::vector<float> hidden;  // [T, hidden], normed
+  std::vector<float> logits;  // [T, DraftHead::vocab]
+};
+RefGuesses ref_draft_head(const runtime::ExecutionPlan& plan, const uint8_t* file_base,
+                          std::span<const float> hidden, std::span<const int32_t> next);
+
 // By how much a mixture-of-experts layer decided for the experts of every token (ref::route()). x:
 // [T, hidden], what goes into the norm before the FFN.
 std::vector<double> route_margins(const runtime::ExecutionPlan& plan, const uint8_t* base,

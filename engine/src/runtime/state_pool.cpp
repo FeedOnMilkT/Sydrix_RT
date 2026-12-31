@@ -42,6 +42,15 @@ std::vector<std::pair<uint64_t, MTL::Buffer**>> activation_buffers(const Executi
   if (drafts && plan.kept_bytes_per_token != 0) {
     buffers.emplace_back(s.draft_rows * plan.kept_bytes_per_token, &st.kept);
   }
+  if (drafts && plan.draft_head) {
+    const uint64_t few = uint64_t{s.draft_rows} * plan.arch.hidden * sizeof(float);
+    auto& head = st.draft_head;
+    buffers.emplace_back(s.draft_rows * sizeof(int32_t), &head.tokens);
+    buffers.emplace_back(few, &head.hidden);
+    buffers.emplace_back(2 * few, &head.in);
+    buffers.emplace_back(few, &head.x);
+    buffers.emplace_back(uint64_t{plan.draft_head->vocab} * sizeof(float), &head.logits);
+  }
   return buffers;
 }
 
@@ -69,6 +78,9 @@ uint64_t StatePool::state_bytes(const ExecutionPlan& plan, const Shape& shape) {
   uint64_t total = 0;
   for (const auto& layer : plan.layers) {
     total += state_layout(layer, shape).bytes;
+  }
+  if (plan.draft_head && shape.draft_rows > 1) {
+    total += draft_head_layout(*plan.draft_head, shape).bytes;
   }
   return total;
 }
@@ -203,6 +215,14 @@ Result<std::unique_ptr<StatePool>> StatePool::create(backends::metal::MetalDevic
     pool->layer_state_.push_back(held);
   }
   st.layer_state = pool->layer_state_;
+  if (plan.draft_head && shape.draft_rows > 1) {
+    st.draft_head.layer.layout = draft_head_layout(*plan.draft_head, shape);
+    auto added = pool->add(gpu, st.draft_head.layer.layout.bytes);
+    if (!added.is_ok()) {
+      return added.status();
+    }
+    st.draft_head.layer.buffer = added.value();
+  }
   return pool;
 }
 

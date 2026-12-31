@@ -259,17 +259,8 @@ Result<LayerPlan> build_layer(const core::ArchDescriptor& a, const core::LayerDe
   return L;
 }
 
-// Adds what the layer's Blocks need to the plan's sums and maxima.
-void account(LayerPlan& L, ExecutionPlan& plan) {
-  plan.state_bytes_per_position += L.state_bytes_per_position;
-  L.kept_offset = plan.kept_bytes_per_token;
-  L.each_block([&](const blocks::Block& b) {
-    const auto fp = b.footprint();
-    plan.carry_bytes += fp.carry_bytes;
-    plan.kept_bytes_per_token += fp.kept_bytes_per_token;
-    plan.half_input_rows = std::min(plan.half_input_rows, fp.half_input_rows);
-    plan.prefill_rows = std::max(plan.prefill_rows, std::min(fp.full_speed_rows, kMaxPrefillRows));
-  });
+// Finds or adds the layer's rotary table.
+void place_rope(LayerPlan& L, ExecutionPlan& plan) {
   if (L.mixer == nullptr) {
     return;
   }
@@ -286,9 +277,78 @@ void account(LayerPlan& L, ExecutionPlan& plan) {
   plan.ropes.push_back(rope);
 }
 
+// Adds what the layer's Blocks need to the plan's sums and maxima.
+void account(LayerPlan& L, ExecutionPlan& plan) {
+  plan.state_bytes_per_position += L.state_bytes_per_position;
+  L.kept_offset = plan.kept_bytes_per_token;
+  L.each_block([&](const blocks::Block& b) {
+    const auto fp = b.footprint();
+    plan.carry_bytes += fp.carry_bytes;
+    plan.kept_bytes_per_token += fp.kept_bytes_per_token;
+    plan.half_input_rows = std::min(plan.half_input_rows, fp.half_input_rows);
+    plan.prefill_rows = std::max(plan.prefill_rows, std::min(fp.full_speed_rows, kMaxPrefillRows));
+  });
+  place_rope(L, plan);
+}
+
+// The MTP block of the file, as far as drafts can use it: without one the model takes them all the
+// same.
+Status build_draft_head(ExecutionPlan& plan, Binder& binder) {
+  const auto& a = plan.arch;
+  if (a.mtp_layers.size() != 1) {
+    log::info(std::to_string(a.mtp_layers.size()) +
+              " MTP blocks in the file: drafts come from the context only");
+    return Status::ok();
+  }
+  // Attention reads a window here, whatever it does in training.
+  auto desc = a.mtp_layers.front();
+  if (desc.mixer.kind == "gqa") {
+    desc.mixer.kind = "swa";
+    desc.mixer.params["kind"] = "swa";
+    desc.mixer.params["window"] = DraftHead::kWindow;
+  }
+  const std::string prefix = "mtp.0.";
+  auto layer = build_layer(a, desc, prefix, binder);
+  if (!layer.is_ok()) {
+    return layer.status();
+  }
+  DraftHead head{.layer = std::move(layer.value())};
+  bool fits = head.layer.mixer != nullptr && head.layer.ffn != nullptr;
+  head.layer.each_block([&](const blocks::Block& b) {
+    const auto fp = b.footprint();
+    fits = fits && fp.carry_bytes == 0 && fp.half_input_rows >= plan.draft_rows &&
+           (fp.state_bytes_per_position == 0 || fp.state_window != 0);
+  });
+  if (!fits) {
+    log::warn("not using the MTP block: it is not of a kind that drafts can use");
+    return Status::ok();
+  }
+  const uint64_t hidden = a.hidden;
+  if (auto st = binder.vector(prefix + "enorm", hidden, head.embd_norm); !st.is_ok()) {
+    return st;
+  }
+  if (auto st = binder.vector(prefix + "hnorm", hidden, head.hidden_norm); !st.is_ok()) {
+    return st;
+  }
+  if (auto st = binder.vector(prefix + "norm", hidden, head.norm); !st.is_ok()) {
+    return st;
+  }
+  if (auto st = binder.matrix(prefix + "eh_proj", hidden, 2 * hidden, head.proj); !st.is_ok()) {
+    return st;
+  }
+  head.vocab = std::min(a.vocab_size, DraftHead::kVocab);
+  format::append_rows(plan.lm_head, a.hidden, 0, head.vocab, 0, head.lm_head);
+  for (auto& part : head.lm_head.parts) {
+    binder.assign_shape(part, hidden, head.vocab);
+  }
+  place_rope(head.layer, plan);
+  plan.draft_head = std::move(head);
+  return Status::ok();
+}
+
 }  // namespace
 
-Result<ExecutionPlan> build_execution_plan(const format::SdxHeader& header) {
+Result<ExecutionPlan> build_execution_plan(const format::SdxHeader& header, bool draft_head) {
   auto arch = core::parse_arch_descriptor(header.arch);
   if (!arch.is_ok()) {
     return arch.status();
@@ -343,6 +403,11 @@ Result<ExecutionPlan> build_execution_plan(const format::SdxHeader& header) {
   if (can_go_back && a.final_norm) {  // without a final norm no pass has half inputs
     plan.draft_rows = std::min(plan.half_input_rows, kMaxDraftRows);
   }
+  if (draft_head && plan.draft_rows > 1) {
+    if (auto st = build_draft_head(plan, binder); !st.is_ok()) {
+      return Status(st.code(), "MTP block: " + st.message());
+    }
+  }
   binder.warn_unused();
   plan.weights_end = binder.end();
   return plan;
@@ -386,6 +451,11 @@ uint64_t ExecutionPlan::scratch_bytes(uint32_t rows) const {
   for (const auto& layer : layers) {
     layer.each_block(
         [&](const blocks::Block& block) { most = std::max(most, block.scratch_bytes(rows)); });
+  }
+  if (draft_head) {
+    draft_head->layer.each_block([&](const blocks::Block& block) {
+      most = std::max(most, block.scratch_bytes(std::min(rows, draft_rows)));
+    });
   }
   return most;
 }

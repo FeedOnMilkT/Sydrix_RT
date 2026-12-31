@@ -15,25 +15,34 @@ using backends::metal::BufView;
 using backends::metal::CommandStream;
 using backends::metal::GpuTiming;
 
-Draft Session::guess(uint32_t most) {
-  Draft draft;
+Draft Session::guess(uint32_t most, bool head) {
   if (draft_source_) {
+    Draft draft;
     draft.count = std::min(most, draft_source_(history_, draft.tokens));
+    draft.head = draft.count == 0 && head && most != 0;  // for tests: it guesses what it can
+    draft.count = draft.head ? most : draft.count;
     return draft;
   }
-  draft = draft_index_.find(history_, most);
-  if (draft.count == 0) {
-    return draft;
-  }
-  std::array<double, kMaxDraftRows> seconds;
+  DraftPolicy::PassSeconds seconds;
   for (uint32_t i = 0; i < seconds.size(); ++i) {
     seconds[i] = pacer_.decode_seconds(i + 1);
   }
-  draft.count = draft_policy_.length(draft.match, draft.count, seconds);
-  if (draft.count == 0) {
-    draft_policy_.pass_up(draft.match);
+  return draft_policy_.choose(draft_index_.find(history_, most), most, seconds,
+                              head ? &head_seconds_ : nullptr);
+}
+
+DraftPass::Head Session::head_after(uint32_t rows) {
+  const auto& st = pool_->gpu_state();
+  // It counts the tokens that it is run for, so that nothing is missing in between for it. The
+  // positions of a context longer than the model knows would mean nothing to it.
+  if (head_pos_ + rows + st.draft_rows > model_.plan().arch.context_length) {
+    head_pos_ = 0;
   }
-  return draft;
+  std::memcpy(st.draft_head.tokens->contents(), history_.data() + history_.size() - rows,
+              rows * sizeof(int32_t));
+  const DraftPass::Head head{.rows = rows, .pos0 = head_pos_};
+  head_pos_ += rows;
+  return head;
 }
 
 // A pass runs tokens and then draws the ones after them, so the next token is known before it is
@@ -41,6 +50,9 @@ Draft Session::guess(uint32_t most) {
 // logits, each with the random number of its position. The first of them is right in any case, and
 // each of the others is as long as the guess before it was: so all tokens are drawn from the same
 // logits with the same numbers as without guesses.
+//
+// The draft head guesses from what the pass before left of its last layer, at the start of the
+// command buffers of the pass that runs the guesses: the CPU sees them when that has finished.
 //
 // Where there is nothing to guess two passes of one token are in flight, as in
 // generate_pipelined(). The second one takes its token from the GPU, so it is not submitted when a
@@ -66,9 +78,12 @@ Status Session::generate_drafted(const GenerateOptions& options, const TokenCall
   // The first `ran` tokens of the history have been run and `logits` are those after them. One more
   // may have been accepted; the next pass runs it, or the one that is in flight.
   size_t ran = history_.size();
-  size_t sound = ran;  // the last place where the recurrent state is certain to be that of its tokens
+  size_t sound =
+      ran;  // the last place where the recurrent state is certain to be that of its tokens
   LogitsAt logits;
   DraftPass::Rewind rewind;  // of the state after `ran` tokens, for the next pass
+  uint32_t for_head = 0;     // rows of the last pass that the draft head can go on from
+  const bool has_head = st.draft_head.tokens != nullptr;
   bool done = false;
   bool release = false;
   Status error = Status::ok();
@@ -91,11 +106,13 @@ Status Session::generate_drafted(const GenerateOptions& options, const TokenCall
       ++draft_stats_.passes;
     }
     f.rewinds = rewind.rows != 0;
+    const DraftPass::Head head = f.draft.head ? head_after(for_head) : DraftPass::Head{};
     flights[i % kGenSlots] = f;
     for (uint32_t r = 0; r < n_draws; ++r) {
       set_position(draws[r], options.sampling.seed, f.pos0 + std::min(f.rows, 1U) + r);
     }
     const DraftPass pass{.rewind = std::exchange(rewind, {}),
+                         .head = head,
                          .tokens = tokens,
                          .rows = f.rows,
                          .pos0 = static_cast<uint32_t>(f.pos0),
@@ -147,7 +164,8 @@ Status Session::generate_drafted(const GenerateOptions& options, const TokenCall
         const size_t room =
             std::min<size_t>(max_ctx_ - history_.size(), options.max_tokens - result.n_tokens);
         Flight f{.pos0 = ran, .rows = 1, .logits = other(logits)};
-        f.draft = guess(static_cast<uint32_t>(std::min<size_t>(room, st.draft_rows - 1)));
+        f.draft =
+            guess(static_cast<uint32_t>(std::min<size_t>(room, st.draft_rows - 1)), for_head != 0);
         f.rows += f.draft.count;
         if (f.rows > 1) {
           f.logits = {.alt = true, .row = 0};  // which has room for them
@@ -162,7 +180,8 @@ Status Session::generate_drafted(const GenerateOptions& options, const TokenCall
       }
       const Flight& ahead = flights[(submitted - 1) % kGenSlots];
       const size_t next = ahead.pos0 + ahead.rows;
-      if (ahead.rows > 1 || next + 1 > max_ctx_ || guess(st.draft_rows - 1).count != 0) {
+      if (ahead.rows > 1 || next + 1 > max_ctx_ ||
+          guess(st.draft_rows - 1, has_head && ahead.rows != 0).count != 0) {
         return Status::ok();
       }
       if (auto s = submit({.pos0 = next, .rows = 1, .logits = other(ahead.logits)},
@@ -180,12 +199,13 @@ Status Session::generate_drafted(const GenerateOptions& options, const TokenCall
       break;
     }
     const uint32_t slot = retired % kGenSlots;
-    const Flight f = flights[slot];
+    Flight f = flights[slot];
     AutoreleaseScope scope;
     GpuTiming timing;
     error = CommandStream::wait(pending_[slot], timing, pipeline_trace_);
     // What else such a pass does says nothing about the time for its tokens.
-    record_timing({.rows = std::max(f.rows, 1U)}, timing, /*whole=*/f.rows != 0 && !f.rewinds);
+    record_timing({.rows = std::max(f.rows, 1U)}, timing,
+                  /*whole=*/f.rows != 0 && !f.rewinds && !f.draft.head);
     ++retired;
     if (!error.is_ok()) {
       break;
@@ -202,6 +222,14 @@ Status Session::generate_drafted(const GenerateOptions& options, const TokenCall
     if (done) {
       continue;  // nobody wants what comes after the last token
     }
+    if (f.draft.head) {
+      std::copy_n(static_cast<const int32_t*>(st.tokens->contents()) + 1, f.draft.count,
+                  f.draft.tokens.begin());
+      if (!f.rewinds) {
+        double& cost = head_seconds_[f.draft.count];
+        cost = cost == 0.0 ? timing.gpu_seconds : 0.8 * cost + 0.2 * timing.gpu_seconds;
+      }
+    }
     const auto* drawn = static_cast<const int32_t*>(st.gen_tokens->contents()) +
                         static_cast<size_t>(slot) * kGenSlotWords;
     uint32_t right = 0;
@@ -209,9 +237,11 @@ Status Session::generate_drafted(const GenerateOptions& options, const TokenCall
       ++right;
     }
     if (f.draft.count != 0) {
-      draft_policy_.learn(f.draft.match, f.draft.count, right);
+      draft_policy_.learn(f.draft, right);
       draft_stats_.tried += f.draft.count;
       draft_stats_.right += right;
+      draft_stats_.head_tried += f.draft.head ? f.draft.count : 0;
+      draft_stats_.head_right += f.draft.head ? right : 0;
     }
     const CpuSpan span(pipeline_trace_, "callback");
     for (uint32_t i = 0; i <= right && !done; ++i) {
@@ -225,6 +255,7 @@ Status Session::generate_drafted(const GenerateOptions& options, const TokenCall
         ++logits.row;
       }
     }
+    for_head = has_head && f.rows != 0 ? static_cast<uint32_t>(ran - f.pos0) : 0;
     if (const auto rows = static_cast<uint32_t>(ran - f.pos0); rows < f.rows) {
       // The rows after that wrote to positions that later ones overwrite, but the recurrent state
       // has all of them in it.

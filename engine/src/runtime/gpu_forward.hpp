@@ -53,6 +53,17 @@ struct CarrySlots {
   uint32_t out = 0;
 };
 
+// What a session has for ExecutionPlan::draft_head, and nothing (all null) without one or without
+// drafts.
+struct DraftHeadState {
+  MTL::Buffer* tokens = nullptr;  // int32 [draft_rows]: those after the rows it is run for
+  MTL::Buffer* hidden = nullptr;  // f32 [draft_rows, hidden]: what it is told of the tokens before
+  MTL::Buffer* in = nullptr;      // matmul input [draft_rows, 2 * hidden]
+  MTL::Buffer* x = nullptr;       // residual [draft_rows, hidden]
+  MTL::Buffer* logits = nullptr;  // f32 [DraftHead::vocab]
+  LayerState layer;
+};
+
 // Per-session GPU buffers, all allocated once by StatePool. What outlives the work on one chunk in
 // a layer holds the rows of a whole pass (pass_rows = kPassChunks * max_rows), the other
 // activations those of one chunk; logits hold max_logit_rows rows of vocab_size.
@@ -63,17 +74,18 @@ struct GpuState {
   // Output of the Block that ran last, which the next norm adds to x. It holds the rows of the
   // whole pass because the chunks of a pass take turns: what one of them has not added yet must
   // survive the turn of the other.
-  MTL::Buffer* block_out = nullptr;         // [pass_rows, hidden]
-  MTL::Buffer* scratch = nullptr;           // Block scratch, what the plan asks for
-  MTL::Buffer* logits = nullptr;            // [max_logit_rows, vocab]
+  MTL::Buffer* block_out = nullptr;  // [pass_rows, hidden]
+  MTL::Buffer* scratch = nullptr;    // Block scratch, what the plan asks for
+  MTL::Buffer* logits = nullptr;     // [max_logit_rows, vocab]
   // [max(kGenSlots, draft_rows), vocab]: take turns with logits row 0
   MTL::Buffer* logits_alt = nullptr;
-  MTL::Buffer* gen_tokens = nullptr;        // int32 [kGenSlots * kGenSlotWords]: sampled tokens
-  MTL::Buffer* sample_scratch = nullptr;    // SdxCand [SDX_SAMPLE_GROUPS * SDX_SAMPLE_MAX_K]
-  MTL::Buffer* rope_inv_freq = nullptr;     // f32, runtime::rope_inv_freq()
+  MTL::Buffer* gen_tokens = nullptr;      // int32 [kGenSlots * kGenSlotWords]: sampled tokens
+  MTL::Buffer* sample_scratch = nullptr;  // SdxCand [SDX_SAMPLE_GROUPS * SDX_SAMPLE_MAX_K]
+  MTL::Buffer* rope_inv_freq = nullptr;   // f32, runtime::rope_inv_freq()
   // With draft_rows > 1 only:
   MTL::Buffer* kept = nullptr;         // [draft_rows] of every Block that keeps rows (LayerPlan)
   MTL::Buffer* draft_index = nullptr;  // of DraftIndex; the GPU does not use it
+  DraftHeadState draft_head;
   std::span<const LayerState> layer_state;  // per layer
   uint32_t max_ctx = 0;   // positions a pass may reach, at least the context of the session
   uint32_t max_rows = 0;  // of one chunk
@@ -143,6 +155,16 @@ struct DraftPass {
     uint32_t rows = 0;
   };
   Rewind rewind;
+  // Before the pass runs its tokens, the draft head guesses all but the first of them and writes
+  // them there. It takes one step for the first `rows` rows of the pass before, whose residuals are
+  // still in GpuState::x, with the tokens after each of them in DraftHeadState::tokens; then one
+  // for every further guess, from what it made of the one before. `pos0`: tokens that it has run
+  // for.
+  struct Head {
+    uint32_t rows = 0;  // 0: it guesses nothing
+    uint32_t pos0 = 0;
+  };
+  Head head;
   backends::metal::BufView tokens;  // int32 [rows]
   uint32_t rows = 0;                // GpuState::draft_rows at most
   uint32_t pos0 = 0;
@@ -176,8 +198,8 @@ class GpuForward {
   Status submit_sampled(const GpuState& state, const SampledStep& step, uint32_t pos0,
                         uint32_t layers_per_cb, backends::metal::PendingCbs& out) const;
 
-  // The same for a pass with drafts. It may be submitted while the one before it is still running if
-  // that one draws the token that it runs.
+  // The same for a pass with drafts. It may be submitted while the one before it is still running
+  // if that one draws the token that it runs.
   Status submit(const GpuState& state, const DraftPass& pass, uint32_t layers_per_cb,
                 backends::metal::PendingCbs& out) const;
 
@@ -206,6 +228,9 @@ class GpuForward {
     bool keeps = false;               // what replay() needs, in GpuState::kept
   };
 
+  // Encodes DraftPass::head.
+  void encode_guesses(backends::metal::CommandStream& stream, backends::metal::MetalOps& ops,
+                      const GpuState& s, const DraftPass& pass) const;
   // Encodes a whole pass as one chunk. The caller ends the stream; only a tap syncs it in between.
   Status encode(backends::metal::CommandStream& stream, backends::metal::MetalOps& ops,
                 const GpuState& s, uint32_t rows, const PassIo& pass,
