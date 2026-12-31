@@ -67,10 +67,11 @@ class Params {
 
   // Tokens of context for a trial that has nothing to do with it: attention takes no time yet.
   static constexpr uint32_t kNoContext = 64;
-  // To find: the fastest of `candidates`, each a value for every one of `names`, for a single token
-  // that comes after `context` others.
+  // To find: the fastest of `candidates`, each a value for every one of `names`, for a pass of
+  // `rows` tokens (one: a single token) that comes after `context` others.
   void try_each(std::initializer_list<const char*> names,
-                std::initializer_list<std::vector<uint32_t>> candidates, uint32_t context);
+                std::initializer_list<std::vector<uint32_t>> candidates, uint32_t context,
+                uint32_t rows = 1);
   // To find: the size from which on another way of doing the work is the faster one, which is what
   // the number `name` says. `sizes` are in ascending order.
   enum class Size : uint8_t {

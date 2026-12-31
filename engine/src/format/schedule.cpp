@@ -105,11 +105,16 @@ Status Params::status() const {
 }
 
 void Params::try_each(std::initializer_list<const char*> names,
-                      std::initializer_list<std::vector<uint32_t>> candidates, uint32_t context) {
-  trials_.push_back({{"find", "fastest"},
-                     {"names", std::vector<std::string>(names.begin(), names.end())},
-                     {"candidates", std::vector<std::vector<uint32_t>>(candidates)},
-                     {"context", context}});
+                      std::initializer_list<std::vector<uint32_t>> candidates, uint32_t context,
+                      uint32_t rows) {
+  json trial = {{"find", "fastest"},
+                {"names", std::vector<std::string>(names.begin(), names.end())},
+                {"candidates", std::vector<std::vector<uint32_t>>(candidates)},
+                {"context", context}};
+  if (rows != 1) {  // trials written before have none
+    trial["rows"] = rows;
+  }
+  trials_.push_back(std::move(trial));
 }
 
 void Params::try_from(const char* name, std::initializer_list<uint32_t> sizes, Size size) {

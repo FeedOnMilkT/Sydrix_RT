@@ -30,10 +30,12 @@ class FakeBench(Bench):
             "plain": {"far_from": 1, "untried": 7},
         }
 
-    def decode_ms(self, depth: int, change: Change | None = None) -> float:
+    def decode_ms(self, depth: int, change: Change | None = None, rows: int = 1) -> float:
         sections = self.with_change(change)
         far = depth >= sections["plain"]["far_from"]
-        lanes = sum(abs(e["lanes"] - 4) + e["sgs"] for e in sections["toy"])
+        # More tokens in a pass: fewer lanes are the best, as the weights are read once for all.
+        best = 4 if rows == 1 else 2
+        lanes = sum(abs(e["lanes"] - best) + e["sgs"] for e in sections["toy"])
         return 10 + lanes + (depth / 1000 if not far else 1.5)
 
     def prefill_ms(self, rows: int, change: Change | None = None) -> float:
@@ -61,6 +63,17 @@ class Trials(unittest.TestCase):
         toy = self.bench.sections["toy"]
         self.assertEqual([(e["lanes"], e["sgs"]) for e in toy], [(4, 1), (4, 1), (2, 1)])
         self.assertEqual(self.bench.sections["plain"], self.before["plain"])
+
+    def test_a_pass_of_several_tokens_is_timed_as_such(self) -> None:
+        many = trial("toy", {"cols": 64}, "fastest", ["lanes", "sgs"], [[2, 1], [4, 1]],
+                     context=64, rows=4)  # fmt: skip
+        tune_gpu.find_fastest(self.bench, many)
+        self.assertEqual({e["lanes"] for e in self.bench.sections["toy"] if e["cols"] == 64}, {2})
+        # The same trial for one token at a time takes the other.
+        self.bench.sections = copy.deepcopy(self.before)
+        tune_gpu.find_fastest(self.bench, trial("toy", {"cols": 64}, "fastest", ["lanes", "sgs"],
+                                                [[2, 1], [4, 1]], context=64))  # fmt: skip
+        self.assertEqual({e["lanes"] for e in self.bench.sections["toy"] if e["cols"] == 64}, {4})
 
     def test_no_change_without_a_gain(self) -> None:
         tune_gpu.find_fastest(self.bench, trial("toy", {"cols": 64}, "fastest", ["lanes"],
