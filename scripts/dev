@@ -50,6 +50,8 @@ usage: scripts/dev <command> [args]
   package      build the prebuilt package of a release in build/dist/ (scripts/package.sh)
   bench-deps   clone and build the pinned llama.cpp llama-bench under $SYDRIX_HOME/tools
   stress ..    run ADR-007 anti-freeze acceptance suite (tools/bench/stress/run_stress.py)
+  reopen ..    how long the next answer takes when a conversation comes back from disk: after a
+               restart, and after another conversation (tools/bench/reopen/run_reopen.py)
   profiles ..  what each resource profile costs the app in front
                (tools/bench/profiles/run_profiles.py, ADR-012)
   gpu-status   list live Sydrix processes registered in $SYDRIX_HOME/run/memory.json
@@ -155,6 +157,7 @@ case "$cmd" in
     cmake --build --preset dev --target sydrix_stress_probe
     uv run --project tools python tools/bench/stress/run_stress.py "$@"
     ;;
+  reopen) uv run --project tools python tools/bench/reopen/run_reopen.py "$@" ;;
   profiles) uv run --project tools python tools/bench/profiles/run_profiles.py "$@" ;;
   gpu-status) python3 tools/bench/gpu_slot.py status "$@" ;;
   gpu-stop) python3 tools/bench/gpu_slot.py stop "$@" ;;
