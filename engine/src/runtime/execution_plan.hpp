@@ -62,6 +62,8 @@ struct ExecutionPlan {
   std::vector<core::RopeDesc> ropes;      // distinct rotary tables
   // Most tokens of a chunk, unless a session asks for others. Blocks can raise it.
   uint32_t prefill_rows = kMinPrefillRows;
+  // Most tokens of a pass whose matmul inputs are half: what all Blocks take.
+  uint32_t half_input_rows = backends::metal::MetalOps::kHalfInputRowsMax;
 
   // For any chunk of 1 ... `rows` tokens: the Blocks run one after another in the same buffer, so
   // it is as large as the neediest one asks for (Block::scratch_bytes()), which can be another one

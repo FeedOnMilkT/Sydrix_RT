@@ -93,6 +93,7 @@ BlockFootprint DeltaNetBlock::footprint() const {
       // A [head_dim, head_dim] matrix per head and the rows that the convolutions look back at,
       // with a q and a k for every head (k_delta_net.metal).
       .carry_bytes = (width * p_.head_dim + (p_.conv_kernel - 1) * 3 * width) * sizeof(float),
+      .half_input_rows = backends::metal::MetalOps::kHalfInputRowsMax,
   };
 }
 

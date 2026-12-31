@@ -46,13 +46,13 @@ DenseBlock::Layout DenseBlock::layout(uint32_t rows, Regions& scratch) const {
   const uint64_t values = uint64_t{rows} * p_.intermediate;
   Layout l;
   l.up = scratch.take_f32(values);
-  l.act = rows > backends::metal::MetalOps::kHalfInputRows ? l.up : scratch.take_f32(values);
+  l.act = rows > backends::metal::MetalOps::kHalfInputRowsMax ? l.up : scratch.take_f32(values);
   return l;
 }
 
 uint64_t DenseBlock::scratch_bytes(uint32_t rows) const {
   uint64_t most = 0;
-  for (const uint32_t r : {rows, std::min(rows, backends::metal::MetalOps::kHalfInputRows)}) {
+  for (const uint32_t r : {rows, std::min(rows, backends::metal::MetalOps::kHalfInputRowsMax)}) {
     most = std::max(most, counted_bytes([&](Regions& regions) { return layout(r, regions); }));
   }
   return most;

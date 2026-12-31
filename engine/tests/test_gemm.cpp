@@ -209,7 +209,7 @@ void check_kernel_case(KernelRig& rig, const KernelCase& c, std::mt19937_64& rng
   // inputs.
   enum class Path : uint8_t { kGemm, kFew, kGemv, kGemvHalf };
   for (const Path path : {Path::kGemm, Path::kFew, Path::kGemv, Path::kGemvHalf}) {
-    if (path == Path::kGemvHalf && c.rows > MetalOps::kHalfInputRows) {
+    if (path == Path::kGemvHalf && c.rows > MetalOps::kHalfInputRowsMax) {
       continue;
     }
     if (path == Path::kFew && (c.rows < 2 || c.rows > SDX_GEMM_FEW_TOKENS)) {
@@ -395,7 +395,7 @@ TEST_CASE("gemm: stacked matrices, each for its part of a row, vs CPU") {
           std::fill_n(y, want.size() + n, kSentinel);
           // Half inputs are for one and two rows; an f32 input stays possible next to them.
           CommandStream stream(gpu->queue());
-          MetalOps ops(stream, kernels.value(), weights.get(), rows <= MetalOps::kHalfInputRows);
+          MetalOps ops(stream, kernels.value(), weights.get(), rows <= MetalOps::kHalfInputRowsMax);
           ops.grouped_matmul({xbuf.get(), 0}, w, g, {ybuf.get(), 0}, rows,
                              sydrix::backends::metal::Input::kF32);
           CHECK(stream.sync().is_ok());

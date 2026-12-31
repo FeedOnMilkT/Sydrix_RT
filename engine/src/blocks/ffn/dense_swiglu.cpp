@@ -36,7 +36,9 @@ Result<std::unique_ptr<Block>> DenseSwigluBlock::create(const core::SubBlockDesc
   return std::unique_ptr<Block>(new DenseSwigluBlock(p.value(), arch.hidden));
 }
 
-BlockFootprint DenseSwigluBlock::footprint() const { return {}; }
+BlockFootprint DenseSwigluBlock::footprint() const {
+  return {.half_input_rows = backends::metal::MetalOps::kHalfInputRowsMax};
+}
 
 struct DenseSwigluBlock::Layout {
   backends::metal::BufView gate_up;  // [rows, 2 * intermediate], gate | up

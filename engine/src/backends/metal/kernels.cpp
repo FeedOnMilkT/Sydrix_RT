@@ -50,18 +50,30 @@ struct MatmulTuning {
   // neither the GEMV (a read for each row) nor the tile for many tokens (made for 32) does. It
   // takes the place of both there. Dense matrices only.
   uint32_t few_min_rows;
+  // The kernels for 3 and 4 rows of half x, which read the weights once (k_gemv_<dtype>_x3, _x4),
+  // keep a sum for each row and token in registers: rows_per_sg that suits one token may spill
+  // them at four. Dense matrices only.
+  uint32_t rows_per_sg_x3;
+  uint32_t rows_per_sg_x4;
 };
 
 // Measured on the M2 Pro with 16 GPU cores, indexed by format::index_of(dtype):
 // f32, f16 (not tuned), q8_0, q4_k, q6_k, q5_0, q5_k.
-constexpr std::array<MatmulTuning, format::kDtypeCount> kMatmulDefaults = {
-    {{4, 2, 3, 3}, {4, 2, 3, 3}, {4, 2, 4, 3}, {2, 2, 7, 3}, {2, 2, 7, 3}, {2, 2, 4, 3}, {2, 2, 7, 3}}};
+constexpr std::array<MatmulTuning, format::kDtypeCount> kMatmulDefaults = {{{4, 2, 3, 3, 2, 2},
+      {4, 2, 3, 3, 2, 2},
+      {4, 2, 4, 3, 2, 2},
+      {2, 2, 7, 3, 4, 1},
+      {2, 2, 7, 3, 2, 2},
+      {2, 2, 4, 3, 2, 2},
+      {2, 2, 7, 3, 1, 1}}};
 
 void declare(format::Params& tuning, const format::MatrixShape* shape, MatmulTuning& t) {
   tuning.number("rows_per_sg", t.rows_per_sg, 1, SDX_GEMV_MAX_ROWS);
   tuning.number("sgs_per_tg", t.sgs_per_tg);
   tuning.number("gemm_min_rows", t.gemm_min_rows);
   tuning.number("few_min_rows", t.few_min_rows, 2);
+  tuning.number("rows_per_sg_x3", t.rows_per_sg_x3, 1, SDX_GEMV_MAX_ROWS);
+  tuning.number("rows_per_sg_x4", t.rows_per_sg_x4, 1, SDX_GEMV_MAX_ROWS);
   if (shape == nullptr) {
     return;  // only products that the Neural Engine shares use these kernels
   }
@@ -71,6 +83,8 @@ void declare(format::Params& tuning, const format::MatrixShape* shape, MatmulTun
   if (shape->use == format::MatrixUse::kDense) {  // see MatmulKernels
     tuning.try_from("gemm_min_rows", {2, 3, 4, 5, 6, 7, 8}, format::Params::Size::kRows);
     tuning.try_from("few_min_rows", {3, 4, 5, 6, 7, 8}, format::Params::Size::kRows);
+    tuning.try_each({"rows_per_sg_x3"}, {{1}, {2}, {4}}, format::Params::kNoContext, 3);
+    tuning.try_each({"rows_per_sg_x4"}, {{1}, {2}, {4}}, format::Params::kNoContext, 4);
   }
 }
 
@@ -139,9 +153,12 @@ void KernelLoader::get_matmul(format::SdxDtype dtype, const format::MatrixShape*
   k.gemm_min_rows = t.gemm_min_rows;
   k.few_min_rows = t.few_min_rows;
   k.gemv = {nullptr, gemv + name, gemv_rows * t.sgs_per_tg, t.sgs_per_tg * kSimdWidth};
-  k.gemv_half[0] = k.gemv;
-  k.gemv_half[1] = k.gemv;
-  k.gemv_half[1].name += "_x2";
+  for (uint32_t i = 0; i < MatmulKernels::kHalfTokens; ++i) {
+    k.gemv_half[i] = k.gemv;
+    if (i > 0) {
+      k.gemv_half[i].name += "_x" + std::to_string(i + 1);
+    }
+  }
   Constants constants;
   if (shape != nullptr) {
     constants = {{SDX_FC_MATMUL_N, shape->rows},
@@ -155,18 +172,34 @@ void KernelLoader::get_matmul(format::SdxDtype dtype, const format::MatrixShape*
   gemv_constants.push_back({SDX_FC_GEMV_ROWS, gemv_rows});
   auto half_constants = gemv_constants;
   half_constants.push_back({SDX_FC_HALF_INPUT, 1});
-  auto two_constants = half_constants;
-  two_constants.push_back({SDX_FC_GEMV_TOKENS, 2});
+  auto many_constants = half_constants;
+  many_constants.push_back({SDX_FC_GEMV_TOKENS, 1});
   const auto compile = [this](MatmulKernel& kernel, const std::string& function,
                               const Constants& values) {
     get(function, kernel.threads_per_tg, kernel.pso, values);
   };
   gemv += name;
   gemm += name;
-  for (const auto& [kernel, values] :
-       {std::pair{&k.gemv, &gemv_constants}, std::pair{&k.gemv_half[0], &half_constants},
-        std::pair{&k.gemv_half[1], &two_constants}}) {
-    compile(*kernel, gemv, *values);
+  compile(k.gemv, gemv, gemv_constants);
+  compile(k.gemv_half[0], gemv, half_constants);
+  // Dense matrices only: the experts of a mixture take two tokens at most.
+  const uint32_t most = shape == nullptr || shape->use == format::MatrixUse::kDense
+                            ? MatmulKernels::kHalfTokens
+                            : 2;
+  for (uint32_t i = 1; i < MatmulKernels::kHalfTokens; ++i) {
+    many_constants.back().value = i + 1;
+    if (i >= 2) {  // their own number of rows per simdgroup
+      const uint32_t own = i == 2 ? t.rows_per_sg_x3 : t.rows_per_sg_x4;
+      k.gemv_half[i].rows_per_tg = own * t.sgs_per_tg;
+      for (auto& [id, value] : many_constants) {
+        if (id == SDX_FC_GEMV_ROWS) {
+          value = own;
+        }
+      }
+    }
+    if (i < most) {
+      compile(k.gemv_half[i], gemv, many_constants);
+    }
   }
   constants.push_back({SDX_FC_GEMM_SHAPE, 0});
   for (uint32_t i = 0; i < SDX_GEMM_SHAPES; ++i) {

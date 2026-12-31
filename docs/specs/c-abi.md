@@ -378,7 +378,7 @@ void sdx_set_memory_callback(sdx_runtime* runtime, sdx_memory_fn fn, void* user)
 | :--- | :--- |
 | 放置 | Decode 只用 GPU。`calib_dir` 里有 ANE 图（[ane-artifacts.md](ane-artifacts.md)）时，第一个会话的状态分配完后，剩下的内存放得下的那几组图参与 prefill，`placed_units` 从那时起含 `SDX_UNIT_ANE`；没有图、图不匹配、内存不够放下所要的上下文、或会话的状态被释放（L3，或 `sdx_session_release`）之后，都退回纯 GPU，`placed_units` 随之改变，下一个会话在内存够时把放掉的图原样加载回来，不重新加载模型；ANE 出错的图不再恢复，直到模型重新加载。用哪个框架驱动 ANE 不经过 ABI |
 | 权重 | 2-D 张量支持 `f16`、`q8_0`、`q4_k`、`q6_k`（后三种来自 GGUF，P1.6），其他 dtype 返回 `UNSUPPORTED`；同一模型里各张量可以不同，融合矩阵可以按行分段（[arch-descriptor.md](arch-descriptor.md) §5）；整个 `.sdx` 文件 mmap 后零拷贝包成一个 Metal buffer |
-| 激活 / KV | 激活 f32，只有一次前向一两个 token 时 matmul 的输入是 half（ADR-008 ②）；KV cache f16；`SDX_KV_Q8` 返回 `UNSUPPORTED`，`SDX_KV_DEFAULT` 在两个档位都是 f16 |
+| 激活 / KV | 激活 f32，只有一次前向一两个 token（各 Block 都声明能接时到四个，有专家层的模型不到）时 matmul 的输入是 half（ADR-008 ②）；KV cache f16；`SDX_KV_Q8` 返回 `UNSUPPORTED`，`SDX_KV_DEFAULT` 在两个档位都是 f16 |
 | 内存预算 | dedicated 为 GPU 推荐工作集的 90%，companion 为物理内存的 7/16（16 GB 机器上是 7 GiB），`sdx_pacing.memory_budget_bytes` 可覆盖；模型或 KV 超预算返回 `OUT_OF_MEMORY` |
 | `max_context = 0` | 取 `min(context_length, 预算扣除已驻留字节和 scratch 后能放下的 token 数)`；显式值大于 `context_length` 返回 `INVALID_ARGUMENT` |
 | `truncate` | 可能保留 0 个 token（§4.3）；截断后待用 logits 失效；下一次 `decode` 会先重算最后一个保留 token（KV 写入相同值） |

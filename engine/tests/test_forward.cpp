@@ -68,7 +68,7 @@ std::vector<double> closest_choices(const sydrix::runtime::ExecutionPlan& plan,
 // the sizes of the chunks of the second part, at most 512.
 void check_against_reference(const TinyConfig& c, const std::string& name,
                              const sydrix::format::Schedule& schedule = {}, size_t n_tokens = 37,
-                             const std::vector<uint32_t>& chunks = {8U, 2U, 1U}) {
+                             const std::vector<uint32_t>& chunks = {8U, 4U, 3U, 2U, 1U}) {
   auto fx = load_tiny(c, name, schedule);
   if (!fx) {
     SKIP("GPU runtime / metallib unavailable");
@@ -111,7 +111,7 @@ void check_against_reference(const TinyConfig& c, const std::string& name,
   CHECK(sydrix::test::cosine(last, ref_last) >= 0.9999);
   CHECK(same_choice(last, ref_last));
 
-  // 2. Teacher-forced logits in chunks of 8, and of 2 and 1 tokens as in decode (half inputs), up
+  // 2. Teacher-forced logits in chunks of 8, and of 4 to 1 tokens as in decode (half inputs), up
   // to a token that got other experts because of a tie: the later ones read what it left behind.
   const auto closest = closest_choices(plan, fx->file, ref, tokens.size());
   for (const uint32_t rows_per_chunk : chunks) {
@@ -150,7 +150,7 @@ void check_against_reference(const TinyConfig& c, const std::string& name,
 // Chunks of the recurrent mixers: 8 tokens make a block, so these end below it, on it and above it
 // (7, 8, 9), and in the middle of one with another chunk behind (5, 13 = 8 + 5, 9 = 8 + 1), which
 // goes on from the state and the convolutions' inputs that the one before left.
-const std::vector<uint32_t> kBlockChunks = {8U, 2U, 1U, 13U, 5U, 7U, 9U};
+const std::vector<uint32_t> kBlockChunks = {8U, 4U, 3U, 2U, 1U, 13U, 5U, 7U, 9U};
 
 }  // namespace
 
@@ -630,7 +630,9 @@ TEST_CASE("attention: decode kernel matches the prefill kernel over long context
       REQUIRE(s != nullptr);
       float max_diff = 0.0F;
       size_t at = 0;
-      for (const size_t depth : {0, 7, 127, 130, 511, 850}) {
+      // The first step takes 3 tokens: a gap of 5 or more after it, as passes of 3 or 4 take half
+      // inputs as well and would add their rounding to the cache.
+      for (const size_t depth : {0, 8, 127, 130, 511, 850}) {
         if (depth > at) {
           CHECK(s->prefill(all.subspan(at, depth - at)).is_ok());
           at = depth;
@@ -706,8 +708,8 @@ TEST_CASE("session: incremental KV cache matches one-shot prefill") {
   TinyConfig c;
   c.rope = "neox";
   c.rotary_dim = 32;
-  // Keep every chunk size on exact matmul kernels: k_gemm rounds weights to half, and passes of one
-  // or two tokens their inputs, which would drown the cache errors this test looks for.
+  // Keep every chunk size on exact matmul kernels: k_gemm rounds weights to half, and passes of up
+  // to four tokens their inputs, which would drown the cache errors this test looks for.
   sydrix::format::Schedule schedule;
   schedule.add("matmul", {{"gemm_min_rows", 100000}});
   auto fx = load_tiny(c, "kv_tiny.sdx", schedule);
@@ -719,12 +721,13 @@ TEST_CASE("session: incremental KV cache matches one-shot prefill") {
   CHECK(whole->prefill(tokens).is_ok());
   const std::vector<float> want(whole->pending_logits().begin(), whole->pending_logits().end());
 
-  // Chunk size 16 with a ragged split, then three tokens at a time (the decode attention kernel).
+  // Chunk size 16 with a ragged split, then five tokens at a time (the decode attention kernel;
+  // passes of up to four take their inputs as half).
   auto parts = make_session(*fx->model, 128, 16);
   const std::span<const int32_t> all(tokens);
-  CHECK(parts->prefill(all.first(46)).is_ok());
-  for (size_t i = 46; i < tokens.size(); i += 3) {
-    CHECK(parts->prefill(all.subspan(i, 3)).is_ok());
+  CHECK(parts->prefill(all.first(45)).is_ok());
+  for (size_t i = 45; i < tokens.size(); i += 5) {
+    CHECK(parts->prefill(all.subspan(i, 5)).is_ok());
   }
   const auto got = parts->pending_logits();
   const float max_diff = sydrix::test::max_abs_diff(got, want);

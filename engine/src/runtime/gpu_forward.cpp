@@ -133,14 +133,14 @@ Status GpuForward::run(const GpuState& s, uint32_t rows, uint32_t pos0, const Ru
                     .layers_per_cb = options.tap == nullptr ? options.layers_per_cb : 0,
                     .profiler = options.profiler,
                     .log = gpu_.command_log()};
-  if (rows > MetalOps::kHalfInputRows) {
+  if (rows > plan_.half_input_rows) {
     how.encoding = Encoding::kApart;
     how.samples = encoder_samples_.get();
   }
   CommandStream stream(gpu_.queue(), how);
   // A tap reads the matmul inputs, and without a final norm the head's input is the residual.
   const bool half_inputs =
-      rows <= MetalOps::kHalfInputRows && options.tap == nullptr && plan_.arch.final_norm;
+      rows <= plan_.half_input_rows && options.tap == nullptr && plan_.arch.final_norm;
   MetalOps ops(stream, kernels_, weights_, half_inputs);
   Status st = encode(stream, ops, s, rows, {pos0, options.carry, {s.tokens}, {s.logits}}, options);
   if (const Status gpu = stream.sync(); st.is_ok()) {
