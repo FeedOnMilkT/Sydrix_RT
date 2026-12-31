@@ -842,7 +842,7 @@ TEST_CASE("ane products: a product is cut into groups of rows, as far as it has 
 
 TEST_CASE("command stream: two streams take turns on one queue") {
   using sydrix::backends::metal::Interleaver;
-  auto runtime = sydrix::test::make_runtime();
+  auto runtime = sydrix::test::make_runtime_without_kernels();
   if (!runtime) {
     SKIP("GPU runtime / metallib unavailable");
   }

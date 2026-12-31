@@ -22,7 +22,7 @@ using sydrix::resource::MemCategory;
 using sydrix::resource::MemoryLedger;
 using sydrix::runtime::WeightStore;
 using sydrix::test::kGiB;
-using sydrix::test::make_runtime;
+using sydrix::test::make_runtime_without_kernels;
 using sydrix::test::TinyConfig;
 using sydrix::test::write_tiny_model;
 
@@ -71,7 +71,7 @@ struct Fixture {
 }  // namespace
 
 TEST_CASE("weight store: the weights count as taken until the time that used() set") {
-  auto rt = make_runtime();
+  auto rt = make_runtime_without_kernels();
   if (!rt) {
     SKIP("GPU runtime / metallib unavailable");
   }
@@ -114,7 +114,7 @@ TEST_CASE("weight store: the weights count as taken until the time that used() s
 }
 
 TEST_CASE("weight store: under pressure the keeper lets go, and the time drops to 9 s") {
-  auto rt = make_runtime();
+  auto rt = make_runtime_without_kernels();
   if (!rt) {
     SKIP("GPU runtime / metallib unavailable");
   }
@@ -165,7 +165,7 @@ TEST_CASE("weight store: under pressure the keeper lets go, and the time drops t
 }
 
 TEST_CASE("weight store: the ledger gets everything back when it is destroyed") {
-  auto rt = make_runtime();
+  auto rt = make_runtime_without_kernels();
   if (!rt) {
     SKIP("GPU runtime / metallib unavailable");
   }
@@ -187,7 +187,7 @@ TEST_CASE("weight store: the ledger gets everything back when it is destroyed") 
 }
 
 TEST_CASE("weight store: a file that is not what its header says is refused, and gives back") {
-  auto rt = make_runtime();
+  auto rt = make_runtime_without_kernels();
   if (!rt) {
     SKIP("GPU runtime / metallib unavailable");
   }

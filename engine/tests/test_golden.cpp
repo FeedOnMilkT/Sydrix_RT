@@ -147,7 +147,7 @@ std::unique_ptr<Shared> load_variant(const Variant& v,
   sydrix::runtime::RuntimeConfig cfg;
   cfg.metallib_path = SYDRIX_TEST_METALLIB;
   auto rt = Runtime::create(cfg);
-  if (!rt.is_ok()) {
+  if (!rt.is_ok() || !sydrix::test::runs_kernels(*rt.value())) {
     // Not an absent asset: the files exist, the GPU runtime does not. Fails under
     // SYDRIX_REQUIRE_GPU=1 (only the first case of the variant sees this; the rest skip).
     sydrix::test::report_skip("GPU runtime unavailable for the golden variant", true);

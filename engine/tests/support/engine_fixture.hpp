@@ -23,8 +23,14 @@ inline constexpr uint64_t kGiB = 1ULL << 30;
 // A 16 GiB machine with 10 GiB reclaimable and no pressure.
 resource::SystemMemorySnapshot healthy_memory();
 
-// Runtime that sees healthy_memory() instead of the host; nullptr without GPU or metallib.
+// Whether the engine's kernels can run; says why if not, as on the GPU of a virtual machine.
+bool runs_kernels(const runtime::Runtime& runtime);
+
+// Runtime that sees healthy_memory() instead of the host; nullptr where the engine's kernels
+// cannot run.
 std::unique_ptr<runtime::Runtime> make_runtime();
+// The same for tests that need a GPU, but no kernel of the engine; nullptr without a GPU.
+std::unique_ptr<runtime::Runtime> make_runtime_without_kernels();
 
 struct EngineFixture {
   std::unique_ptr<runtime::Runtime> runtime;
@@ -32,7 +38,7 @@ struct EngineFixture {
   std::vector<uint8_t> file;  // raw bytes of the .sdx, for the CPU reference
 };
 
-// Writes the tiny model `c` as `file_name` and loads it. nullptr without GPU or metallib; a model
+// Writes the tiny model `c` as `file_name` and loads it. nullptr where make_runtime() is; a model
 // that does not load is a bug and fails the running test.
 std::unique_ptr<EngineFixture> load_tiny(const TinyConfig& c, const std::string& file_name,
                                          const format::Schedule& schedule = {});
