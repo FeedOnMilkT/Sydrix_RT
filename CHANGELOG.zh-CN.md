@@ -12,6 +12,7 @@
 - **行为变化**：来自其他网站页面的请求、用了不认识的主机名的请求返回 `403`。代理的名字用 `--allow-host` 放行。
 - 收到 `SIGTERM` 或 Ctrl-C 时，结束正在进行的回答，释放内存，以 0 退出。
 - 引擎出错之后，下一个请求会重新加载模型；中途断掉的流以错误结束。
+- `--session-cache` 现在支持所有模型，包括 Qwen3.5-4B、Nemotron、Ling 这些有循环状态的。以前存下的对话照常能用。
 
 ### 内存
 
@@ -30,7 +31,8 @@
 
 ### C ABI
 
-- 新增 `sdx_session_prefill_while` 和 `sdx_sampling_check`。版本号仍是 7。
+- **C ABI 8**：`sdx_session_state_info` 多一个参数 `out_carry_bytes`，不再拒绝有循环状态的模型。
+- 新增 `sdx_session_carry_export`、`sdx_session_carry_import`、`sdx_session_kept`、`sdx_session_prefill_while` 和 `sdx_sampling_check`。
 
 ## 0.1.0-beta.1 — 2026-12-26
 

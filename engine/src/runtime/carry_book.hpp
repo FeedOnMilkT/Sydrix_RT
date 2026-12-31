@@ -30,8 +30,12 @@ class CarryBook {
   void drop_after(size_t n);
   // The state after `n` tokens, if held, is one that the session will probably go back to.
   void mark(size_t n);
-  // Makes room for a state that comes from elsewhere.
-  uint32_t adopt(size_t n);
+  // A slot for the state after `n` tokens that comes from elsewhere. It counts as free until hold()
+  // says that the state is there.
+  uint32_t make_room(size_t n);
+  // The state after `n` tokens is in `slot`, which make_room() gave. The session has just been
+  // brought back to it, so it is marked.
+  void hold(uint32_t slot, size_t n);
   // Slot of the state after `n` tokens, which must be held.
   [[nodiscard]] uint32_t slot_of(size_t n) const;
 

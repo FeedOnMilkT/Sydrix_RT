@@ -56,11 +56,13 @@ void CarryBook::mark(size_t n) {
   }
 }
 
-uint32_t CarryBook::adopt(size_t n) {
+uint32_t CarryBook::make_room(size_t n) {
   const uint32_t slot = take_slot(n, kNone, kNone);
-  slots_[slot] = {.tokens = n};
+  slots_[slot] = {};
   return slot;
 }
+
+void CarryBook::hold(uint32_t slot, size_t n) { slots_[slot] = {.tokens = n, .marked = true}; }
 
 uint32_t CarryBook::slot_of(size_t n) const {
   const auto it = std::ranges::find(slots_, n, &Slot::tokens);

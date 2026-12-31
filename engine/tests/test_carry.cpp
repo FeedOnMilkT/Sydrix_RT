@@ -263,21 +263,97 @@ TEST_CASE("carry: a prompt that was given up goes on where it stopped") {
   check_goes_on_after_giving_up(hybrid_of("mamba2", 56), "give_up_mamba.sdx");
 }
 
-TEST_CASE("carry: a session with recurrent state says that it cannot be exported") {
-  auto fx = load_tiny(hybrid(), "carry_export.sdx");
+// Copies what `to` needs to go on after the first `n` tokens of `from`, the recurrent state in
+// pieces of `piece` bytes.
+static void move_carry(const Session& from, Session& to, size_t n, size_t piece) {
+  const uint64_t all = from.state_info().carry_bytes;
+  for (uint64_t at = 0; at < all; at += piece) {
+    std::vector<std::byte> bytes(std::min<uint64_t>(piece, all - at));
+    REQUIRE(from.export_carry(n, at, bytes).is_ok());
+    REQUIRE(to.import_carry(at, bytes).is_ok());
+  }
+}
+
+static void move_tokens(const Session& from, Session& to, size_t n) {
+  std::vector<std::byte> bytes(n * from.state_info().bytes_per_token);
+  const auto whole = from.export_state(0, n, bytes);
+  REQUIRE(whole.is_ok());
+  REQUIRE(to.import_state(from.tokens().first(n), bytes, whole.value()).is_ok());
+}
+
+static void check_moves(const TinyConfig& c, const std::string& file_name) {
+  auto fx = load_tiny(c, file_name);
   if (!fx) {
     SKIP("GPU runtime / metallib unavailable");
   }
-  auto s = make_session(*fx->model, 128);
-  REQUIRE(s != nullptr);
-  const auto tokens = token_seq(32, 96, 5);
-  REQUIRE(s->prefill(tokens).is_ok());
-  CHECK(s->state_info().status().code() == sydrix::Code::kUnsupported);
-  std::vector<std::byte> bytes(64);
-  CHECK(s->export_state(0, 1, bytes).status().code() == sydrix::Code::kUnsupported);
-  CHECK(s->import_state(std::span(tokens).first(1), bytes, true).code() ==
-        sydrix::Code::kUnsupported);
-  CHECK(s->n_tokens() == tokens.size());
+  const auto prompt = token_seq(150, 96, 5);
+  const auto next = token_seq(40, 96, 6);
+  auto a = make_session(*fx->model, 512);
+  auto b = make_session(*fx->model, 512);
+  auto never_moved = make_session(*fx->model, 512);
+  REQUIRE(a && b && never_moved);
+  REQUIRE(a->prefill(prompt).is_ok());
+  REQUIRE(never_moved->prefill(prompt).is_ok());
+  const auto first_reply = generate(*a, 30);
+  CHECK(first_reply.size() == 30);
+  const auto info = a->state_info();
+  CHECK(info.carry_bytes == fx->model->plan().carry_bytes);
+  CHECK(info.carry_bytes > 0);
+
+  // The end of the prompt is still there though the session went on, and asking changes nothing.
+  CHECK(a->kept(prompt.size()) == prompt.size());
+  const size_t earlier = a->kept(prompt.size() - 1);  // the end of a pass, or the start
+  CHECK(earlier < prompt.size() - 1);
+  CHECK(a->n_tokens() == prompt.size() + 30);
+  std::vector<std::byte> some(100);
+  CHECK(!a->export_carry(prompt.size() - 1, 0, some).is_ok());
+  CHECK(!a->export_carry(prompt.size(), info.carry_bytes - 99, some).is_ok());
+
+  move_tokens(*a, *b, prompt.size());
+  // The recurrent state is missing; it begins at 0, has no gaps, and counts once all of it is there.
+  CHECK(!b->prefill(next).is_ok());
+  CHECK(!b->import_carry(100, some).is_ok());
+  REQUIRE(b->import_carry(0, some).is_ok());
+  CHECK(!b->import_carry(200, some).is_ok());
+  CHECK(!b->prefill(next).is_ok());
+  CHECK(b->kept(prompt.size()) == 0);
+  move_carry(*a, *b, prompt.size(), 1000);
+  CHECK(b->kept(prompt.size()) == prompt.size());
+
+  // What comes out again is what went in.
+  std::vector<std::byte> sent(info.carry_bytes);
+  std::vector<std::byte> held(info.carry_bytes);
+  REQUIRE(a->export_carry(prompt.size(), 0, sent).is_ok());
+  REQUIRE(b->export_carry(prompt.size(), 0, held).is_ok());
+  CHECK(sent == held);
+
+  REQUIRE(b->prefill(next).is_ok());
+  REQUIRE(never_moved->prefill(next).is_ok());
+  CHECK(std::ranges::equal(b->pending_logits(), never_moved->pending_logits()));
+  const auto reply = generate(*never_moved, 60);
+  CHECK(generate(*b, 60) == reply);
+  // The place it was brought to is one to go back to, like the end of a prompt.
+  const auto back = b->truncate(prompt.size());
+  REQUIRE(back.is_ok());
+  CHECK(back.value() == prompt.size());
+  REQUIRE(b->prefill(next).is_ok());
+  CHECK(generate(*b, 60) == reply);
+
+  // Without another token the engine has to start over, with the same result.
+  REQUIRE(b->truncate(0).is_ok());
+  move_tokens(*a, *b, prompt.size());
+  move_carry(*a, *b, prompt.size(), info.carry_bytes);
+  CHECK(generate(*b, 30) == first_reply);
+  const auto gone_back = a->truncate(prompt.size() - 1);
+  REQUIRE(gone_back.is_ok());
+  CHECK(gone_back.value() == earlier);
+}
+
+TEST_CASE("carry: a session with recurrent state goes on in another one") {
+  check_moves(hybrid(), "carry_move.sdx");
+  check_moves(hybrid_parts(), "carry_move_parts.sdx");
+  check_moves(hybrid_of("gated_delta_net", 54), "carry_move_delta.sdx");
+  check_moves(hybrid_of("mamba2", 56), "carry_move_mamba.sdx");
 }
 
 TEST_CASE("carry: different mixers share scratch as large as the needier one needs") {

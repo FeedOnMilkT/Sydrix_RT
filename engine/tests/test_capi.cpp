@@ -213,7 +213,7 @@ int collect_token(int32_t token, void* user) {
 
 TEST_CASE("generate: C ABI sdx_session_generate") {
   size_t kept = 0;
-  CHECK(SDX_ABI_VERSION == 7);
+  CHECK(SDX_ABI_VERSION == 8);
   TinyConfig c;
   const auto path = sydrix::test::write_tiny_model(c, "gen_capi.sdx");
   sdx_runtime_config cfg;
@@ -502,6 +502,78 @@ TEST_CASE("capi: sdx_session_release gives the state back and keeps the model") 
 
   sdx_session_destroy(next);
   sdx_session_destroy(s);
+  sdx_model_destroy(model);
+  sdx_runtime_destroy(rt);
+}
+
+TEST_CASE("capi: the state of a session with recurrent layers goes to another one") {
+  TinyConfig c;
+  c.mixers = {"kda", "gated_mla"};
+  const auto path = sydrix::test::write_tiny_model(c, "capi_carry.sdx");
+  sdx_runtime_config cfg;
+  sdx_runtime_config_init(&cfg);
+  sdx_runtime* rt = nullptr;
+  REQUIRE(sdx_runtime_create(&cfg, &rt) == SDX_OK);
+  sdx_model* model = nullptr;
+  const auto load_st = sdx_model_load(rt, path.c_str(), nullptr, &model);
+  if (load_st == SDX_ERR_UNSUPPORTED) {  // no metallib; any other error is a real failure
+    sdx_runtime_destroy(rt);
+    SKIP("metallib not built");
+  }
+  REQUIRE(load_st == SDX_OK);
+  sdx_session_options so;
+  sdx_session_options_init(&so);
+  so.max_context = 128;
+  sdx_session* a = nullptr;
+  sdx_session* b = nullptr;
+  REQUIRE(sdx_session_create(model, &so, &a) == SDX_OK);
+  REQUIRE(sdx_session_create(model, &so, &b) == SDX_OK);
+
+  const std::vector<int32_t> tokens = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+  constexpr size_t kStored = 9;  // one is left to prefill
+  REQUIRE(sdx_session_prefill(a, tokens.data(), kStored) == SDX_OK);
+  uint64_t per_token = 0;
+  uint64_t layout = 0;
+  uint64_t carry = 0;
+  uint32_t window = 0;
+  CHECK(sdx_session_state_info(a, &per_token, &layout, &window, nullptr) ==
+        SDX_ERR_INVALID_ARGUMENT);
+  REQUIRE(sdx_session_state_info(a, &per_token, &layout, &window, &carry) == SDX_OK);
+  REQUIRE(per_token > 0 && carry > 0);
+
+  std::vector<std::byte> state(kStored * per_token);
+  std::vector<std::byte> recurrent(carry);
+  int32_t whole = 0;
+  size_t kept = 0;
+  REQUIRE(sdx_session_state_export(a, 0, kStored, state.data(), state.size(), &whole) == SDX_OK);
+  CHECK(sdx_session_kept(a, kStored, &kept) == SDX_OK && kept == kStored);
+  CHECK(sdx_session_kept(a, kStored, nullptr) == SDX_ERR_INVALID_ARGUMENT);
+  CHECK(sdx_session_carry_export(a, kStored, 0, nullptr, carry) == SDX_ERR_INVALID_ARGUMENT);
+  CHECK(sdx_session_carry_export(a, kStored, 1, recurrent.data(), carry) ==
+        SDX_ERR_INVALID_ARGUMENT);
+  CHECK(sdx_session_carry_export(a, kStored, UINT64_MAX, recurrent.data(), carry) ==
+        SDX_ERR_INVALID_ARGUMENT);
+  REQUIRE(sdx_session_carry_export(a, kStored, 0, recurrent.data(), carry) == SDX_OK);
+
+  CHECK(sdx_session_carry_import(b, 0, recurrent.data(), carry) == SDX_ERR_INVALID_ARGUMENT);
+  REQUIRE(sdx_session_state_import(b, tokens.data(), kStored, state.data(), state.size(), whole) ==
+          SDX_OK);
+  const int32_t* next = tokens.data() + kStored;
+  CHECK(sdx_session_prefill(b, next, 1) == SDX_ERR_INVALID_ARGUMENT);
+  CHECK(sdx_session_carry_import(b, 0, nullptr, carry) == SDX_ERR_INVALID_ARGUMENT);
+  REQUIRE(sdx_session_carry_import(b, 0, recurrent.data(), carry) == SDX_OK);
+  for (sdx_session* s : {a, b}) {
+    REQUIRE(sdx_session_prefill(s, next, 1) == SDX_OK);
+  }
+  for (int i = 0; i < 8; ++i) {
+    int32_t from_a = -1;
+    int32_t from_b = -2;
+    CHECK(sdx_session_decode(a, nullptr, nullptr, 0, &from_a) == SDX_OK);
+    CHECK(sdx_session_decode(b, nullptr, nullptr, 0, &from_b) == SDX_OK);
+    CHECK(from_a == from_b);
+  }
+  sdx_session_destroy(b);
+  sdx_session_destroy(a);
   sdx_model_destroy(model);
   sdx_runtime_destroy(rt);
 }

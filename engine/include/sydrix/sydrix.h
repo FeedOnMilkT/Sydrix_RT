@@ -15,7 +15,7 @@
 extern "C" {
 #endif
 
-#define SDX_ABI_VERSION 7u
+#define SDX_ABI_VERSION 8u
 
 typedef enum sdx_status {
   SDX_OK = 0,
@@ -277,6 +277,8 @@ sdx_status sdx_session_generate(sdx_session* session, const sdx_generate_options
  * works. When the model has recurrent layers it is the nearest place before where the session kept
  * their state (ADR-018), such as the end of a prompt. */
 sdx_status sdx_session_truncate(sdx_session* session, size_t keep_tokens, size_t* out_kept);
+/* What sdx_session_truncate would keep, without doing it. */
+sdx_status sdx_session_kept(const sdx_session* session, size_t keep_tokens, size_t* out_kept);
 size_t sdx_session_n_tokens(const sdx_session* session);
 size_t sdx_session_max_context(const sdx_session* session);
 
@@ -287,10 +289,12 @@ size_t sdx_session_max_context(const sdx_session* session);
 /* *out_window: layers of the model that read a window of the context may have lost the state of
  * older tokens. To go on after n tokens, the state of the last *out_window of them must be whole;
  * 0: it always is.
- * SDX_ERR_UNSUPPORTED for a model with recurrent layers: their state is not made of tokens. Export
- * and import answer the same. */
+ * *out_carry_bytes: size of the state of recurrent layers, which is not made of tokens; 0: the
+ * model has none. Where it is not 0, going on after n tokens takes their state and the recurrent
+ * state after exactly n tokens (sdx_session_carry_export). */
 sdx_status sdx_session_state_info(const sdx_session* session, uint64_t* out_bytes_per_token,
-                                  uint64_t* out_layout_id, uint32_t* out_window);
+                                  uint64_t* out_layout_id, uint32_t* out_window,
+                                  uint64_t* out_carry_bytes);
 /* Copies the state of tokens [first, first + n) to dst; dst_bytes == n * bytes_per_token.
  * *out_whole: 1, or 0 if some of it is lost; that part of dst is zero. */
 sdx_status sdx_session_state_export(const sdx_session* session, size_t first, size_t n, void* dst,
@@ -298,9 +302,21 @@ sdx_status sdx_session_state_export(const sdx_session* session, size_t first, si
 /* Appends n tokens whose state was exported in one call, for the same n tokens after the same
  * context; `whole` as that call returned it. No forward pass runs; as after sdx_session_truncate,
  * the next decode recomputes the last token. SDX_ERR_CONTEXT_FULL leaves the session unchanged.
- * While the last *out_window tokens are not whole, prefill and decode are refused. */
+ * While the last *out_window tokens are not whole, or the recurrent state after the last token is
+ * not there, prefill and decode are refused. */
 sdx_status sdx_session_state_import(sdx_session* session, const int32_t* tokens, size_t n,
                                     const void* src, size_t src_bytes, int32_t whole);
+/* Copies bytes [offset, offset + bytes) of the recurrent state after the first n tokens to dst: as
+ * much at a time as the caller likes. SDX_ERR_INVALID_ARGUMENT if the session does not have the
+ * state after n tokens any more; it has it if sdx_session_kept(n) is n. */
+sdx_status sdx_session_carry_export(const sdx_session* session, size_t n_tokens, uint64_t offset,
+                                    void* dst, size_t bytes);
+/* The recurrent state after the tokens that the session holds, in pieces without a gap from offset
+ * 0 on. It counts once the last byte is there; truncate and sdx_session_state_import in between
+ * start it over. Pass at least one more token to prefill afterwards: decode would need the state
+ * before the last one, which the session does not have, and compute all tokens again. */
+sdx_status sdx_session_carry_import(sdx_session* session, uint64_t offset, const void* src,
+                                    size_t bytes);
 
 /* Gives back the memory of the session's state and of the Neural Engine's graphs at once, and
  * keeps the model loaded: what the engine does by itself when memory runs out during

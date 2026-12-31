@@ -470,13 +470,18 @@ Result<int32_t> Session::decode(const sampling::SamplingParams& params,
   return token;
 }
 
+size_t Session::kept(size_t keep_tokens) const {
+  // Without its window a layer would have to start over, and so would every layer before it.
+  const size_t back_to = carry_.held(std::min(keep_tokens, history_.size()));
+  return pool_ != nullptr && holds(back_to) ? back_to : 0;
+}
+
 Result<size_t> Session::truncate(size_t keep_tokens) {
   if (keep_tokens > history_.size()) {
     return Status(Code::kInvalidArgument, "truncate: keep_tokens > n_tokens");
   }
-  // Without its window a layer would have to start over, and so would every layer before it.
-  const size_t back_to = carry_.held(keep_tokens);
-  const size_t kept = pool_ != nullptr && holds(back_to) ? back_to : 0;
+  const size_t kept = this->kept(keep_tokens);
+  incoming_ = {};
   if (kept < history_.size()) {
     history_.resize(kept);
     logits_valid_ = false;
@@ -493,6 +498,7 @@ void Session::release_state() {
   pool_.reset();
   history_.clear();
   carry_.drop_after(0);
+  incoming_ = {};
   written_ = 0;
   whole_from_ = 0;
   logits_valid_ = false;

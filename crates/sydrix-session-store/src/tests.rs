@@ -34,7 +34,22 @@ fn model(path: &str, header_hash: u64) -> ModelKey {
         layout_id: 7,
         bytes_per_token: BYTES_PER_TOKEN as u64,
         window: 0,
+        carry_bytes: 0,
     }
+}
+
+/// A recurrent state of two and a half segments.
+const CARRY_BYTES: usize = SEGMENT_TOKENS * BYTES_PER_TOKEN * 5 / 2;
+
+fn recurrent() -> ModelKey {
+    ModelKey {
+        carry_bytes: CARRY_BYTES as u64,
+        ..model("r", 1)
+    }
+}
+
+fn open_recurrent(dir: &Dir) -> std::io::Result<SessionStore> {
+    SessionStore::open(&dir.0, recurrent(), limits(1000))
 }
 
 fn limits(segments: u64) -> Limits {
@@ -56,13 +71,24 @@ fn state_of(tokens: &[i32], first: usize) -> Vec<u8> {
     out
 }
 
+/// The made-up recurrent state after `tokens`: every one of them changes all of it.
+fn carry_of(tokens: &[i32]) -> Vec<u8> {
+    let mut mixed: u64 = 1;
+    for t in tokens {
+        mixed = (mixed ^ u64::from(t.cast_unsigned())).wrapping_mul(0x0100_0000_01B3);
+    }
+    (0..CARRY_BYTES as u64)
+        .map(|b| (mixed.wrapping_add(b).wrapping_mul(0x9E37_79B9) >> 24) as u8)
+        .collect()
+}
+
 fn conversation(seed: i32, n: usize) -> Vec<i32> {
     (0..n as i32)
         .map(|i| (i * 17 + seed * 1001) % 5000)
         .collect()
 }
 
-/// Writes what `plan` asks for, at most `max` segments; returns the segments written.
+/// Writes what `plan` asks for, at most `max` parts; returns the parts written.
 fn save(store: &mut SessionStore, tokens: &[i32], max: usize) -> usize {
     save_with(store, tokens, max, |_| true)
 }
@@ -74,17 +100,41 @@ fn save_with(
     max: usize,
     whole: impl Fn(usize) -> bool,
 ) -> usize {
-    let Some(plan) = store.plan(tokens) else {
+    save_points(store, tokens, &[], max, whole)
+}
+
+/// The same, with points.
+fn save_points(
+    store: &mut SessionStore,
+    tokens: &[i32],
+    points: &[usize],
+    max: usize,
+    whole: impl Fn(usize) -> bool,
+) -> usize {
+    let Some(plan) = store.plan(tokens, points, 1) else {
         return 0;
     };
     let mut written = 0;
-    for s in plan.segments.clone().take(max) {
-        let part = &tokens[s * SEGMENT_TOKENS..(s + 1) * SEGMENT_TOKENS];
-        let Some(mut buffer) = store.buffer(WAIT) else {
+    for &part in plan.parts.iter().take(max) {
+        let Some(mut buffer) = store.buffer(part, WAIT) else {
             break;
         };
-        buffer.copy_from_slice(&state_of(part, s * SEGMENT_TOKENS));
-        store.write(&plan, part, buffer, whole(s));
+        let whole = match part {
+            Part::Tokens { first, n } => {
+                buffer.copy_from_slice(&state_of(&tokens[first..first + n], first));
+                whole(first / SEGMENT_TOKENS)
+            }
+            Part::Carry {
+                after,
+                offset,
+                bytes,
+            } => {
+                let from = offset as usize;
+                buffer.copy_from_slice(&carry_of(&tokens[..after])[from..from + bytes]);
+                true
+            }
+        };
+        store.write(&plan, part, tokens, buffer, whole);
         written += 1;
     }
     store.commit(&plan);
@@ -97,15 +147,32 @@ fn load(store: &mut SessionStore, prompt: &[i32], from: usize) -> usize {
         return 0;
     };
     let mut at = from;
-    let got = store.restore(&found, from, |tokens, state, _| {
-        assert_eq!(tokens, &prompt[at..at + SEGMENT_TOKENS]);
-        assert!(
-            state == state_of(tokens, at),
-            "wrong bytes for the tokens at {at}"
-        );
-        at += SEGMENT_TOKENS;
+    let mut carried = 0;
+    let got = store.restore(&found, from, |part| {
+        match part {
+            Stored::Tokens { tokens, state, .. } => {
+                assert_eq!(tokens, &prompt[at..at + tokens.len()]);
+                assert!(
+                    state == state_of(tokens, at),
+                    "wrong bytes for the tokens at {at}"
+                );
+                at += tokens.len();
+            }
+            Stored::Carry { offset, state } => {
+                assert_eq!(offset as usize, carried);
+                assert!(
+                    *state == carry_of(&prompt[..at])[carried..carried + state.len()],
+                    "wrong recurrent state after {at}"
+                );
+                carried += state.len();
+            }
+        }
         Ok::<(), Infallible>(())
     });
+    if store.model.carry_bytes != 0 && carried < CARRY_BYTES {
+        assert_eq!(got, Ok(0), "without the recurrent state it is nothing");
+        return 0;
+    }
     assert_eq!(got, Ok(at - from));
     at - from
 }
@@ -160,8 +227,10 @@ fn only_what_a_session_can_continue_is_offered() -> TestResult {
         assert_eq!(offered(31), 0);
         let found = store.lookup(&talk).ok_or("nothing found")?;
         let mut flags = Vec::new();
-        let got = store.restore(&found, 64, |_, _, w| {
-            flags.push(w);
+        let got = store.restore(&found, 64, |part| {
+            if let Stored::Tokens { whole, .. } = part {
+                flags.push(whole);
+            }
             Ok::<(), Infallible>(())
         });
         assert_eq!(got, Ok(320));
@@ -175,6 +244,170 @@ fn only_what_a_session_can_continue_is_offered() -> TestResult {
     other.extend(conversation(2, 400));
     assert_eq!(save(&mut store, &other, usize::MAX), 17);
     assert_eq!(load(&mut store, &talk[..200], 0), 160);
+    Ok(())
+}
+
+/// Files of points of the only entry.
+fn point_files(dir: &Dir) -> std::io::Result<Vec<String>> {
+    let mut names: Vec<String> = std::fs::read_dir(only_entry(dir)?)?
+        .filter_map(|f| f.ok()?.file_name().into_string().ok())
+        .filter(|n| n.starts_with("point-"))
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
+#[test]
+fn recurrent_state_comes_back_only_at_a_point() -> TestResult {
+    let dir = Dir::new("points");
+    let talk = conversation(1, 200);
+    let mut store = open_recurrent(&dir)?;
+    // 6 segments, the tail of 100 and 3 parts of recurrent state, 3 parts without a tail at 192
+    let parts = save_points(&mut store, &talk, &[100, 192], usize::MAX, |_| true);
+    assert_eq!(parts, 6 + 4 + 3);
+    assert_eq!(
+        save_points(&mut store, &talk, &[100, 192], usize::MAX, |_| true),
+        0
+    );
+    for _ in 0..2 {
+        assert_eq!(load(&mut store, &talk, 0), 192);
+        assert_eq!(load(&mut store, &talk, 64), 128);
+        // One token has to be left, and between the points there is nothing to go on from.
+        assert_eq!(load(&mut store, &talk[..192], 0), 100);
+        assert_eq!(load(&mut store, &talk[..101], 32), 68);
+        assert!(store.lookup(&talk[..100]).is_none());
+        // The tail counts, not only the segments.
+        let mut other = talk.clone();
+        other[99] += 1;
+        assert!(store.lookup(&other).is_none());
+        drop(store);
+        store = open_recurrent(&dir)?;
+    }
+    let bytes = list(&dir.0)?.0[0].bytes;
+    let on_disk: u64 = std::fs::read_dir(only_entry(&dir)?)?
+        .filter_map(|f| f.ok())
+        .filter(|f| f.file_name() != "index.json")
+        .filter_map(|f| Some(f.metadata().ok()?.len()))
+        .sum();
+    assert_eq!(bytes, on_disk, "the quota counts what is there");
+    Ok(())
+}
+
+#[test]
+fn a_window_must_be_whole_up_to_the_point() -> TestResult {
+    let dir = Dir::new("point-window");
+    let key = ModelKey {
+        window: 40,
+        ..recurrent()
+    };
+    let talk = conversation(1, 200);
+    let mut store = SessionStore::open(&dir.0, key, limits(1000))?;
+    let whole = |s: usize| s != 3;
+    save_points(&mut store, &talk, &[110, 140, 190], usize::MAX, whole);
+    let offered = |n: usize| store.lookup(&talk[..n]).map_or(0, |m| m.tokens);
+    assert_eq!(offered(200), 190); // reads 150..190
+    assert_eq!(offered(190), 0); // 140 reads 100..140, and the tail of 110 is of segment 3 as well
+    Ok(())
+}
+
+#[test]
+fn only_the_last_points_are_kept() -> TestResult {
+    let dir = Dir::new("last-points");
+    let talk = conversation(1, 400);
+    let mut store = open_recurrent(&dir)?;
+    for n in [100, 150, 200, 250] {
+        save_points(&mut store, &talk[..n], &[n], usize::MAX, |_| true);
+    }
+    // One that is hardly further on is not worth its size.
+    assert!(store.plan(&talk[..255], &[255], 32).is_none());
+    drop(store); // its files are written
+    assert_eq!(
+        point_files(&dir)?,
+        ["point-150.bin", "point-200.bin", "point-250.bin"]
+    );
+    let mut store = open_recurrent(&dir)?;
+    assert_eq!(load(&mut store, &talk, 0), 250);
+    assert!(store.lookup(&talk[..150]).is_none());
+    // A changed end takes the points behind it along, also one whose segments are still right.
+    let mut edited = talk[..300].to_vec();
+    edited[195..].fill(9);
+    save_points(&mut store, &edited, &[300], usize::MAX, |_| true);
+    assert_eq!(load(&mut store, &talk, 0), 150);
+    edited.push(1);
+    assert_eq!(load(&mut store, &edited, 0), 300);
+    drop(store);
+    assert_eq!(point_files(&dir)?, ["point-150.bin", "point-300.bin"]);
+    // Going back to an earlier place is worth a point too, and overwrites nothing.
+    let mut store = open_recurrent(&dir)?;
+    save_points(&mut store, &edited[..200], &[200], usize::MAX, |_| true);
+    assert_eq!(load(&mut store, &edited[..220], 0), 200);
+    assert_eq!(list(&dir.0)?.0[0].tokens, 288);
+    Ok(())
+}
+
+#[test]
+fn a_point_that_was_cut_short_or_damaged_is_not_used() -> TestResult {
+    let dir = Dir::new("damaged-point");
+    let talk = conversation(1, 200);
+    let mut store = open_recurrent(&dir)?;
+    // 3 segments, the point after 100 and the segments up to 190, but only half of its point
+    save_points(&mut store, &talk, &[100, 190], 3 + 4 + 2 + 2, |_| true);
+    assert_eq!(load(&mut store, &talk, 0), 100);
+    save_points(&mut store, &talk, &[100, 190], usize::MAX, |_| true);
+    assert_eq!(load(&mut store, &talk, 0), 190);
+    drop(store);
+
+    let last = only_entry(&dir)?.join("point-190.bin");
+    let mut bytes = std::fs::read(&last)?;
+    let intact = bytes.clone();
+    for at in [0, 30 * BYTES_PER_TOKEN, intact.len() - 1] {
+        bytes.clone_from(&intact);
+        bytes[at] ^= 1;
+        let index = only_entry(&dir)?.join("index.json");
+        let before = std::fs::read(&index)?;
+        std::fs::write(&last, &bytes)?;
+        let mut store = open_recurrent(&dir)?;
+        assert_eq!(load(&mut store, &talk, 0), 0, "byte {at}");
+        assert_eq!(load(&mut store, &talk, 0), 100, "the one before is as good");
+        drop(store);
+        assert!(!last.exists());
+        std::fs::write(&index, before)?;
+        std::fs::write(&last, &intact)?;
+    }
+    // Cut short: known when the store opens. A damaged segment takes the points behind it along.
+    std::fs::write(&last, &intact[..intact.len() - 1])?;
+    let mut store = open_recurrent(&dir)?;
+    assert_eq!(load(&mut store, &talk, 0), 100);
+    drop(store);
+    let state = only_entry(&dir)?.join("state.bin");
+    let mut bytes = std::fs::read(&state)?;
+    bytes[SEGMENT_TOKENS * BYTES_PER_TOKEN] ^= 1;
+    std::fs::write(&state, bytes)?;
+    let mut store = open_recurrent(&dir)?;
+    assert_eq!(load(&mut store, &talk, 0), 0);
+    assert!(store.lookup(&talk).is_none());
+    Ok(())
+}
+
+#[test]
+fn an_index_without_recurrent_state_is_as_it_was() -> TestResult {
+    let dir = Dir::new("same-index");
+    let mut store = open(&dir)?;
+    // Points are for models that have such a state.
+    save_points(
+        &mut store,
+        &conversation(1, 64),
+        &[40, 64],
+        usize::MAX,
+        |_| true,
+    );
+    drop(store);
+    let index: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(only_entry(&dir)?.join("index.json"))?)?;
+    assert_eq!(index["format"], 3);
+    assert!(index.get("points").is_none());
+    assert!(index["model"].get("carry_bytes").is_none());
+    assert!(point_files(&dir)?.is_empty());
     Ok(())
 }
 
@@ -399,11 +632,12 @@ fn buffers_the_caller_lost_do_not_stall_the_store() -> TestResult {
     save(&mut store, &talk, usize::MAX);
     // A caller whose export failed drops its buffer instead of writing it.
     let lose = |store: &mut SessionStore, seed| {
-        let plan = store.plan(&conversation(seed, 96));
+        let plan = store.plan(&conversation(seed, 96), &[], 1);
         assert!(plan.is_some());
-        assert!(store.buffer(WAIT).is_some());
-        assert!(store.buffer(WAIT).is_some());
-        assert!(store.buffer(Duration::from_millis(5)).is_none());
+        let part = Part::segment(0);
+        assert!(store.buffer(part, WAIT).is_some());
+        assert!(store.buffer(part, WAIT).is_some());
+        assert!(store.buffer(part, Duration::from_millis(5)).is_none());
         if let Some(plan) = plan {
             store.commit(&plan);
         }
@@ -1023,6 +1257,54 @@ fn a_thousand_random_damages_cost_a_recomputation_and_nothing_else() -> TestResu
         "{DAMAGES} damages in {:.2} s",
         started.elapsed().as_secs_f64()
     );
+    Ok(())
+}
+
+/// The same for the files of an entry with points, any of them. [`load`] checks what comes back.
+#[test]
+fn random_damages_of_points_cost_a_recomputation_and_nothing_else() -> TestResult {
+    let dir = Dir::new("damaged-points");
+    let talk = conversation(1, 200);
+    let mut store = open_recurrent(&dir)?;
+    save_points(&mut store, &talk, &[100, 128, 190], usize::MAX, |_| true);
+    drop(store);
+    let entry = only_entry(&dir)?;
+    let mut files = Vec::new();
+    for file in std::fs::read_dir(&entry)? {
+        let path = file?.path();
+        files.push((path.clone(), std::fs::read(path)?));
+    }
+    files.sort();
+    assert_eq!(files.len(), 5, "index, state and three points");
+
+    let mut seen = std::collections::BTreeMap::new();
+    for case in 0..300 {
+        let mut rng = Rng(0x5EED_0000_9017 ^ case as u64);
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&entry)?;
+        let victim = rng.below(files.len());
+        for (k, (path, bytes)) in files.iter().enumerate() {
+            let mut bytes = bytes.clone();
+            if k == victim {
+                damage(&mut rng, &mut bytes, case % 6);
+            }
+            if k != victim || case % 7 != 0 {
+                std::fs::write(path, bytes)?; // else the file is missing
+            }
+        }
+        let mut store = open_recurrent(&dir)?;
+        // Every damaged point is dropped when it is met, and the one before it tried.
+        let got = (0..4).map(|_| load(&mut store, &talk, 0)).max();
+        assert!(
+            matches!(got, Some(0 | 100 | 128 | 190)),
+            "case {case}: {got:?}"
+        );
+        *seen.entry(got).or_insert(0) += 1;
+        save_points(&mut store, &talk, &[100, 190], usize::MAX, |_| true);
+        assert_eq!(load(&mut store, &talk, 0), 190, "case {case}: stored again");
+    }
+    // Damage to one file mostly leaves another place to go on from.
+    assert_eq!(seen.len(), 4, "{seen:?}");
     Ok(())
 }
 

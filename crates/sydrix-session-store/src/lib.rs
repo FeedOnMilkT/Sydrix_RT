@@ -6,13 +6,17 @@
 //! <root>/lock              held by the one process that uses the store
 //! <root>/stats.json        totals since the store was created
 //! <root>/<id>/state.bin    segments, append-only
-//! <root>/<id>/index.json   model, layout, tokens, chained xxh64 of every segment; replaced atomically
+//! <root>/<id>/point-N.bin  the recurrent state after N tokens, behind the state of the last N % 32
+//! <root>/<id>/index.json   model, layout, tokens, chained xxh64 of every part; replaced atomically
 //! ```
 //!
-//! Only segments named in `index.json` count, and only if their hash matches, so a file that was
+//! Recurrent state (ADR-018) is not made of tokens: a session can only go on where all of it was
+//! stored. Such a place is a point. It is large, so an entry has at most [`MAX_POINTS`].
+//!
+//! Only segments and points named in `index.json` count, and only if their hash matches, so a file that was
 //! cut short or overwritten halfway costs a recomputation and nothing else. The hash of a segment
-//! covers its state, its tokens and the hash before it: state is never given for other tokens. The state gives the
-//! conversation away: directories are 0700, files 0600, and Time Machine skips them.
+//! covers its state, its tokens and the hash before it: state is never given for other tokens. The
+//! state gives the conversation away: directories are 0700, files 0600, and Time Machine skips them.
 //!
 //! File work runs on a thread of the store. The caller keeps its own thread: it only waits for a
 //! buffer, for as long as it chooses to, or for a restore it asked for.
@@ -27,12 +31,56 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use files::{Command, Index, Reply};
+use files::{Command, Index, Place, Point, Reply};
 
 /// Tokens per segment, the unit of writing, checking and restoring.
 pub const SEGMENT_TOKENS: usize = 32;
-/// Segments in flight between the caller and the disk.
+/// Parts in flight between the caller and the disk.
 const BUFFERS: usize = 2;
+/// Points of one entry: the two of the last turn, and one to go back to when it is asked again.
+const MAX_POINTS: usize = 3;
+
+/// A piece of state that fits a buffer: what is written, checked and read at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    /// The state of `n` tokens from `first` on: a segment, or fewer that end at a point.
+    Tokens { first: usize, n: usize },
+    /// `bytes` from `offset` on of the recurrent state after the first `after` tokens.
+    Carry {
+        after: usize,
+        offset: u64,
+        bytes: usize,
+    },
+}
+
+impl Part {
+    fn segment(s: usize) -> Self {
+        Self::Tokens {
+            first: s * SEGMENT_TOKENS,
+            n: SEGMENT_TOKENS,
+        }
+    }
+
+    /// The point it belongs to, if it is not a segment.
+    fn point(self) -> Option<usize> {
+        match self {
+            Self::Tokens { first, n } => (n < SEGMENT_TOKENS).then_some(first + n),
+            Self::Carry { after, .. } => Some(after),
+        }
+    }
+}
+
+/// A [`Part`] on its way back to a session, with the tokens it belongs to.
+#[derive(Debug, Clone, Copy)]
+pub enum Stored<'a> {
+    Tokens {
+        tokens: &'a [i32],
+        state: &'a [u8],
+        whole: bool,
+    },
+    /// The recurrent state after all tokens before it; `offset` 0 comes first.
+    Carry { offset: u64, state: &'a [u8] },
+}
 
 /// What the bytes belong to. State is only valid for the same weights and the same layout.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +95,17 @@ pub struct ModelKey {
     /// To go on after some tokens, the state of this many before must be whole. That of older ones
     /// may lack what layers with a window of the context no longer read. 0: always whole.
     pub window: u32,
+    /// Size of the recurrent state, 0 without any.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub carry_bytes: u64,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "the signature serde asks for"
+)]
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,7 +151,7 @@ struct Entry {
 
 impl Entry {
     fn bytes(&self) -> u64 {
-        (self.index.segments.len() as u64).saturating_mul(segment_bytes(&self.index.model))
+        self.index.bytes()
     }
 }
 
@@ -101,18 +160,19 @@ fn segment_bytes(model: &ModelKey) -> u64 {
     (SEGMENT_TOKENS as u64).saturating_mul(model.bytes_per_token)
 }
 
-/// Segments of `entry` to write next, from [`SessionStore::plan`].
+/// What of `entry` to write next, in this order, from [`SessionStore::plan`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
     entry: String,
-    pub segments: std::ops::Range<usize>,
+    pub parts: Vec<Part>,
 }
 
 /// A stored prefix of a prompt, from [`SessionStore::lookup`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Match {
     entry: String,
-    /// Tokens of the prompt whose state is stored, a multiple of [`SEGMENT_TOKENS`].
+    /// Tokens of the prompt whose state is stored: a multiple of [`SEGMENT_TOKENS`] unless the
+    /// model has recurrent state.
     pub tokens: usize,
 }
 
@@ -122,6 +182,8 @@ pub struct SessionStore {
     root: PathBuf,
     entries: Vec<Entry>,
     totals: Totals,
+    /// The point whose parts are being written; it counts when it has all of them.
+    draft: Option<Point>,
     spare: Vec<Vec<u8>>,
     /// Buffers that exist: spare, with the disk, or with the caller.
     allocated: usize,
@@ -172,6 +234,7 @@ impl SessionStore {
             limits,
             root: root.to_path_buf(),
             entries,
+            draft: None,
             spare: Vec::new(),
             allocated: 0,
             in_flight: 0,
@@ -186,6 +249,13 @@ impl SessionStore {
 
     pub fn segment_bytes(&self) -> usize {
         segment_bytes(&self.model) as usize
+    }
+
+    pub fn part_bytes(&self, part: Part) -> usize {
+        match part {
+            Part::Tokens { n, .. } => n * self.model.bytes_per_token as usize,
+            Part::Carry { bytes, .. } => bytes,
+        }
     }
 
     pub fn limits(&self) -> &Limits {
@@ -222,28 +292,30 @@ impl SessionStore {
             .max_by_key(|(_, common)| *common)
     }
 
-    /// The longest stored prefix of `prompt` that a session can continue, if there is a segment.
+    /// The longest stored prefix of `prompt` that a session can continue, if there is any.
     pub fn lookup(&self, prompt: &[i32]) -> Option<Match> {
         self.entries
             .iter()
             .filter(|e| e.index.model == self.model)
             .map(|e| Match {
                 entry: e.id.clone(),
-                tokens: e.index.usable(common_prefix(&e.index.tokens, prompt)),
+                tokens: e.index.usable(prompt),
             })
             .max_by_key(|m| m.tokens)
             .filter(|m| m.tokens > 0)
     }
 
     /// Reads the state of tokens `from..found.tokens` (`from` a multiple of [`SEGMENT_TOKENS`])
-    /// and hands it to `segment` in order: the tokens of one segment, their state and whether it is
-    /// whole. Returns how many tokens were delivered; fewer than asked for when a segment is damaged, which also
-    /// drops that segment and what follows it from the store. An error of `segment` ends it too.
+    /// and hands it to `stored` in order: the state of tokens, a segment at a time, then the
+    /// recurrent state after them if the model has any. Returns how many tokens were delivered;
+    /// fewer than asked for when a part is damaged, which also drops that part and what depends on
+    /// it from the store. With recurrent state it is all of them or none. An error of `stored` ends
+    /// it too.
     pub fn restore<E>(
         &mut self,
         found: &Match,
         from: usize,
-        mut segment: impl FnMut(&[i32], &[u8], bool) -> Result<(), E>,
+        mut stored: impl FnMut(Stored<'_>) -> Result<(), E>,
     ) -> Result<usize, E> {
         while self.in_flight > 0 {
             self.receive(None); // writes of an interrupted flush
@@ -254,27 +326,44 @@ impl SessionStore {
             return Ok(0);
         };
         // `found` may be older than the entry.
-        let end = (found.tokens / SEGMENT_TOKENS).min(self.entries[at].index.segments.len());
+        let index = &self.entries[at].index;
+        let point = index.points.iter().find(|p| p.tokens == found.tokens);
+        if self.model.carry_bytes != 0 && point.is_none() {
+            return Ok(0);
+        }
+        let point = point.cloned();
+        let body = point.as_ref().map_or(found.tokens, Point::body);
+        let end = (body / SEGMENT_TOKENS).min(index.segments.len());
         let first = from / SEGMENT_TOKENS;
-        let bytes = self.segment_bytes();
-        let mut asked = first;
-        let mut done = first;
+        let mut parts: Vec<Part> = (first..end).map(Part::segment).collect();
+        let segments = parts.len();
+        if point.is_some() {
+            parts.extend(files::point_parts(&self.model, found.tokens));
+        }
+        let (mut asked, mut done) = (0, 0);
         let mut damaged = false;
         let mut failure = None;
-        while done < end && !damaged && failure.is_none() {
-            while asked < end {
-                let Some(buffer) = self.spare_buffer(bytes) else {
+        while done < parts.len() && !damaged && failure.is_none() {
+            while asked < parts.len() {
+                let part = parts[asked];
+                let Some(mut buffer) = self.spare_buffer() else {
                     break;
                 };
+                buffer.truncate(self.part_bytes(part));
                 let index = &self.entries[at].index;
-                let command = Command::Read {
-                    id: found.entry.clone(),
-                    offset: (asked * bytes) as u64,
-                    hash: index.segments[asked],
-                    seed: index.seed(asked),
-                    buffer,
+                let (hash, seed) = match &point {
+                    Some(p) if asked >= segments => {
+                        let k = asked - segments;
+                        (p.parts[k], index.point_seed(p, k))
+                    }
+                    _ => (index.segments[first + asked], index.seed(first + asked)),
                 };
-                self.send_with_buffer(command);
+                self.send_with_buffer(Command::Read {
+                    place: Place::new(&found.entry, &self.model, part),
+                    hash,
+                    seed,
+                    buffer,
+                });
                 asked += 1;
             }
             let Ok(reply) = self.replies.recv() else {
@@ -283,9 +372,22 @@ impl SessionStore {
             };
             self.in_flight = self.in_flight.saturating_sub(1);
             if reply.ok {
-                let tokens = done * SEGMENT_TOKENS..(done + 1) * SEGMENT_TOKENS;
                 let index = &self.entries[at].index;
-                match segment(&index.tokens[tokens], &reply.buffer, index.whole[done]) {
+                let state = &reply.buffer[..];
+                let given = match (parts[done], &point) {
+                    (Part::Carry { offset, .. }, _) => Stored::Carry { offset, state },
+                    (Part::Tokens { .. }, Some(p)) if done >= segments => Stored::Tokens {
+                        tokens: &p.tail,
+                        state,
+                        whole: p.whole,
+                    },
+                    (Part::Tokens { first, n }, _) => Stored::Tokens {
+                        tokens: &index.tokens[first..first + n],
+                        state,
+                        whole: index.whole[first / SEGMENT_TOKENS],
+                    },
+                };
+                match stored(given) {
                     Ok(()) => done += 1,
                     Err(e) => failure = Some(e),
                 }
@@ -298,21 +400,31 @@ impl SessionStore {
             self.receive(None); // reads asked for ahead of a failure
         }
         self.release_buffers();
-        if damaged {
-            self.cut(at, done);
+        let delivered = match &point {
+            Some(p) if done == parts.len() => p.tokens.saturating_sub(first * SEGMENT_TOKENS),
+            Some(_) => 0,
+            None => done * SEGMENT_TOKENS,
+        };
+        if damaged && done < segments {
+            self.cut(at, first + done);
+        } else if damaged {
+            self.entries[at]
+                .index
+                .points
+                .retain(|p| p.tokens != found.tokens);
+            self.commit_entry(at);
         }
-        if done > first {
-            let restored = (done - first) * SEGMENT_TOKENS;
+        if delivered > 0 {
             self.totals.restores = self.totals.restores.saturating_add(1);
             self.totals.restored_tokens =
-                self.totals.restored_tokens.saturating_add(restored as u64);
+                self.totals.restored_tokens.saturating_add(delivered as u64);
             self.entries[at].last_used = SystemTime::now();
             self.send(Command::Touch(found.entry.clone()));
             self.send(Command::Totals(self.totals));
         }
         match failure {
             Some(e) => Err(e),
-            None => Ok((done - first) * SEGMENT_TOKENS),
+            None => Ok(delivered),
         }
     }
 
@@ -324,18 +436,25 @@ impl SessionStore {
             return;
         }
         self.entries[at].index.truncate(keep);
+        self.commit_entry(at);
+    }
+
+    fn commit_entry(&self, at: usize) {
         self.send(Command::Commit {
             id: self.entries[at].id.clone(),
             index: self.entries[at].index.clone(),
         });
     }
 
-    /// What of a session holding `tokens` is not stored yet, as whole segments. Makes room for it
-    /// by evicting other entries. `None` when there is nothing to write or no room.
+    /// What of a session holding `tokens` is not stored yet: whole segments and, for a model with
+    /// recurrent state, a point after so many tokens as `points` says (in ascending order), unless
+    /// a session could go on fewer than `min_gain` tokens before it anyway. Makes room for it by
+    /// evicting other entries. `None` when there is nothing to write or no room.
     ///
     /// The session continues the entry it shares at least half of that entry with: a changed end
     /// is overwritten. Otherwise it is another conversation and gets an entry of its own.
-    pub fn plan(&mut self, tokens: &[i32]) -> Option<Plan> {
+    pub fn plan(&mut self, tokens: &[i32], points: &[usize], min_gain: usize) -> Option<Plan> {
+        self.draft = None;
         if self.broken.load(Ordering::Acquire) {
             return None;
         }
@@ -348,7 +467,33 @@ impl SessionStore {
             .closest(tokens)
             .filter(|&(i, common)| common > 0 && 2 * common >= self.entries[i].index.tokens.len());
         let first = closest.map_or(0, |(_, common)| common / SEGMENT_TOKENS);
-        if first >= end {
+        // A conversation that is only shorter than what is stored overwrites nothing.
+        let keep = match closest {
+            Some((i, _)) if first >= end => self.entries[i].index.segments.len(),
+            _ => first,
+        };
+        let mut kept: Vec<usize> = closest.map_or_else(Vec::new, |(i, _)| {
+            (self.entries[i].index.points.iter())
+                .filter(|p| p.body() <= keep * SEGMENT_TOKENS && p.agrees(tokens))
+                .map(|p| p.tokens)
+                .collect()
+        });
+        let mut new: Vec<usize> = Vec::new();
+        for &n in points {
+            let before = kept.iter().chain(&new).filter(|&&p| p <= n).max();
+            let gain = n - before.copied().unwrap_or(0);
+            if self.model.carry_bytes != 0 && n <= tokens.len() && gain >= min_gain.max(1) {
+                new.push(n);
+            }
+        }
+        if !new.is_empty() {
+            kept.retain(|&p| p <= tokens.len()); // what is asked for now goes first
+        }
+        let mut last_points: Vec<usize> = kept.iter().chain(&new).copied().collect();
+        last_points.sort_unstable();
+        last_points.drain(..last_points.len().saturating_sub(MAX_POINTS));
+        new.retain(|n| last_points.contains(n));
+        if first >= end && new.is_empty() {
             return None;
         }
         let id = match closest {
@@ -357,7 +502,10 @@ impl SessionStore {
         };
         // Room for the entry as it will be; what it has now is replaced.
         let segment = segment_bytes(&self.model);
-        let wanted = end as u64 * segment;
+        let point_bytes = |points: &[usize]| -> u64 {
+            (points.iter().map(|&n| files::point_bytes(&self.model, n))).sum()
+        };
+        let wanted = end.max(keep) as u64 * segment + point_bytes(&last_points);
         let mut others: u64 = (self.entries.iter())
             .filter(|e| e.id != id)
             .map(Entry::bytes)
@@ -377,7 +525,7 @@ impl SessionStore {
             free = free.saturating_add(entry.bytes());
             evicted.push(entry.id.clone());
         }
-        let new_bytes = (end - first) as u64 * segment;
+        let new_bytes = end.saturating_sub(first) as u64 * segment + point_bytes(&new);
         self.disk_is_low = free < self.limits.min_free_bytes.saturating_add(new_bytes);
         if self.disk_is_low {
             return None; // before anything is lost
@@ -387,56 +535,105 @@ impl SessionStore {
             self.send(Command::Remove(id));
         }
         match self.position(&id) {
-            Some(i) => self.entries[i].index.truncate(first),
+            Some(i) => {
+                let index = &mut self.entries[i].index;
+                index.truncate(keep);
+                index.points.retain(|p| kept.contains(&p.tokens));
+            }
             None => self.entries.push(Entry {
                 id: id.clone(),
                 index: Index::new(self.model.clone()),
                 last_used: SystemTime::now(),
             }),
         }
-        Some(Plan {
-            entry: id,
-            segments: first..end,
-        })
-    }
-
-    /// A buffer of [`Self::segment_bytes`], waiting up to `timeout` for the disk to catch up.
-    pub fn buffer(&mut self, timeout: Duration) -> Option<Vec<u8>> {
-        let bytes = self.segment_bytes();
-        if let Some(buffer) = self.spare_buffer(bytes) {
-            return Some(buffer);
+        // A point as soon as its segments are there: a flush may be cut short.
+        let mut parts = Vec::new();
+        let mut new = new.into_iter().peekable();
+        for s in first..=end.max(first) {
+            while let Some(n) = new.next_if(|n| n / SEGMENT_TOKENS <= s) {
+                parts.extend(files::point_parts(&self.model, n));
+            }
+            if s < end {
+                parts.push(Part::segment(s));
+            }
         }
-        self.receive(Some(timeout));
-        self.spare.pop()
+        Some(Plan { entry: id, parts })
     }
 
-    /// Queues the next segment of `plan`: the state of `tokens`, which are [`SEGMENT_TOKENS`], and
-    /// whether it is whole.
-    pub fn write(&mut self, plan: &Plan, tokens: &[i32], state: Vec<u8>, whole: bool) {
+    /// A buffer for `part`, waiting up to `timeout` for the disk to catch up.
+    pub fn buffer(&mut self, part: Part, timeout: Duration) -> Option<Vec<u8>> {
+        let mut buffer = self.spare_buffer().or_else(|| {
+            self.receive(Some(timeout));
+            self.spare_buffer()
+        })?;
+        buffer.truncate(self.part_bytes(part));
+        Some(buffer)
+    }
+
+    /// Queues `part`, the next one of `plan`, of a session holding `tokens`. `whole`: whether the
+    /// tokens of a [`Part::Tokens`] had all of their state.
+    pub fn write(&mut self, plan: &Plan, part: Part, tokens: &[i32], state: Vec<u8>, whole: bool) {
         let Some(at) = self.position(&plan.entry) else {
             self.spare.push(state);
             return;
         };
-        let bytes = state.len() as u64;
         let index = &mut self.entries[at].index;
-        let offset = index.segments.len() as u64 * bytes;
-        let prev = index.segments.last().copied().unwrap_or(0);
-        index.segments.push(files::segment_hash(
-            &state,
-            files::seed(prev, tokens, whole),
-        ));
-        index.whole.push(whole);
-        index.tokens.extend_from_slice(tokens);
-        self.totals.written_bytes = self.totals.written_bytes.saturating_add(bytes);
+        match part {
+            Part::Tokens { first, n } if n == SEGMENT_TOKENS => {
+                let own = &tokens[first..first + n];
+                let prev = index.segments.last().copied().unwrap_or(0);
+                let seed = files::seed(prev, own, whole);
+                index.segments.push(files::segment_hash(&state, seed));
+                index.whole.push(whole);
+                index.tokens.extend_from_slice(own);
+            }
+            Part::Tokens { first, n } => {
+                self.draft = Some(Point {
+                    tokens: first + n,
+                    tail: tokens[first..first + n].to_vec(),
+                    whole,
+                    parts: Vec::new(),
+                });
+            }
+            Part::Carry { after, offset, .. } => {
+                if offset == 0 && after % SEGMENT_TOKENS == 0 {
+                    self.draft = Some(Point {
+                        tokens: after,
+                        tail: Vec::new(),
+                        whole: true,
+                        parts: Vec::new(),
+                    });
+                }
+            }
+        }
+        if let Some(n) = part.point() {
+            let Some(mut draft) = self.draft.take_if(|d| d.tokens == n) else {
+                self.spare.push(state); // its first part never came
+                return;
+            };
+            let seed = index.point_seed(&draft, draft.parts.len());
+            draft.parts.push(files::segment_hash(&state, seed));
+            if draft.parts.len() < files::point_parts(&self.model, n).count() {
+                self.draft = Some(draft);
+            } else {
+                index.points.retain(|p| p.tokens != n);
+                index.points.push(draft);
+                index.points.sort_by_key(|p| p.tokens);
+                if index.points.len() > MAX_POINTS {
+                    index.points.remove(0);
+                }
+            }
+        }
+        self.totals.written_bytes = self.totals.written_bytes.saturating_add(state.len() as u64);
         self.send_with_buffer(Command::Write {
-            id: plan.entry.clone(),
-            offset,
+            place: Place::new(&plan.entry, &self.model, part),
             buffer: state,
         });
     }
 
-    /// Makes the segments written so far count. Also after a flush that was cut short.
+    /// Makes the segments and points written so far count. Also after a flush that was cut short.
     pub fn commit(&mut self, plan: &Plan) {
+        self.draft = None;
         let Some(at) = self.position(&plan.entry) else {
             return;
         };
@@ -446,10 +643,7 @@ impl SessionStore {
             return;
         }
         self.entries[at].last_used = SystemTime::now();
-        self.send(Command::Commit {
-            id: plan.entry.clone(),
-            index: self.entries[at].index.clone(),
-        });
+        self.commit_entry(at);
         self.send(Command::Totals(self.totals));
     }
 
@@ -488,8 +682,11 @@ impl SessionStore {
         self.spare.push(reply.buffer);
     }
 
-    fn spare_buffer(&mut self, bytes: usize) -> Option<Vec<u8>> {
-        if let Some(buffer) = self.spare.pop() {
+    /// Of [`Self::segment_bytes`]; the last user may have made it shorter.
+    fn spare_buffer(&mut self) -> Option<Vec<u8>> {
+        let bytes = self.segment_bytes();
+        if let Some(mut buffer) = self.spare.pop() {
+            buffer.resize(bytes, 0);
             return Some(buffer);
         }
         (self.allocated < BUFFERS).then(|| {
@@ -545,7 +742,7 @@ pub fn list(root: &Path) -> std::io::Result<(Vec<EntryInfo>, Totals)> {
             Some(EntryInfo {
                 id,
                 tokens: index.tokens.len(),
-                bytes: (index.segments.len() as u64).saturating_mul(segment_bytes(&index.model)),
+                bytes: index.bytes(),
                 model: index.model.path,
                 last_used,
             })
