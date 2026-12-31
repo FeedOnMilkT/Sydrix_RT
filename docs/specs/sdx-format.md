@@ -3,14 +3,14 @@ title: ".sdx 权重文件格式 v1"
 slug: "sdx-format"
 source: "local"
 status: "accepted"
-updated: "2026-12-25"
+updated: "2026-12-31"
 tags: [spec, sdx, weight-format, mmap]
-summary: "Sydrix 自有权重格式 v1：16 字节前导 + JSON 头 + 64 KiB 对齐的张量数据区，mmap 零拷贝；JSON 头字段、张量条目、dtype（f32/f16/q8_0/q5_0/q4_k/q5_k/q6_k）平面排布与读取校验已于 P1.0 定稿，GGUF 来源的 dtype 随实现增补（ADR-002）；无人使用的自定义仿射格式 q8g128/q4g64 已于 P2 删除（ADR-006）。参考 BaseRT .base v1。"
+summary: "Sydrix 自有权重格式 v1：16 字节前导 + JSON 头 + 64 KiB 对齐的张量数据区，mmap 零拷贝；JSON 头字段、张量条目、dtype（f32/f16/q8_0/q5_0/q4_k/q5_k/q6_k）平面排布与读取校验已于 P1.0 定稿，GGUF 来源的 dtype 随实现增补（ADR-002）；无人使用的自定义仿射格式 q8g128/q4g64 已于 P2 删除（ADR-006）；`metadata.requantized` 记录显式的有损二次量化（§2.7）。参考 BaseRT .base v1。"
 ---
 
 # `.sdx` 权重文件格式 v1
 
-> 实现：写入 `crates/sydrix-format/src/sdx.rs`（`write_streaming`，由 `sydrix convert` 调用）；读取 `engine/src/format/sdx_file.cpp`（`inspect_sdx` 只查前导，`read_sdx_header` 按 §2.6 解析并校验 JSON 头）。跨语言往返测试：`crates/sydrix/tests/cross_language.rs`。
+> 实现：写入 `crates/sydrix-format/src/sdx.rs`（`write_streaming`，由 `sydrix convert` 和 `sydrix requantize` 调用）；读取 `engine/src/format/sdx_file.cpp`（`inspect_sdx` 只查前导，`read_sdx_header` 按 §2.6 解析并校验 JSON 头）。跨语言往返测试：`crates/sydrix/tests/cross_language.rs`。
 
 ## 1. 布局（全部小端）
 
@@ -58,7 +58,7 @@ summary: "Sydrix 自有权重格式 v1：16 字节前导 + JSON 头 + 64 KiB 对
 | `arch` | object | ✅ | ArchDescriptor（[arch-descriptor.md](arch-descriptor.md)）。格式层只检查它是对象，内容由加载期 §6 校验 |
 | `tokenizer` | object | ✅ | v1 只允许 `{"embedded": false, "files": [string, ...]}`：分词器不进 `.sdx`，转换器把 `files` 里列出的文件原样复制到 `.sdx` 所在目录，Rust 前端从那里读取。引擎不读这个字段 |
 | `tensors` | array | ✅ | 张量条目，见 §2.3 |
-| `metadata` | object | ✅ | 自由键值，可为空对象。引擎忽略。`sydrix-convert` 写入：`quant`（源 GGUF 的量化类型名，如 `"Q8_0"`、`"Q4_K_M"`；只转换量化模型，ADR-004）；分词器文件不是从 `source` 那个仓库复制来时，`tokenizer_source: {"id", "revision"}` 记录实际来源（GGUF 仓库通常不带 `tokenizer.json`，转换器从原 HF 仓库取） |
+| `metadata` | object | ✅ | 自由键值，可为空对象。引擎忽略。`sydrix-convert` 写入：`quant`（源 GGUF 的量化类型名，如 `"Q8_0"`、`"Q4_K_M"`；只转换量化模型，ADR-004）；分词器文件不是从 `source` 那个仓库复制来时，`tokenizer_source: {"id", "revision"}` 记录实际来源（GGUF 仓库通常不带 `tokenizer.json`，转换器从原 HF 仓库取）；`sydrix requantize` 写出的文件另有 `requantized`，见 §2.7 |
 
 ### 2.3 张量条目
 
@@ -101,7 +101,26 @@ summary: "Sydrix 自有权重格式 v1：16 字节前导 + JSON 头 + 64 KiB 对
 - 转换期完成：QKV 融合、gate+up 融合、量化。HF 的 `Linear.weight` 本来就是 `[out, in]`，`row_major` 下不需要转置。
 - 输入只有 HF 上的量化 GGUF（ADR-004）。每个张量保留源文件里的类型（ADR-002 Q2、Q5），只做平面重排；1 维张量转成 `f32`（无损）。GGML 的维度顺序是 `ne[0] = in`，转换器换成 `[out, in]`。融合张量的各来源类型不同时（如 Q4_K_M 里 Q、K 是 `Q4_K`、V 是 `Q6_K`），不为凑成同一类型而重新量化，而是按行切成分段 `<名字>.part0`、`.part1`…（[arch-descriptor.md](arch-descriptor.md) §5），每段各自 dtype。矩阵类型目前支持 `Q8_0`、`Q5_0`、`Q4_K`、`Q5_K`、`Q6_K`、`F16`；`BF16` / `F32` 矩阵（浮点模型）和其他 GGUF 类型报错，唯一例外是 MoE 的 `ffn.router`，它在 GGUF 里不量化，按 `f32` 照搬。
 - MoE 的专家张量在 GGUF 里是 3 维 `[n_experts, out, in]`（gate、up、down 各一个），转换器按专家交织成 2 维矩阵：每个专家的 gate 行后面接它的 up 行（[arch-descriptor.md](arch-descriptor.md) §5）。只搬动整行，不改数值。
+- 转换器无损；有损的二次量化是另一个显式步骤（§2.7）。
 - 输出**可复现**：同样的输入和转换器版本产生逐字节相同的文件。JSON 头用紧凑格式、键按字典序，不写时间戳等易变字段。
+
+### 2.7 二次量化（`sydrix requantize`，有损）
+
+转换器是无损的（§2.5）。唯一的例外是一个显式、单独的步骤：`sydrix requantize` 读一个已转换的 `.sdx`，把名字匹配模式、dtype 等于 `from` 的张量重新量化成 `to`，写成**新文件**；其他张量逐字节照搬（`xxh64` 不变），头部除 `tensors`（偏移按 §2.3 重新排布）和 `metadata.requantized` 外原样保留，`metadata.quant` 仍是原 GGUF 的量化类型名。目前只有 `q8_0` → `q5_0`。它不覆盖已有的文件，写到同目录的临时文件、完成后才改名。
+
+`metadata.requantized` 是数组，每做一步追加一项（对结果再做一步时，旧的项保留）：
+
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `from`、`to` | string | dtype 名 |
+| `pattern` | string | 张量名模式：按 `.` 分成几段，`*` 代表一段里的任意字符，不跨段 |
+| `tensors` | string 数组 | 实际改动的张量名 |
+| `source_file` | string | 这一步的输入文件名（不含目录） |
+| `rule` | string | 量化规则：`"least-squares scale search"` |
+
+不认识这个键的读取方照常工作：引擎只要求 `metadata` 是对象（§2.6），其余忽略；新文件的张量表满足 §2.3、§2.4。
+
+`q8_0` → `q5_0`：分组不变（沿 `in` 每 32 个，组 `g` 还是组 `g`）。每组在 `±amax / k`（`k` 取 13 到 17，步长 0.5）里试若干个 scale，对每个按整数重新做最小二乘拟合，再按存储的 f16 scale 评估，取平方误差最小的；llama.cpp 的 `quantize_row_q5_0_ref`（`max / -16`）的结果也是候选之一，所以每个组的误差都不大于它。全零的组得到 scale 0、`q = 16`。结果不依赖线程数。
 
 ### 2.6 读取方校验（格式层）
 
