@@ -24,7 +24,7 @@ summary: "每种扩展只改一处表 + 一份实现；结构都见过的模型�
 | 一款芯片 | 无：对每个模型跑 `scripts/dev tune-gpu` 和 `ane-calibrate` | 无 | 日志里写 `default schedule` |
 | 一个可调的参数 | 无 | 用它的模块的 `load`：`tuning.number()` 声明名字、默认值和范围，`try_each()` 或 `try_from()` 声明候选值。校准工具从引擎拿到清单，不用改 | 描述符里写了引擎没有的名字会报警告；默认值必须等于加它之前的行为，否则命令流记录的测试失败 |
 | 资源档位 | `resource_policy()`，`engine/src/resource/resource_policy.cpp` | 无；服务端要做的部分通过 `sdx_host_policy` 读到 | 编译器（`switch` 未覆盖） |
-| 权重 dtype | `kDtypes`，`engine/src/format/dtype.hpp`；Rust 侧 `sydrix_format::sdx::Dtype` | `k_embed_*`、`k_gemv_*`、`k_gemm_*` | 参考实现 `dtype_codec.cpp` 编译失败 |
+| 权重 dtype | `kDtypes`，`engine/src/format/dtype.hpp`；Rust 侧 `sydrix_format::sdx::Dtype` | `k_embed_*`、`k_gemv_*`、`k_gemm_*`、`k_gemm_few_*` | 参考实现 `dtype_codec.cpp` 编译失败 |
 | Block（注意力、FFN、MoE…） | `kMixers` / `kFfns`，`engine/src/blocks/registry.cpp` | `blocks/<类别>/`，实现 `Block` 接口 | 加载时报 `no Block implements …` |
 | 模型家族 | `FAMILIES`，`crates/sydrix-convert/src/arch/mod.rs` | `arch/<family>.rs` | 转换时报 `unsupported model_type` |
 | 对话格式 | `ChatFormat::ALL`，`crates/sydrix-chat/src/formats/mod.rs` | `formats/<family>.rs` | 模型卡测试 |
@@ -83,7 +83,7 @@ P6 接 Ling-3.0-tiny 时走的顺序。引擎里不出现模型名；每一步�
 | | 在哪里 | 换芯片时 |
 | :--- | :--- | :--- |
 | **契约**：SIMD 组宽 32、GEMM 瓦片的三种形状、注意力瓦片等 | `engine/shaders/common/sdx_shared.h`，只有一个家族用的在 `sdx_params_<家族>.h` | 不改。加载时检查（`Kernels::load`） |
-| **可调**：每种矩阵的 GEMV 形状（`rows_per_sg`、`sgs_per_tg`）和 GEMV / GEMM 切换行数、按专家排序的最少行数、注意力的 SIMD 组数和换用矩阵内核的上下文长度、矩阵的几部分是否并排跑 | 模型的调度描述符 | `tune-gpu` |
+| **可调**：每种矩阵的 GEMV 形状（`rows_per_sg`、`sgs_per_tg`）、GEMV / GEMM 切换行数和少量 token 的内核从几行起用（`few_min_rows`）、按专家排序的最少行数、注意力的 SIMD 组数和换用矩阵内核的上下文长度、矩阵的几部分是否并排跑 | 模型的调度描述符 | `tune-gpu` |
 | **策略**：预算、命令缓冲时长、GPU 占空比、压力下的停顿、空闲释放 | `ResourcePolicy` | 按内存自动缩放 |
 
 新芯片有全新硬件能力（如 M5 的 GPU 神经加速器）时，调参数不够，需要新内核：在 `engine/shaders/` 加内核，在 `Kernels::load` 里按设备能力选用。`MetalOps` 以上的代码不用动。
