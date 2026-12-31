@@ -18,6 +18,10 @@ A model that does badly may be weak, or computed wrongly. llama.cpp with the fil
 converted from tells which it is: the same tasks, sampling, context and seeds, beside each other.
 
        scripts/dev agent --models qwen3.5-4b --runs 3 --llama <llama-server> --gguf <file>
+
+What an option of `sydrix serve` does to whole tasks: the same without and with it, in turns.
+
+       scripts/dev agent --models qwen3.5-4b --runs 4 --serve-args=--drafts
 """
 
 from __future__ import annotations
@@ -25,6 +29,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import shlex
 import shutil
 import sys
 import tempfile
@@ -228,8 +233,9 @@ def how_to_serve(record: Json, context: int, thinks: bool) -> tuple[list[str], J
     """The program for this column of the report, what it has to be told with every request, and
     the seconds for a task."""
     if "gguf" not in record:
-        serve = [str(SYDRIX_BIN), "serve", record["name"], "--quant", record["quant"]]
-        return [*serve, "--ctx", str(context)], {}, MAX_SECONDS
+        name = record.get("of", record["name"])
+        serve = [str(SYDRIX_BIN), "serve", name, "--quant", record["quant"], "--ctx", str(context)]
+        return [*serve, *shlex.split(record.get("serve_args", ""))], {}, MAX_SECONDS
     card = REPO_ROOT / "configs" / "models" / f"{record['of']}.toml"
     sampling = tomllib.loads(card.read_text(encoding="utf-8"))["sampling"]
     no_think = sampling.pop("no_think", {})
@@ -254,6 +260,9 @@ def main() -> int:
         "--llama", type=Path, metavar="PROGRAM", help="llama-server to compare with"
     )
     parser.add_argument("--gguf", type=Path, help="for --llama: what the one model was made from")
+    parser.add_argument(
+        "--serve-args", default="", help="do it again with these for the server: --serve-args=..."
+    )
     args = parser.parse_args()
     if bool(args.llama) != bool(args.gguf) or (args.llama and "," in args.models):
         raise SystemExit("--llama, --gguf and a single model go together")
@@ -289,6 +298,12 @@ def main() -> int:
                 for m, q, _ in (resolve(name) for name in args.models.split(","))
             ],
         }
+        if args.serve_args:
+            doc["models"] += [
+                {"name": f"{of['name']} {args.serve_args}", "quant": of["quant"],
+                 "of": of["name"], "serve_args": args.serve_args, "runs": []}
+                for of in doc["models"]
+            ]  # fmt: skip
         if args.llama:
             of = doc["models"][0]
             doc["models"].append({"name": f"{of['name']} (llama.cpp)", "quant": of["quant"],
