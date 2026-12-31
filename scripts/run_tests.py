@@ -73,7 +73,8 @@ class SuiteResult:
         return not self.problems
 
 
-# C++ test binary, run through `ctest --verbose`, which prefixes each line with "N: ".
+# C++ test binary, run through `ctest --verbose`, which prefixes each line with "N: ". After a
+# failure ctest prints everything once more without the prefix (outputOnFailure of the preset).
 CTEST_PREFIX = re.compile(r"^\d+: ")
 ENGINE_CASE = re.compile(r"^\[ *(RUN|OK|FAIL|SKIP) *\] (.+)$")
 ENGINE_SKIP = re.compile(r"^  SKIP \((hardware|not installed)\): (.+)$")
@@ -88,7 +89,9 @@ def parse_engine(text: str) -> Parsed:
     reasons: list[Skip] = []
     totals: tuple[int, int, int] | None = None
     for raw in text.splitlines():
-        line = CTEST_PREFIX.sub("", raw)
+        line, prefixed = CTEST_PREFIX.subn("", raw)
+        if not prefixed:
+            continue
         if m := ENGINE_CASE.match(line):
             status, name = m.groups()
             if status == "RUN":
@@ -104,7 +107,7 @@ def parse_engine(text: str) -> Parsed:
                 raise ParseError(f"{name} printed a skip reason but reports OK")
             cases.append((name, status))
             if status == "SKIP":
-                skips.extend(reasons)
+                skips.extend(dict.fromkeys(reasons))  # once, however many models it tries
             current = None
         elif m := ENGINE_SKIP.match(line):
             if current is None:
