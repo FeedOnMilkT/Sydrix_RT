@@ -4,7 +4,7 @@
 //   sydrix_eval_probe <model.sdx> --out <file.json> [--ane-bits 8|0] [--calib-dir D]
 //                     [--profile dedicated|companion] [--min-headroom-mib N]
 //                     --scenarios scenarios.json [--words tokens.json] [--seconds 20]
-//                     [--rounds 1] [--deep] [--graph-sets sets.json]
+//                     [--rounds 1] [--deep] [--drafts] [--graph-sets sets.json]
 //   sydrix_eval_probe <model.sdx> --out <file.json> --texts tokens.json [--text-rows N]
 //   [--graph-sets sets.json]
 //                     [the graphs' options]
@@ -21,6 +21,8 @@
 // --deep:  two more plays of every conversation, never timed for the result: one reads the
 //          hardware counters at the end of every phase and traces the decode pipeline, one has the
 //          op profiler on (a trace of the prefill, a table of kernels per phase).
+// --drafts: the sessions guess tokens from the context (SDX_SESSION_DRAFTS). These conversations are
+//          put together from texts, so they do not show what that saves in the work of an agent.
 // texts:   {"name": [token, ...]}: the shared prefill against the GPU alone, and nothing else. Next
 // to it "decode": the
 //          same tokens one by one, as the GPU decodes them. Its rounding differs from that of the
@@ -87,6 +89,7 @@ struct Args {
   double seconds = 20.0;
   bool companion = false;
   bool deep = false;
+  bool drafts = false;
   uint32_t ane_bits = 8;
   uint32_t min_headroom_mib = 0;  // as the model's card says; 0 = the profile's
   uint32_t rounds = 1;            // at least, besides --seconds
@@ -120,6 +123,10 @@ Args parse(int argc, char** argv) {
     }
     if (arg == "--deep") {
       a.deep = true;
+      continue;
+    }
+    if (arg == "--drafts") {
+      a.drafts = true;
       continue;
     }
     if (i + 1 >= argc) {
@@ -398,6 +405,7 @@ json probe_scenarios(const Args& a, Model& model, const HwCounters* hw, OpProfil
     for (const auto& turn : turns) {
       options.max_context += turn[0].get<uint32_t>() + turn[1].get<uint32_t>();
     }
+    options.drafts = a.drafts;
     auto created = Session::create(model, options);
     if (!created.is_ok() && created.status().code() == sydrix::Code::kOutOfMemory) {
       no_memory[name] = created.status().message();
