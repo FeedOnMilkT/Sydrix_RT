@@ -45,6 +45,9 @@ TEST_CASE("channel rows: all values, and none outside, at sizes that are no mult
     SKIP("no Metal device");
   }
   const std::unique_ptr<MetalDevice> gpu(made.value());
+  if (!gpu->runs_kernels().is_ok()) {
+    SKIP("GPU runtime / metallib unavailable");
+  }
   auto kernels = Kernels::load(*gpu, {.any_dtype = true});
   REQUIRE(kernels.is_ok());
 

@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 
 use anyhow::Context;
 use serde_json::json;
+use sydrix::{ErrorKind, Runtime, RuntimeOptions};
 use sydrix_convert::testing::{Hub, TensorDef, TinyLing, TinyQwen3, Value};
 
 use crate::card::ResolvedModel;
@@ -27,6 +28,19 @@ pub enum Tiny {
     Attention,
     /// With layers whose state can only go back to where it was kept.
     Recurrent,
+}
+
+/// False, with a line that marks the test as skipped, where the engine's kernels cannot run, as on
+/// the GPU of a virtual machine. Every test that starts a worker asks first.
+pub fn engine_runs() -> anyhow::Result<bool> {
+    match Runtime::new(&RuntimeOptions::default())?.selftest() {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind == ErrorKind::Unsupported => {
+            eprintln!("skip (hardware): {e}");
+            Ok(false)
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Loads the model; at most `CONTEXT` tokens.

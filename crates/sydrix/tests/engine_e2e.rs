@@ -142,6 +142,19 @@ const Q4_K_M_MODEL: Variant = Variant {
     dtypes: &[Dtype::Q4K, Dtype::Q6K],
 };
 
+/// `None` where the engine's kernels cannot run, as on the GPU of a virtual machine.
+fn runtime() -> Result<Option<Runtime>, BoxError> {
+    let mut rt = Runtime::new(&RuntimeOptions::default())?;
+    match rt.selftest() {
+        Ok(()) => Ok(Some(rt)),
+        Err(e) if e.kind == ErrorKind::Unsupported => {
+            eprintln!("skip (hardware): {e}");
+            Ok(None)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 fn tmp(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name)
 }
@@ -209,7 +222,9 @@ fn run_variant(v: &Variant) -> TestResult {
     let sdx = convert_variant(v)?;
     check_dtypes(&sdx, v.dtypes)?;
     let vocab = v.cfg.vocab as usize;
-    let rt = Runtime::new(&RuntimeOptions::default())?;
+    let Some(rt) = runtime()? else {
+        return Ok(());
+    };
     let model = rt.load_model(
         &sdx,
         &LoadOptions {
@@ -243,7 +258,9 @@ fn run_variant(v: &Variant) -> TestResult {
 fn q8_0_model_runs_through_the_engine() -> TestResult {
     let sdx = convert_variant(&Q8_0_MODEL)?;
     check_dtypes(&sdx, Q8_0_MODEL.dtypes)?;
-    let rt = Runtime::new(&RuntimeOptions::default())?;
+    let Some(rt) = runtime()? else {
+        return Ok(());
+    };
     let model = rt.load_model(
         &sdx,
         &LoadOptions {
@@ -339,7 +356,9 @@ fn q4_k_m_mixed_model_runs_through_the_engine() -> TestResult {
 #[test]
 fn generate_matches_decode_through_the_engine() -> TestResult {
     let sdx = convert_variant(&GENERATE_MODEL)?;
-    let rt = Runtime::new(&RuntimeOptions::default())?;
+    let Some(rt) = runtime()? else {
+        return Ok(());
+    };
     let model = rt.load_model(&sdx, &LoadOptions::default())?;
     let options = SessionOptions {
         max_context: 40,
@@ -531,7 +550,9 @@ fn generate_matches_decode_through_the_engine() -> TestResult {
 #[test]
 fn release_gives_the_state_back_and_the_estimate_is_what_is_held() -> TestResult {
     let sdx = convert_variant(&RELEASE_MODEL)?;
-    let rt = Runtime::new(&RuntimeOptions::default())?;
+    let Some(rt) = runtime()? else {
+        return Ok(());
+    };
     let load = LoadOptions::default();
     let options = SessionOptions {
         max_context: 40,

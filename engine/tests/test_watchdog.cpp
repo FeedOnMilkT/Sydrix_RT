@@ -148,7 +148,7 @@ TEST_CASE("watchdog: a level reached before the first reservation does not veto 
 
 TEST_CASE("watchdog: the runtime starts it over when it begins to hold memory, headroom or not") {
   using namespace sydrix::resource;
-  auto rt = make_runtime();
+  auto rt = sydrix::test::make_runtime_without_kernels();
   if (!rt) {
     SKIP("GPU runtime / metallib unavailable");
   }

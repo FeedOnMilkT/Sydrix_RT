@@ -1106,6 +1106,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn what_a_request_asks_for_is_done_or_refused() -> anyhow::Result<()> {
+        if !testing::engine_runs()? {
+            return Ok(());
+        }
         let server = served().await?;
         let schema = json!({"type": "json_schema", "json_schema": {"name": "a", "schema": {}}});
         let named = json!({"type": "function", "function": {"name": "f"}});
@@ -1168,6 +1171,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn web_pages_get_no_answer() -> anyhow::Result<()> {
+        if !testing::engine_runs()? {
+            return Ok(());
+        }
         let server = served().await?;
         let body = question(&json!({}));
         for headers in [
@@ -1195,6 +1201,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_client_that_leaves_takes_its_request_with_it() -> anyhow::Result<()> {
+        if !testing::engine_runs()? {
+            return Ok(());
+        }
         let server = served().await?;
         let started = std::time::Instant::now();
         server.ask("", &long_question(false)).await?;
@@ -1232,6 +1241,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn the_server_stops_while_it_answers() -> anyhow::Result<()> {
+        if !testing::engine_runs()? {
+            return Ok(());
+        }
         for stream in [false, true] {
             let server = served().await?;
             let body = question(&json!({"max_tokens": 16000, "stream": stream}));
@@ -1260,6 +1272,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn after_the_engine_failed_the_next_request_is_answered() -> anyhow::Result<()> {
+        if !testing::engine_runs()? {
+            return Ok(());
+        }
         let server = served().await?;
         let body = question(&json!({}));
         assert_eq!(server.ask("", &body).await?.0, 200);

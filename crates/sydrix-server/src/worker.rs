@@ -1114,6 +1114,9 @@ mod tests {
 
     #[test]
     fn a_wrong_request_is_refused_and_leaves_the_conversation_in_the_cache() -> anyhow::Result<()> {
+        if !testing::engine_runs()? {
+            return Ok(());
+        }
         for kind in KINDS {
             let worker = testing::worker(kind)?;
             let talk = user(&"Tell me about the sea. ".repeat(40));
@@ -1164,6 +1167,9 @@ mod tests {
 
     #[test]
     fn a_request_whose_client_left_the_queue_does_nothing() -> anyhow::Result<()> {
+        if !testing::engine_runs()? {
+            return Ok(());
+        }
         let worker = testing::worker(Tiny::Attention)?;
         let talk = user(&"Tell me about the sea. ".repeat(40));
         let greedy = Sampling::default();
@@ -1178,6 +1184,9 @@ mod tests {
 
     #[test]
     fn a_prompt_that_was_given_up_goes_on_where_it_stopped() -> anyhow::Result<()> {
+        if !testing::engine_runs()? {
+            return Ok(());
+        }
         let long = user(&"The quick brown fox jumps over the lazy dog. ".repeat(300));
         let greedy = Sampling::default();
         for kind in KINDS {

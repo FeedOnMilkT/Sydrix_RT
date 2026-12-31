@@ -19,11 +19,25 @@ resource::SystemMemorySnapshot healthy_memory() {
   return s;
 }
 
+bool runs_kernels(const runtime::Runtime& runtime) {
+  const auto st = runtime.gpu() != nullptr ? runtime.gpu()->runs_kernels()
+                                           : Status(Code::kUnsupported, "no GPU");
+  if (!st.is_ok()) {
+    std::fprintf(stderr, "  %s\n", st.message().c_str());
+  }
+  return st.is_ok();
+}
+
 std::unique_ptr<runtime::Runtime> make_runtime() {
+  auto rt = make_runtime_without_kernels();
+  return rt && runs_kernels(*rt) ? std::move(rt) : nullptr;
+}
+
+std::unique_ptr<runtime::Runtime> make_runtime_without_kernels() {
   runtime::RuntimeConfig cfg;
   cfg.metallib_path = SYDRIX_TEST_METALLIB;
   auto created = runtime::Runtime::create(cfg);
-  if (!created.is_ok()) {
+  if (!created.is_ok() || created.value()->gpu() == nullptr) {
     return nullptr;
   }
   auto rt = std::move(created.value());

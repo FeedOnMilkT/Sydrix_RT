@@ -900,7 +900,7 @@ TEST_CASE("memory: the runtime reports what the ledger holds to the coordinator"
   const std::optional<std::string> saved =
       saved_env != nullptr ? std::optional<std::string>(saved_env) : std::nullopt;
   setenv("SYDRIX_HOME", home.c_str(), 1);
-  auto rt = make_runtime();
+  auto rt = sydrix::test::make_runtime_without_kernels();
   if (saved) {
     setenv("SYDRIX_HOME", saved->c_str(), 1);
   } else {
