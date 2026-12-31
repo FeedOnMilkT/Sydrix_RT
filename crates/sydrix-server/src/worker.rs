@@ -373,6 +373,8 @@ struct State<'m, 'c> {
     session: sydrix::Session<'m>,
     /// Tokens currently in the session's KV cache (prompt + generated).
     history: Vec<i32>,
+    /// How many of them the next prompt of the conversation has as well; 0: unknown.
+    settled: usize,
     chat: &'c ChatModel,
     vocab_size: usize,
     /// The session goes back only to where its state was kept.
@@ -521,13 +523,12 @@ impl EngineThread {
                 if let Some(tx) = ready.take() {
                     let _ = tx.send(Ok((actual_context, info.placed_units)));
                 }
-                // The engine has no positions to export for such a state (c-abi.md §4.3).
-                let recurrent = matches!(session.state_info(),
-                    Err(e) if e.kind == ErrorKind::Unsupported);
+                let recurrent = session.state_info().is_ok_and(|s| s.carry_bytes != 0);
                 let mut state = State {
                     session,
                     recurrent,
                     history: Vec::new(),
+                    settled: 0,
                     chat: &chat,
                     vocab_size: info.vocab_size as usize,
                     max_context: actual_context as usize,
@@ -650,7 +651,7 @@ impl EngineThread {
                 (Some(Duration::ZERO), Some(cache)) => {
                     saved = true;
                     // Interrupted by the first job that comes in.
-                    match cache.save(&state.session, &state.history, jobs) {
+                    match cache.save(&state.session, &state.history, state.settled, jobs) {
                         Some(job) => job,
                         None => continue,
                     }
@@ -812,6 +813,7 @@ impl State<'_, '_> {
         let mut keep = common_prefix(&self.history, prompt);
         keep = self.session.truncate(keep)?;
         self.history.truncate(keep);
+        self.settled = 0; // until the prompt is there
         if let Some(cache) = cache.as_mut() {
             // Whatever is not restored is prefilled; under memory pressure that says so itself.
             if let Err(e) = cache.restore(&mut self.session, &mut self.history, prompt) {
@@ -847,6 +849,7 @@ impl State<'_, '_> {
                 cache.note_prefill(prompt.len() - keep, prefill.elapsed());
             }
         }
+        self.settled = settled;
         usage.cached_tokens = keep as u32;
         usage.prefill_seconds = t0.elapsed().as_secs_f64();
 

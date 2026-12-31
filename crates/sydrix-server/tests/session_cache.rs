@@ -38,6 +38,7 @@ fn worker(
                 root: Some(root.to_path_buf()),
                 idle_delay: Duration::from_millis(50),
                 worth_saving: Duration::ZERO,
+                worth_a_point: Duration::ZERO,
                 limits: Limits {
                     quota_bytes: 1 << 30,
                     min_free_bytes: 0, // whatever this machine has left

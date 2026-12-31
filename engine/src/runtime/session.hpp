@@ -156,6 +156,8 @@ class Session {
   // recurrent state goes back to the nearest place before where it was kept (ADR-018), such as the
   // end of the last prompt. In both cases the caller passes the tokens in between to prefill().
   Result<size_t> truncate(size_t keep_tokens);
+  // What truncate() would keep.
+  [[nodiscard]] size_t kept(size_t keep_tokens) const;
   // The state of tokens as bytes, so that it can outlive the session (ADR-009). A policy-free copy:
   // when, where and how much is the caller's business.
   struct StateInfo {
@@ -163,9 +165,11 @@ class Session {
     uint64_t layout_id = 0;  // changes whenever the exported bytes mean something else
     // The next token needs the state of this many tokens before it whole; 0: always is.
     uint32_t window = 0;
+    // Recurrent state, which is not made of tokens (ADR-018): to go on after n tokens takes that of
+    // export_carry(n) as well. 0: the model has none.
+    uint64_t carry_bytes = 0;
   };
-  // kUnsupported for a model with recurrent state, which is not made of tokens; so do the others.
-  [[nodiscard]] Result<StateInfo> state_info() const;
+  [[nodiscard]] StateInfo state_info() const;
   // Copies the state of tokens [first, first + n) to `dst` (n * bytes_per_token bytes). False: some
   // of it has been overwritten in layers that read a window of the context, and is zero in `dst`.
   // Tokens more than such a window later can do without.
@@ -176,6 +180,13 @@ class Session {
   // more or be truncated.
   Status import_state(std::span<const int32_t> tokens, std::span<const std::byte> src,
                       bool whole = true);
+  // Copies bytes [offset, offset + dst.size()) of the recurrent state after the first `n` tokens,
+  // which the session must still have: kept(n) == n.
+  Status export_carry(size_t n, uint64_t offset, std::span<std::byte> dst) const;
+  // The same bytes of the state after the tokens that the session holds, from the first piece to
+  // the last. Until the last is there, the session can only be truncated or import more; whatever
+  // else it imports in between starts this over.
+  Status import_carry(uint64_t offset, std::span<const std::byte> src);
   // Immediately frees StatePool buffers back to Metal and MemoryLedger (ADR-007 ④ L3), and has the
   // Neural Engine give back what it holds: the next session takes it up again.
   void release_state();
@@ -209,6 +220,10 @@ class Session {
   };
   template <typename Fn>
   void for_each_state_array(Fn&& fn) const;
+  // Calls fn(state, done, count) for every contiguous piece of bytes [offset, offset + n) of the
+  // recurrent state in `slot`; `done` of them came before.
+  template <typename Fn>
+  void for_each_carry_piece(uint32_t slot, uint64_t offset, uint64_t n, Fn&& fn) const;
   // The first position from which on the state of a windowed Block with `capacity` is there.
   [[nodiscard]] size_t held_from(uint32_t capacity) const;
   // Whether every layer still has what a token after the first `n` reads.
@@ -267,6 +282,13 @@ class Session {
   const std::optional<uint32_t> exact_first_tokens_;
   size_t written_ = 0;     // one past the last position that a pass or an import wrote
   size_t whole_from_ = 0;  // windowed state before it was not whole when it was imported
+  // The recurrent state after history_ that import_carry() has begun: the next piece starts at
+  // `done`, and is the first one if that is 0.
+  struct IncomingCarry {
+    uint32_t slot = 0;
+    uint64_t done = 0;
+  };
+  IncomingCarry incoming_;
   GpuPacer pacer_;
   DutyCycle duty_;
   bool logits_valid_ = false;

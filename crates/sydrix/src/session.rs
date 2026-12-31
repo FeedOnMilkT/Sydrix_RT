@@ -225,6 +225,9 @@ pub struct StateInfo {
     /// Layers that read a window of the context may have lost the state of older tokens. To go on
     /// after some tokens, the state of the last `window` of them must be whole; 0: it always is.
     pub window: u32,
+    /// Size of the state of recurrent layers, which is not made of tokens; 0: the model has none.
+    /// Going on after some tokens then takes that of [`Session::export_carry`] as well.
+    pub carry_bytes: u64,
 }
 
 /// One conversation's KV cache and token history.
@@ -341,6 +344,14 @@ impl Session<'_> {
         Ok(kept)
     }
 
+    /// What [`Session::truncate`] would keep.
+    pub fn kept(&self, keep_tokens: usize) -> Result<usize> {
+        let mut kept = 0;
+        // SAFETY: live session; the output is writable.
+        check(unsafe { sys::sdx_session_kept(self.raw.as_ptr(), keep_tokens, &mut kept) })?;
+        Ok(kept)
+    }
+
     pub fn n_tokens(&self) -> usize {
         // SAFETY: live session handle.
         unsafe { sys::sdx_session_n_tokens(self.raw.as_ptr()) }
@@ -361,6 +372,7 @@ impl Session<'_> {
                 &mut info.bytes_per_token,
                 &mut info.layout_id,
                 &mut info.window,
+                &mut info.carry_bytes,
             )
         })?;
         Ok(info)
@@ -398,6 +410,31 @@ impl Session<'_> {
                 src.len(),
                 i32::from(whole),
             )
+        })
+    }
+
+    /// Copies bytes `offset..offset + dst.len()` of the recurrent state after the first `n` tokens,
+    /// which the session must still have: [`Session::kept`] of `n` is `n`.
+    pub fn export_carry(&self, n: usize, offset: u64, dst: &mut [u8]) -> Result<()> {
+        // SAFETY: live session; dst is writable for its length.
+        check(unsafe {
+            sys::sdx_session_carry_export(
+                self.raw.as_ptr(),
+                n,
+                offset,
+                dst.as_mut_ptr().cast(),
+                dst.len(),
+            )
+        })
+    }
+
+    /// The recurrent state after the tokens that the session holds, in pieces without a gap from
+    /// offset 0 on. It counts once the last byte is there. Pass at least one more token to
+    /// `prefill` afterwards, or the engine computes all of them again.
+    pub fn import_carry(&mut self, offset: u64, src: &[u8]) -> Result<()> {
+        // SAFETY: live session, exclusively borrowed; src is valid for its length.
+        check(unsafe {
+            sys::sdx_session_carry_import(self.raw.as_ptr(), offset, src.as_ptr().cast(), src.len())
         })
     }
 

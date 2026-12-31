@@ -533,6 +533,16 @@ sdx_status sdx_session_truncate(sdx_session* session, size_t keep_tokens, size_t
   });
 }
 
+sdx_status sdx_session_kept(const sdx_session* session, size_t keep_tokens, size_t* out_kept) {
+  return guarded("sdx_session_kept", [&]() -> sdx_status {
+    if (session == nullptr || out_kept == nullptr) {
+      return invalid("sdx_session_kept: null argument");
+    }
+    *out_kept = session->impl->kept(keep_tokens);
+    return SDX_OK;
+  });
+}
+
 size_t sdx_session_n_tokens(const sdx_session* session) {
   return session == nullptr ? 0 : session->impl->n_tokens();
 }
@@ -542,19 +552,18 @@ size_t sdx_session_max_context(const sdx_session* session) {
 }
 
 sdx_status sdx_session_state_info(const sdx_session* session, uint64_t* out_bytes_per_token,
-                                  uint64_t* out_layout_id, uint32_t* out_window) {
+                                  uint64_t* out_layout_id, uint32_t* out_window,
+                                  uint64_t* out_carry_bytes) {
   return guarded("sdx_session_state_info", [&]() -> sdx_status {
     if (session == nullptr || out_bytes_per_token == nullptr || out_layout_id == nullptr ||
-        out_window == nullptr) {
+        out_window == nullptr || out_carry_bytes == nullptr) {
       return invalid("sdx_session_state_info: null argument");
     }
     const auto info = session->impl->state_info();
-    if (!info.is_ok()) {
-      return report(info.status());
-    }
-    *out_bytes_per_token = info.value().bytes_per_token;
-    *out_layout_id = info.value().layout_id;
-    *out_window = info.value().window;
+    *out_bytes_per_token = info.bytes_per_token;
+    *out_layout_id = info.layout_id;
+    *out_window = info.window;
+    *out_carry_bytes = info.carry_bytes;
     return SDX_OK;
   });
 }
@@ -583,6 +592,28 @@ sdx_status sdx_session_state_import(sdx_session* session, const int32_t* tokens,
     }
     return report(session->impl->import_state(
         {tokens, n}, {static_cast<const std::byte*>(src), src_bytes}, whole != 0));
+  });
+}
+
+sdx_status sdx_session_carry_export(const sdx_session* session, size_t n_tokens, uint64_t offset,
+                                    void* dst, size_t bytes) {
+  return guarded("sdx_session_carry_export", [&]() -> sdx_status {
+    if (session == nullptr || dst == nullptr) {
+      return invalid("sdx_session_carry_export: null argument");
+    }
+    return report(
+        session->impl->export_carry(n_tokens, offset, {static_cast<std::byte*>(dst), bytes}));
+  });
+}
+
+sdx_status sdx_session_carry_import(sdx_session* session, uint64_t offset, const void* src,
+                                    size_t bytes) {
+  return guarded("sdx_session_carry_import", [&]() -> sdx_status {
+    if (session == nullptr || src == nullptr) {
+      return invalid("sdx_session_carry_import: null argument");
+    }
+    return report(
+        session->impl->import_carry(offset, {static_cast<const std::byte*>(src), bytes}));
   });
 }
 

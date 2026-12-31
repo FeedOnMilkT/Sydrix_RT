@@ -13,6 +13,8 @@ English · [简体中文](CHANGELOG.zh-CN.md)
 - `SIGTERM` and Ctrl-C end running answers, free the memory and exit with 0.
 - After a failure of the engine the next request loads the model again, and a stream that was cut off ends with an error.
 
+- `--session-cache` now works for every model, also for those with recurrent state such as Qwen3.5-4B, Nemotron and Ling. Conversations stored before stay valid.
+
 ### Memory
 
 - **Changed:** when memory is a little short for Qwen3.5-4B, `serve` and `run` first ask macOS to compress memory of idle programs, as they do for Mellum and Ling, instead of refusing at once. No program is ended. `squeeze_mib` in the model card sets how much.
@@ -30,7 +32,8 @@ English · [简体中文](CHANGELOG.zh-CN.md)
 
 ### C ABI
 
-- Added `sdx_session_prefill_while` and `sdx_sampling_check`. The version stays 7.
+- **C ABI 8**: `sdx_session_state_info` has one more parameter, `out_carry_bytes`, and no longer refuses models with recurrent state.
+- Added `sdx_session_carry_export`, `sdx_session_carry_import`, `sdx_session_kept`, `sdx_session_prefill_while` and `sdx_sampling_check`.
 
 ## 0.1.0-beta.1 — 2026-12-26
 

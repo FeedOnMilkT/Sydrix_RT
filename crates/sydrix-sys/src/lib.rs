@@ -6,7 +6,7 @@
 
 use std::os::raw::{c_char, c_int, c_void};
 
-pub const SDX_ABI_VERSION: u32 = 7;
+pub const SDX_ABI_VERSION: u32 = 8;
 
 pub type sdx_status = i32;
 pub const SDX_OK: sdx_status = 0;
@@ -370,6 +370,11 @@ unsafe extern "C" {
         keep_tokens: usize,
         out_kept: *mut usize,
     ) -> sdx_status;
+    pub fn sdx_session_kept(
+        session: *const sdx_session,
+        keep_tokens: usize,
+        out_kept: *mut usize,
+    ) -> sdx_status;
     pub fn sdx_session_n_tokens(session: *const sdx_session) -> usize;
     pub fn sdx_session_max_context(session: *const sdx_session) -> usize;
     pub fn sdx_session_state_info(
@@ -377,6 +382,7 @@ unsafe extern "C" {
         out_bytes_per_token: *mut u64,
         out_layout_id: *mut u64,
         out_window: *mut u32,
+        out_carry_bytes: *mut u64,
     ) -> sdx_status;
     pub fn sdx_session_state_export(
         session: *const sdx_session,
@@ -393,6 +399,19 @@ unsafe extern "C" {
         src: *const c_void,
         src_bytes: usize,
         whole: i32,
+    ) -> sdx_status;
+    pub fn sdx_session_carry_export(
+        session: *const sdx_session,
+        n_tokens: usize,
+        offset: u64,
+        dst: *mut c_void,
+        bytes: usize,
+    ) -> sdx_status;
+    pub fn sdx_session_carry_import(
+        session: *mut sdx_session,
+        offset: u64,
+        src: *const c_void,
+        bytes: usize,
     ) -> sdx_status;
     pub fn sdx_session_release(session: *mut sdx_session) -> sdx_status;
 

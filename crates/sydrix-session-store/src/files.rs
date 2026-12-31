@@ -11,13 +11,15 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ModelKey, SEGMENT_TOKENS, Totals, segment_bytes};
+use crate::{ModelKey, Part, SEGMENT_TOKENS, Totals, common_prefix, segment_bytes};
 
 const FORMAT: u32 = 3;
 const STATE: &str = "state.bin";
 const INDEX: &str = "index.json";
 const TOTALS: &str = "stats.json";
 const LOCK: &str = "lock";
+/// The file of a point is `point-<tokens>.bin`.
+const POINT_PREFIX: &str = "point-";
 /// Entry ids are `s-<hex>`: nothing else under the root is ever deleted.
 const ID_PREFIX: &str = "s-";
 /// What `tmutil addexclusion` sets: the binary plist of the string "com.apple.backupd". The command
@@ -37,6 +39,60 @@ pub struct Index {
     pub segments: Vec<u64>,
     /// Whether every token of a segment had all of its state, see [`ModelKey::window`].
     pub whole: Vec<bool>,
+    /// Where a session with recurrent state can go on, in ascending order; none for other models.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub points: Vec<Point>,
+}
+
+/// The recurrent state after so many tokens, and the per-token state of those that do not fill a
+/// segment.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Point {
+    pub tokens: usize,
+    /// The last `tokens % SEGMENT_TOKENS` of them.
+    pub tail: Vec<i32>,
+    /// Whether these had all of their state.
+    pub whole: bool,
+    /// xxh64 of every [`Part`], each seeded by the one before.
+    pub parts: Vec<u64>,
+}
+
+impl Point {
+    /// Tokens before the tail, which are in segments.
+    pub fn body(&self) -> usize {
+        self.tokens - self.tail.len()
+    }
+
+    /// Whether `tokens`, which go on like the segments before the tail, also have the tail, as far
+    /// as they reach.
+    pub fn agrees(&self, tokens: &[i32]) -> bool {
+        let rest = tokens.get(self.body()..).unwrap_or(&[]);
+        let n = rest.len().min(self.tail.len());
+        rest[..n] == self.tail[..n]
+    }
+}
+
+/// The parts of the point after `tokens` tokens, in the order of its file.
+pub fn point_parts(model: &ModelKey, tokens: usize) -> impl Iterator<Item = Part> + use<> {
+    let tail = tokens % SEGMENT_TOKENS;
+    let (all, step) = (model.carry_bytes, segment_bytes(model).max(1));
+    let tail = (tail > 0).then_some(Part::Tokens {
+        first: tokens - tail,
+        n: tail,
+    });
+    let carry = (0..all.div_ceil(step)).map(move |k| Part::Carry {
+        after: tokens,
+        offset: k * step,
+        bytes: step.min(all - k * step) as usize,
+    });
+    tail.into_iter().chain(carry)
+}
+
+/// Saturates, like [`segment_bytes`].
+pub fn point_bytes(model: &ModelKey, tokens: usize) -> u64 {
+    ((tokens % SEGMENT_TOKENS) as u64)
+        .saturating_mul(model.bytes_per_token)
+        .saturating_add(model.carry_bytes)
 }
 
 impl Index {
@@ -47,14 +103,24 @@ impl Index {
             tokens: Vec::new(),
             segments: Vec::new(),
             whole: Vec::new(),
+            points: Vec::new(),
         }
     }
 
-    /// Forgets the segments from `keep` on.
+    /// Forgets the segments from `keep` on, and the points that need them.
     pub fn truncate(&mut self, keep: usize) {
         self.segments.truncate(keep);
         self.whole.truncate(keep);
         self.tokens.truncate(keep * SEGMENT_TOKENS);
+        self.points.retain(|p| p.body() <= keep * SEGMENT_TOKENS);
+    }
+
+    /// What the files hold that count.
+    pub fn bytes(&self) -> u64 {
+        let segments = (self.segments.len() as u64).saturating_mul(segment_bytes(&self.model));
+        (self.points.iter())
+            .map(|p| point_bytes(&self.model, p.tokens))
+            .fold(segments, u64::saturating_add)
     }
 
     /// Seed of the hash of segment `s`, which must exist.
@@ -66,9 +132,44 @@ impl Index {
         )
     }
 
-    /// Most of the first `tokens` tokens after which a session can go on: the state of the last
-    /// [`ModelKey::window`] of them is whole.
-    pub fn usable(&self, tokens: usize) -> usize {
+    /// Seed of the hash of part `k` of `point`, whose segments must exist.
+    pub fn point_seed(&self, point: &Point, k: usize) -> u64 {
+        match k.checked_sub(1) {
+            Some(before) => seed(point.parts[before], &[], point.whole),
+            None => {
+                let segments = point.body() / SEGMENT_TOKENS;
+                let prev = segments.checked_sub(1).map_or(0, |s| self.segments[s]);
+                seed(prev, &point.tail, point.whole)
+            }
+        }
+    }
+
+    /// Most of the first tokens of `prompt` after which a session can go on. With recurrent state
+    /// that is at a point, and at least one token is left: what the last one predicts is not stored,
+    /// and to compute it takes the state before it.
+    pub fn usable(&self, prompt: &[i32]) -> usize {
+        let common = common_prefix(&self.tokens, prompt);
+        if self.model.carry_bytes == 0 {
+            return self.whole_until(common);
+        }
+        let window = self.model.window as usize;
+        (self.points.iter())
+            .filter(|p| p.tokens < prompt.len() && p.body() <= common && p.agrees(prompt))
+            .filter(|p| {
+                let first = p.tokens.saturating_sub(window).min(p.body()) / SEGMENT_TOKENS;
+                (p.whole || window == 0)
+                    && self.whole[first..p.body() / SEGMENT_TOKENS]
+                        .iter()
+                        .all(|w| *w)
+            })
+            .map(|p| p.tokens)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Most of the first `tokens` tokens, as whole segments, before which the state of
+    /// [`ModelKey::window`] tokens is whole.
+    fn whole_until(&self, tokens: usize) -> usize {
         let mut end = tokens / SEGMENT_TOKENS;
         loop {
             let first = (end * SEGMENT_TOKENS).saturating_sub(self.model.window as usize);
@@ -167,6 +268,18 @@ fn read_index(dir: &Path) -> Option<(Index, SystemTime)> {
         return None;
     }
     index.truncate(whole);
+    let model = &index.model;
+    index.points.retain(|p| {
+        model.carry_bytes != 0
+            && p.tail.len() < SEGMENT_TOKENS
+            && p.tokens % SEGMENT_TOKENS == p.tail.len()
+            && p.tokens - p.tail.len() <= whole * SEGMENT_TOKENS
+            && p.parts.len() as u64
+                == model.carry_bytes.div_ceil(segment) + u64::from(!p.tail.is_empty())
+            && std::fs::metadata(dir.join(point_file(p.tokens)))
+                .is_ok_and(|m| m.len() >= point_bytes(model, p.tokens))
+    });
+    index.points.sort_by_key(|p| p.tokens);
     let used = std::fs::metadata(&path).and_then(|m| m.modified()).ok()?;
     Some((index, used))
 }
@@ -210,15 +323,43 @@ fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
     done
 }
 
+fn point_file(tokens: usize) -> String {
+    format!("{POINT_PREFIX}{tokens}.bin")
+}
+
+/// Where a [`Part`] is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Place {
+    id: String,
+    file: String,
+    offset: u64,
+}
+
+impl Place {
+    pub fn new(id: &str, model: &ModelKey, part: Part) -> Self {
+        let offset = match part {
+            Part::Tokens { .. } if part.point().is_some() => 0,
+            Part::Tokens { first, .. } => first as u64 * model.bytes_per_token,
+            Part::Carry { after, offset, .. } => {
+                (after % SEGMENT_TOKENS) as u64 * model.bytes_per_token + offset
+            }
+        };
+        Self {
+            id: id.into(),
+            file: part.point().map_or_else(|| STATE.into(), point_file),
+            offset,
+        }
+    }
+}
+
 pub enum Command {
     Write {
-        id: String,
-        offset: u64,
+        place: Place,
         buffer: Vec<u8>,
     },
+    /// Fills `buffer`.
     Read {
-        id: String,
-        offset: u64,
+        place: Place,
         hash: u64,
         seed: u64,
         buffer: Vec<u8>,
@@ -241,8 +382,8 @@ pub struct Reply {
 pub struct Worker {
     root: PathBuf,
     broken: Arc<AtomicBool>,
-    /// The state file used last.
-    open: Option<(String, File)>,
+    /// The file used last: its entry, its name.
+    open: Option<(String, String, File)>,
     /// A failure that does not stop the writing has been told.
     warned: bool,
 }
@@ -263,23 +404,22 @@ impl Worker {
             // not there. Totals and the rest only cost a message.
             let mut vital = true;
             let result = match command {
-                Command::Write { id, offset, buffer } => {
-                    let r = self.write(&id, offset, &buffer);
+                Command::Write { place, buffer } => {
+                    let r = self.write(&place, &buffer);
                     let ok = r.is_ok();
                     let _ = replies.send(Reply { buffer, ok });
                     r
                 }
                 Command::Read {
-                    id,
-                    offset,
+                    place,
                     hash: want,
                     seed,
                     mut buffer,
                 } => {
-                    // A segment that cannot be read is as good as a damaged one.
+                    // A part that cannot be read is as good as a damaged one.
                     let ok = self
-                        .state(&id)
-                        .and_then(|f| f.read_exact_at(&mut buffer, offset))
+                        .file(&place.id, &place.file)
+                        .and_then(|f| f.read_exact_at(&mut buffer, place.offset))
                         .is_ok()
                         && segment_hash(&buffer, seed) == want;
                     let _ = replies.send(Reply { buffer, ok });
@@ -297,7 +437,7 @@ impl Worker {
                 }
                 Command::Remove(id) => {
                     vital = false;
-                    self.open.take_if(|(open, _)| *open == id);
+                    self.open.take_if(|(open, ..)| *open == id);
                     remove(&self.root, &id)
                 }
                 Command::Totals(totals) => {
@@ -318,36 +458,50 @@ impl Worker {
         }
     }
 
-    fn write(&mut self, id: &str, offset: u64, bytes: &[u8]) -> Result<()> {
+    fn write(&mut self, place: &Place, bytes: &[u8]) -> Result<()> {
         if self.broken.load(Ordering::Acquire) {
             return Ok(());
         }
-        self.state(id)?.write_all_at(bytes, offset)
+        self.file(&place.id, &place.file)?
+            .write_all_at(bytes, place.offset)
     }
 
-    /// Cuts what the index of `id` does not name from the end of its state file: the quota counts
-    /// what the indexes name, and the disk must not hold more.
+    /// Cuts what the index of `id` does not name from the end of its state file, and removes the
+    /// points it does not name: the quota counts what the indexes name, and the disk must not hold
+    /// more.
     fn trim(&mut self, id: &str, index: &Index) -> Result<()> {
         let keep = (index.segments.len() as u64).saturating_mul(segment_bytes(&index.model));
-        let file = self.state(id)?;
+        let file = self.file(id, STATE)?;
         if file.metadata()?.len() > keep {
             file.set_len(keep)?;
+        }
+        if index.model.carry_bytes == 0 {
+            return Ok(());
+        }
+        let named: Vec<String> = index.points.iter().map(|p| point_file(p.tokens)).collect();
+        for found in std::fs::read_dir(self.root.join(id))? {
+            let found = found?;
+            let name = found.file_name().to_string_lossy().into_owned();
+            if name.starts_with(POINT_PREFIX) && !named.contains(&name) {
+                std::fs::remove_file(found.path())?;
+            }
         }
         Ok(())
     }
 
-    /// The state file of `id`, past the system's file cache: the point is to free memory.
-    fn state(&mut self, id: &str) -> Result<&File> {
-        if self.open.as_ref().is_none_or(|(open, _)| open != id) {
+    /// A file of the entry `id`, past the system's file cache: the point is to free memory.
+    fn file(&mut self, id: &str, name: &str) -> Result<&File> {
+        let is_open = |(i, n, _): &(String, String, File)| i == id && n == name;
+        if !self.open.as_ref().is_some_and(is_open) {
             let dir = self.root.join(id);
             DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
             let file =
-                private(OpenOptions::new().create(true).truncate(false)).open(dir.join(STATE))?;
+                private(OpenOptions::new().create(true).truncate(false)).open(dir.join(name))?;
             rustix::fs::fcntl_nocache(&file, true)?;
-            self.open = Some((id.to_string(), file));
+            self.open = Some((id.to_string(), name.to_string(), file));
         }
         match &self.open {
-            Some((_, file)) => Ok(file),
+            Some((.., file)) => Ok(file),
             None => Err(ErrorKind::NotFound.into()),
         }
     }

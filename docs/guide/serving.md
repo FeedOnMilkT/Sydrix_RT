@@ -40,7 +40,7 @@ Useful options:
 | `--profile companion` | leaves room for other work: at most 40% of the GPU's time and less than half of the memory |
 | `--ctx <tokens>` | another context length than the model card's |
 | `--ane off` | GPU alone |
-| `--session-cache` | keeps conversations on disk, so that they continue without a new prefill after a restart. Not encrypted. Only for models without recurrent state, which are Mellum and Qwen3 |
+| `--session-cache` | keeps conversations on disk, so that they continue without a new prefill after a restart. Not encrypted. The least recently used conversations go when there are more than 8 GiB of them; `--session-cache-size <GiB>` sets another limit |
 | `--host`, `--port` | another address |
 | `--allow-host <name>` | another name by which clients reach the server, such as a proxy's; can be given more than once |
 

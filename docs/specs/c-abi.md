@@ -35,6 +35,7 @@ summary: "C++ 引擎与 Rust 前端之间唯一的跨语言边界：设计规则
 - P1 结束前接口视为不稳定，允许改动，但每次改动都要同步本文件并加版本号。
 - **v5（ADR-020）**：`sdx_memory_estimate` 多一个 `load_options` 参数（改了签名）；`sdx_stats` 里 `staging_bytes` 改为 `neural_engine_bytes`（改了字段含义）；`sdx_memory_plan` 末尾追加 `neural_engine_bytes`；追加函数 `sdx_session_release`。
 - **v6（ADR-022）**：`on_token` 的返回值 2 从“停止”变成“拒收”（改了含义），新的结束原因 `SDX_FINISH_REFUSED`；`sdx_generate_options` 末尾追加 `first_mask`、`first_mask_words`。
+- **v8（ADR-009、ADR-018）**：`sdx_session_state_info` 多一个 `out_carry_bytes` 参数（改了签名），有循环层的模型不再返回 `UNSUPPORTED`；追加函数 `sdx_session_carry_export`、`sdx_session_carry_import`、`sdx_session_kept`。
 
 ## 2. 公共类型
 
@@ -183,20 +184,29 @@ size_t sdx_session_max_context(const sdx_session* session);
 - 前缀复用：前端比较新请求与 session 里已有的 token 序列，求最长公共前缀后 `truncate`，再从 `*out_kept` 开始 `prefill` 剩余部分。`*out_kept` 可能小于要求的长度，不能假定两者相等。有循环层的模型只能退回到留有状态的位置，每次 `prefill` 的末尾就是这样的位置；提示词末尾往往已经写了回复的开头（`<think>`），下一轮用户消息到来时模板会改写它，所以前端先 `prefill` 到用户消息的末尾，再 `prefill` 剩下的部分。
 - `*out_kept` 是实际保留的 token 数。有循环层的模型退到这之前最近的保留点，例如上一个提示词的末尾（ADR-018）；其他模型是 `keep_tokens`，或者 0。模型有滑动窗口层时，引擎只保留这些层最近的一段状态（ADR-016），退得太远就只能从头开始。从曾经的最大长度往回 1024 个 token 以内总能保留。`out_kept` 不能为 `NULL`。
 
-### 4.3.0 状态的导出与导入（ADR-009；v4 加了 `out_window`、`out_whole`、`whole`）
+### 4.3.0 状态的导出与导入（ADR-009；v4 加了 `out_window`、`out_whole`、`whole`；v8 加了循环状态）
 
 ```c
 sdx_status sdx_session_state_info(const sdx_session* session, uint64_t* out_bytes_per_token,
-                                  uint64_t* out_layout_id, uint32_t* out_window);
+                                  uint64_t* out_layout_id, uint32_t* out_window,
+                                  uint64_t* out_carry_bytes);
 sdx_status sdx_session_state_export(const sdx_session* session, size_t first, size_t n, void* dst,
                                     size_t dst_bytes, int32_t* out_whole);
 sdx_status sdx_session_state_import(sdx_session* session, const int32_t* tokens, size_t n,
                                     const void* src, size_t src_bytes, int32_t whole);
+sdx_status sdx_session_carry_export(const sdx_session* session, size_t n_tokens, uint64_t offset,
+                                    void* dst, size_t bytes);                               /* v8 */
+sdx_status sdx_session_carry_import(sdx_session* session, uint64_t offset, const void* src,
+                                    size_t bytes);                                          /* v8 */
+sdx_status sdx_session_kept(const sdx_session* session, size_t keep_tokens, size_t* out_kept);  /* v8 */
 ```
 
 - 把 token 区间 `[first, first + n)` 的状态复制成一段连续字节，或把这样一段接到上下文末尾。引擎只复制，不知道文件、配额和闲置；策略在 `sydrix-session-store` 和服务端。
 - 缓冲大小必须等于 `n * bytes_per_token`。一段只能按导出时的 `n` 整段导入，前面的上下文也必须相同；换了模型文件或 `layout_id` 不同都不能导入（由调用方检查）。
-- 有循环层的模型不支持：三个函数都返回 `SDX_ERR_UNSUPPORTED`，因为那种状态不能按 token 拆开（ADR-018）。调用方用 `state_info` 问一次即可。
+- 循环层的状态不能按 token 拆开（ADR-018），所以另有一对函数。`*out_carry_bytes` 是它的大小，0 表示模型没有循环层。不为 0 时，要在 n 个 token 之后继续，除了这 n 个 token 的状态，还要有恰好第 n 个 token 处的循环状态。
+- `sdx_session_carry_export` 复制第 n 个 token 处的循环状态的 `[offset, offset + bytes)`，每次复制多少由调用方定。session 已经没有那一处的状态时返回 `INVALID_ARGUMENT`；还有没有，用 `sdx_session_kept` 问：`kept(n)` 等于 n 就是有。
+- `sdx_session_carry_import` 接到当前上下文的末尾，从 `offset` 0 开始依次导入，中间不能有缺口。最后一个字节到了才算数，在那之前 `prefill` 和 `decode` 返回 `INVALID_ARGUMENT`；中途 `truncate` 或再导入 token，就要从头开始。导入之后至少再 `prefill` 一个 token：直接 `decode` 需要最后一个 token 之前的状态，session 里没有，引擎只能把全部 token 重算一遍（结果仍然正确）。
+- `sdx_session_kept` 返回 `sdx_session_truncate` 会保留多少个 token，但不改变 session。
 - 导入不跑前向，之后没有待用 logits：下一次 `decode` 重算最后一个 token，和 `truncate` 之后一样。上下文放不下时返回 `SDX_ERR_CONTEXT_FULL`，session 不变。
 - 滑动窗口层可能已经丢掉较早的状态：`*out_whole` 为 0 表示这一段不完整，缺的部分填 0；导入时把它原样交给 `whole`。要在 n 个 token 之后继续，最后 `*out_window` 个 token 的状态必须完整（0 表示总是完整），否则 `prefill` 和 `decode` 返回 `INVALID_ARGUMENT`，只能继续导入或 `truncate`。
 - 只能在两次调用之间使用（session 本来就不能并发），生成循环里没有与它有关的代码。

@@ -40,7 +40,7 @@ Ctrl-C 和 `SIGTERM` 会停止服务：正在进行的回答以错误结束，�
 | `--profile companion` | 给别的工作留余地：最多占 GPU 40% 的时间，内存不到一半 |
 | `--ctx <token 数>` | 换一个上下文长度，不用模型卡里的 |
 | `--ane off` | 只用 GPU |
-| `--session-cache` | 把对话存盘，重启后不用重新处理提示词。文件不加密。只支持没有循环状态的模型，即 Mellum 和 Qwen3 |
+| `--session-cache` | 把对话存盘，重启后不用重新处理提示词。文件不加密。最多占 8 GiB，满了先删最久没用的对话；用 `--session-cache-size <GiB>` 改上限 |
 | `--host`、`--port` | 换地址 |
 | `--allow-host <名字>` | 客户端访问服务时用的另一个名字，例如代理的名字；可以写多次 |
 
