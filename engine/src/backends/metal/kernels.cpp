@@ -62,10 +62,10 @@ struct MatmulTuning {
 constexpr std::array<MatmulTuning, format::kDtypeCount> kMatmulDefaults = {{{4, 2, 3, 3, 2, 2},
       {4, 2, 3, 3, 2, 2},
       {4, 2, 4, 3, 2, 2},
-      {2, 2, 7, 3, 4, 1},
+      {2, 2, 7, 3, 4, 4},
       {2, 2, 7, 3, 2, 2},
       {2, 2, 4, 3, 2, 2},
-      {2, 2, 7, 3, 1, 1}}};
+      {2, 2, 7, 3, 4, 4}}};
 
 void declare(format::Params& tuning, const format::MatrixShape* shape, MatmulTuning& t) {
   tuning.number("rows_per_sg", t.rows_per_sg, 1, SDX_GEMV_MAX_ROWS);
