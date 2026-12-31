@@ -166,10 +166,21 @@ class EngineParser(unittest.TestCase):
             ],
         )
 
+    def test_a_reason_that_a_case_repeats_is_listed_once(self) -> None:
+        line = "1:   SKIP (hardware): GPU runtime / metallib unavailable\n"
+        self.assertEqual(
+            rt.parse_engine(ENGINE_OK.replace(line, line * 3)), rt.parse_engine(ENGINE_OK)
+        )
+
     def test_a_failed_case_with_a_skip_line_is_not_a_skip(self) -> None:
         parsed = rt.parse_engine(ENGINE_FAILED_AFTER_SKIP)
         self.assertEqual((parsed.passed, parsed.failed, parsed.skipped), (0, 1, 0))
         self.assertEqual(parsed.skips, [])
+
+    def test_the_output_that_ctest_repeats_after_a_failure_counts_once(self) -> None:
+        again = ENGINE_FAILED_AFTER_SKIP.replace("1: ", "")
+        parsed = rt.parse_engine(ENGINE_FAILED_AFTER_SKIP + again)
+        self.assertEqual((parsed.passed, parsed.failed, parsed.skipped), (0, 1, 0))
 
     def test_a_crash_in_the_middle_has_no_count(self) -> None:
         with self.assertRaisesRegex(rt.ParseError, "attention_long_context"):
@@ -185,7 +196,7 @@ class EngineParser(unittest.TestCase):
             rt.parse_engine(text)
 
     def test_skip_reason_without_kind_is_not_read(self) -> None:
-        text = lines("[ RUN  ] old", "  SKIP: an old-format reason", "[ SKIP ] old")
+        text = lines("1: [ RUN  ] old", "1:   SKIP: an old-format reason", "1: [ SKIP ] old")
         with self.assertRaisesRegex(rt.ParseError, "without a reason"):
             rt.parse_engine(text)
 
