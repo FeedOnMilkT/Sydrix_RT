@@ -53,7 +53,7 @@ summary: "C++ 引擎与 Rust 前端之间唯一的跨语言边界：设计规则
 | `void sdx_runtime_config_init(sdx_runtime_config*)` | 默认值：dedicated、全部单元、内置 metallib 路径 |
 | `sdx_status sdx_runtime_create(const sdx_runtime_config*, sdx_runtime**)` / `void sdx_runtime_destroy(sdx_runtime*)` | 创建和销毁 runtime；探测 CPU/GPU/ANE |
 | `sdx_status sdx_runtime_device_info(const sdx_runtime*, sdx_device_info*)` | GPU 名称、统一内存、GPU 推荐工作集、P/E 核数、ANE 核数、可用单元 |
-| `sdx_status sdx_runtime_selftest(sdx_runtime*)` | GPU 冒烟内核 `k_add_f32`；没有 metallib 时返回 `UNSUPPORTED` |
+| `sdx_status sdx_runtime_selftest(sdx_runtime*)` | GPU 冒烟内核 `k_add_f32`；引擎的内核在这里不能运行时返回 `UNSUPPORTED`：没有 metallib，或 GPU 没有 simdgroup 矩阵运算（早于 M1 的，以及虚拟机里的 Apple Paravirtual device）。`sdx_model_load` 出于同样的原因拒绝 |
 | `sdx_status sdx_file_inspect(const char* path, sdx_file_info*)` | 校验 `.sdx` 前导（[sdx-format.md](sdx-format.md) §1） |
 | `const char* sdx_last_error(void)` | 线程局部错误信息，永不为 NULL |
 

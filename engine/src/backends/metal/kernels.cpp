@@ -192,9 +192,8 @@ const void* Kernels::of(const OpFamily& family) const {
 
 Result<Kernels> Kernels::load(MetalDevice& gpu, const KernelNeeds& needs,
                               format::ScheduleReader& schedule) {
-  if (!gpu.device()->supportsFamily(MTL::GPUFamilyApple7)) {
-    return Status(Code::kUnsupported,
-                  gpu.name() + " has no simdgroup matrices; an Apple M1 or newer is required");
+  if (auto st = gpu.runs_kernels(); !st.is_ok()) {
+    return st;
   }
   std::vector<format::SdxDtype> dtypes;
   for (const auto& shape : needs.matrix_shapes) {

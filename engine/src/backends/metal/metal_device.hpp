@@ -41,6 +41,10 @@ class MetalDevice {
 
   [[nodiscard]] std::string name() const;
   [[nodiscard]] uint64_t recommended_working_set_bytes() const;
+  // Whether the engine's kernels can run here. kUnsupported without the metallib, and on a GPU
+  // without simdgroup matrices: before the M1, and the "Apple Paravirtual device" of virtual
+  // machines.
+  [[nodiscard]] Status runs_kernels() const;
 
   [[nodiscard]] MTL::Device* device() const { return device_.get(); }
   [[nodiscard]] MTL::CommandQueue* queue() const { return queue_.get(); }
