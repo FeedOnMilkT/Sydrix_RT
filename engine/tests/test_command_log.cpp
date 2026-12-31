@@ -1,5 +1,6 @@
 // What every kind of Block has the GPU do, in every kind of pass (ADR-024): the ops, what may
 // overlap, the kernels and their grids. Passes with the Neural Engine are in test_ane_products.cpp.
+#include <algorithm>
 #include <span>
 #include <string>
 
@@ -60,6 +61,42 @@ TEST_CASE("command log: every Block has the GPU do what its record says") {
     });
     record.check();
   }
+}
+
+// Drafts (ADR-025): the next token and two guesses in a pass that reads the weights once, a draw
+// from each row, and the recurrent state brought back to the first of them before the next pass.
+TEST_CASE("command log: passes with guesses") {
+  TinyConfig c = sydrix::test::wide_tiny();
+  c.mixers = {"gated_delta_net", "gqa"};
+  c.context_length = 1024;
+  auto fx = load_tiny(c, "commands-drafts.sdx");
+  if (!fx) {
+    SKIP("GPU runtime / metallib unavailable");
+  }
+  sydrix::runtime::SessionOptions options;
+  options.max_context = 256;
+  options.drafts = true;
+  auto created = sydrix::runtime::Session::create(*fx->model, options);
+  REQUIRE(created.is_ok());
+  auto& session = *created.value();
+  REQUIRE(session.prefill(token_seq(40, c.vocab, 3)).is_ok());
+  const auto generate = [&](uint32_t n) {
+    return [&, n] {
+      sydrix::runtime::GenerateResult result;
+      CHECK(session.generate({.max_tokens = n}, {}, result).is_ok());
+    };
+  };
+  CommandRecord record(*fx->runtime, "drafts");
+  session.set_draft_source([](auto, auto) { return 0U; });
+  record.add("nothing to guess, 3 tokens", generate(3));
+  // Token 0 is never what comes next here.
+  session.set_draft_source([calls = 0](auto, std::span<int32_t> out) mutable {
+    std::ranges::fill(out, 0);
+    return calls++ == 0 ? 0U : 2U;  // not while the first token is being drawn
+  });
+  record.add("wrong guesses, 3 tokens", generate(3));
+  CHECK(session.draft_stats().tried > 0 && session.draft_stats().right == 0);
+  record.check();
 }
 
 // The kernels for a single token on many keys, for each width of heads that they are made for.

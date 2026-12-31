@@ -27,6 +27,9 @@ struct StateShape {
   // Copies of the recurrent state, for models that have one: two for the passes, the others to go
   // back to (CarryBook).
   uint32_t carry_slots = kDefaultCarrySlots;
+  // Most tokens of a pass of generate() with drafts, ExecutionPlan::draft_rows at most. 1: the
+  // session takes none, and nothing is allocated for them.
+  uint32_t draft_rows = 1;
 };
 
 // Positions allocated for a context of max_ctx: whole groups of 8, as the matrix attention kernel

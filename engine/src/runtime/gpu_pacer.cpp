@@ -71,7 +71,9 @@ double GpuPacer::prefill_cost(uint32_t chunk) const {
 double GpuPacer::layer_seconds(const Pass& pass) const {
   switch (pass.kind) {
     case Kind::kDecode:
-      return decode_layer_s_;
+      // Reading the weights once, so many tokens never take longer than one after another.
+      return decode_layer_s_[pass.rows - 1] > 0.0 ? decode_layer_s_[pass.rows - 1]
+                                                  : decode_layer_s_[0] * pass.rows;
     case Kind::kPrefill:
       return prefill_cost(pass.chunk) * pass.chunk;
     case Kind::kShared:
@@ -112,7 +114,8 @@ bool GpuPacer::observe(const Pass& pass, const backends::metal::GpuTiming& timin
   if (busy_s > 0.0) {
     const double layer_tok_s = busy_s / (static_cast<double>(n_layers_) * pass.rows);
     if (pass.kind == Kind::kDecode) {
-      decode_layer_s_ = smoothed(decode_layer_s_, busy_s / n_layers_);
+      double& cost = decode_layer_s_[pass.rows - 1];
+      cost = smoothed(cost, busy_s / n_layers_);
     } else if (pass.kind == Kind::kShared) {
       shared_layer_tok_s_ = smoothed(shared_layer_tok_s_, layer_tok_s);
       if (budget_s > 0.0 && layer_seconds(pass) > kSharedSlack * budget_s) {

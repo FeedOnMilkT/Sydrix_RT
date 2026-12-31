@@ -6,6 +6,7 @@
 #include <utility>
 
 #include "runtime/carry_book.hpp"
+#include "runtime/drafts.hpp"
 
 namespace sydrix::runtime {
 
@@ -21,7 +22,8 @@ std::vector<std::pair<uint64_t, MTL::Buffer**>> activation_buffers(const Executi
   const uint32_t rows = s.max_rows;
   const uint64_t residual = uint64_t{rows} * plan.arch.hidden * sizeof(float);
   const uint64_t pass_residual = kPassChunks * residual;
-  return {
+  const bool drafts = s.draft_rows > 1;
+  std::vector<std::pair<uint64_t, MTL::Buffer**>> buffers = {
       {uint64_t{kPassChunks} * rows * sizeof(int32_t), &st.tokens},
       {pass_residual, &st.x},
       {residual, &st.xn},
@@ -29,10 +31,18 @@ std::vector<std::pair<uint64_t, MTL::Buffer**>> activation_buffers(const Executi
       {plan.scratch_bytes(rows), &st.scratch},
       {static_cast<uint64_t>(s.max_logit_rows) * plan.arch.vocab_size * sizeof(float), &st.logits},
       // generate(): more rows of logits, the token slots, the GPU sampler's candidate lists
-      {uint64_t{runtime::kGenSlots} * plan.arch.vocab_size * sizeof(float), &st.logits_alt},
+      {uint64_t{std::max(runtime::kGenSlots, s.draft_rows)} * plan.arch.vocab_size * sizeof(float),
+       &st.logits_alt},
       {runtime::kGenSlots * runtime::kGenSlotWords * sizeof(int32_t), &st.gen_tokens},
       {static_cast<uint64_t>(SDX_SAMPLE_GROUPS) * SDX_SAMPLE_MAX_K * sizeof(SdxCand),
        &st.sample_scratch}};
+  if (drafts) {
+    buffers.emplace_back(DraftIndex::kBytes, &st.draft_index);
+  }
+  if (drafts && plan.kept_bytes_per_token != 0) {
+    buffers.emplace_back(s.draft_rows * plan.kept_bytes_per_token, &st.kept);
+  }
+  return buffers;
 }
 
 // The RoPE tables: f32 [rotary_dim / 2] each.
@@ -112,6 +122,7 @@ Result<StatePool::Sizing> StatePool::size(const ExecutionPlan& plan, const Shape
   if (s.shape.max_ctx > 0) {
     s.shape.max_rows = std::min(s.shape.max_rows, s.shape.max_ctx);
     s.shape.max_logit_rows = std::min(s.shape.max_logit_rows, s.shape.max_rows);
+    s.shape.draft_rows = std::min(s.shape.draft_rows, s.shape.max_rows);
   }
   return s;
 }
@@ -141,7 +152,8 @@ Result<std::unique_ptr<StatePool>> StatePool::create(backends::metal::MetalDevic
                                                      resource::Reservation activations,
                                                      resource::Reservation state) {
   if (shape.max_ctx == 0 || shape.max_rows == 0 || shape.max_logit_rows == 0 ||
-      shape.max_logit_rows > shape.max_rows || shape.carry_slots < CarryBook::kMinSlots) {
+      shape.max_logit_rows > shape.max_rows || shape.carry_slots < CarryBook::kMinSlots ||
+      shape.draft_rows == 0 || shape.draft_rows > std::min(shape.max_rows, plan.draft_rows)) {
     return Status(Code::kInvalidArgument, "StatePool: invalid shape");
   }
   if (activations.bytes() != fixed_bytes(plan, shape) ||
@@ -156,6 +168,7 @@ Result<std::unique_ptr<StatePool>> StatePool::create(backends::metal::MetalDevic
   st.max_ctx = position_capacity(shape.max_ctx);
   st.max_rows = shape.max_rows;
   st.max_logit_rows = shape.max_logit_rows;
+  st.draft_rows = shape.draft_rows;
 
   auto wanted = activation_buffers(plan, shape, st);
   wanted.emplace_back(rope_inv_freq.size_bytes(), &st.rope_inv_freq);

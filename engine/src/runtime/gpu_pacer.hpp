@@ -7,6 +7,7 @@
 
 #include "backends/metal/command_stream.hpp"
 #include "format/pass_time.hpp"
+#include "runtime/execution_plan.hpp"
 
 namespace sydrix::runtime {
 
@@ -19,6 +20,8 @@ class GpuPacer {
   // The cost of a prefill token is learned by chunk size, in powers of two: it falls with the size,
   // steeply with experts, whose matrix tiles only fill up in large chunks.
   static constexpr size_t kSizeClasses = 12;
+  // Decode passes take a token, or a few with drafts, and are learned by their number.
+  static constexpr uint32_t kDecodeRows = kMaxDraftRows;
 
   // `measured`: how long prefill passes take that are one chunk, with the weights in memory.
   // Without it the first chunk is a small one, whose cost says how large the next may be.
@@ -40,6 +43,10 @@ class GpuPacer {
   // Learns from a finished pass. True when a command buffer ran so far over the limit that prefill
   // got smaller chunks, or is not shared for a while.
   bool observe(const Pass& pass, const backends::metal::GpuTiming& timing, double budget_s);
+  // How long the GPU takes for a decode pass of `rows` tokens; 0 until there has been one.
+  [[nodiscard]] double decode_seconds(uint32_t rows) const {
+    return decode_layer_s_[rows - 1] * n_layers_;
+  }
   // Tokens of the next prefill chunk on the GPU alone.
   [[nodiscard]] uint32_t prefill_chunk() const { return prefill_chunk_; }
   // Whether the next chunk may be shared with the Neural Engine. The graphs fix its size, so when
@@ -63,7 +70,7 @@ class GpuPacer {
   uint32_t passes_alone_ = 0;  // prefill passes to go until sharing is tried again
   std::array<double, kSizeClasses> prefill_layer_tok_s_{};  // by size_class(chunk), 0 = unknown
   double shared_layer_tok_s_ = 0.0;
-  double decode_layer_s_ = 0.0;
+  std::array<double, kDecodeRows> decode_layer_s_{};
 };
 
 // Keeps the GPU's share of the time under a limit by spacing out the starts of the passes. Pausing

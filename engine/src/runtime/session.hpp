@@ -15,6 +15,7 @@
 #include "core/status.hpp"
 #include "core/trace.hpp"
 #include "runtime/carry_book.hpp"
+#include "runtime/drafts.hpp"
 #include "runtime/gpu_forward.hpp"
 #include "runtime/gpu_pacer.hpp"
 #include "runtime/model.hpp"
@@ -32,6 +33,9 @@ struct SessionOptions {
   uint32_t max_chunk = 0;       // tokens per prefill chunk, 0 = what suits the model (internal)
   uint32_t max_logit_rows = 1;  // >1 only for teacher-forced evaluation (internal)
   uint32_t rewind = StatePool::kRewind;  // see StatePool::Shape (internal)
+  // generate() guesses the next tokens and checks them several at a time (ADR-025), if the model
+  // can. What comes out is the same but for rounding.
+  bool drafts = false;
   // The Neural Engine's small errors never touch so many first tokens of a context. All later ones
   // attend to them more than to any others, and the prefix cache hands them on to every other
   // conversation, which begin alike: with a chat template's first 3 tokens from a shared pass,
@@ -42,7 +46,9 @@ struct SessionOptions {
   // The StatePool these options ask for, before it is fitted to memory.
   [[nodiscard]] StatePool::Shape pool_shape(const ExecutionPlan& plan) const {
     const uint32_t rows = max_chunk != 0 ? max_chunk : plan.prefill_rows;
-    return {max_context, std::max(rows, max_logit_rows), max_logit_rows, rewind};
+    StatePool::Shape shape{max_context, std::max(rows, max_logit_rows), max_logit_rows, rewind};
+    shape.draft_rows = drafts ? plan.draft_rows : 1;
+    return shape;
   }
 };
 
@@ -70,6 +76,13 @@ struct GenerateResult {
   // Diagnostics: steps the GPU ran past the end and the engine threw away (0 or 1 with two steps
   // in flight; always 0 on the CPU sampler path).
   uint32_t discarded_steps = 0;
+};
+
+// What came of the drafts of a session.
+struct DraftStats {
+  uint64_t passes = 0;  // forward passes of generate() with drafts turned on
+  uint64_t tried = 0;   // tokens that were guessed
+  uint64_t right = 0;
 };
 
 // What a callback says about a token.
@@ -148,6 +161,9 @@ class Session {
   // step t drew on the GPU. A step that was already running when generation ended is discarded.
   // Anything else (top_k outside [1, 64] with temperature > 0, a repetition penalty, a tap or
   // profiler attached) runs one synchronous step at a time through the CPU sampler.
+  //
+  // With SessionOptions::drafts the GPU path guesses tokens where the text repeats itself, runs
+  // them together with the next one, and keeps those that it would have drawn anyway (ADR-025).
   Status generate(const GenerateOptions& options, TokenCallback on_token, GenerateResult& result);
 
   // Goes back to the first `keep_tokens` tokens and returns how many it kept. That is none if a
@@ -201,6 +217,12 @@ class Session {
 
   [[nodiscard]] const StatePool& state_pool() const { return *pool_; }
   [[nodiscard]] uint32_t adaptive_prefill_chunk() const { return pacer_.prefill_chunk(); }
+  [[nodiscard]] const DraftStats& draft_stats() const { return draft_stats_; }
+  // For tests: guesses instead of the index and is always followed. Writes the next tokens that it
+  // expects after `history` to `out` and returns how many.
+  using DraftSource =
+      std::function<uint32_t(std::span<const int32_t> history, std::span<int32_t> out)>;
+  void set_draft_source(DraftSource source) { draft_source_ = std::move(source); }
   void set_tap(ForwardTap* tap) { tap_ = tap; }
   void set_profiler(backends::metal::OpProfiler* profiler) { profiler_ = profiler; }
   // The pipeline of generate(): one event per command buffer, per encoded step and per callback.
@@ -272,6 +294,14 @@ class Session {
                            const TokenCallback& on_token, GenerateResult& result, bool& ended);
   Status generate_pipelined(const GenerateOptions& options, const TokenCallback& on_token,
                             GenerateResult& result);
+  // The parameters of a draw on the GPU, all but its random number, which depends on the position.
+  [[nodiscard]] SdxSampleParams gpu_draw(const sampling::SamplingParams& sp) const;
+  static void set_position(SdxSampleParams& sample, uint64_t seed, size_t position);
+  [[nodiscard]] bool takes_drafts() const { return pool_->gpu_state().draft_rows > 1; }
+  // The tokens to run after history_, `most` at most; none if a guess would not pay.
+  Draft guess(uint32_t most);
+  Status generate_drafted(const GenerateOptions& options, const TokenCallback& on_token,
+                          GenerateResult& result);
 
   Model& model_;
   std::unique_ptr<StatePool> pool_;
@@ -299,6 +329,10 @@ class Session {
   };
   LogitsAt logits_at_;
   std::array<backends::metal::PendingCbs, kGenSlots> pending_;  // generate()
+  DraftIndex draft_index_;
+  DraftPolicy draft_policy_;
+  DraftStats draft_stats_;
+  DraftSource draft_source_;
   ForwardTap* tap_ = nullptr;
   backends::metal::OpProfiler* profiler_ = nullptr;
   core::Trace* pipeline_trace_ = nullptr;

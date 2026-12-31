@@ -31,6 +31,12 @@ CarrySlots CarryBook::advance(size_t from, size_t to, size_t also) {
   return {in == kNone ? out : in, out};
 }
 
+void CarryBook::shorten(size_t from, size_t to) {
+  if (!slots_.empty()) {
+    slots_[slot_of(from)] = {.tokens = to};
+  }
+}
+
 size_t CarryBook::held(size_t n) const {
   if (slots_.empty()) {
     return n;

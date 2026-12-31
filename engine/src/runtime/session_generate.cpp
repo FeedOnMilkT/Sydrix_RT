@@ -5,6 +5,7 @@
 
 #include "common/sdx_shared.h"
 #include "core/clock.hpp"
+#include "runtime/cpu_span.hpp"
 #include "runtime/session.hpp"
 
 namespace sydrix::runtime {
@@ -12,29 +13,6 @@ namespace sydrix::runtime {
 using backends::metal::AutoreleaseScope;
 using backends::metal::CommandStream;
 using backends::metal::GpuTiming;
-
-namespace {
-
-// Adds a CPU event from construction to destruction when there is a trace.
-class CpuSpan {
- public:
-  CpuSpan(core::Trace* trace, const char* name)
-      : trace_(trace), name_(name), start_(trace != nullptr ? core::monotonic_seconds() : 0.0) {}
-  CpuSpan(const CpuSpan&) = delete;
-  CpuSpan& operator=(const CpuSpan&) = delete;
-  ~CpuSpan() {
-    if (trace_ != nullptr) {
-      trace_->add({core::TraceUnit::kCpu, name_, start_, core::monotonic_seconds()});
-    }
-  }
-
- private:
-  core::Trace* trace_;
-  const char* name_;
-  double start_;
-};
-
-}  // namespace
 
 bool Session::accept_token(int32_t token, const GenerateOptions& options,
                            const TokenCallback& on_token, GenerateResult& result) {
@@ -92,7 +70,8 @@ Status Session::generate(const GenerateOptions& options, TokenCallback on_token,
     status = generate_stepwise(options, steps, on_token, result, ended);
   }
   if (pipelined && status.is_ok() && !ended) {
-    status = generate_pipelined(options, on_token, result);
+    status = takes_drafts() ? generate_drafted(options, on_token, result)
+                            : generate_pipelined(options, on_token, result);
   }
   auto& stats = model_.runtime().stats();
   stats.decode_tokens += result.n_tokens;
@@ -127,13 +106,8 @@ Status Session::generate_stepwise(const GenerateOptions& options, uint32_t steps
   return Status::ok();
 }
 
-Status Session::generate_pipelined(const GenerateOptions& options, const TokenCallback& on_token,
-                                   GenerateResult& result) {
-  using backends::metal::BufView;
+SdxSampleParams Session::gpu_draw(const sampling::SamplingParams& sp) const {
   static_assert(sampling::kGpuMaxTopK == SDX_SAMPLE_MAX_K);
-
-  const auto& st = pool_->gpu_state();
-  const auto& sp = options.sampling;
   const bool sampled = sp.temperature != 0.0F;
   SdxSampleParams sample{};
   sample.vocab = model_.plan().arch.vocab_size;
@@ -142,6 +116,22 @@ Status Session::generate_pipelined(const GenerateOptions& options, const TokenCa
   sample.inv_temperature = sampled ? 1.0F / sp.temperature : 0.0F;
   sample.top_p = sp.top_p;
   sample.min_p = sp.min_p;
+  return sample;
+}
+
+void Session::set_position(SdxSampleParams& sample, uint64_t seed, size_t position) {
+  if (sample.sampled != 0) {
+    const auto u = static_cast<float>(sampling::step_uniform(seed, position));
+    sample.uniform = std::min(u, std::nextafter(1.0F, 0.0F));  // rounding must not reach 1
+  }
+}
+
+Status Session::generate_pipelined(const GenerateOptions& options, const TokenCallback& on_token,
+                                   GenerateResult& result) {
+  using backends::metal::BufView;
+
+  const auto& st = pool_->gpu_state();
+  SdxSampleParams sample = gpu_draw(options.sampling);
 
   // Step i draws the token at position n0 + i from the logits the previous step left, runs it,
   // and writes the next logits. The steps take turns with one place more than there are steps in
@@ -189,10 +179,7 @@ Status Session::generate_pipelined(const GenerateOptions& options, const TokenCa
       const uint32_t i = submitted++;
       const size_t position = n0 + i;
       written_ = std::max(written_, position + 1);
-      if (sampled) {
-        const auto u = static_cast<float>(sampling::step_uniform(sp.seed, position));
-        sample.uniform = std::min(u, std::nextafter(1.0F, 0.0F));  // rounding must not reach 1
-      }
+      set_position(sample, options.sampling.seed, position);
       const runtime::SampledStep step{
           .logits_in = i == 0 ? logits_view() : logits_of(i - 1),
           .token_slot = {st.gen_tokens, (i % kGenSlots) * kGenSlotWords * sizeof(int32_t)},

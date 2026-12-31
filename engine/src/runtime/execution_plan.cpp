@@ -262,9 +262,11 @@ Result<LayerPlan> build_layer(const core::ArchDescriptor& a, const core::LayerDe
 // Adds what the layer's Blocks need to the plan's sums and maxima.
 void account(LayerPlan& L, ExecutionPlan& plan) {
   plan.state_bytes_per_position += L.state_bytes_per_position;
+  L.kept_offset = plan.kept_bytes_per_token;
   L.each_block([&](const blocks::Block& b) {
     const auto fp = b.footprint();
     plan.carry_bytes += fp.carry_bytes;
+    plan.kept_bytes_per_token += fp.kept_bytes_per_token;
     plan.half_input_rows = std::min(plan.half_input_rows, fp.half_input_rows);
     plan.prefill_rows = std::max(plan.prefill_rows, std::min(fp.full_speed_rows, kMaxPrefillRows));
   });
@@ -329,6 +331,17 @@ Result<ExecutionPlan> build_execution_plan(const format::SdxHeader& header) {
                     "layer " + std::to_string(i) + ": " + layer.status().message());
     }
     account(plan.layers.emplace_back(std::move(layer.value())), plan);
+  }
+  const bool can_go_back = std::ranges::all_of(plan.layers, [](const LayerPlan& layer) {
+    bool can = true;
+    layer.each_block([&](const blocks::Block& b) {
+      const auto fp = b.footprint();
+      can = can && (fp.carry_bytes == 0 || fp.kept_bytes_per_token != 0);
+    });
+    return can;
+  });
+  if (can_go_back && a.final_norm) {  // without a final norm no pass has half inputs
+    plan.draft_rows = std::min(plan.half_input_rows, kMaxDraftRows);
   }
   binder.warn_unused();
   plan.weights_end = binder.end();

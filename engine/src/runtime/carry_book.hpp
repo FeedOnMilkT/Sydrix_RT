@@ -24,6 +24,10 @@ class CarryBook {
   // the pass fails, drop_after(from). That after `also` tokens is not given up for it, provided
   // that there are more than kMinSlots.
   CarrySlots advance(size_t from, size_t to, size_t also = 0);
+  // A pass turned out to be right for its first tokens only: the slot with the state after `from`
+  // tokens, which must be held and be the latest, is now for that after `to`. The caller has it
+  // computed there before any pass reads it.
+  void shorten(size_t from, size_t to);
   // The most tokens, `n` at most, after which the state is held. That after none always is.
   [[nodiscard]] size_t held(size_t n) const;
   // Forgets the states after more than `n` tokens.
