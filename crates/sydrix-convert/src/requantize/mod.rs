@@ -1,8 +1,7 @@
 //! An explicit, lossy second step on a finished `.sdx` file: chosen tensors are quantized to a
 //! smaller dtype and written to a new file, everything else is copied byte for byte. Conversion
-//! from GGUF stays lossless; this exists for a model whose own quantizer left some tensors in a
-//! larger type than the format could have held (e.g. `q8_0` where llama.cpp wanted `q6_k`, which
-//! needs `in % 256 == 0`).
+//! from GGUF stays lossless; this exists for a model that is a little too large for the machine,
+//! e.g. with tensors in `q8_0` where llama.cpp wanted `q6_k`, which needs `in % 256 == 0`.
 //!
 //! The header of the result records what was done in `metadata.requantized`
 //! (sdx-format.md §2.7). Peak memory is one tensor in and one out, whatever the file's size.

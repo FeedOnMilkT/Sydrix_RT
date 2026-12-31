@@ -74,7 +74,7 @@ sydrix convert unsloth/Qwen3.5-4B-GGUF --gguf Qwen3.5-4B-Q4_K_M.gguf \
 
 ### 比作者的文件更小，有损（可选）
 
-转换会原样保留每个张量。如果模型作者把一些张量留在了比格式所需更大的类型里，`sydrix requantize` 会写出第二个文件，把这些张量重新量化；其余张量逐字节照搬。**这会损失精度**：新张量不是作者发布的那份，用之前先看模型的回答（`sydrix smoke`）。目前只有 `q8_0` 到 `q5_0`。
+转换会原样保留每个张量。如果模型对你的 Mac 来说稍大了一点，`sydrix requantize` 会写出第二个文件，把你指定的张量重新量化；其余张量逐字节照搬。**这会损失精度**，而且可能正好在作者想多留精度的地方（llama.cpp 会有意给某些层更多比特）：新张量不是作者发布的那份，用之前先看模型的回答（`sydrix smoke`）。目前只有 `q8_0` 到 `q5_0`。
 
 ```bash
 sydrix requantize mellum2.1-12b-thinking --tensors 'layers.*.ffn.experts.down' \
