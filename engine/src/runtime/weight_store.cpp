@@ -77,7 +77,6 @@ double WeightStore::now() const { return clock_ ? clock_() : core::monotonic_sec
 void WeightStore::used() {
   const double t = now();
   last_used_.store(t, std::memory_order_relaxed);
-  double until = t + kLetGoSeconds;
   if (keeper_ != nullptr) {
     // While it is letting go under pressure the system takes the memory back after its own 9 s; a
     // keeper woken now would only let go again.
@@ -85,11 +84,16 @@ void WeightStore::used() {
       yielded_.store(false, std::memory_order_relaxed);
     }
     if (!yielded_.load(std::memory_order_relaxed)) {
+      reservation_.mark_taken(t + keep_seconds_);
       keeper_->used();
-      until = t + keep_seconds_;
+      // The keeper may let go at any time, also since the mark above, which would then hide its
+      // own. Either it is seen here, or its mark is still to come: the last one is the short one.
+      if (!yielded_.load(std::memory_order_relaxed)) {
+        return;
+      }
     }
   }
-  reservation_.mark_taken(until);
+  reservation_.mark_taken(t + kLetGoSeconds);
 }
 
 bool WeightStore::yield_under_pressure() {

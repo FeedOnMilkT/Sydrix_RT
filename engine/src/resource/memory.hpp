@@ -118,7 +118,8 @@ class Reservation {
   // forward or back. Weights need such a time because MappedFile maps them MAP_SHARED: once macOS
   // lets go of them they are pages of the file cache, which the reading of reclaimable memory
   // contains (ADR-020). Takes no lock, so it may be called for every token; only a change from not
-  // taken to taken tells the ledger's listener.
+  // taken to taken tells the ledger's listener. Of two threads the one whose call comes second sees
+  // everything that the other did before its own.
   void mark_taken(double until = std::numeric_limits<double>::infinity());
 
  private:
