@@ -5,6 +5,7 @@ mod cache;
 mod chat;
 mod check;
 mod memory;
+mod requantize;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -164,6 +165,10 @@ enum Command {
     /// alongside; <quant> is the GGUF quant label in lowercase, e.g. q4_k_m). Float models are
     /// not converted (ADR-004).
     Convert(ConvertArgs),
+    /// Quantize chosen tensors of a converted file to a smaller dtype and write a new file;
+    /// everything else is copied byte for byte. LOSSY, and the one explicit exception to the
+    /// lossless conversion (only q8_0 -> q5_0 exists). Never overwrites; --dry-run shows the plan.
+    Requantize(requantize::Args),
 }
 
 #[derive(clap::Args)]
@@ -465,6 +470,7 @@ fn main() -> anyhow::Result<()> {
             println!("{info:#?}");
         }
         Command::Convert(args) => convert(args)?,
+        Command::Requantize(args) => requantize::run(args)?,
         Command::Check(args) => check::run(args, profile, &options)?,
         Command::Bench(args) => {
             let mut bench_opts = options;
