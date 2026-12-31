@@ -1,5 +1,6 @@
 //! `sydrix` CLI; `sydrix help` lists the commands.
 
+mod add_mtp;
 mod bench;
 mod cache;
 mod chat;
@@ -58,9 +59,10 @@ impl From<AneOpt> for sydrix::AneWeights {
 /// Guessing tokens.
 #[derive(clap::Args, Clone, Copy)]
 struct DraftOpt {
-    /// Guess tokens that repeat the conversation, such as code that is being edited, and check
-    /// several in one pass. The text is the same, but for candidates that are nearly tied. Has no
-    /// effect on models that cannot take back a wrong guess.
+    /// Guess tokens and check several in one pass: those that repeat the conversation, such as code
+    /// that is being edited, and what the MTP block of the model says, if its file has one. The
+    /// text is the same, but for candidates that are nearly tied. Has no effect on models that
+    /// cannot take back a wrong guess.
     #[arg(long)]
     drafts: bool,
 }
@@ -185,6 +187,10 @@ enum Command {
     /// everything else is copied byte for byte. LOSSY, and the one explicit exception to the
     /// lossless conversion (only q8_0 -> q5_0 exists). Never overwrites; --dry-run shows the plan.
     Requantize(requantize::Args),
+    /// Add the MTP block of a GGUF file to a converted model, as a new file: with it, --drafts can
+    /// guess text that the conversation does not contain yet. The model itself is copied byte for
+    /// byte, and its calibration goes with it. Never overwrites.
+    AddMtp(add_mtp::Args),
 }
 
 #[derive(clap::Args)]
@@ -299,14 +305,15 @@ fn main() -> anyhow::Result<()> {
         profile,
         ..Default::default()
     };
-    let worker_options = |ctx, ane: AneOpt, drafts: DraftOpt, cache: cache::CacheOpt| WorkerOptions {
-        profile,
-        max_context: ctx,
-        ane: ane.into(),
-        drafts: drafts.drafts,
-        cache: cache.into(),
-        ..WorkerOptions::default()
-    };
+    let worker_options =
+        |ctx, ane: AneOpt, drafts: DraftOpt, cache: cache::CacheOpt| WorkerOptions {
+            profile,
+            max_context: ctx,
+            ane: ane.into(),
+            drafts: drafts.drafts,
+            cache: cache.into(),
+            ..WorkerOptions::default()
+        };
     match cli.command {
         Command::Run {
             model,
@@ -426,7 +433,7 @@ fn main() -> anyhow::Result<()> {
                 };
                 let plan = rt.estimate_memory(
                     &resolved.sdx,
-                    &sydrix_server::worker::load_options(ane.into()),
+                    &sydrix_server::worker::load_options(ane.into(), drafts.drafts),
                     &sydrix::SessionOptions {
                         max_context: req_ctx,
                         allow_clamp_context: allow_clamp,
@@ -491,6 +498,7 @@ fn main() -> anyhow::Result<()> {
         }
         Command::Convert(args) => convert(args)?,
         Command::Requantize(args) => requantize::run(args)?,
+        Command::AddMtp(args) => add_mtp::run(args)?,
         Command::Check(args) => check::run(args, profile, &options)?,
         Command::Bench(args) => {
             let mut bench_opts = options;

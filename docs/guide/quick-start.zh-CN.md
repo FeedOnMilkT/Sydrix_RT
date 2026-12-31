@@ -72,6 +72,17 @@ sydrix convert unsloth/Qwen3.5-4B-GGUF --gguf Qwen3.5-4B-Q4_K_M.gguf \
 
 其他模型先问一遍：`sydrix check <文件.gguf> --tokenizer-from <仓库>` 会说明能不能跑、占多少内存、还缺什么。
 
+### 加上 MTP 块，给 `--drafts` 用（可选）
+
+`sydrix serve … --drafts`（[serving.zh-CN.md](serving.zh-CN.md)）猜的是对话里已经有的文字。Qwen3.5 训练时还带了一个预测后面几个 token 的块（多 token 预测，MTP），新写的文字也能猜，但大多数 GGUF 文件没有带上它。`sydrix add-mtp` 从带有它的文件里只取这个块：
+
+```bash
+uvx --from huggingface_hub hf download unsloth/Qwen3.5-4B-MTP-GGUF Qwen3.5-4B-Q4_K_M.gguf --local-dir /tmp/qwen-mtp
+sydrix add-mtp qwen3.5-4b --gguf /tmp/qwen-mtp/Qwen3.5-4B-Q4_K_M.gguf
+```
+
+它写出 `~/.sydrix/models/qwen3.5-4b/q4_k_m_mtp.sdx`，之后默认用这个文件。模型本身逐字节照搬，所以回答不变，已有的校准也一起带过去。这个块多占 81 MB，只有用 `--drafts` 时才加载。之后 GGUF 文件和 `q4_k_m.sdx` 都不再需要。
+
 ### 比作者的文件更小，有损（可选）
 
 转换会原样保留每个张量。如果模型对你的 Mac 来说稍大了一点，`sydrix requantize` 会写出第二个文件，把你指定的张量重新量化；其余张量逐字节照搬。**这会损失精度**，而且可能正好在作者想多留精度的地方（llama.cpp 会有意给某些层更多比特）：新张量不是作者发布的那份，用之前先看模型的回答（`sydrix smoke`）。目前只有 `q8_0` 到 `q5_0`。

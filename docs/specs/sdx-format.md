@@ -10,7 +10,7 @@ summary: "Sydrix 自有权重格式 v1：16 字节前导 + JSON 头 + 64 KiB 对
 
 # `.sdx` 权重文件格式 v1
 
-> 实现：写入 `crates/sydrix-format/src/sdx.rs`（`write_streaming`，由 `sydrix convert` 和 `sydrix requantize` 调用）；读取 `engine/src/format/sdx_file.cpp`（`inspect_sdx` 只查前导，`read_sdx_header` 按 §2.6 解析并校验 JSON 头）。跨语言往返测试：`crates/sydrix/tests/cross_language.rs`。
+> 实现：写入 `crates/sydrix-format/src/sdx.rs`（`write_streaming`，由 `sydrix convert`、`sydrix requantize` 和 `sydrix add-mtp` 调用）；读取 `engine/src/format/sdx_file.cpp`（`inspect_sdx` 只查前导，`read_sdx_header` 按 §2.6 解析并校验 JSON 头）。跨语言往返测试：`crates/sydrix/tests/cross_language.rs`。
 
 ## 1. 布局（全部小端）
 

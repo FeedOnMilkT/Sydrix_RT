@@ -72,6 +72,17 @@ The result is `~/.sydrix/models/qwen3.5-4b/q4_k_m.sdx`. After that, the GGUF fil
 
 For any other model, ask first: `sydrix check <file.gguf> --tokenizer-from <repository>` says whether it can run, how much memory it takes, and what is missing.
 
+### With the MTP block, for `--drafts` (optional)
+
+`sydrix serve … --drafts` ([serving.md](serving.md)) guesses tokens that the conversation contains already. Qwen3.5 was also trained with a block that predicts its next tokens (multi-token prediction, MTP), which guesses new text as well, but most GGUF files leave it out. `sydrix add-mtp` takes the block, and nothing else, from a file that has it:
+
+```bash
+uvx --from huggingface_hub hf download unsloth/Qwen3.5-4B-MTP-GGUF Qwen3.5-4B-Q4_K_M.gguf --local-dir /tmp/qwen-mtp
+sydrix add-mtp qwen3.5-4b --gguf /tmp/qwen-mtp/Qwen3.5-4B-Q4_K_M.gguf
+```
+
+This writes `~/.sydrix/models/qwen3.5-4b/q4_k_m_mtp.sdx`, which is used by default from then on. The model itself is copied byte for byte, so its answers stay the same and an existing calibration goes with it. The block adds 81 MB, which are loaded only with `--drafts`. After that, neither the GGUF file nor `q4_k_m.sdx` is needed.
+
 ### Smaller than the makers' file, with a loss (optional)
 
 Conversion keeps every tensor as it was. If a model is a little too large for your Mac, `sydrix requantize` writes a second file in which the tensors you name are quantized again; every other tensor is copied byte for byte. **This loses precision**, perhaps where the makers wanted more of it (llama.cpp gives some layers more bits on purpose): the new tensors are not what they shipped, so see what the model answers (`sydrix smoke`) before you rely on it. Only `q8_0` to `q5_0` exists.

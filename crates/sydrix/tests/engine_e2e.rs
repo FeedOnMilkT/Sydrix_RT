@@ -536,7 +536,10 @@ fn generate_matches_decode_through_the_engine() -> TestResult {
     assert_eq!(tokens, want);
     assert_eq!(generated.finish, FinishReason::ContextFull);
     let drafts = a.drafts()?;
-    assert!(drafts.right > 0 && drafts.right <= drafts.tried, "{drafts:?}");
+    assert!(
+        drafts.right > 0 && drafts.right <= drafts.tried,
+        "{drafts:?}"
+    );
     assert!(drafts.passes < tokens.len() as u64, "{drafts:?}");
 
     // Invalid sampling parameters are an error and leave the session alone.
