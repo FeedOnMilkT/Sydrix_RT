@@ -66,7 +66,7 @@ pub fn items(ask: &Ask, options: &sydrix::RuntimeOptions) -> Vec<Item> {
     };
     let plan = runtime.estimate_memory(
         ask.sdx,
-        &sydrix_server::worker::load_options(ask.ane),
+        &sydrix_server::worker::load_options(ask.ane, false),
         &sydrix::SessionOptions {
             max_context: ask.context,
             allow_clamp_context: ask.allow_clamp,

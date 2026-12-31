@@ -8,7 +8,9 @@ id = "qwen3.5-4b"
 # it there (`<think>\n\n</think>\n\n`) when it is off, and writes tool calls as
 # <tool_call><function=name><parameter=key>value</parameter></function></tool_call>.
 chat_format = "function_xml"
-default_quant = "q4_k_m"
+# The file with the MTP block, for `--drafts`; `sydrix add-mtp` makes it from q4_k_m, which is used
+# while the other is not there. The layers of the two are the same.
+default_quant = "q4_k_m_mtp"
 
 # Sampling: the model page's recipes for thinking mode. The general one is temperature 1.0 with
 # presence_penalty 1.5, which the engine does not have (only repetition_penalty), so this is the

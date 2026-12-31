@@ -16,6 +16,9 @@ use crate::session::{Session, SessionOptions};
 pub struct LoadOptions {
     /// Hash every tensor (xxh64) against the header; slow.
     pub verify_checksums: bool,
+    /// Load the MTP block of the file, if it has one, for the drafts of the sessions
+    /// (`SessionOptions::drafts`). It takes memory like the other weights.
+    pub draft_head: bool,
     /// Sharing prefill with the Neural Engine.
     pub ane: AneWeights,
     /// Calibration of this model (default: `$SYDRIX_HOME/calib/<chip>/<model-id>`).
@@ -32,6 +35,9 @@ impl LoadOptions {
         unsafe { sys::sdx_load_options_init(&mut opts) };
         if self.verify_checksums {
             opts.flags |= sys::SDX_LOAD_VERIFY_CHECKSUMS;
+        }
+        if self.draft_head {
+            opts.flags |= sys::SDX_LOAD_DRAFT_HEAD;
         }
         opts.ane_weights = self.ane.to_sys();
         let calib_dir = self.calib_dir.as_deref().map(path_to_cstring).transpose()?;

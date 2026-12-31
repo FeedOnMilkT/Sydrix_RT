@@ -239,7 +239,8 @@ pub struct WorkerOptions {
     pub memory_wait_seconds: u32,
     /// Sharing prefill with the Neural Engine.
     pub ane: sydrix::AneWeights,
-    /// Guess tokens that repeat the context (`sydrix::SessionOptions::drafts`).
+    /// Guess tokens, from the context and with the model's MTP block if its file has one
+    /// (`sydrix::SessionOptions::drafts`, `sydrix::LoadOptions::draft_head`).
     pub drafts: bool,
     /// Keeps the state of idle sessions on disk; `None` creates no files and no thread.
     pub cache: Option<CacheOptions>,
@@ -249,9 +250,10 @@ pub struct WorkerOptions {
 
 /// What `serve` and `run` load every model with, and what `sydrix mem` has to ask about to
 /// estimate the same load.
-pub fn load_options(ane: sydrix::AneWeights) -> LoadOptions {
+pub fn load_options(ane: sydrix::AneWeights, drafts: bool) -> LoadOptions {
     LoadOptions {
         ane,
+        draft_head: drafts,
         ..LoadOptions::default()
     }
 }
@@ -279,7 +281,7 @@ impl Worker {
                 squeeze_mib: model.card.profiles.get(options.profile).squeeze_mib,
                 ..RuntimeOptions::default()
             },
-            load: load_options(options.ane),
+            load: load_options(options.ane, options.drafts),
             session: SessionOptions {
                 max_context: requested_context,
                 allow_clamp_context: allow_clamp,
@@ -1274,7 +1276,7 @@ mod tests {
         let weights = Runtime::new(&RuntimeOptions::default())?
             .estimate_memory(
                 &model.sdx,
-                &load_options(sydrix::AneWeights::default()),
+                &load_options(sydrix::AneWeights::default(), false),
                 &SessionOptions::default(),
             )?
             .weight_bytes;

@@ -49,7 +49,7 @@ fn dtype(name: &str) -> anyhow::Result<Dtype> {
 }
 
 /// `<quant>.sdx` next to the file it is made from.
-fn named_like(sdx: &Path, quant: &str) -> anyhow::Result<PathBuf> {
+pub(crate) fn named_like(sdx: &Path, quant: &str) -> anyhow::Result<PathBuf> {
     let ok = !quant.is_empty()
         && quant
             .chars()
