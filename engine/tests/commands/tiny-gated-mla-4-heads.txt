@@ -66,52 +66,52 @@
     k_embed_q8_0 16x5x1 threads by 16x1x1
 0 concurrent timed encoder: rmsnorm
     k_rmsnorm 5x1x1 groups by 64x1x1
-0 concurrent timed encoder: k_gemm_q8_0
-    k_gemm_q8_0:1=548:2=256:3=548:7=256:11=256:12=1:10=1 1x9x1 groups by 128x1x1
+0 concurrent timed encoder: k_gemm_few_q8_0
+    k_gemm_few_q8_0:1=548:2=256:3=548:7=256:11=256:12=1 18x1x1 groups by 128x1x1
 0 concurrent timed encoder: latent_prep
     k_latent_prep 5x1x1 groups by 32x1x1
-0 concurrent timed encoder: k_gemm_q8_0
-    k_gemm_q8_0:1=256:2=256:3=256:7=256:11=256:12=1:10=1 1x4x1 groups by 128x1x1
-0 concurrent timed encoder: k_gemm_q8_0
-    k_gemm_q8_0:1=256:2=32:3=1024:7=32:11=256:12=4:10=1 1x4x4 groups by 128x1x1
+0 concurrent timed encoder: k_gemm_few_q8_0
+    k_gemm_few_q8_0:1=256:2=256:3=256:7=256:11=256:12=1 8x1x1 groups by 128x1x1
+0 concurrent timed encoder: k_gemm_few_q8_0
+    k_gemm_few_q8_0:1=256:2=32:3=1024:7=32:11=256:12=4 8x4x1 groups by 128x1x1
 0 concurrent timed encoder: latent_queries
     k_latent_queries 272x32x1 threads by 256x1x1
 0 concurrent timed encoder: latent_attention
     k_latent_attention_few_32 1x2x1 groups by 128x1x1
 0 concurrent timed encoder: latent_merge
     k_latent_merge 16x20x1 groups by 32x1x1
-0 concurrent timed encoder: k_gemm_q8_0
-    k_gemm_q8_0:1=128:2=256:3=512:7=256:11=1024:12=4:10=1 1x2x4 groups by 128x1x1
-0 concurrent timed encoder: k_gemm_q8_0
-    k_gemm_q8_0:1=256:2=512:3=256:7=512:11=512:12=1:10=1 1x4x1 groups by 128x1x1
+0 concurrent timed encoder: k_gemm_few_q8_0
+    k_gemm_few_q8_0:1=128:2=256:3=512:7=256:11=1024:12=4 4x4x1 groups by 128x1x1
+0 concurrent timed encoder: k_gemm_few_q8_0
+    k_gemm_few_q8_0:1=256:2=512:3=256:7=512:11=512:12=1 8x1x1 groups by 128x1x1
 0 concurrent timed encoder: add_rmsnorm
     k_add_rmsnorm 5x1x1 groups by 64x1x1
-0 concurrent timed encoder: k_gemm_q8_0
-    k_gemm_q8_0:1=1024:2=256:3=1024:7=256:11=256:12=1:10=1 1x16x1 groups by 128x1x1
+0 concurrent timed encoder: k_gemm_few_q8_0
+    k_gemm_few_q8_0:1=1024:2=256:3=1024:7=256:11=256:12=1 32x1x1 groups by 128x1x1
 0 concurrent timed encoder: swiglu
     k_swiglu_f32 512x5x1 threads by 256x1x1
-0 concurrent timed encoder: k_gemm_q8_0
-    k_gemm_q8_0:1=256:2=512:3=256:7=512:11=512:12=1:10=1 1x4x1 groups by 128x1x1
+0 concurrent timed encoder: k_gemm_few_q8_0
+    k_gemm_few_q8_0:1=256:2=512:3=256:7=512:11=512:12=1 8x1x1 groups by 128x1x1
 0 concurrent timed encoder: add_rmsnorm
     k_add_rmsnorm 5x1x1 groups by 64x1x1
-0 concurrent timed encoder: k_gemm_q8_0
-    k_gemm_q8_0:1=548:2=256:3=548:7=256:11=256:12=1:10=1 1x9x1 groups by 128x1x1
+0 concurrent timed encoder: k_gemm_few_q8_0
+    k_gemm_few_q8_0:1=548:2=256:3=548:7=256:11=256:12=1 18x1x1 groups by 128x1x1
 0 concurrent timed encoder: latent_prep
     k_latent_prep 5x1x1 groups by 32x1x1
-0 concurrent timed encoder: k_gemm_q8_0
-    k_gemm_q8_0:1=256:2=256:3=256:7=256:11=256:12=1:10=1 1x4x1 groups by 128x1x1
-0 concurrent timed encoder: k_gemm_q8_0
-    k_gemm_q8_0:1=256:2=32:3=1024:7=32:11=256:12=4:10=1 1x4x4 groups by 128x1x1
+0 concurrent timed encoder: k_gemm_few_q8_0
+    k_gemm_few_q8_0:1=256:2=256:3=256:7=256:11=256:12=1 8x1x1 groups by 128x1x1
+0 concurrent timed encoder: k_gemm_few_q8_0
+    k_gemm_few_q8_0:1=256:2=32:3=1024:7=32:11=256:12=4 8x4x1 groups by 128x1x1
 0 concurrent timed encoder: latent_queries
     k_latent_queries 272x32x1 threads by 256x1x1
 0 concurrent timed encoder: latent_attention
     k_latent_attention_few_32 1x2x1 groups by 128x1x1
 0 concurrent timed encoder: latent_merge
     k_latent_merge 16x20x1 groups by 32x1x1
-0 concurrent timed encoder: k_gemm_q8_0
-    k_gemm_q8_0:1=128:2=256:3=512:7=256:11=1024:12=4:10=1 1x2x4 groups by 128x1x1
-0 concurrent timed encoder: k_gemm_q8_0
-    k_gemm_q8_0:1=256:2=512:3=256:7=512:11=512:12=1:10=1 1x4x1 groups by 128x1x1
+0 concurrent timed encoder: k_gemm_few_q8_0
+    k_gemm_few_q8_0:1=128:2=256:3=512:7=256:11=1024:12=4 4x4x1 groups by 128x1x1
+0 concurrent timed encoder: k_gemm_few_q8_0
+    k_gemm_few_q8_0:1=256:2=512:3=256:7=512:11=512:12=1 8x1x1 groups by 128x1x1
 0 concurrent timed encoder: add_rmsnorm
     k_add_rmsnorm 1x1x1 groups by 64x1x1
 0 concurrent timed encoder: k_gemv_q8_0
