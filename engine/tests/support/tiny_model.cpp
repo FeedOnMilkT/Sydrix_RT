@@ -1,5 +1,6 @@
 #include "support/tiny_model.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
 #include <fstream>
@@ -72,13 +73,18 @@ json tiny_arch(const TinyConfig& c) {
                             {"groups_used", (c.expert_groups + 1) / 2}});
     }
   }
+  json gqa = {{"kind", "gqa"},          {"n_heads", c.n_heads}, {"n_kv_heads", c.n_kv_heads},
+              {"head_dim", c.head_dim}, {"qk_norm", c.qk_norm}, {"bias", c.bias}};
+  if (c.output_gate) {
+    gqa["output_gate"] = true;
+  }
+  json mtp = nullptr;
+  if (c.mtp) {
+    mtp = {{"layers", json::array({{{"mixer", gqa}, {"ffn", ffn}}})}};
+  }
   json pattern = json::array();
   for (uint32_t i = 0; i < c.n_layers; ++i) {
-    json mixer = {{"kind", "gqa"},          {"n_heads", c.n_heads}, {"n_kv_heads", c.n_kv_heads},
-                  {"head_dim", c.head_dim}, {"qk_norm", c.qk_norm}, {"bias", c.bias}};
-    if (c.output_gate) {
-      mixer["output_gate"] = true;
-    }
+    json mixer = gqa;
     const std::string& kind = c.mixers[i % c.mixers.size()];
     if (kind == "kda") {
       mixer = {{"kind", kind},
@@ -144,7 +150,7 @@ json tiny_arch(const TinyConfig& c) {
       {"rope", rope},
       {"layers", {{"pattern", pattern}, {"repeat", 1}}},
       {"final_norm", true},
-      {"heads", {{"mtp", nullptr}}},
+      {"heads", {{"mtp", mtp}}},
       {"activation_dtype", "f32"},
   };
 }
@@ -173,10 +179,9 @@ std::vector<TinyTensor> tiny_tensors(const TinyConfig& c) {
     out.push_back({name, shape, random(shape, lo, hi), dtype.value_or(c.matrix_dtype)});
   };
   add("tok_embd", {c.vocab, H}, -1.0F, 1.0F, c.head_dtype);
-  for (uint32_t i = 0; i < c.n_layers; ++i) {
-    const std::string p = "layers." + std::to_string(i) + ".";
+  const auto add_layer = [&](const std::string& p, const std::string& kind) {
     add(p + "attn_norm", {H}, 0.8F, 1.2F);
-    if (const std::string& kind = c.mixers[i % c.mixers.size()]; kind != "gqa") {
+    if (kind != "gqa") {
       const uint64_t n = c.n_heads;
       if (kind == "kda") {
         const uint64_t width = n * kTinyDeltaHeadDim;
@@ -263,12 +268,41 @@ std::vector<TinyTensor> tiny_tensors(const TinyConfig& c) {
       add(p + "ffn.experts.gate_up", {stacked * 2 * c.intermediate, H}, -0.25F, 0.25F);
       add(p + "ffn.experts.down", {stacked * H, c.intermediate}, -0.15F, 0.15F, c.down_dtype);
     }
+  };
+  for (uint32_t i = 0; i < c.n_layers; ++i) {
+    add_layer("layers." + std::to_string(i) + ".", c.mixers[i % c.mixers.size()]);
   }
   add("output_norm", {H}, 0.8F, 1.2F);
   if (!c.tie_embeddings) {
     add("lm_head", {c.vocab, H}, -0.3F, 0.3F, c.head_dtype);
   }
   drop_missing_parts(c, out);
+  if (c.mtp) {
+    add("mtp.0.enorm", {H}, 0.8F, 1.2F);
+    add("mtp.0.hnorm", {H}, 0.8F, 1.2F);
+    add("mtp.0.eh_proj", {H, 2 * H}, -0.15F, 0.15F);
+    add("mtp.0.norm", {H}, 0.8F, 1.2F);
+    add_layer("mtp.0.", "gqa");
+  }
+  if (c.mtp_mostly_right) {
+    for (auto& t : out) {
+      if (t.name.ends_with("attn.o") || t.name.ends_with("ffn.down")) {
+        std::ranges::for_each(t.values, [](float& v) { v *= 0.1F; });
+      } else if (t.name == "lm_head") {
+        std::ranges::for_each(t.values, [](float& v) { v *= 4.0F; });
+      } else if (t.name == "mtp.0.enorm") {
+        std::ranges::fill(t.values, 1.0F);
+      } else if (t.name == "mtp.0.norm") {
+        t.values = std::ranges::find(out, "output_norm", &TinyTensor::name)->values;
+      } else if (t.name == "mtp.0.eh_proj") {
+        for (uint64_t row = 0; row < H; ++row) {
+          for (uint64_t col = 0; col < 2 * H; ++col) {
+            t.values[row * 2 * H + col] = row == col ? 1.0F : 0.0F;
+          }
+        }
+      }
+    }
+  }
   return out;
 }
 

@@ -99,6 +99,34 @@ TEST_CASE("command log: passes with guesses") {
   record.check();
 }
 
+// The guesses of the MTP block, at the start of the passes that run them.
+TEST_CASE("command log: passes with guesses of the draft head") {
+  TinyConfig c = sydrix::test::wide_tiny();
+  c.mixers = {"gated_delta_net", "gqa"};
+  c.context_length = 1024;
+  c.mtp = true;
+  c.mtp_mostly_right = true;
+  auto fx = load_tiny(c, "commands-draft-head.sdx");
+  if (!fx) {
+    SKIP("GPU runtime / metallib unavailable");
+  }
+  sydrix::runtime::SessionOptions options;
+  options.max_context = 256;
+  options.drafts = true;
+  auto created = sydrix::runtime::Session::create(*fx->model, options);
+  REQUIRE(created.is_ok());
+  auto& session = *created.value();
+  REQUIRE(session.prefill(token_seq(40, c.vocab, 3)).is_ok());
+  session.set_draft_source([](auto, auto) { return 0U; });
+  CommandRecord record(*fx->runtime, "draft-head");
+  record.add("8 tokens", [&] {
+    sydrix::runtime::GenerateResult result;
+    CHECK(session.generate({.max_tokens = 8}, {}, result).is_ok());
+  });
+  CHECK(session.draft_stats().head_tried > 0);
+  record.check();
+}
+
 // The kernels for a single token on many keys, for each width of heads that they are made for.
 TEST_CASE("command log: a token on a long context") {
   for (const uint32_t head_dim : {128U, 256U}) {

@@ -63,7 +63,7 @@ Result<ModelSource> find_model(const Runtime& runtime, const std::filesystem::pa
     source.schedule = *options.schedule;
     source.schedule_file.clear();
   }
-  auto plan = build_execution_plan(source.header);
+  auto plan = build_execution_plan(source.header, options.draft_head);
   if (!plan.is_ok()) {
     return plan.status();
   }

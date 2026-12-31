@@ -1,6 +1,7 @@
 #include "runtime/state_layout.hpp"
 
 #include <algorithm>
+#include <limits>
 
 #include "common/sdx_params_attention.h"
 #include "common/sdx_shared.h"
@@ -52,6 +53,13 @@ LayerStateLayout state_layout(const LayerPlan& layer, const StateShape& shape) {
   out.carry_stride = (carry + kCarryAlign - 1) / kCarryAlign * kCarryAlign;
   out.bytes = out.carry_offset + out.carry_stride * shape.carry_slots;
   return out;
+}
+
+LayerStateLayout draft_head_layout(const DraftHead& head, const StateShape& shape) {
+  return state_layout(head.layer, {.max_ctx = std::numeric_limits<uint32_t>::max() - 7,
+                                   .max_rows = shape.draft_rows,
+                                   .rewind = 0,
+                                   .carry_slots = 0});
 }
 
 }  // namespace sydrix::runtime

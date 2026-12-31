@@ -222,6 +222,32 @@ std::vector<float> ffn_forward(const blocks::Block& block, const std::vector<flo
   return matmul(ref::swiglu(gu, T, I), T, I, base, dense.weights().down, H);
 }
 
+// x += block(norm(x))
+std::vector<float> add_step(std::vector<float>& x, const WeightRef& norm,
+                            const core::ArchDescriptor& a, const uint8_t* base,
+                            const auto& forward) {
+  std::vector<float> xn = x;
+  ref::rmsnorm_rows(xn, x.size() / a.hidden, a.hidden, a.hidden, load(base, norm), a.norm.eps,
+                    a.norm.offset);
+  auto delta = forward(xn);
+  for (size_t i = 0; i < x.size(); ++i) {
+    x[i] += delta[i];
+  }
+  return delta;
+}
+
+std::vector<float> embeddings(const runtime::ExecutionPlan& plan, const uint8_t* base,
+                              std::span<const int32_t> tokens) {
+  const size_t H = plan.arch.hidden;
+  const auto emb = load(base, plan.tok_embd, static_cast<size_t>(plan.arch.vocab_size) * H);
+  std::vector<float> x;
+  for (const int32_t t : tokens) {
+    const auto row = emb.begin() + static_cast<ptrdiff_t>(static_cast<size_t>(t) * H);
+    x.insert(x.end(), row, row + static_cast<ptrdiff_t>(H));
+  }
+  return x;
+}
+
 }  // namespace
 
 RefOutput ref_forward(const runtime::ExecutionPlan& plan, const uint8_t* base,
@@ -231,15 +257,7 @@ RefOutput ref_forward(const runtime::ExecutionPlan& plan, const uint8_t* base,
   const size_t H = a.hidden;
   RefOutput out;
 
-  std::vector<float> x(T * H);
-  {
-    const auto emb = load(base, plan.tok_embd, static_cast<size_t>(a.vocab_size) * H);
-    for (size_t t = 0; t < T; ++t) {
-      for (size_t i = 0; i < H; ++i) {
-        x[t * H + i] = emb[static_cast<size_t>(tokens[t]) * H + i];
-      }
-    }
-  }
+  std::vector<float> x = embeddings(plan, base, tokens);
   if (want_taps) {
     out.taps["embd"] = x;
   }
@@ -250,12 +268,8 @@ RefOutput ref_forward(const runtime::ExecutionPlan& plan, const uint8_t* base,
     // x += block(norm(x)) for each sub-block the layer has.
     const auto step = [&](const blocks::Block& block, const WeightRef& norm, const char* tap,
                           const auto& forward) {
-      std::vector<float> xn = x;
-      ref::rmsnorm_rows(xn, T, H, H, load(base, norm), a.norm.eps, a.norm.offset);
-      const auto delta = forward(block, xn);
-      for (size_t i = 0; i < x.size(); ++i) {
-        x[i] += delta[i];
-      }
+      const auto delta =
+          add_step(x, norm, a, base, [&](const auto& xn) { return forward(block, xn); });
       if (want_taps) {
         out.taps[prefix + tap] = delta;
       }
@@ -281,6 +295,40 @@ RefOutput ref_forward(const runtime::ExecutionPlan& plan, const uint8_t* base,
     }
   }
   out.logits = matmul(x, T, H, base, plan.lm_head, a.vocab_size);
+  return out;
+}
+
+RefGuesses ref_draft_head(const runtime::ExecutionPlan& plan, const uint8_t* base,
+                          std::span<const float> hidden, std::span<const int32_t> next) {
+  const auto& a = plan.arch;
+  const auto& head = *plan.draft_head;
+  const size_t T = next.size();
+  const size_t H = a.hidden;
+  const auto norm = [&](std::vector<float>& x, const WeightRef& w) {
+    ref::rmsnorm_rows(x, T, H, H, load(base, w), a.norm.eps, a.norm.offset);
+  };
+  auto e = embeddings(plan, base, next);
+  std::vector<float> h(hidden.begin(), hidden.end());
+  norm(e, head.embd_norm);
+  norm(h, head.hidden_norm);
+  std::vector<float> both(2 * T * H);
+  for (size_t t = 0; t < T; ++t) {
+    std::copy_n(&e[t * H], H, &both[2 * t * H]);
+    std::copy_n(&h[t * H], H, &both[(2 * t + 1) * H]);
+  }
+  RefGuesses out;
+  auto& x = out.hidden;
+  x = matmul(both, T, 2 * H, base, head.proj, H);
+  add_step(x, head.layer.attn_norm, a, base,
+           [&](const auto& xn) { return mixer_forward(*head.layer.mixer, xn, T, a, base); });
+  add_step(x, head.layer.ffn_norm, a, base,
+           [&](const auto& xn) { return ffn_forward(*head.layer.ffn, xn, T, H, base); });
+  norm(x, head.norm);
+  const auto all = matmul(x, T, H, base, plan.lm_head, a.vocab_size);
+  for (size_t t = 0; t < T; ++t) {  // those of the first tokens
+    const auto row = all.begin() + static_cast<ptrdiff_t>(t * a.vocab_size);
+    out.logits.insert(out.logits.end(), row, row + head.vocab);
+  }
   return out;
 }
 

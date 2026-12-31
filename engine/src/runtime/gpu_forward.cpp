@@ -331,8 +331,7 @@ class GpuForward::Lane {
     if (!pass_.keeps || bytes(ffn ? L.ffn : L.mixer) == 0) {
       return {};
     }
-    return BufView{s_.kept}.bytes_at(s_.draft_rows *
-                                     (L.kept_offset + (ffn ? bytes(L.mixer) : 0)));
+    return BufView{s_.kept}.bytes_at(s_.draft_rows * (L.kept_offset + (ffn ? bytes(L.mixer) : 0)));
   }
 
   // xn = norm(x) for the rows from `skip` on, after the add of what the step before left in `out`
@@ -473,7 +472,8 @@ Status GpuForward::submit_sampled(const GpuState& s, const SampledStep& step, ui
 Status GpuForward::submit(const GpuState& s, const DraftPass& pass, uint32_t layers_per_cb,
                           PendingCbs& out) const {
   if (pass.rows > s.draft_rows || pass.rewind.rows > s.draft_rows ||
-      pass.pos0 + pass.rows > s.max_ctx || (pass.rows != 0 && pass.draws.size() > pass.rows)) {
+      pass.pos0 + pass.rows > s.max_ctx || (pass.rows != 0 && pass.draws.size() > pass.rows) ||
+      (pass.head.rows != 0 && (!plan_.draft_head || pass.head.rows > s.draft_rows))) {
     return {Code::kInternal, "GpuForward::submit: rows/positions exceed the StatePool"};
   }
   AutoreleaseScope pool;  // the command buffers are autoreleased; `out` retains them
@@ -482,11 +482,14 @@ Status GpuForward::submit(const GpuState& s, const DraftPass& pass, uint32_t lay
                                       .log = gpu_.command_log()});
   MetalOps ops(stream, kernels_, weights_, plan_.arch.final_norm);
   if (const auto& back = pass.rewind; back.rows != 0) {
-    Lane lane(plan_, s, {.rows = back.rows}, {.pos0 = back.pos0, .carry = back.carry, .keeps = true},
-              {}, stream, ops, nullptr);
+    Lane lane(plan_, s, {.rows = back.rows},
+              {.pos0 = back.pos0, .carry = back.carry, .keeps = true}, {}, stream, ops, nullptr);
     for (uint32_t li = 0; li < plan_.layers.size(); ++li) {
       lane.replay(li);
     }
+  }
+  if (pass.head.rows != 0) {
+    encode_guesses(stream, ops, s, pass);
   }
   Status st = Status::ok();
   if (pass.rows != 0) {
@@ -500,6 +503,63 @@ Status GpuForward::submit(const GpuState& s, const DraftPass& pass, uint32_t lay
   }
   stream.submit(out);
   return st;
+}
+
+// arch-descriptor.md §4.1, for a few rows and then for one after another.
+void GpuForward::encode_guesses(CommandStream& stream, MetalOps& ops, const GpuState& s,
+                                const DraftPass& pass) const {
+  const DraftHead& head = *plan_.draft_head;
+  const LayerPlan& layer = head.layer;
+  const DraftHeadState& own = s.draft_head;
+  const uint32_t H = plan_.arch.hidden;
+  const NormSpec norm{plan_.arch.norm.eps, plan_.arch.norm.offset};
+  const BufView x{own.x};
+  const BufView hidden{own.hidden};
+  const BufView xn{s.xn};
+  MetalOps f32(stream, kernels_, weights_);  // for what is not a matmul input
+  const auto io = [&](const BlockState& block, uint32_t rows, uint32_t pos0, BufView out) {
+    return blocks::BlockIo{.in = xn,
+                           .out = out,
+                           .scratch = {s.scratch},
+                           .state = BufView{own.layer.buffer}.bytes_at(block.offset),
+                           .rope_inv_freq = BufView{s.rope_inv_freq}.f32_at(layer.rope_offset),
+                           .rows = rows,
+                           .pos0 = pos0,
+                           .state_capacity = block.capacity};
+  };
+
+  f32.rmsnorm({s.x}, hidden, plan_.output_norm, norm, pass.head.rows, H);
+  BufView tokens{own.tokens};
+  uint32_t rows = pass.head.rows;
+  uint32_t pos0 = pass.head.pos0;
+  for (uint32_t guess = 1; guess < pass.rows; ++guess) {
+    ops.embed(tokens, plan_.tok_embd, plan_.arch.vocab_size, x, rows, H);
+    for (uint64_t r = 0; r < rows; ++r) {
+      ops.rmsnorm(x.f32_at(r * H), ops.input_at({own.in}, 2 * r * H), head.embd_norm, norm, 1, H);
+      ops.rmsnorm(hidden.f32_at(r * H), ops.input_at({own.in}, (2 * r + 1) * H), head.hidden_norm,
+                  norm, 1, H);
+    }
+    ops.matmul({own.in}, head.proj, x, rows, H, 2 * H);
+    ops.rmsnorm(x, xn, layer.attn_norm, norm, rows, H);
+    layer.mixer->encode(ops, io(own.layer.layout.mixer, rows, pos0, {s.block_out}));
+
+    // Nobody asks what follows the rows before the last.
+    const uint64_t last = uint64_t{rows - 1} * H;
+    const BufView x1 = x.f32_at(last);
+    const BufView out1 = BufView{s.block_out}.f32_at(last);
+    ops.add_rmsnorm(x1, out1, xn, layer.ffn_norm, norm, 1, H);
+    layer.ffn->encode(ops, io(own.layer.layout.ffn, 1, pos0 + rows - 1, out1));
+    ops.add_rmsnorm(x1, out1, xn, head.norm, norm, 1, H);
+    if (guess + 1 < pass.rows) {
+      f32.rmsnorm(x1, hidden, head.norm, norm, 1, H);
+    }
+    ops.matmul(xn, head.lm_head, {own.logits}, 1, head.vocab, H);
+    const BufView guessed = pass.tokens.bytes_at(guess * sizeof(int32_t));
+    ops.sample({own.logits}, {s.sample_scratch}, guessed, {.vocab = head.vocab, .k = 1});
+    tokens = guessed;
+    pos0 += rows;
+    rows = 1;
+  }
 }
 
 Status GpuForward::encode(CommandStream& stream, MetalOps& ops, const GpuState& s, uint32_t rows,

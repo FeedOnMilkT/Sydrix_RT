@@ -48,6 +48,28 @@ inline constexpr uint32_t kMaxPrefillRows = 1024;
 // than it saves: 1.35x with two and 1.34x with three on the replies of an agent (ADR-025).
 inline constexpr uint32_t kMaxDraftRows = 3;
 
+// The model's own block for guessing: from the output of the last layer for a token and the token
+// after it, it says which one follows that (arch-descriptor.md §4.1). One layer instead of all, so
+// it is cheap and sometimes wrong, and only used for drafts (ADR-026). Everything it keeps is made
+// to be cheap as well, since an error costs time and never changes the text.
+struct DraftHead {
+  // What its attention sees: the last tokens that it was run for, and not those of the prompt.
+  // Seeing the prompt too makes 2 to 3 guesses in 100 more right, but it takes a KV cache of the
+  // whole context and the prompt has to be run.
+  static constexpr uint32_t kWindow = 1024;
+  // It chooses among the first tokens of the vocabulary, which are the frequent ones: a tokenizer
+  // numbers its merges in the order in which it made them. The matrix is most of what a guess
+  // reads, and with half of it Qwen3.5-4B still gets 96 of the 100 guesses right that it would with
+  // all.
+  static constexpr uint32_t kVocab = 131072;
+
+  format::WeightRef embd_norm, hidden_norm, norm;
+  format::MatrixRef proj;  // [hidden, 2 * hidden]
+  LayerPlan layer;
+  format::MatrixRef lm_head;  // the first `vocab` rows of the model's
+  uint32_t vocab = 0;
+};
+
 // Fixed at load time: Blocks created from the ArchDescriptor, every
 // weight bound to its place in the file, and the sizes StatePool needs (summed / maxed over the
 // Blocks' footprints). The GPU runs all of it; prefill may leave matrix products to the Neural
@@ -61,7 +83,7 @@ struct ExecutionPlan {
   backends::metal::KernelNeeds kernels;  // of the matrices above and of the Blocks
 
   // Where in the file the last tensor of the plan ends. What follows, such as the weights of an MTP
-  // head (arch-descriptor.md §4.1), is neither mapped nor counted.
+  // head that is not used (arch-descriptor.md §4.1), is neither mapped nor counted.
   uint64_t weights_end = 0;
   uint64_t state_bytes_per_position = 0;  // every layer
   uint64_t carry_bytes = 0;               // recurrent state of every layer
@@ -74,6 +96,8 @@ struct ExecutionPlan {
   // Most tokens of a pass that may turn out to be wrong from some place on (ADR-025): those that
   // read the weights once, if every recurrent state can be brought back to that place. 1: none.
   uint32_t draft_rows = 1;
+  // If the file has one, it was asked for, and draft_rows is not 1.
+  std::optional<DraftHead> draft_head;
 
   // For any chunk of 1 ... `rows` tokens: the Blocks run one after another in the same buffer, so
   // it is as large as the neediest one asks for (Block::scratch_bytes()), which can be another one
@@ -83,7 +107,10 @@ struct ExecutionPlan {
 
 // arch-descriptor.md §6 rules 2–4 plus the limits of the current kernels. kUnsupported for
 // features not implemented yet, kFormat for a missing or mis-shaped tensor.
-Result<ExecutionPlan> build_execution_plan(const format::SdxHeader& header);
+//
+// `draft_head`: with ExecutionPlan::draft_head, whose weights are mapped and counted then.
+Result<ExecutionPlan> build_execution_plan(const format::SdxHeader& header,
+                                           bool draft_head = false);
 
 // f32 inverse frequencies of the plan's rotary tables, one after another (HF semantics); empty
 // without RoPE.

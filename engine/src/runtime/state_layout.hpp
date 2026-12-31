@@ -64,5 +64,8 @@ struct LayerStateLayout {
 };
 
 LayerStateLayout state_layout(const LayerPlan& layer, const StateShape& shape);
+// The same for the layer of the draft head (ExecutionPlan::draft_head) in a session of `shape`. It
+// counts its tokens itself, and a guess is only ever written over.
+LayerStateLayout draft_head_layout(const DraftHead& head, const StateShape& shape);
 
 }  // namespace sydrix::runtime

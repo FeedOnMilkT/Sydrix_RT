@@ -17,6 +17,9 @@ namespace sydrix::runtime {
 
 struct LoadOptions {
   bool verify_checksums = false;  // xxh64 of every tensor (slow)
+  // Sessions with drafts guess with the MTP block of the file as well, if it has one (ADR-026). Its
+  // weights are loaded for it.
+  bool draft_head = false;
   // Measured and compiled data for this chip and model; empty = calib/<chip-id>/<model-id> under
   // core::sydrix_home(). The schedule of a file <name>.sdx is <name>.schedule.json there.
   std::filesystem::path calib_dir;

@@ -107,6 +107,10 @@ class MetalOps {
   // The one of these for rows that are too few for `gemm`.
   [[nodiscard]] const MatmulKernel& few_rows(const MatmulKernels& kernels, uint32_t rows) const;
   [[nodiscard]] bool half_inputs() const { return half_inputs_; }
+  // Where a matmul input that starts at `v` has its value `at`: for ops that write one in parts.
+  [[nodiscard]] BufView input_at(BufView v, uint64_t at) const {
+    return v.bytes_at(at * (half_inputs_ ? sizeof(uint16_t) : sizeof(float)));
+  }
   // An absent one is at 0: bound, but never read.
   [[nodiscard]] BufView weight(const format::WeightRef& w) const { return weights_.at(w.offset); }
   // All planes of a matrix, as every kernel for a dtype expects them. `first`: the weight to start

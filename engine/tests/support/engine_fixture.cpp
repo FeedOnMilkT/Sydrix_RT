@@ -56,7 +56,8 @@ std::unique_ptr<EngineFixture> load_tiny(const TinyConfig& c, const std::string&
   if (!fx->runtime) {
     return nullptr;
   }
-  auto model = runtime::Model::load(*fx->runtime, path, {.schedule = schedule});
+  auto model =
+      runtime::Model::load(*fx->runtime, path, {.draft_head = c.mtp, .schedule = schedule});
   if (!model.is_ok()) {
     std::fprintf(stderr, "  load failed: %s\n", model.status().message().c_str());
     CHECK(false);

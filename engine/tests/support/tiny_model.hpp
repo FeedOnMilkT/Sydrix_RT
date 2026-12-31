@@ -61,6 +61,11 @@ struct TinyConfig {
   // Positions seen by every layer but the last (0 = all). The last layer then gets a YaRN rope of
   // its own, like Mellum2.
   uint32_t window = 0;
+  bool mtp = false;  // an MTP block with "gqa" and the FFN of the layers, which load_tiny() loads
+  // The layers add little, so that a token says nearly all about the next one, and the MTP block
+  // looks at that token: it is right most of the time, but not always, also when tokens are drawn
+  // with a temperature. Needs `mtp` and an lm_head.
+  bool mtp_mostly_right = false;
   uint64_t seed = 1;
 };
 

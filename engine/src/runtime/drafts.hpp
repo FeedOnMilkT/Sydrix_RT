@@ -19,6 +19,7 @@ struct Draft {
   std::array<int32_t, kMaxDraftRows - 1> tokens{};
   uint32_t count = 0;
   uint32_t match = 0;
+  bool head = false;  // the GPU guesses them with the model's draft head, so they are not here yet
 };
 
 // Finds the latest place before the end of the history with the same last tokens. A table of fixed
@@ -28,7 +29,7 @@ class DraftIndex {
  public:
   // Two tokens the same are followed by the same one in 4 of 10 places, three in 6 to 7.
   static constexpr uint32_t kMatch = 3;
-  static constexpr uint32_t kLongestMatch = 32;  // more are not counted
+  static constexpr uint32_t kLongestMatch = 32;   // more are not counted
   static constexpr uint64_t kBytes = 1ULL << 20;  // 262144 places
 
   // `table`: kBytes, whatever is in there.
@@ -45,20 +46,21 @@ class DraftIndex {
   size_t indexed_ = 0;         // tokens of the history that are in the table; 0: clear it first
 };
 
-// Whether a guess pays, and how long it should be: as long as tokens come fastest with it, judged
-// by how often guesses were right in this session and how long the GPU takes for a pass.
+// Whether a guess pays, where from, and how long it should be: as long as tokens come fastest with
+// it, judged by how often guesses were right in this session and how long the GPU takes for a pass.
 class DraftPolicy {
  public:
   DraftPolicy();
 
-  // Tokens to guess, `most` at most, after a match of `match` tokens. `pass_seconds`: of a pass of
-  // 1, 2, ... tokens, 0 = not known yet.
-  [[nodiscard]] uint32_t length(uint32_t match, uint32_t most,
-                                std::span<const double, kMaxDraftRows> pass_seconds) const;
-  // The first `right` of `count` tokens were right.
-  void learn(uint32_t match, uint32_t count, uint32_t right);
-  // Nothing was guessed because length() is 0. After some of these it is tried again.
-  void pass_up(uint32_t match);
+  // How long the GPU takes for a pass of 1, 2, ... tokens, in seconds; 0 = not known yet.
+  using PassSeconds = std::array<double, kMaxDraftRows>;
+  // Cuts `found`, what the DraftIndex has, to the length that pays, or has the draft head guess at
+  // most `most` tokens if that pays more. `with_head`: the times with the head's part, null if it
+  // cannot guess here. After some calls that end with no guess it is tried again.
+  [[nodiscard]] Draft choose(const Draft& found, uint32_t most, const PassSeconds& plain,
+                             const PassSeconds* with_head);
+  // The first `right` tokens of the draft were right.
+  void learn(const Draft& draft, uint32_t right);
 
  private:
   // How often the token at one place of a guess was right if those before it were.
@@ -66,15 +68,21 @@ class DraftPolicy {
     double right = 0.0;
     double tried = 0.0;
   };
-  struct Kind {
-    uint32_t from = 0;  // tokens of the match
-    std::array<Chance, kMaxDraftRows - 1> chances;
+  using Chances = std::array<Chance, kMaxDraftRows - 1>;
+  // Drafts are judged by the length of the match, and those of the head on their own.
+  static constexpr size_t kMatches = 4;
+  static constexpr size_t kHead = kMatches;
+  struct Length {
+    uint32_t count = 0;
+    double speed = 1.0;  // tokens in the time of a pass of one
   };
-  static constexpr size_t kKinds = 4;
-  [[nodiscard]] size_t kind_of(uint32_t match) const;
+  // `cost`: of passes of 1, 2, ... tokens, in those of one.
+  [[nodiscard]] Length best(size_t kind, uint32_t most, const PassSeconds& cost) const;
+  [[nodiscard]] static size_t kind_of(const Draft& draft);
   [[nodiscard]] double chance(size_t kind, uint32_t place) const;
+  void fade(size_t kind);
 
-  std::array<Kind, kKinds> kinds_;
+  std::array<Chances, kMatches + 1> kinds_;
 };
 
 }  // namespace sydrix::runtime

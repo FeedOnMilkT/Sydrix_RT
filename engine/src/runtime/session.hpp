@@ -83,6 +83,8 @@ struct DraftStats {
   uint64_t passes = 0;  // forward passes of generate() with drafts turned on
   uint64_t tried = 0;   // tokens that were guessed
   uint64_t right = 0;
+  uint64_t head_tried = 0;  // by the draft head; the others are from the context
+  uint64_t head_right = 0;
 };
 
 // What a callback says about a token.
@@ -298,8 +300,11 @@ class Session {
   [[nodiscard]] SdxSampleParams gpu_draw(const sampling::SamplingParams& sp) const;
   static void set_position(SdxSampleParams& sample, uint64_t seed, size_t position);
   [[nodiscard]] bool takes_drafts() const { return pool_->gpu_state().draft_rows > 1; }
-  // The tokens to run after history_, `most` at most; none if a guess would not pay.
-  Draft guess(uint32_t most);
+  // The tokens to run after history_, `most` at most; none if a guess would not pay. `head`: the
+  // draft head could guess them.
+  Draft guess(uint32_t most, bool head);
+  // Has the draft head guess behind the last `rows` tokens that were run.
+  DraftPass::Head head_after(uint32_t rows);
   Status generate_drafted(const GenerateOptions& options, const TokenCallback& on_token,
                           GenerateResult& result);
 
@@ -331,6 +336,8 @@ class Session {
   std::array<backends::metal::PendingCbs, kGenSlots> pending_;  // generate()
   DraftIndex draft_index_;
   DraftPolicy draft_policy_;
+  uint32_t head_pos_ = 0;                    // tokens that the draft head has run for
+  DraftPolicy::PassSeconds head_seconds_{};  // passes with its guesses, by their tokens
   DraftStats draft_stats_;
   DraftSource draft_source_;
   ForwardTap* tap_ = nullptr;
