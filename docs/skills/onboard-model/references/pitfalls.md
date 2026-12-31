@@ -8,7 +8,8 @@
 | :--- | :--- |
 | 文件叫 `q4_k_m`，里面却有 q5_0、q8_0 | 正常。K 系列要求行宽是 256 的倍数，不满足的矩阵被 llama.cpp 换成别的类型。以张量表为准，不以文件名为准 |
 | 没有 `lm_head` | 和词嵌入共用。描述符里写明，不要当成缺张量 |
-| 多出 `nextn`、`mtp`、`mmproj` 的张量 | 推测解码的头或视觉部分。确认后在转换器里明确忽略 |
+| 多出 `nextn`、`mtp` 的张量 | MTP 块，给 `--drafts` 用。写进描述符的 `heads.mtp`（[arch-descriptor.md](../../../specs/arch-descriptor.md) §4.1），例子见 `crates/sydrix-convert/src/arch/qwen35.rs` |
+| 多出 `mmproj` 的张量 | 视觉部分。确认后在转换器里明确忽略 |
 | 头数是一个数组 | 混合模型逐层给值，没有注意力的层是 0 |
 | 引擎拒绝加载，说参数不认识 | 转换器写了 Block 不认识的键：拼错了，或只改了一边。规格、转换器、Block 的键表要一起改 |
 | 分词结果和原模型不同 | 用了 GGUF 里的词表。`--tokenizer-from` 指向原模型仓库 |

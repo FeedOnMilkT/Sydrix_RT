@@ -255,6 +255,11 @@ pub fn free_bytes(dir: &Path) -> Option<u64> {
 /// What to check about the place the new file goes to; the same checks `run` makes before it
 /// writes anything.
 pub fn check_output(plan: &Plan, out: &Path, disk_margin: u64) -> Result<(), RequantError> {
+    check_target(out, plan.out_file_bytes(), disk_margin)
+}
+
+/// The same for any new file of `bytes`.
+pub(crate) fn check_target(out: &Path, bytes: u64, disk_margin: u64) -> Result<(), RequantError> {
     let dir = out_dir(out);
     if out.extension().is_none_or(|e| e != "sdx") || !dir.is_dir() {
         return Err(RequantError::BadOutput(out.into()));
@@ -262,7 +267,7 @@ pub fn check_output(plan: &Plan, out: &Path, disk_margin: u64) -> Result<(), Req
     if std::fs::symlink_metadata(out).is_ok() {
         return Err(RequantError::Exists(out.into()));
     }
-    let need = plan.out_file_bytes().saturating_add(disk_margin);
+    let need = bytes.saturating_add(disk_margin);
     match free_bytes(&dir) {
         Some(free) if free < need => Err(RequantError::DiskSpace {
             dir,
@@ -274,7 +279,7 @@ pub fn check_output(plan: &Plan, out: &Path, disk_margin: u64) -> Result<(), Req
     }
 }
 
-fn out_dir(out: &Path) -> PathBuf {
+pub(crate) fn out_dir(out: &Path) -> PathBuf {
     out.parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
@@ -329,8 +334,12 @@ fn base_header(plan: &Plan) -> Result<Map<String, Value>, RequantError> {
 
 /// The new file's tokenizer files, when it goes to another directory than the old one: the
 /// header names them and the loader looks for them next to the `.sdx`.
-fn copy_tokenizer_files(plan: &Plan, out: &Path) -> Result<(), RequantError> {
-    let (Some(from_dir), Some(to_dir)) = (plan.src.parent(), out.parent()) else {
+pub(crate) fn copy_tokenizer_files(
+    src: &Path,
+    header: &Header,
+    out: &Path,
+) -> Result<(), RequantError> {
+    let (Some(from_dir), Some(to_dir)) = (src.parent(), out.parent()) else {
         return Ok(());
     };
     let canon = |p: &Path| {
@@ -343,7 +352,7 @@ fn copy_tokenizer_files(plan: &Plan, out: &Path) -> Result<(), RequantError> {
     if canon(from_dir).map_err(io(from_dir))? == canon(to_dir).map_err(io(to_dir))? {
         return Ok(());
     }
-    let files = plan.header.json["tokenizer"]["files"].as_array();
+    let files = header.json["tokenizer"]["files"].as_array();
     for name in files.into_iter().flatten().filter_map(Value::as_str) {
         if name.contains('/') || name == ".." {
             continue;
@@ -357,7 +366,7 @@ fn copy_tokenizer_files(plan: &Plan, out: &Path) -> Result<(), RequantError> {
 }
 
 /// Makes `tmp` the file `out` without ever replacing one that is there.
-fn publish(tmp: &Path, out: &Path) -> Result<(), RequantError> {
+pub(crate) fn publish(tmp: &Path, out: &Path) -> Result<(), RequantError> {
     match std::fs::hard_link(tmp, out) {
         Ok(()) => {
             let _ = std::fs::remove_file(tmp);
@@ -452,7 +461,8 @@ pub fn run(
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    let published = publish(&tmp, out).and_then(|()| copy_tokenizer_files(plan, out));
+    let published =
+        publish(&tmp, out).and_then(|()| copy_tokenizer_files(&plan.src, &plan.header, out));
     if let Err(e) = published {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
