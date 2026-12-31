@@ -12,6 +12,7 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "backends/metal/ops.hpp"
@@ -42,9 +43,10 @@ using sydrix::test::token_seq;
 
 constexpr uint32_t kNever = std::numeric_limits<uint32_t>::max();
 
-Schedule gemm_from(uint32_t min_rows) {
+// `few_rows`: from this many rows the tile of few tokens is used (up to SDX_GEMM_FEW_TOKENS).
+Schedule gemm_from(uint32_t min_rows, uint32_t few_rows = kNever) {
   Schedule schedule;
-  schedule.add("matmul", {{"gemm_min_rows", min_rows}});
+  schedule.add("matmul", {{"gemm_min_rows", min_rows}, {"few_min_rows", few_rows}});
   return schedule;
 }
 
@@ -89,8 +91,8 @@ constexpr uint32_t kGuardRows = 2;
 // otherwise the generic ones that read the geometry from the parameter buffer.
 // `half`: the input format of one and two token passes (sdx_half_input.h).
 KernelResult run_matmul(KernelRig& rig, const KernelCase& c, const std::vector<uint8_t>& stored,
-                        const std::vector<float>& x, uint32_t gemm_min_rows, bool specialized,
-                        bool half = false) {
+                        const std::vector<float>& x, uint32_t gemm_min_rows, uint32_t few_min_rows,
+                        bool specialized, bool half = false) {
   AutoreleaseScope pool;
   auto* gpu = rig.rt->gpu();
   constexpr uint64_t kWeightOffset = 256;  // weights do not start at buffer offset 0
@@ -119,7 +121,7 @@ KernelResult run_matmul(KernelRig& rig, const KernelCase& c, const std::vector<u
   }
   w.parts.push_back(part);
   // The row threshold is resolved into the kernel set, so each path needs its own set.
-  const auto schedule = gemm_from(gemm_min_rows);
+  const auto schedule = gemm_from(gemm_min_rows, few_min_rows);
   const sydrix::format::MatrixShape shape{.dtype = c.dtype,
                                           .rows = c.n,
                                           .cols = c.k,
@@ -203,14 +205,19 @@ void check_kernel_case(KernelRig& rig, const KernelCase& c, std::mt19937_64& rng
   ref_max =
       std::max(ref_max, static_cast<float>(std::sqrt(mean_square(x) * mean_square(weights) * c.k)));
 
-  // k_gemm rounds weights to half in its tile; k_gemv is exact, but for half inputs.
-  enum class Path : uint8_t { kGemm, kGemv, kGemvHalf };
-  for (const Path path : {Path::kGemm, Path::kGemv, Path::kGemvHalf}) {
+  // k_gemm and k_gemm_few round weights to half in their tiles; k_gemv is exact, but for half
+  // inputs.
+  enum class Path : uint8_t { kGemm, kFew, kGemv, kGemvHalf };
+  for (const Path path : {Path::kGemm, Path::kFew, Path::kGemv, Path::kGemvHalf}) {
     if (path == Path::kGemvHalf && c.rows > MetalOps::kHalfInputRows) {
       continue;
     }
+    if (path == Path::kFew && (c.rows < 2 || c.rows > SDX_GEMM_FEW_TOKENS)) {
+      continue;
+    }
     for (const bool specialized : {false, true}) {
-      const auto run = run_matmul(rig, c, stored, x, path == Path::kGemm ? 2 : kNever, specialized,
+      const auto run = run_matmul(rig, c, stored, x, path == Path::kGemm ? 2 : kNever,
+                                  path == Path::kFew ? 2 : kNever, specialized,
                                   path == Path::kGemvHalf);
       CHECK(run.guard_ok);  // nothing written outside the n columns / past the last row
       const uint32_t y_stride = c.row0 + c.n + kYPad;
@@ -226,7 +233,8 @@ void check_kernel_case(KernelRig& rig, const KernelCase& c, std::mt19937_64& rng
         }
       }
       const float max_err = sydrix::test::max_abs_diff(got, ref);
-      const bool rounded = (path == Path::kGemm && c.rows > 1) || path == Path::kGemvHalf;
+      const bool rounded = ((path == Path::kGemm || path == Path::kFew) && c.rows > 1) ||
+                           path == Path::kGemvHalf;
       const double cos = sydrix::test::cosine(got, ref);
       const double rel = max_err / std::max(ref_max, 1e-30F);
       if (rounded) {
@@ -236,7 +244,10 @@ void check_kernel_case(KernelRig& rig, const KernelCase& c, std::mt19937_64& rng
       const bool ok = rounded ? cos >= 0.99999 && rel < 2e-3 : cos >= 0.999999 && rel < 1e-4;
       if (!ok) {
         std::fprintf(stderr, "  %s %s%s n=%u k=%u rows=%u row0=%u scale=%g: cos %.7f rel %.3g\n",
-                     path == Path::kGemm ? "gemm" : (path == Path::kGemv ? "gemv" : "gemv, half x"),
+                     path == Path::kGemm   ? "gemm"
+                     : path == Path::kFew  ? "gemm, few tokens"
+                     : path == Path::kGemv ? "gemv"
+                                           : "gemv, half x",
                      std::string(sydrix::format::traits(c.dtype).name).c_str(),
                      specialized ? " (specialized)" : "", c.n, c.k, c.rows, c.row0, c.x_scale, cos,
                      rel);
@@ -256,7 +267,7 @@ TEST_CASE("gemm: a window of a stored matrix (inner rows, first columns) vs CPU"
   for (const SdxDtype d : {SdxDtype::kF16, SdxDtype::kQ8_0, SdxDtype::kQ5_0, SdxDtype::kQ4K,
                            SdxDtype::kQ5K, SdxDtype::kQ6K}) {
     for (const uint32_t n : {63U, 64U, 130U}) {
-      for (const uint32_t rows : {1U, 2U, 3U, 33U}) {
+      for (const uint32_t rows : {1U, 2U, 3U, 5U, 8U, 9U, 33U}) {
         check_kernel_case(*rig, {d, n, 256, rows, 0, 1.0F, 7, 512}, rng, worst);
         check_kernel_case(*rig, {d, n, 512, rows, 3, 1.0F, 0, 256}, rng, worst);
         check_kernel_case(*rig, {d, n, 256, rows, 0, 1.0F, 64, 0}, rng, worst);
@@ -285,7 +296,7 @@ TEST_CASE("gemm: generic and specialized kernels vs CPU, edge tiles, K tails, st
     uint32_t cases = 0;
     for (const uint32_t k : d.ks) {
       for (const uint32_t n : {1U, 63U, 64U, 65U, 130U}) {
-        for (const uint32_t rows : {1U, 2U, 3U, 16U, 17U, 31U, 32U, 33U, 65U}) {
+        for (const uint32_t rows : {1U, 2U, 3U, 4U, 5U, 7U, 8U, 9U, 16U, 17U, 31U, 32U, 33U, 65U}) {
           // Odd n: the matrix part starts 3 columns into Y (unaligned output, like fused rows).
           check_kernel_case(*rig, {d.id, n, k, rows, (n % 2 == 1) ? 3U : 0U}, rng, worst);
           ++cases;
@@ -337,7 +348,7 @@ TEST_CASE("gemm: stacked matrices, each for its part of a row, vs CPU") {
     }
     const auto stored = codec.dequant_row(
         {c.dtype, static_cast<const uint8_t*>(weights->contents()), bytes, values.size()});
-    for (const uint32_t rows : {1U, 2U, 3U, 16U, 37U}) {
+    for (const uint32_t rows : {1U, 2U, 3U, 4U, 8U, 9U, 16U, 37U}) {
       std::vector<float> x(size_t{rows} * x_width);
       std::ranges::generate(x, [&] { return dist(rng); });
       std::vector<float> want(size_t{rows} * n);
@@ -353,9 +364,14 @@ TEST_CASE("gemm: stacked matrices, each for its part of a row, vs CPU") {
       }
       auto xbuf = gpu->new_buffer(x.size() * sizeof(float)).value();
       std::memcpy(xbuf->contents(), x.data(), x.size() * sizeof(float));
-      for (const uint32_t gemm_min_rows : {2U, kNever}) {
+      // The tile for many tokens, none, and the tile of few tokens.
+      for (const auto [gemm_min_rows, few_min_rows] :
+           {std::pair{2U, kNever}, std::pair{kNever, kNever}, std::pair{kNever, 2U}}) {
+        if (few_min_rows != kNever && (rows < 2 || rows > SDX_GEMM_FEW_TOKENS)) {
+          continue;
+        }
         for (const bool specialized : {false, true}) {
-          const auto schedule = gemm_from(gemm_min_rows);
+          const auto schedule = gemm_from(gemm_min_rows, few_min_rows);
           const sydrix::format::MatrixShape s{.dtype = c.dtype,
                                               .rows = g.rows,
                                               .cols = g.cols,
@@ -385,9 +401,9 @@ TEST_CASE("gemm: stacked matrices, each for its part of a row, vs CPU") {
           CHECK(stream.sync().is_ok());
           const double cos = sydrix::test::cosine(std::span<const float>(y, want.size()), want);
           if (cos < 0.99999) {
-            std::fprintf(stderr, "  %s x%u rows=%u gemm from %u%s: cos %.7f\n",
+            std::fprintf(stderr, "  %s x%u rows=%u gemm from %u, few from %u%s: cos %.7f\n",
                          std::string(sydrix::format::traits(c.dtype).name).c_str(), g.groups, rows,
-                         gemm_min_rows, specialized ? " (specialized)" : "", cos);
+                         gemm_min_rows, few_min_rows, specialized ? " (specialized)" : "", cos);
           }
           CHECK(cos >= 0.99999);
           CHECK(std::all_of(y + want.size(), y + want.size() + n,
@@ -431,14 +447,16 @@ void check_model(const TinyConfig& c, const std::string& name) {
   const auto path = sydrix::test::write_tiny_model(c, name + ".sdx");
   auto with_gemm = make_runtime();
   auto without = make_runtime();
-  if (!with_gemm || !without) {
+  auto few_rt = make_runtime();
+  if (!with_gemm || !without || !few_rt) {
     SKIP("GPU runtime / metallib unavailable");
   }
   auto a = Model::load(*with_gemm, path, {.schedule = gemm_from(2)});
   auto b = Model::load(*without, path, {.schedule = gemm_from(kNever)});
-  if (!a.is_ok() || !b.is_ok()) {
+  auto f = Model::load(*few_rt, path, {.schedule = gemm_from(kNever, 3)});
+  if (!a.is_ok() || !b.is_ok() || !f.is_ok()) {
     std::fprintf(stderr, "  load failed: %s\n",
-                 (a.is_ok() ? b.status() : a.status()).message().c_str());
+                 (!a.is_ok() ? a.status() : (!b.is_ok() ? b.status() : f.status())).message().c_str());
     CHECK(false);
     return;
   }
@@ -465,8 +483,26 @@ void check_model(const TinyConfig& c, const std::string& name) {
     CHECK(cos >= 0.9999);
     CHECK(diff < kMaxDiff);
   }
+  // Passes of 3 to 8 tokens run the tile of few tokens, which reads the weights once.
+  for (const size_t count : {3U, 4U, 5U, 7U, 8U}) {
+    const auto tokens = token_seq(count, c.vocab, static_cast<uint32_t>(c.seed));
+    const auto ref = sydrix::test::ref_forward(f.value()->plan(), file.data(), tokens, false);
+    const auto got = all_logits(*f.value(), tokens, c.vocab);
+    const auto base = all_logits(*b.value(), tokens, c.vocab);
+    const double cos = sydrix::test::min_row_cosine(got, ref.logits, c.vocab);
+    const float diff = sydrix::test::max_abs_diff(got, base);
+    worst_cos = std::min(worst_cos, cos);
+    worst_diff = std::max(worst_diff, diff);
+    constexpr float kMaxDiff = SDX_GEMM_HALF_WEIGHTS ? 2e-2F : 1e-2F;
+    if (cos < 0.9999 || diff >= kMaxDiff) {
+      std::fprintf(stderr, "  [%s] %zu tokens, few: cosine %.7f, max |dlogit| vs gemv %.3g\n",
+                   name.c_str(), count, cos, diff);
+    }
+    CHECK(cos >= 0.9999);
+    CHECK(diff < kMaxDiff);
+  }
   std::fprintf(stderr,
-               "  [%s] 9 prefill sizes: worst cosine vs CPU %.7f, max |dlogit| vs gemv %.3g\n",
+               "  [%s] 14 prefill sizes: worst cosine vs CPU %.7f, max |dlogit| vs gemv %.3g\n",
                name.c_str(), worst_cos, worst_diff);
 }
 

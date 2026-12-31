@@ -31,7 +31,11 @@ struct MatmulKernels {
   MatmulKernel gemv;          // M < gemm_min_rows, one dispatch per input row
   MatmulKernel gemv_half[2];  // for half inputs: one token, and two with one read of the weights
   MatmulKernel gemm[SDX_GEMM_SHAPES];  // M >= gemm_min_rows, by tile shape
+  // From few_min_rows to SDX_GEMM_FEW_TOKENS rows (k_gemm_few_*): dense matrices only, null for
+  // the others.
+  MatmulKernel gemm_few;
   uint32_t gemm_min_rows = 0;
+  uint32_t few_min_rows = 0;
 };
 
 // A kernel that writes or reads matmul inputs, for each of their formats (sdx_half_input.h).
