@@ -21,8 +21,9 @@
 // --deep:  two more plays of every conversation, never timed for the result: one reads the
 //          hardware counters at the end of every phase and traces the decode pipeline, one has the
 //          op profiler on (a trace of the prefill, a table of kernels per phase).
-// --drafts: the sessions guess tokens from the context (SDX_SESSION_DRAFTS). These conversations are
-//          put together from texts, so they do not show what that saves in the work of an agent.
+// --drafts: the sessions guess tokens, with the model's MTP block too if its file has one
+//          (SDX_SESSION_DRAFTS, SDX_LOAD_DRAFT_HEAD). These conversations are put together from
+//          texts, so they do not show what that saves in the work of an agent.
 // texts:   {"name": [token, ...]}: the shared prefill against the GPU alone, and nothing else. Next
 // to it "decode": the
 //          same tokens one by one, as the GPU decodes them. Its rounding differs from that of the
@@ -818,8 +819,9 @@ int main(int argc, char** argv) {
   config.profile =
       a.companion ? sydrix::resource::Profile::kCompanion : sydrix::resource::Profile::kDedicated;
   const auto rt = take(sydrix::runtime::Runtime::create(config));
-  const auto model =
-      take(Model::load(*rt, a.model, {.calib_dir = a.calib_dir, .ane_weight_bits = a.ane_bits}));
+  const auto model = take(Model::load(
+      *rt, a.model,
+      {.draft_head = a.drafts, .calib_dir = a.calib_dir, .ane_weight_bits = a.ane_bits}));
   json out;
   if (!a.texts.empty()) {
     probe_quality(a, *model, out);
