@@ -24,7 +24,7 @@ English · [简体中文](CHANGELOG.zh-CN.md)
 
 - A GPU that cannot run the engine, such as that of a virtual machine, is named as the reason before any memory is freed for the model, and `sydrix selftest` reports it. The self-test used to pass there.
 - A forward pass of 3 to 8 tokens, as speculative decoding makes, reads the weights once and takes about half the time (Qwen3.5-4B on an M2 Pro: 3 tokens 48.2 to 23.9 ms, 4 tokens 63.0 to 29.0 ms, 8 tokens 89.5 to 45.4 ms). Models without mixture-of-experts layers take up to 4 tokens with half inputs and the matrices read once; from 5 tokens a tile made for few tokens does it. The schedule fields `few_min_rows`, `rows_per_sg_x3` and `rows_per_sg_x4` of `matmul` tune it; schedules written before keep working.
-- Dense matrices in q4_k and q5_k are read in a layout that needs fewer registers for each thread: decoding one token of Qwen3.5-4B takes 2% less GPU time, a pass of two tokens 13% less.
+- Matrices in q4_k and q5_k are read in a layout that needs fewer registers for each thread: decoding one token of Qwen3.5-4B or Mellum takes 2% less GPU time, a pass of two tokens 13% less.
 
 ### Development
 
