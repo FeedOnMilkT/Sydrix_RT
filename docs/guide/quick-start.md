@@ -3,7 +3,7 @@ title: "Quick start"
 slug: "quick-start"
 source: "local"
 status: "accepted"
-updated: "2026-12-26"
+updated: "2026-12-31"
 tags: [guide, install, build, convert, calibration]
 summary: "From a fresh Apple Silicon Mac to a converted, checked and calibrated model that answers in the terminal and over HTTP."
 ---
@@ -71,6 +71,19 @@ The result is `~/.sydrix/models/qwen3.5-4b/q4_k_m.sdx`. After that, the GGUF fil
 | `mellum2.1-12b-thinking` | `JetBrains/Mellum2.1-12B-A2.5B-Thinking-GGUF` | `JetBrains/Mellum2.1-12B-A2.5B-Thinking-MTP` |
 
 For any other model, ask first: `sydrix check <file.gguf> --tokenizer-from <repository>` says whether it can run, how much memory it takes, and what is missing.
+
+### Smaller than the makers' file, with a loss (optional)
+
+Conversion keeps every tensor as it was. If a model's makers left some tensors in a larger type than the format could have held, `sydrix requantize` writes a second file in which those are quantized again; every other tensor is copied byte for byte. **This loses precision**: the new tensors are not what the makers shipped, so see what the model answers (`sydrix smoke`) before you rely on it. Only `q8_0` to `q5_0` exists.
+
+```bash
+sydrix requantize mellum2.1-12b-thinking --tensors 'layers.*.ffn.experts.down' \
+  --from q8_0 --to q5_0 --as q4_k_m_d5 --dry-run
+```
+
+`--dry-run` writes nothing: it lists the tensors that would change, the size of the new file and whether the disk has room. Run it again without `--dry-run` to write `<model>/q4_k_m_d5.sdx` next to the old file (use `--out <path>.sdx` for another place; tokenizer files are copied along). It prints the relative RMS error of every tensor against the values it came from, next to that of llama.cpp's rule, which it never does worse than. A `*` in the pattern stands for one part of a name between dots, so the pattern above does not reach `mtp.0.ffn.experts.down`. Tensors that match but are not `--from` stay as they are. The old file is not touched, an existing file is never overwritten, the new one appears under its name only when it is complete, and the disk needs the size of the new file plus 2 GiB. It reads one tensor at a time, so it takes a few hundred MB of memory whatever the size of the file, and half of the cores.
+
+The new file is a quant of its own: `--quant q4_k_m_d5` selects it, and the calibration of step 4 belongs to each file, so it runs with the default settings until you calibrate it. The header records the step in `metadata.requantized` ([sdx-format.md](../specs/sdx-format.md)).
 
 ## 3. Try it
 
