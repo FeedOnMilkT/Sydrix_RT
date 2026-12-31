@@ -55,6 +55,16 @@ impl From<AneOpt> for sydrix::AneWeights {
     }
 }
 
+/// Guessing tokens.
+#[derive(clap::Args, Clone, Copy)]
+struct DraftOpt {
+    /// Guess tokens that repeat the conversation, such as code that is being edited, and check
+    /// several in one pass. The text is the same, but for candidates that are nearly tied. Has no
+    /// effect on models that cannot take back a wrong guess.
+    #[arg(long)]
+    drafts: bool,
+}
+
 /// Which model to load.
 #[derive(clap::Args, Clone)]
 struct ModelOpt {
@@ -68,6 +78,8 @@ struct ModelOpt {
     ctx: u32,
     #[command(flatten)]
     ane: AneOpt,
+    #[command(flatten)]
+    drafts: DraftOpt,
     #[command(flatten)]
     cache: cache::CacheOpt,
 }
@@ -89,6 +101,8 @@ enum Command {
         // The graphs the estimate counts are the ones `serve` and `run` would load.
         #[command(flatten)]
         ane: AneOpt,
+        #[command(flatten)]
+        drafts: DraftOpt,
     },
     /// Chat with a model in the terminal (or answer one --prompt and exit).
     Run {
@@ -130,6 +144,8 @@ enum Command {
         ctx: u32,
         #[command(flatten)]
         ane: AneOpt,
+        #[command(flatten)]
+        drafts: DraftOpt,
         #[command(flatten)]
         cache: cache::CacheOpt,
         /// Free the memory of the model after this long without a request; 0 = keep it. The next
@@ -283,10 +299,11 @@ fn main() -> anyhow::Result<()> {
         profile,
         ..Default::default()
     };
-    let worker_options = |ctx, ane: AneOpt, cache: cache::CacheOpt| WorkerOptions {
+    let worker_options = |ctx, ane: AneOpt, drafts: DraftOpt, cache: cache::CacheOpt| WorkerOptions {
         profile,
         max_context: ctx,
         ane: ane.into(),
+        drafts: drafts.drafts,
         cache: cache.into(),
         ..WorkerOptions::default()
     };
@@ -300,7 +317,7 @@ fn main() -> anyhow::Result<()> {
             seed,
         } => chat::run(chat::RunArgs {
             model: chat::ModelArgs {
-                options: worker_options(model.ctx, model.ane, model.cache),
+                options: worker_options(model.ctx, model.ane, model.drafts, model.cache),
                 model: model.model,
                 quant: model.quant,
             },
@@ -328,13 +345,14 @@ fn main() -> anyhow::Result<()> {
             quant,
             ctx,
             ane,
+            drafts,
             cache,
             unload_after,
             host,
             port,
             allow_host,
         } => {
-            let mut options = worker_options(ctx, ane, cache);
+            let mut options = worker_options(ctx, ane, drafts, cache);
             options.idle_release = unload_after.map(|minutes| match minutes {
                 0 => Duration::MAX,
                 m => Duration::from_secs(60 * u64::from(m)),
@@ -370,6 +388,7 @@ fn main() -> anyhow::Result<()> {
             quant,
             ctx,
             ane,
+            drafts,
         } => {
             let resolved = model
                 .map(|m| sydrix_server::card::resolve(&m, quant.as_deref()))
@@ -411,6 +430,7 @@ fn main() -> anyhow::Result<()> {
                     &sydrix::SessionOptions {
                         max_context: req_ctx,
                         allow_clamp_context: allow_clamp,
+                        drafts: drafts.drafts,
                         ..Default::default()
                     },
                 )?;

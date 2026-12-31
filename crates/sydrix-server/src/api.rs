@@ -637,8 +637,12 @@ async fn chat_completions(State(state): State<Arc<AppState>>, body: axum::body::
 /// Logs one finished request on stderr.
 fn log_done(id: &str, finish: FinishReason, u: &Usage) {
     let rate = |n: u32, s: f64| if s > 0.0 { f64::from(n) / s } else { 0.0 };
+    let drafts = match u.drafted_tokens {
+        0 => String::new(),
+        n => format!(" ({} of {n} drafts right)", u.right_drafts),
+    };
     eprintln!(
-        "{id}: prompt {} ({} cached, prefill {} at {:.0} tok/s) + {} generated at {:.1} tok/s -> {:?}",
+        "{id}: prompt {} ({} cached, prefill {} at {:.0} tok/s) + {} generated at {:.1} tok/s{drafts} -> {:?}",
         u.prompt_tokens,
         u.cached_tokens,
         u.prompt_tokens - u.cached_tokens,
