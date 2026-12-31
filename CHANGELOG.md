@@ -2,6 +2,13 @@
 
 English · [简体中文](CHANGELOG.zh-CN.md)
 
+## Unreleased
+
+### Engine
+
+- `--drafts` for `serve`, `run` and `mem`, off by default and so far measured with Qwen3.5-4B only: the engine guesses the next one or two tokens from what the conversation already contains and checks them in one forward pass. An agent that edits files writes much of what it has read. The answer stays the same, except where two candidates are so close that rounding decides, as it already does between a short and a long prompt pass. It takes 5.3 MiB more memory for a conversation, and stops guessing where it does not pay.
+- C ABI: the session flag `SDX_SESSION_DRAFTS` and the function `sdx_session_drafts()`, which counts passes, guessed and right tokens. The version stays 8.
+
 ## 0.1.0-beta.2 — 2026-12-31
 
 A server that recovers from what goes wrong with one request, less memory for Mellum, and faster passes of a few tokens. Converted models, calibrations and stored conversations of beta.1 keep working; what behaves differently is marked **Changed**.
