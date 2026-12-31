@@ -26,6 +26,7 @@ English · [简体中文](CHANGELOG.zh-CN.md)
 
 - `scripts/dev test` runs every suite even if one fails, and ends with a list of the tests that were skipped, and why.
 - GitHub runs lint and tests for every pull request.
+- `scripts/dev reopen` measures how long the next answer takes when a conversation comes back from disk.
 
 ### C ABI
 

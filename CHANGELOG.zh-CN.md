@@ -26,6 +26,7 @@
 
 - `scripts/dev test` 在一组测试失败后仍会跑完其余的，结尾列出跳过的测试和原因。
 - 每个 PR 都由 GitHub 跑 lint 和测试。
+- `scripts/dev reopen` 测量对话从盘上恢复时，下一个回答要等多久。
 
 ### C ABI
 
