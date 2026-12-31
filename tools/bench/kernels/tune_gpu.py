@@ -49,9 +49,8 @@ Timer = Callable[[int, Change | None], float]  # ms for a size
 
 PROFILER = REPO_ROOT / "build/release/tools/bench/kernels/sydrix_kernel_profile"
 CHIP_RE = re.compile(r"^chip (\S+)", re.MULTILINE)
-DECODE_RE = re.compile(
-    r"^decode at depth \d+, 1 per pass: [\d.]+ tok/s, ([\d.]+) ms/pass", re.MULTILINE
-)
+DECODE_RE = re.compile(r"^decode at depth \d+, (\d+) per pass: [\d.]+ tok/s, ([\d.]+) ms/pass",
+                       re.MULTILINE)
 PREFILL_RE = re.compile(r"^prefill (\d+) tokens: ([\d.]+) tok/s", re.MULTILINE)
 NEVER = 1_000_000  # as a threshold: above every size
 # Tokens are decoded for this long at a time. How far runs are off depends on that and not on the
@@ -103,12 +102,15 @@ class Bench:
             change(sections)
         return sections
 
-    def decode_ms(self, depth: int, change: Change | None = None) -> float:
+    def decode_ms(self, depth: int, change: Change | None = None, rows: int = 1) -> float:
+        """ms for a pass of `rows` tokens that verifies them (logits of each), or for a token."""
+        tokens = -(-self.tokens // rows) * rows  # whole passes, as many tokens as for one at a time
+        options = ["--rows", str(rows)] if rows != 1 else []
         out = self.run(self.with_change(change), "--depth", str(depth),
-                       "--tokens", str(self.tokens), "--reps", "3")  # fmt: skip
+                       "--tokens", str(tokens), "--reps", "3", *options)  # fmt: skip
         match = DECODE_RE.search(out)
-        assert match is not None
-        return float(match.group(1))
+        assert match is not None and int(match.group(1)) == rows
+        return float(match.group(2))
 
     def prefill_ms(self, rows: int, change: Change | None = None) -> float:
         out = self.run(self.with_change(change), "--tokens", "0", "--prefill", str(rows),
@@ -117,17 +119,21 @@ class Bench:
         assert match is not None
         return rows / float(match.group(2)) * 1e3
 
-    def sweep(self, title: str, depth: int, candidates: dict[str, Change]) -> None:
+    def sweep(self, title: str, depth: int, candidates: dict[str, Change], rows: int = 1) -> None:
         """Keeps the candidate that decodes fastest, if it is really faster than what we have."""
         others = {n: c for n, c in candidates.items() if self.with_change(c) != self.sections}
         if not others:
             return
-        current = self.decode_ms(depth)
-        times = {name: self.decode_ms(depth, c) for name, c in others.items()}
+
+        def decode(size: int, change: Change | None = None) -> float:
+            return self.decode_ms(size, change, rows) if rows != 1 else self.decode_ms(size, change)
+
+        current = decode(depth)
+        times = {name: decode(depth, c) for name, c in others.items()}
         best = min(times, key=lambda name: times[name])
         listing = "  ".join(f"{name} {ms:.2f}" for name, ms in times.items())
         print(f"  {title}: {current:.2f} ms/token | {listing}", flush=True)
-        if times[best] < current and self.confirmed(self.decode_ms, depth, others[best]):
+        if times[best] < current and self.confirmed(decode, depth, others[best]):
             others[best](self.sections)
             self.log.append(f"{title}: {best}")
 
@@ -224,7 +230,7 @@ def matrix_bytes(model: Path) -> dict[tuple[str, int], int]:
 
 def find_fastest(bench: Bench, trial: Json) -> None:
     candidates = {"x".join(map(str, c)): change_of(trial, c) for c in trial["candidates"]}
-    bench.sweep(title_of(trial), trial["context"], candidates)
+    bench.sweep(title_of(trial), trial["context"], candidates, trial.get("rows", 1))
 
 
 def find_threshold(bench: Bench, trial: Json) -> None:
