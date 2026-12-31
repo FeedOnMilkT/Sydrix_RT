@@ -45,17 +45,23 @@ struct MatmulTuning {
   // From this many rows of x on the simdgroup_matrix kernel is used (k_gemm_<dtype>), whose cost
   // hardly depends on the row count up to 32; below, one GEMV per row is faster.
   uint32_t gemm_min_rows;
+  // From this many rows of x up to SDX_GEMM_FEW_TOKENS the tile of few tokens is used
+  // (k_gemm_few_<dtype>): it reads the weights once and costs the same for 3 rows as for 8, which
+  // neither the GEMV (a read for each row) nor the tile for many tokens (made for 32) does. It
+  // takes the place of both there. Dense matrices only.
+  uint32_t few_min_rows;
 };
 
 // Measured on the M2 Pro with 16 GPU cores, indexed by format::index_of(dtype):
 // f32, f16 (not tuned), q8_0, q4_k, q6_k, q5_0, q5_k.
 constexpr std::array<MatmulTuning, format::kDtypeCount> kMatmulDefaults = {
-    {{4, 2, 3}, {4, 2, 3}, {4, 2, 4}, {2, 2, 7}, {2, 2, 7}, {2, 2, 4}, {2, 2, 7}}};
+    {{4, 2, 3, 3}, {4, 2, 3, 3}, {4, 2, 4, 3}, {2, 2, 7, 3}, {2, 2, 7, 3}, {2, 2, 4, 3}, {2, 2, 7, 3}}};
 
 void declare(format::Params& tuning, const format::MatrixShape* shape, MatmulTuning& t) {
   tuning.number("rows_per_sg", t.rows_per_sg, 1, SDX_GEMV_MAX_ROWS);
   tuning.number("sgs_per_tg", t.sgs_per_tg);
   tuning.number("gemm_min_rows", t.gemm_min_rows);
+  tuning.number("few_min_rows", t.few_min_rows, 2);
   if (shape == nullptr) {
     return;  // only products that the Neural Engine shares use these kernels
   }
@@ -64,6 +70,7 @@ void declare(format::Params& tuning, const format::MatrixShape* shape, MatmulTun
                   format::Params::kNoContext);
   if (shape->use == format::MatrixUse::kDense) {  // see MatmulKernels
     tuning.try_from("gemm_min_rows", {2, 3, 4, 5, 6, 7, 8}, format::Params::Size::kRows);
+    tuning.try_from("few_min_rows", {3, 4, 5, 6, 7, 8}, format::Params::Size::kRows);
   }
 }
 
@@ -130,6 +137,7 @@ void KernelLoader::get_matmul(format::SdxDtype dtype, const format::MatrixShape*
     }
   }
   k.gemm_min_rows = t.gemm_min_rows;
+  k.few_min_rows = t.few_min_rows;
   k.gemv = {nullptr, gemv + name, gemv_rows * t.sgs_per_tg, t.sgs_per_tg * kSimdWidth};
   k.gemv_half[0] = k.gemv;
   k.gemv_half[1] = k.gemv;
@@ -165,6 +173,12 @@ void KernelLoader::get_matmul(format::SdxDtype dtype, const format::MatrixShape*
     constants.back().value = i;
     k.gemm[i] = {nullptr, gemm, SDX_GEMM_ROWS(i), SDX_GEMM_THREADS, SDX_GEMM_SHMEM_BYTES(i)};
     compile(k.gemm[i], gemm, constants);
+  }
+  if (shape == nullptr || shape->use == format::MatrixUse::kDense) {
+    k.gemm_few = {nullptr, "k_gemm_few_" + name, SDX_GEMM_FEW_ROWS,
+                  SDX_GEMM_FEW_SPLIT * kSimdWidth, SDX_GEMM_FEW_SHMEM_BYTES};
+    constants.pop_back();  // it has no tile shapes
+    compile(k.gemm_few, k.gemm_few.name, constants);
   }
 }
 

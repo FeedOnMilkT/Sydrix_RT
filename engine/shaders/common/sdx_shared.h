@@ -35,6 +35,21 @@
 #define SDX_GEMM_SHMEM_BYTES(shape)                                                         \
   (SDX_GEMM_INPUT_BYTES(shape) > SDX_GEMM_OUTPUT_BYTES(shape) ? SDX_GEMM_INPUT_BYTES(shape) \
                                                               : SDX_GEMM_OUTPUT_BYTES(shape))
+// k_gemm_few_*: for 3 to SDX_GEMM_FEW_TOKENS tokens. Every simdgroup is a tile of its own, 32 output
+// columns by 8 tokens, over a part of K; the SDX_GEMM_FEW_SPLIT simdgroups of a threadgroup add
+// their parts at the end. Threadgroup memory per simdgroup: the weight tile (half) and the f32 x
+// tile of one K step, or the f32 result of the 4 tiles.
+#define SDX_GEMM_FEW_TOKENS 8
+#define SDX_GEMM_FEW_ROWS 32
+#define SDX_GEMM_FEW_SPLIT 4
+#define SDX_GEMM_FEW_STEP_BYTES                                                   \
+  (SDX_GEMM_FEW_ROWS * SDX_GEMM_K * (SDX_GEMM_HALF_WEIGHTS ? 2 : 4) + \
+   SDX_GEMM_FEW_TOKENS * SDX_GEMM_K * 4)
+#define SDX_GEMM_FEW_OUT_BYTES (SDX_GEMM_FEW_ROWS * SDX_GEMM_FEW_TOKENS * 4)
+#define SDX_GEMM_FEW_SHMEM_BYTES                                                          \
+  (SDX_GEMM_FEW_SPLIT * (SDX_GEMM_FEW_STEP_BYTES > SDX_GEMM_FEW_OUT_BYTES                 \
+                             ? SDX_GEMM_FEW_STEP_BYTES                                    \
+                             : SDX_GEMM_FEW_OUT_BYTES))
 #define SDX_SAMPLE_GROUPS 64    // threadgroups of k_sample_topk: each scans a slice of the vocab
 #define SDX_SAMPLE_THREADS 256  // threads per threadgroup of both sampling kernels
 #define SDX_SAMPLE_MAX_K 64     // largest top-k the GPU sampler handles

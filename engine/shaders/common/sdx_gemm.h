@@ -336,6 +336,94 @@ static inline void gemm_tile(Loader w, XRow x_row, Columns columns, device float
   }
 }
 
+// The tile of few tokens (SDX_GEMM_FEW_*): one simdgroup owns 32 weight rows by 8 tokens, and walks
+// the K steps sg, sg + SPLIT, ... of 32 on its own: no barrier of the threadgroup, and a matrix with
+// few output rows still fills the GPU, since K is shared out as well. Lane l unpacks row l of the
+// tile (as thread l of a threadgroup does in gemm_tile) and two float4 of the x tile; the 8 x 8
+// blocks sit in threadgroup memory as there. At the end the SPLIT simdgroups add their tiles.
+template <bool k_tail, typename Loader, typename XRow>
+static inline void gemm_few_tile(Loader w, XRow x_row, device float* y, GemmTile tile,
+                                 thread const SdxMatmulParams& p, threadgroup char* shmem,
+                                 ushort sg, ushort lane) {
+  constexpr ushort NR0 = SDX_GEMM_FEW_ROWS;
+  constexpr ushort NK = SDX_GEMM_K;
+  constexpr ushort A = NR0 / 8;  // blocks of 8 weight rows
+  constexpr ushort kSplit = SDX_GEMM_FEW_SPLIT;
+  static_assert(2 * NK * kSplit == 256, "the simdgroups share a group of 256 between them");
+  threadgroup WeightT* sa = (threadgroup WeightT*)(shmem + sg * SDX_GEMM_FEW_STEP_BYTES);
+  threadgroup float* sb = (threadgroup float*)(sa + NR0 * NK);  // [4 k] blocks of [token][k]
+
+  // This lane's row of the weights, and its two float4 of the x tile (the same token row: tokens
+  // past the last one read the last one, their results are not stored).
+  PlainColumns columns;
+  typename Loader::Row weights = w.row(columns.weight_row(tile, lane, NR0));
+  threadgroup WeightT* a_to = sa + 64 * (lane / 8) + lane % 8;
+  const ushort b_token = lane / 4;  // lanes 4 t .. 4 t + 3 take the 8 float4 of token t between them
+  device const float* xr = x_row(min(b_token, ushort(tile.nr1 - 1))) + 4 * (lane % 4);
+  threadgroup float* b_to = sb + 64 * ((lane % 4) / 2) + 8 * b_token + 4 * (lane % 2);
+
+  simdgroup_float8x8 mc[A];
+  for (short i = 0; i < A; ++i) {
+    mc[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+  }
+  // The simdgroups take 64 weights each of every 256 (a group of the K-quants), so that they find
+  // the scales of a group once, and share K evenly whatever its length.
+  for (uint group = 0; group < p.k; group += 256) {
+    for (uint k0 = group + sg * 2 * NK; k0 < min(group + (sg + 1) * 2 * NK, p.k); k0 += NK) {
+      if (k0 == group + sg * 2 * NK) {
+        weights.start(k0);
+      }
+      const Weight4x4 a0 = weights.load(k0);
+      const Weight4x4 a1 = weights.load(k0 + 16);
+      float4 b[2];
+      SDX_UNROLL for (short l = 0; l < 2; ++l) {
+        const uint at = k0 + 16 * l;
+        b[l] = !k_tail || at + 4 * (lane % 4) < p.k ? *(device const float4*)(xr + at)
+                                                    : float4(0.0f);
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      SDX_UNROLL for (short i = 0; i < 16; ++i) {
+        a_to[64 * A * (i / 8) + 8 * (i % 8)] = a0[i / 4][i % 4];
+        a_to[64 * A * (2 + i / 8) + 8 * (i % 8)] = a1[i / 4][i % 4];
+      }
+      SDX_UNROLL for (short l = 0; l < 2; ++l) {
+        *(threadgroup float4*)(b_to + 64 * 2 * l) = b[l];
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      SDX_UNROLL for (short ik = 0; ik < NK / 8; ++ik) {
+        simdgroup_float8x8 mb;
+        simdgroup_load(mb, sb + 64 * ik, 8, 0, false);
+        simdgroup_matrix<WeightT, 8, 8> ma[A];
+        SDX_UNROLL for (short i = 0; i < A; ++i) {
+          simdgroup_load(ma[i], sa + 64 * (A * ik + i), 8, 0, false);
+        }
+        SDX_UNROLL for (short i = 0; i < A; ++i) {
+          simdgroup_multiply_accumulate(mc[i], mb, ma[i], mc[i]);
+        }
+      }
+    }
+  }
+  // The tiles of the simdgroups [simdgroup][token][column], then the sum of them to y.
+  threadgroup_barrier(mem_flags::mem_threadgroup);  // everyone is done with its tile of x and w
+  threadgroup float* mine = (threadgroup float*)(shmem + sg * SDX_GEMM_FEW_OUT_BYTES);
+  for (short i = 0; i < A; ++i) {
+    simdgroup_store(mc[i], mine + 8 * i, NR0, 0, false);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup const float* parts = (threadgroup const float*)shmem;
+  for (ushort i = sg * 32 + lane; i < NR0 * SDX_GEMM_FEW_TOKENS; i += 32 * kSplit) {
+    const ushort token = i / NR0;
+    const ushort column = i % NR0;
+    if (token < tile.nr1 && column < tile.nr0) {
+      float sum = 0.0f;
+      for (ushort s = 0; s < kSplit; ++s) {
+        sum += parts[s * (SDX_GEMM_FEW_OUT_BYTES / 4) + i];
+      }
+      y[(ulong)token * p.y_stride + tile.r0 + column] = sum;
+    }
+  }
+}
+
 template <bool k_tail, typename Loader, typename XRow, typename Columns = PlainColumns>
 static inline void sdx_gemm(Loader w, XRow x_row, device float* y, GemmTile tile,
                             thread const SdxMatmulParams& p, threadgroup char* shmem, ushort tid,

@@ -88,14 +88,18 @@ void MetalOps::product(BufView x, const format::MatrixPart& w, BufView y, const 
                        Input input, bool beside) {
   const auto& kernels = matmul_kernels(w);
   const bool half = half_inputs_ && input == Input::kMatmul;
-  const bool tiled = !half_inputs_ && p.rows != 1 && p.rows >= kernels.gemm_min_rows;
+  // A tile of few tokens reads the weights once for all of them, whatever their number.
+  const bool few = !half_inputs_ && kernels.gemm_few.pso != nullptr &&
+                   p.rows >= kernels.few_min_rows && p.rows <= SDX_GEMM_FEW_TOKENS;
+  const bool tiled = few || (!half_inputs_ && p.rows != 1 && p.rows >= kernels.gemm_min_rows);
   // A GEMV reads the weights once per input row, or once for two.
   const uint32_t passes = tiled || half ? 1 : p.rows;
   const uint64_t stored_rows = w.stored_rows != 0 ? w.stored_rows : w.rows;
   const uint64_t used = uint64_t{p.groups} * p.n * p.k;
   const uint64_t read_bytes = w.w.bytes * used / (stored_rows * std::max(p.w_stride, 1U));
   const auto& single = half ? kernels.gemv_half[p.rows - 1] : kernels.gemv;
-  auto* e = stream_.begin(tiled ? kernels.gemm[0].name.c_str() : single.name.c_str(),
+  auto* e = stream_.begin(few ? kernels.gemm_few.name.c_str()
+                              : (tiled ? kernels.gemm[0].name.c_str() : single.name.c_str()),
                           passes * read_bytes, 2 * p.rows * used, beside);
   bind_weight(e, w.w, stored_rows * p.w_stride, uint64_t{w.first_row} * p.w_stride);
   set_params(e, p, 3);
@@ -109,6 +113,13 @@ void MetalOps::product(BufView x, const format::MatrixPart& w, BufView y, const 
     for (uint64_t t = 0; t < passes; ++t) {
       dispatch(single, t, MTL::Size(ceil_div(p.n, single.rows_per_tg), p.groups, 1));
     }
+    return;
+  }
+  if (few) {
+    const auto& kernel = kernels.gemm_few;
+    e->setComputePipelineState(kernel.pso);
+    e->setThreadgroupMemoryLength(kernel.threadgroup_bytes, 0);
+    dispatch(kernel, 0, MTL::Size(ceil_div(p.n, kernel.rows_per_tg), p.groups, 1));
     return;
   }
   const uint32_t shape = dense_tile_shape(p.rows);
