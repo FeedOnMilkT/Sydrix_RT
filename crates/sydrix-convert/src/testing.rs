@@ -122,6 +122,108 @@ pub fn q8_0(values: &[f32]) -> Vec<u8> {
     out
 }
 
+/// The stored bytes (planes, sdx-format.md §2.4) of a `q8_0` tensor `[rows, cols]` made from
+/// `values`, quantized the llama.cpp way.
+pub fn q8_0_stored(values: &[f32], rows: usize, cols: usize) -> Vec<u8> {
+    use crate::sdx::{Dtype, TENSOR_ALIGNMENT, align_up};
+    assert_eq!(values.len(), rows * cols);
+    let mut planes = vec![Vec::new(); 2];
+    crate::dtype::split_blocks(Dtype::Q8_0, &q8_0(values), &mut planes)
+        .unwrap_or_else(|e| panic!("q8_0 blocks: {e}"));
+    let mut out = planes[0].clone();
+    out.resize(align_up(out.len() as u64, TENSOR_ALIGNMENT) as usize, 0);
+    out.extend_from_slice(&planes[1]);
+    assert_eq!(
+        Dtype::Q8_0.tensor_bytes(&[rows as u64, cols as u64]),
+        Some(out.len() as u64)
+    );
+    out
+}
+
+/// Decodes the stored bytes of a `q8_0` tensor `[rows, cols]` as sdx-format.md §2.4 says:
+/// `scale · q`.
+pub fn dequant_q8_0(bytes: &[u8], rows: usize, cols: usize) -> Vec<f32> {
+    let at = (rows * cols).div_ceil(256) * 256;
+    (0..rows * cols)
+        .map(|i| {
+            let g = i / 32;
+            half::f16::from_le_bytes([bytes[at + 2 * g], bytes[at + 2 * g + 1]]).to_f32()
+                * f32::from(bytes[i] as i8)
+        })
+        .collect()
+}
+
+/// Decodes the stored bytes of a `q5_0` tensor `[rows, cols]` as sdx-format.md §2.4 says:
+/// `scale · (q − 16)`, written from the text of the spec and nothing else.
+pub fn dequant_q5_0(bytes: &[u8], rows: usize, cols: usize) -> Vec<f32> {
+    let groups = rows * cols / 32;
+    let align = |x: usize| x.div_ceil(256) * 256;
+    let qh_at = align(groups * 16);
+    let scales_at = qh_at + align(groups * 4);
+    (0..rows * cols)
+        .map(|i| {
+            let (g, e) = (i / 32, i % 32);
+            let byte = bytes[g * 16 + e % 16];
+            let low = i32::from(if e < 16 { byte & 0x0F } else { byte >> 4 });
+            let mut qh = [0_u8; 4];
+            qh.copy_from_slice(&bytes[qh_at + 4 * g..qh_at + 4 * g + 4]);
+            let high = ((u32::from_le_bytes(qh) >> e) & 1) as i32;
+            let d =
+                half::f16::from_le_bytes([bytes[scales_at + 2 * g], bytes[scales_at + 2 * g + 1]]);
+            d.to_f32() * (low + 16 * high - 16) as f32
+        })
+        .collect()
+}
+
+/// One tensor of a file made by [`write_sdx`]: `data` is its stored bytes.
+pub struct SdxTensor {
+    pub name: String,
+    pub dtype: crate::sdx::Dtype,
+    pub shape: Vec<u64>,
+    pub data: Vec<u8>,
+}
+
+/// A small `.sdx` file with these tensors in this order, a header the loaders accept (an empty
+/// architecture, one tokenizer file name) and `metadata.quant`. For tests of tools that read and
+/// write whole files; the model itself is not valid.
+pub fn write_sdx(path: &Path, tensors: &[SdxTensor]) -> Result<(), crate::sdx::WriteError> {
+    use crate::sdx::{TensorSpec, WriteError};
+    let specs: Vec<TensorSpec> = tensors
+        .iter()
+        .map(|t| TensorSpec {
+            name: t.name.clone(),
+            dtype: t.dtype,
+            shape: t.shape.clone(),
+        })
+        .collect();
+    let mut base = serde_json::Map::new();
+    for (key, value) in [
+        ("format", json!("sdx")),
+        ("model_id", json!("tiny")),
+        (
+            "converter",
+            json!({"name": "sydrix-convert", "version": "0"}),
+        ),
+        (
+            "source",
+            json!({"kind": "hf", "id": "x/y", "revision": null}),
+        ),
+        ("arch", json!({})),
+        (
+            "tokenizer",
+            json!({"embedded": false, "files": ["tokenizer.json"]}),
+        ),
+        ("metadata", json!({"quant": "Q4_K_M"})),
+    ] {
+        base.insert(key.into(), value);
+    }
+    let mut next = tensors.iter();
+    crate::sdx::write_streaming::<WriteError, _>(path, &base, &specs, |_| {
+        Ok(next.next().map(|t| t.data.clone()).unwrap_or_default())
+    })
+    .map(|_| ())
+}
+
 /// Pseudo-random `Q4_K`, `Q5_K`, `Q6_K` or `Q5_0` blocks (deterministic in `seed`) covering
 /// `n_weights`, with finite f16 scale fields. Not a quantization of anything: tests that only
 /// check the bit-exact re-layout need arbitrary valid blocks.
