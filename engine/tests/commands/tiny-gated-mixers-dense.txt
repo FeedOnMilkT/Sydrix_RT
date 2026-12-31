@@ -78,44 +78,44 @@
     k_embed_q5_k 16x5x1 threads by 16x1x1
 0 concurrent timed encoder: rmsnorm
     k_rmsnorm 5x1x1 groups by 64x1x1
-0 concurrent timed encoder: k_gemv_q5_k
-    k_gemv_q5_k:1=1544:2=256:3=1544:7=256:11=256:12=1:0=2 386x1x1 groups by 64x1x1, 5 times
+0 concurrent timed encoder: k_gemm_few_q5_k
+    k_gemm_few_q5_k:1=1544:2=256:3=1544:7=256:11=256:12=1 49x1x1 groups by 128x1x1
 0 concurrent timed encoder: delta_net
     k_delta_net:13=1 4x1x1 groups by 512x1x1
-0 concurrent timed encoder: k_gemv_q5_k
-    k_gemv_q5_k:1=256:2=512:3=256:7=512:11=512:12=1:0=2 64x1x1 groups by 64x1x1, 5 times
+0 concurrent timed encoder: k_gemm_few_q5_k
+    k_gemm_few_q5_k:1=256:2=512:3=256:7=512:11=512:12=1 8x1x1 groups by 128x1x1
 0 concurrent timed encoder: add_rmsnorm
     k_add_rmsnorm 5x1x1 groups by 64x1x1
-0 concurrent timed encoder: k_gemv_q5_k
-    k_gemv_q5_k:1=512:2=256:3=512:7=256:11=256:12=1:0=2 128x1x1 groups by 64x1x1, 5 times
+0 concurrent timed encoder: k_gemm_few_q5_k
+    k_gemm_few_q5_k:1=512:2=256:3=512:7=256:11=256:12=1 16x1x1 groups by 128x1x1
 0 concurrent timed encoder: relu2
     k_relu2 512x5x1 threads by 256x1x1
-0 concurrent timed encoder: k_gemv_q5_k
-    k_gemv_q5_k:1=256:2=512:3=256:7=512:11=512:12=1:0=2 64x1x1 groups by 64x1x1, 5 times
+0 concurrent timed encoder: k_gemm_few_q5_k
+    k_gemm_few_q5_k:1=256:2=512:3=256:7=512:11=512:12=1 8x1x1 groups by 128x1x1
 0 concurrent timed encoder: add_rmsnorm
     k_add_rmsnorm 5x1x1 groups by 64x1x1
-0 concurrent timed encoder: k_gemv_q5_k
-    k_gemv_q5_k:1=1028:2=256:3=1028:7=256:11=256:12=1:0=2 257x1x1 groups by 64x1x1, 5 times
+0 concurrent timed encoder: k_gemm_few_q5_k
+    k_gemm_few_q5_k:1=1028:2=256:3=1028:7=256:11=256:12=1 33x1x1 groups by 128x1x1
 0 concurrent timed encoder: mamba2_conv
     k_mamba2_conv 192x1x1 threads by 32x1x1
 0 concurrent timed encoder: mamba2_step
     k_mamba2_step 4x1x1 groups by 256x1x1
 0 concurrent timed encoder: mamba2_out
     k_mamba2_out 2x5x1 groups by 32x1x1
-0 concurrent timed encoder: k_gemv_q5_k
-    k_gemv_q5_k:1=256:2=256:3=256:7=256:11=256:12=1:0=2 64x1x1 groups by 64x1x1, 5 times
+0 concurrent timed encoder: k_gemm_few_q5_k
+    k_gemm_few_q5_k:1=256:2=256:3=256:7=256:11=256:12=1 8x1x1 groups by 128x1x1
 0 concurrent timed encoder: add_rmsnorm
     k_add_rmsnorm 5x1x1 groups by 64x1x1
-0 concurrent timed encoder: k_gemv_q5_k
-    k_gemv_q5_k:1=512:2=256:3=512:7=256:11=256:12=1:0=2 128x1x1 groups by 64x1x1, 5 times
+0 concurrent timed encoder: k_gemm_few_q5_k
+    k_gemm_few_q5_k:1=512:2=256:3=512:7=256:11=256:12=1 16x1x1 groups by 128x1x1
 0 concurrent timed encoder: relu2
     k_relu2 512x5x1 threads by 256x1x1
-0 concurrent timed encoder: k_gemv_q5_k
-    k_gemv_q5_k:1=256:2=512:3=256:7=512:11=512:12=1:0=2 64x1x1 groups by 64x1x1, 5 times
+0 concurrent timed encoder: k_gemm_few_q5_k
+    k_gemm_few_q5_k:1=256:2=512:3=256:7=512:11=512:12=1 8x1x1 groups by 128x1x1
 0 concurrent timed encoder: add_rmsnorm
     k_add_rmsnorm 5x1x1 groups by 64x1x1
-0 concurrent timed encoder: k_gemv_q5_k
-    k_gemv_q5_k:1=768:2=256:3=768:7=256:11=256:12=1:0=2 192x1x1 groups by 64x1x1, 5 times
+0 concurrent timed encoder: k_gemm_few_q5_k
+    k_gemm_few_q5_k:1=768:2=256:3=768:7=256:11=256:12=1 24x1x1 groups by 128x1x1
 0 concurrent timed encoder: add_bias
     k_add_bias_f32 768x5x1 threads by 256x1x1
 0 concurrent timed encoder: qk_prep
@@ -124,8 +124,8 @@
     k_attention_decode:4=4:5=2:6=64 4x5x1 groups by 256x1x1
 0 concurrent timed encoder: sigmoid_gate
     k_sigmoid_gate 256x5x1 threads by 256x1x1
-0 concurrent timed encoder: k_gemv_q5_k
-    k_gemv_q5_k:1=256:2=256:3=256:7=256:11=256:12=1:0=2 64x1x1 groups by 64x1x1, 5 times
+0 concurrent timed encoder: k_gemm_few_q5_k
+    k_gemm_few_q5_k:1=256:2=256:3=256:7=256:11=256:12=1 8x1x1 groups by 128x1x1
 0 concurrent timed encoder: add_rmsnorm
     k_add_rmsnorm 1x1x1 groups by 64x1x1
 0 concurrent timed encoder: k_gemv_q5_k
