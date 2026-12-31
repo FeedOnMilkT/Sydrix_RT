@@ -74,7 +74,7 @@ For any other model, ask first: `sydrix check <file.gguf> --tokenizer-from <repo
 
 ### Smaller than the makers' file, with a loss (optional)
 
-Conversion keeps every tensor as it was. If a model's makers left some tensors in a larger type than the format could have held, `sydrix requantize` writes a second file in which those are quantized again; every other tensor is copied byte for byte. **This loses precision**: the new tensors are not what the makers shipped, so see what the model answers (`sydrix smoke`) before you rely on it. Only `q8_0` to `q5_0` exists.
+Conversion keeps every tensor as it was. If a model is a little too large for your Mac, `sydrix requantize` writes a second file in which the tensors you name are quantized again; every other tensor is copied byte for byte. **This loses precision**, perhaps where the makers wanted more of it (llama.cpp gives some layers more bits on purpose): the new tensors are not what they shipped, so see what the model answers (`sydrix smoke`) before you rely on it. Only `q8_0` to `q5_0` exists.
 
 ```bash
 sydrix requantize mellum2.1-12b-thinking --tensors 'layers.*.ffn.experts.down' \
