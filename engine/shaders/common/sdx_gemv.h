@@ -218,52 +218,53 @@ struct GemvQ5 {
   }
 };
 
+// A group is shared by 16 lanes, not 8: a lane holds half as many activations, so that those of four
+// tokens fit the register file next to four rows. With 8 lanes four tokens leave room for one row
+// only, and every row reads all activations again. Splitting the work of 8 lanes into two steps does
+// not help: the compiler joins them. A lane has 8 positions of 2 sub-blocks: the low (a) and high (b)
+// nibbles of the 64-weight chunk lane / 4.
 struct GemvQ4K {
-  static constexpr constant uint kLanes = 8;
+  static constexpr constant uint kLanes = 16;
   static constexpr constant uint kGroup = 256;
   device const ushort* qs;
   device const ushort* scales;
   device const half* dm;
   uint stride;
 
-  // A lane holds 8 consecutive positions of 4 sub-blocks: 2 iq, 2 iq + 1 (low, high nibbles of the
-  // 64-weight chunk iq = 0 or 1), then the same of chunk iq + 2; even positions in ?e, odd in ?o.
   template <typename T>
   struct X {
-    vec<T, 4> ae, ao, be, bo, ce, co, ee, eo;
-    float4 sums;
+    vec<T, 4> ae, ao, be, bo;
+    float2 sums;
     X(device const T* x, uint g, uint lane) {
       typedef vec<T, 4> T4;
-      device const T4* v = (device const T4*)(x + 256 * g + 64 * ((lane % 8) / 4) + 8 * (lane % 4));
+      device const T4* v =
+          (device const T4*)(x + 256 * g + 64 * ((lane % 16) / 4) + 8 * (lane % 4));
       const T4 a0 = v[0], a1 = v[1], b0 = v[8], b1 = v[9];
-      const T4 c0 = v[32], c1 = v[33], e0 = v[40], e1 = v[41];
-      sums = float4(sdx_sum(a0, a1), sdx_sum(b0, b1), sdx_sum(c0, c1), sdx_sum(e0, e1));
+      sums = float2(sdx_sum(a0, a1), sdx_sum(b0, b1));
       ae = T4(a0.xz, a1.xz);
       ao = T4(a0.yw, a1.yw);
       be = T4(b0.xz, b1.xz);
       bo = T4(b0.yw, b1.yw);
-      ce = T4(c0.xz, c1.xz);
-      co = T4(c0.yw, c1.yw);
-      ee = T4(e0.xz, e1.xz);
-      eo = T4(e0.yw, e1.yw);
     }
   };
   struct Row {
     device const uint2* q;
     device const ushort* s;
     device const half* d;
+    bool upper;  // chunk 2 or 3, whose 6-bit scales and mins are stored in pieces
   };
-  // 1024 + the low nibbles (a, c), 1024 + 16 times the high ones (b, e).
+  // 1024 + the low nibbles (a), 1024 + 16 times the high ones (b).
   struct W {
-    float4 ae, ao, be, bo, ce, co, ee, eo;
-    float4 scales, mins;
-    float d, m;
+    half4 ae, ao, be, bo;
+    float2 scales, mins;
   };
   Row row(ulong first, uint g, uint lane) const {
     const uint snb = stride / 256;
-    const uint iq = (lane % 8) / 4;
-    return Row{(device const uint2*)(qs + first * snb * 64 + 64 * g + 16 * iq + 4 * (lane % 4)),
-               scales + first * snb * 6 + 6 * g + iq, dm + first * snb * 2 + 2 * g};
+    const uint chunk = (lane % 16) / 4;
+    return Row{(device const uint2*)(qs + first * snb * 64 + 64 * g + 16 * chunk +
+                                     4 * (lane % 4)),
+               scales + first * snb * 6 + 6 * g + chunk % 2, dm + first * snb * 2 + 2 * g,
+               chunk >= 2};
   }
   void next(thread Row& p, thread const GemvRows& rows, uint r) const {
     const uint snb = stride / 256;
@@ -271,42 +272,30 @@ struct GemvQ4K {
     p.s += row_step(rows, r, snb * 6);
     p.d += row_step(rows, r, snb * 2);
   }
-  // 6-bit scales and mins (get_scale_min_k4 of llama.cpp), two per ushort.
-  static float4 scales_at(device const ushort* s) {
-    const ushort lo = s[0] & 0x3F3F;
-    const ushort hi = (s[4] & 0x0F0F) | ((s[0] & 0xC0C0) >> 2);
-    return float4(sdx_u10_to_half(ushort4(lo & 0xFF, lo >> 8, hi & 0xFF, hi >> 8)));
+  static float2 pair_of(ushort v) {
+    return float2(sdx_u10_to_half(ushort4(v & 0xFF, v >> 8, 0, 0)).xy);
   }
-  static float4 mins_at(device const ushort* s) {
-    const ushort lo = s[2] & 0x3F3F;
-    const ushort hi = ((s[4] >> 4) & 0x0F0F) | ((s[2] & 0xC0C0) >> 2);
-    return float4(sdx_u10_to_half(ushort4(lo & 0xFF, lo >> 8, hi & 0xFF, hi >> 8)));
+  // `ae5` .. `bo5`: the bits of the weights above the lowest four, in place.
+  static W decode(thread const Row& p, uint2 ae5, uint2 ao5, uint2 be5, uint2 bo5) {
+    constexpr uint kLow = 0x000F000Fu, kHigh = 0x00F000F0u;  // of bytes 0 and 2 of a word
+    const uint2 q = *p.q;
+    const ushort s0 = p.s[0], s2 = p.s[2], s4 = p.s[4];
+    const ushort scale = p.upper ? (s4 & 0x0F0F) | ((s0 & 0xC0C0) >> 2) : s0 & 0x3F3F;
+    const ushort least = p.upper ? ((s4 >> 4) & 0x0F0F) | ((s2 & 0xC0C0) >> 2) : s2 & 0x3F3F;
+    return W{sdx_halves((q & kLow) | ae5),
+             sdx_halves(((q >> 8) & kLow) | ao5),
+             sdx_halves((q & kHigh) | be5),
+             sdx_halves(((q >> 8) & kHigh) | bo5),
+             float(p.d[0]) * float2(1.0f, 1.0f / 16.0f) * pair_of(scale),
+             float(p.d[1]) * pair_of(least)};
   }
-  static W load(thread const Row& p) {
-    const uint2 lo = p.q[0];
-    const uint2 hi = p.q[8];
-    return W{float4(sdx_halves(lo & 0x000F000Fu)),
-             float4(sdx_halves((lo >> 8) & 0x000F000Fu)),
-             float4(sdx_halves(lo & 0x00F000F0u)),
-             float4(sdx_halves((lo >> 8) & 0x00F000F0u)),
-             float4(sdx_halves(hi & 0x000F000Fu)),
-             float4(sdx_halves((hi >> 8) & 0x000F000Fu)),
-             float4(sdx_halves(hi & 0x00F000F0u)),
-             float4(sdx_halves((hi >> 8) & 0x00F000F0u)),
-             scales_at(p.s),
-             mins_at(p.s),
-             float(p.d[0]),
-             float(p.d[1])};
-  }
+  static W load(thread const Row& p) { return decode(p, 0, 0, 0, 0); }
   template <typename T>
   static float term(thread const X<T>& x, thread const W& w) {
-    const float4 acc = float4(dot(float4(x.ae), w.ae) + dot(float4(x.ao), w.ao),
-                              dot(float4(x.be), w.be) + dot(float4(x.bo), w.bo),
-                              dot(float4(x.ce), w.ce) + dot(float4(x.co), w.co),
-                              dot(float4(x.ee), w.ee) + dot(float4(x.eo), w.eo)) -
+    const float2 acc = float2(dot(float4(x.ae), float4(w.ae)) + dot(float4(x.ao), float4(w.ao)),
+                              dot(float4(x.be), float4(w.be)) + dot(float4(x.bo), float4(w.bo))) -
                        1024.0f * x.sums;
-    constexpr float k16 = 1.0f / 16.0f;
-    return w.d * dot(acc * float4(1.0f, k16, 1.0f, k16), w.scales) - w.m * dot(x.sums, w.mins);
+    return dot(acc, w.scales) - dot(x.sums, w.mins);
   }
 };
 
@@ -327,35 +316,23 @@ struct GemvQ5K {
   struct Row {
     GemvQ4K::Row low;
     device const uint2* h;
-    uint chunk;  // 0 or 1: the fifth bits of this lane's sub-blocks start at bit 2 chunk of a byte
+    uint chunk;  // 0 to 3: the fifth bits of this lane's sub-blocks start at bit 2 chunk of a byte
   };
+  GemvQ4K low() const { return {qs, scales, dm, stride}; }
   Row row(ulong first, uint g, uint lane) const {
-    return Row{GemvQ4K{qs, scales, dm, stride}.row(first, g, lane),
+    return Row{low().row(first, g, lane),
                (device const uint2*)(qh + first * (stride / 8) + 32 * g + 8 * (lane % 4)),
-               (lane % 8) / 4};
+               (lane % 16) / 4};
   }
   void next(thread Row& p, thread const GemvRows& rows, uint r) const {
-    GemvQ4K{qs, scales, dm, stride}.next(p.low, rows, r);
+    low().next(p.low, rows, r);
     p.h += row_step(rows, r, stride / 64);
   }
   static W load(thread const Row& p) {
-    constexpr uint kLow = 0x000F000Fu, kHigh = 0x00F000F0u;  // of bytes 0 and 2 of a word
     constexpr uint kFifth = 0x00100010u, kFifth16 = 0x01000100u;
-    const uint2 lo = p.low.q[0];
-    const uint2 hi = p.low.q[8];
-    const uint2 h = *p.h >> (2 * p.chunk);  // sub-blocks a, b, c, e at bits 0, 1, 4, 5
-    return W{float4(sdx_halves((lo & kLow) | ((h << 4) & kFifth))),
-             float4(sdx_halves(((lo >> 8) & kLow) | ((h >> 4) & kFifth))),
-             float4(sdx_halves((lo & kHigh) | ((h << 7) & kFifth16))),
-             float4(sdx_halves(((lo >> 8) & kHigh) | ((h >> 1) & kFifth16))),
-             float4(sdx_halves((hi & kLow) | (h & kFifth))),
-             float4(sdx_halves(((hi >> 8) & kLow) | ((h >> 8) & kFifth))),
-             float4(sdx_halves((hi & kHigh) | ((h << 3) & kFifth16))),
-             float4(sdx_halves(((hi >> 8) & kHigh) | ((h >> 5) & kFifth16))),
-             GemvQ4K::scales_at(p.low.s),
-             GemvQ4K::mins_at(p.low.s),
-             float(p.low.d[0]),
-             float(p.low.d[1])};
+    const uint2 h = *p.h >> (2 * p.chunk);  // sub-blocks a and b at bits 0 and 1 of a byte
+    return GemvQ4K::decode(p.low, (h << 4) & kFifth, (h >> 4) & kFifth, (h << 7) & kFifth16,
+                           (h >> 1) & kFifth16);
   }
   template <typename T>
   static float term(thread const X<T>& x, thread const W& w) {
@@ -435,120 +412,6 @@ struct GemvQ6K {
                             dot(float4(x.v2), w.v2), dot(float4(x.v3), w.v3)) -
                          1056.0f * x.sums,
                      w.s);
-  }
-};
-
-// q4_k with a group shared by 16 lanes instead of 8, for dense matrices: a lane holds half as many
-// activations, so that those of four tokens fit the register file next to four rows. With 8 lanes
-// four tokens leave room for one row only, and every row reads all activations again. Splitting the
-// work of 8 lanes into two steps does not help: the compiler joins them. A lane has 8 positions of 2
-// sub-blocks: the low (a) and high (b) nibbles of the 64-weight chunk lane / 4.
-struct GemvQ4KWide {
-  static constexpr constant uint kLanes = 16;
-  static constexpr constant uint kGroup = 256;
-  GemvQ4K base;
-
-  template <typename T>
-  struct X {
-    vec<T, 4> ae, ao, be, bo;
-    float2 sums;
-    X(device const T* x, uint g, uint lane) {
-      typedef vec<T, 4> T4;
-      device const T4* v =
-          (device const T4*)(x + 256 * g + 64 * ((lane % 16) / 4) + 8 * (lane % 4));
-      const T4 a0 = v[0], a1 = v[1], b0 = v[8], b1 = v[9];
-      sums = float2(sdx_sum(a0, a1), sdx_sum(b0, b1));
-      ae = T4(a0.xz, a1.xz);
-      ao = T4(a0.yw, a1.yw);
-      be = T4(b0.xz, b1.xz);
-      bo = T4(b0.yw, b1.yw);
-    }
-  };
-  struct Row {
-    device const uint2* q;
-    device const ushort* s;
-    device const half* d;
-    bool upper;  // chunk 2 or 3, whose 6-bit scales and mins are stored in pieces
-  };
-  // 1024 + the low nibbles (a), 1024 + 16 times the high ones (b).
-  struct W {
-    half4 ae, ao, be, bo;
-    float2 scales, mins;
-  };
-  Row row(ulong first, uint g, uint lane) const {
-    const uint snb = base.stride / 256;
-    const uint chunk = (lane % 16) / 4;
-    return Row{(device const uint2*)(base.qs + first * snb * 64 + 64 * g + 16 * chunk +
-                                     4 * (lane % 4)),
-               base.scales + first * snb * 6 + 6 * g + chunk % 2, base.dm + first * snb * 2 + 2 * g,
-               chunk >= 2};
-  }
-  void next(thread Row& p, thread const GemvRows& rows, uint r) const {
-    const uint snb = base.stride / 256;
-    p.q += row_step(rows, r, snb * 16);
-    p.s += row_step(rows, r, snb * 6);
-    p.d += row_step(rows, r, snb * 2);
-  }
-  static float2 pair_of(ushort v) {
-    return float2(sdx_u10_to_half(ushort4(v & 0xFF, v >> 8, 0, 0)).xy);
-  }
-  // `ae5` .. `bo5`: the bits of the weights above the lowest four, in place.
-  static W decode(thread const Row& p, uint2 ae5, uint2 ao5, uint2 be5, uint2 bo5) {
-    constexpr uint kLow = 0x000F000Fu, kHigh = 0x00F000F0u;  // of bytes 0 and 2 of a word
-    const uint2 q = *p.q;
-    const ushort s0 = p.s[0], s2 = p.s[2], s4 = p.s[4];
-    const ushort scale = p.upper ? (s4 & 0x0F0F) | ((s0 & 0xC0C0) >> 2) : s0 & 0x3F3F;
-    const ushort least = p.upper ? ((s4 >> 4) & 0x0F0F) | ((s2 & 0xC0C0) >> 2) : s2 & 0x3F3F;
-    return W{sdx_halves((q & kLow) | ae5),
-             sdx_halves(((q >> 8) & kLow) | ao5),
-             sdx_halves((q & kHigh) | be5),
-             sdx_halves(((q >> 8) & kHigh) | bo5),
-             float(p.d[0]) * float2(1.0f, 1.0f / 16.0f) * pair_of(scale),
-             float(p.d[1]) * pair_of(least)};
-  }
-  static W load(thread const Row& p) { return decode(p, 0, 0, 0, 0); }
-  template <typename T>
-  static float term(thread const X<T>& x, thread const W& w) {
-    const float2 acc = float2(dot(float4(x.ae), float4(w.ae)) + dot(float4(x.ao), float4(w.ao)),
-                              dot(float4(x.be), float4(w.be)) + dot(float4(x.bo), float4(w.bo))) -
-                       1024.0f * x.sums;
-    return dot(acc, w.scales) - dot(x.sums, w.mins);
-  }
-};
-
-// GemvQ5K in the same way.
-struct GemvQ5KWide {
-  static constexpr constant uint kLanes = GemvQ4KWide::kLanes;
-  static constexpr constant uint kGroup = GemvQ4KWide::kGroup;
-  GemvQ5K base;
-
-  template <typename T>
-  using X = GemvQ4KWide::X<T>;
-  typedef GemvQ4KWide::W W;
-  struct Row {
-    GemvQ4KWide::Row low;
-    device const uint2* h;
-    uint chunk;  // 0 to 3: the fifth bits of this lane's sub-blocks start at bit 2 chunk of a byte
-  };
-  GemvQ4KWide low() const { return {{base.qs, base.scales, base.dm, base.stride}}; }
-  Row row(ulong first, uint g, uint lane) const {
-    return Row{low().row(first, g, lane),
-               (device const uint2*)(base.qh + first * (base.stride / 8) + 32 * g + 8 * (lane % 4)),
-               (lane % 16) / 4};
-  }
-  void next(thread Row& p, thread const GemvRows& rows, uint r) const {
-    low().next(p.low, rows, r);
-    p.h += row_step(rows, r, base.stride / 64);
-  }
-  static W load(thread const Row& p) {
-    constexpr uint kFifth = 0x00100010u, kFifth16 = 0x01000100u;
-    const uint2 h = *p.h >> (2 * p.chunk);  // sub-blocks a and b at bits 0 and 1 of a byte
-    return GemvQ4KWide::decode(p.low, (h << 4) & kFifth, (h >> 4) & kFifth, (h << 7) & kFifth16,
-                               (h >> 1) & kFifth16);
-  }
-  template <typename T>
-  static float term(thread const X<T>& x, thread const W& w) {
-    return GemvQ4KWide::term(x, w);
   }
 };
 
