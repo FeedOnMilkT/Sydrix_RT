@@ -3,7 +3,7 @@ title: "快速上手"
 slug: "quick-start-zh-cn"
 source: "local"
 status: "accepted"
-updated: "2026-12-26"
+updated: "2026-12-31"
 tags: [guide, install, build, convert, calibration]
 summary: "从一台新的 Apple Silicon Mac，到一个转换、检查、校准完毕，能在终端和 HTTP 接口里回答的模型。"
 ---
@@ -71,6 +71,19 @@ sydrix convert unsloth/Qwen3.5-4B-GGUF --gguf Qwen3.5-4B-Q4_K_M.gguf \
 | `mellum2.1-12b-thinking` | `JetBrains/Mellum2.1-12B-A2.5B-Thinking-GGUF` | `JetBrains/Mellum2.1-12B-A2.5B-Thinking-MTP` |
 
 其他模型先问一遍：`sydrix check <文件.gguf> --tokenizer-from <仓库>` 会说明能不能跑、占多少内存、还缺什么。
+
+### 比作者的文件更小，有损（可选）
+
+转换会原样保留每个张量。如果模型作者把一些张量留在了比格式所需更大的类型里，`sydrix requantize` 会写出第二个文件，把这些张量重新量化；其余张量逐字节照搬。**这会损失精度**：新张量不是作者发布的那份，用之前先看模型的回答（`sydrix smoke`）。目前只有 `q8_0` 到 `q5_0`。
+
+```bash
+sydrix requantize mellum2.1-12b-thinking --tensors 'layers.*.ffn.experts.down' \
+  --from q8_0 --to q5_0 --as q4_k_m_d5 --dry-run
+```
+
+`--dry-run` 什么都不写：列出会改的张量、新文件的大小、磁盘够不够。去掉 `--dry-run` 再运行，就在旧文件旁边写出 `<模型>/q4_k_m_d5.sdx`（想放别处用 `--out <路径>.sdx`，分词器文件会一起复制）。它为每个张量打印相对 RMS 误差（对照它所来自的数值），旁边是 llama.cpp 规则的误差；它的结果不会比那条规则差。模式里的 `*` 代表名字中两个点之间的一段，所以上面的模式不会碰 `mtp.0.ffn.experts.down`。匹配但不是 `--from` 的张量保持原样。旧文件不会被改动，已有的文件不会被覆盖，新文件写完整了才会以这个名字出现；磁盘要有新文件的大小再加 2 GiB。它一次只读一个张量，所以不论文件多大只占几百 MB 内存，并用一半的核。
+
+新文件是独立的一个量化版本：用 `--quant q4_k_m_d5` 选它；第 4 步的校准是每个文件各一份，所以校准之前它用默认设置运行。头部的 `metadata.requantized` 记录了这一步（[sdx-format.md](../specs/sdx-format.md)）。
 
 ## 3. 试用
 

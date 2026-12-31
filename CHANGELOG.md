@@ -24,6 +24,10 @@ English · [简体中文](CHANGELOG.zh-CN.md)
 
 - A GPU that cannot run the engine, such as that of a virtual machine, is named as the reason before any memory is freed for the model, and `sydrix selftest` reports it. The self-test used to pass there.
 
+### Models
+
+- `sydrix requantize` writes a copy of a converted file in which chosen `q8_0` tensors are quantized to `q5_0`, everything else byte for byte. **It loses precision**; conversion stays lossless. `--dry-run` shows the plan.
+
 ### Development
 
 - `scripts/dev test` runs every suite even if one fails, and ends with a list of the tests that were skipped, and why.
