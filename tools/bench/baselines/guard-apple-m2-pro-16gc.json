@@ -1,5 +1,5 @@
 {
- "revision": "5f58f51",
+ "revision": "250a9ab",
  "source": "9790fcf465a6e2c3",
  "models": {
   "ling-3.0-tiny/q4_k_m": {
@@ -11,24 +11,24 @@
    "answers": 6.8595
   },
   "mellum2.1-12b-thinking/q4_k_m": {
-   "prompts": 0.567,
-   "answers": 6.731
+   "prompts": 0.5559,
+   "answers": 6.6351
   },
   "mellum2.1-12b-thinking/q4_k_m_d5": {
-   "prompts": 0.5711,
-   "answers": 6.5054
+   "prompts": 0.563,
+   "answers": 6.4044
   },
   "nemotron-3-nano-4b/q4_k_m": {
    "prompts": 0.6848,
    "answers": 10.7773
   },
   "qwen3.5-4b/q4_k_m": {
-   "prompts": 0.772,
-   "answers": 11.2274
+   "prompts": 0.7658,
+   "answers": 11.1616
   },
   "qwen3.5-4b/q4_k_m_mtp": {
-   "prompts": 0.7698,
-   "answers": 11.2402
+   "prompts": 0.7653,
+   "answers": 11.173
   }
  }
 }
