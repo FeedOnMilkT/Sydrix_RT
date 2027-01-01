@@ -9,6 +9,7 @@ English · [简体中文](CHANGELOG.zh-CN.md)
 - `--drafts` for `serve`, `run` and `mem`, off by default and so far measured with Qwen3.5-4B only: the engine guesses the next one or two tokens from what the conversation already contains and checks them in one forward pass. An agent that edits files writes much of what it has read. The answer stays the same, except where two candidates are so close that rounding decides, as it already does between a short and a long prompt pass. It takes 5.3 MiB more memory for a conversation, and stops guessing where it does not pay.
 - With `--drafts`, the MTP block of a model (multi-token prediction) guesses text that the conversation does not contain yet. The engine chooses for every pass between a copy, the block and no guess, by what each of them has been worth. The block is loaded only with `--drafts`.
 - C ABI: the session flag `SDX_SESSION_DRAFTS` and the function `sdx_session_drafts()`, which counts passes, guessed and right tokens, and the load flag `SDX_LOAD_DRAFT_HEAD`. The version stays 8.
+- `sydrix bench` uses the card's `squeeze_mib` as `serve` and `run` do: when memory is short, macOS first compresses what idle programs hold, and a model that `serve` loads is no longer refused. The development tools do the same.
 
 ### Models
 

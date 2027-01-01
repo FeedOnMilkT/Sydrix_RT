@@ -9,6 +9,7 @@
 - `serve`、`run`、`mem` 新增 `--drafts`，默认关闭，目前只在 Qwen3.5-4B 上测过：引擎从对话已有的内容里猜接下来的一两个 token，用一次前向验证。改文件的 agent 会大量重写它读过的内容。回答不变，除非两个候选接近到由舍入误差决定先后；提示词分批不同时，原来就有这种情况。每段对话多占 5.3 MiB 内存；猜了不划算的地方会自己停下。
 - 用 `--drafts` 时，模型自带的 MTP 块（多 token 预测）会猜对话里还没有的文字。每次前向之前，引擎按各自以往的收益，在抄上下文、MTP 块和不猜之间选一个。这个块只在用 `--drafts` 时加载。
 - C ABI：会话标志 `SDX_SESSION_DRAFTS` 和函数 `sdx_session_drafts()`，后者给出前向次数、猜的和猜对的 token 数；加载标志 `SDX_LOAD_DRAFT_HEAD`。版本仍是 8。
+- `sydrix bench` 和 `serve`、`run` 一样使用模型卡里的 `squeeze_mib`：内存不够时，先让 macOS 压缩闲置程序占的内存，不再拒绝 `serve` 能加载的模型。开发工具也一样。
 
 ### 模型
 

@@ -47,8 +47,7 @@ pub struct CardProfile {
     /// `RuntimeOptions::min_headroom_mib`, for a model that needs nearly the whole machine.
     #[serde(default)]
     pub min_headroom_mib: u32,
-    /// `RuntimeOptions::squeeze_mib`, for `serve` and `run`. Benchmarks do not use it: they should
-    /// find the machine as it is.
+    /// `RuntimeOptions::squeeze_mib`, for a model that idle programs leave too little memory.
     #[serde(default)]
     pub squeeze_mib: u32,
 }
@@ -66,6 +65,17 @@ impl CardProfiles {
         match profile {
             sydrix::Profile::Dedicated => &self.dedicated,
             sydrix::Profile::Companion => &self.companion,
+        }
+    }
+
+    /// `options` with what the card says about memory. Everything that runs a model starts the
+    /// engine with this, so that a benchmark is not refused a model that `serve` loads.
+    pub fn runtime_options(&self, options: sydrix::RuntimeOptions) -> sydrix::RuntimeOptions {
+        let profile = self.get(options.profile);
+        sydrix::RuntimeOptions {
+            min_headroom_mib: profile.min_headroom_mib,
+            squeeze_mib: profile.squeeze_mib,
+            ..options
         }
     }
 }
@@ -332,6 +342,18 @@ mod tests {
         assert_eq!(own.profiles.companion.min_headroom_mib, 0);
         assert!(own.profiles.dedicated.squeeze_mib > 0);
         assert_eq!(own.profiles.companion.squeeze_mib, 0); // it is there to leave room
+        // Every command starts the engine with the settings of its profile.
+        for profile in [sydrix::Profile::Dedicated, sydrix::Profile::Companion] {
+            let options = own.profiles.runtime_options(sydrix::RuntimeOptions {
+                profile,
+                memory_wait_seconds: 7,
+                ..Default::default()
+            });
+            let card = own.profiles.get(profile);
+            assert_eq!(options.min_headroom_mib, card.min_headroom_mib);
+            assert_eq!(options.squeeze_mib, card.squeeze_mib);
+            assert_eq!(options.memory_wait_seconds, 7);
+        }
         // A misspelt setting is an error, and so is the card of another model.
         write(&built_in.replace("min_headroom_mib = 256", "min_headrom_mib = 512"))?;
         assert!(ModelCard::of(id, &dir).is_err());

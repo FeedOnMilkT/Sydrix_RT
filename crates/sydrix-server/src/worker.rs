@@ -274,13 +274,11 @@ impl Worker {
         let model = Arc::new(model);
         let engine = EngineThread {
             model: Arc::clone(&model),
-            runtime: RuntimeOptions {
+            runtime: model.card.profiles.runtime_options(RuntimeOptions {
                 profile: options.profile,
                 memory_wait_seconds: options.memory_wait_seconds,
-                min_headroom_mib: model.card.profiles.get(options.profile).min_headroom_mib,
-                squeeze_mib: model.card.profiles.get(options.profile).squeeze_mib,
                 ..RuntimeOptions::default()
-            },
+            }),
             load: load_options(options.ane, options.drafts),
             session: SessionOptions {
                 max_context: requested_context,

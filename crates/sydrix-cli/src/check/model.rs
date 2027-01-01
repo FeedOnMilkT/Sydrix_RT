@@ -130,8 +130,6 @@ pub fn check(
     }
     out.extend(chat_items(&dir, format));
 
-    let squeeze = |c: &ModelCard| c.profiles.get(profile).squeeze_mib;
-    let headroom = |c: &ModelCard| c.profiles.get(profile).min_headroom_mib;
     out.extend(context_item(&arch, card_ref));
     let (context, allow_clamp) = match (args.ctx, card_ref) {
         (0, Some(c)) => (c.profiles.get(profile).max_context, true),
@@ -144,12 +142,11 @@ pub fn check(
             arch: &arch,
             context,
             allow_clamp,
-            squeeze_mib: card_ref.map_or(0, squeeze),
             ane: args.ane.into(),
         },
-        &sydrix::RuntimeOptions {
-            min_headroom_mib: card_ref.map_or(0, headroom),
-            ..options.clone()
+        &match card_ref {
+            Some(card) => card.profiles.runtime_options(options.clone()),
+            None => options.clone(),
         },
     ));
 

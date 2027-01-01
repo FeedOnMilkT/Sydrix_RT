@@ -47,8 +47,6 @@ pub struct Ask<'a> {
     /// Tokens of context to size the session for, and whether fewer may do (as `serve` has it).
     pub context: u32,
     pub allow_clamp: bool,
-    /// The card's `squeeze_mib` for the profile, or 0.
-    pub squeeze_mib: u32,
     pub ane: sydrix::AneWeights,
 }
 
@@ -83,7 +81,7 @@ pub fn items(ask: &Ask, options: &sydrix::RuntimeOptions) -> Vec<Item> {
                     block_kinds(ask.arch)
                 ),
             ),
-            memory_item(&plan, ask),
+            memory_item(&plan, options.squeeze_mib),
         ],
     }
 }
@@ -113,11 +111,7 @@ fn refusal(message: &str, arch: &Value) -> Item {
     )
 }
 
-fn memory_item(plan: &sydrix::MemoryPlan, ask: &Ask) -> Item {
-    memory_item_of(plan, ask.squeeze_mib)
-}
-
-fn memory_item_of(plan: &sydrix::MemoryPlan, squeeze_mib: u32) -> Item {
+fn memory_item(plan: &sydrix::MemoryPlan, squeeze_mib: u32) -> Item {
     let verdict = memory::verdict(plan, squeeze_mib);
     let engine = if plan.neural_engine_bytes == 0 {
         String::new()
@@ -217,23 +211,23 @@ mod tests {
     #[test]
     fn a_model_that_cannot_fit_here_fails_and_one_that_does_not_fit_now_is_a_todo() {
         // Weights above what a model may hold here: closing programs cannot help.
-        let never = memory_item_of(&plan(5, 4, 3, 0), 2048);
+        let never = memory_item(&plan(5, 4, 3, 0), 2048);
         assert_eq!(never.level, Level::Fail);
         assert!(never.text.contains("CANNOT FIT on this Mac"));
         assert!(never.next[0].contains("smaller"));
         // The same weights in a budget that holds them, with little free now.
-        let now = memory_item_of(&plan(5, 10, 3, 0), 2048);
+        let now = memory_item(&plan(5, 10, 3, 0), 2048);
         assert_eq!(now.level, Level::Todo);
         assert!(now.next[0].contains("close programs"));
     }
 
     #[test]
     fn when_nothing_fits_it_says_so_once_and_leaves_out_the_context() {
-        let item = memory_item_of(&plan(5, 10, 3, 0), 0);
+        let item = memory_item(&plan(5, 10, 3, 0), 0);
         assert!(item.text.contains("not even one token of context fits"));
         assert!(!item.text.contains("for 0 tokens"));
         assert!(!item.text.contains("0 of the model's"));
-        let some = memory_item_of(&plan(5, 10, 3, 4096), 0);
+        let some = memory_item(&plan(5, 10, 3, 4096), 0);
         assert!(some.text.contains("4096 of the model's 262144 tokens fit"));
     }
 

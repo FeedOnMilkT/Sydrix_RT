@@ -36,7 +36,7 @@ min_p = 0.0
 # size): f16 KV is 32 KiB / token, so 1 GiB at 32K (dedicated) and 256 MiB at 8K (companion).
 # Longer contexts with --ctx; admission (budget, system headroom, safety floor) decides whether
 # they fit.
-# squeeze_mib: when memory is a little short, `serve` and `run` first have the system compress up to
+# squeeze_mib: when memory is a little short, loading first has the system compress up to
 # this much of what idle programs hold (ADR-007 ②), instead of refusing. It covers the Neural
 # Engine's graphs (1.1 GiB) too. The least headroom stays the profile's own.
 [profiles.dedicated]

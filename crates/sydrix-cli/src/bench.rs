@@ -415,11 +415,8 @@ pub fn run(mut args: BenchArgs, options: &sydrix::RuntimeOptions) -> anyhow::Res
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
 
-    let mut rt = sydrix::Runtime::new(&sydrix::RuntimeOptions {
-        min_headroom_mib: resolved.card.profiles.get(options.profile).min_headroom_mib,
-        ..options.clone()
-    })
-    .context("creating runtime")?;
+    let mut rt = sydrix::Runtime::new(&resolved.card.profiles.runtime_options(options.clone()))
+        .context("creating runtime")?;
     rt.set_pacing(&Pacing {
         max_command_buffer_us: args.max_cb_us,
         gpu_duty_cycle_pct: args.gpu_duty,

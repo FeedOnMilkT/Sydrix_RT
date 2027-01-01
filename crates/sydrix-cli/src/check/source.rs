@@ -347,7 +347,6 @@ fn engine_items(
                     arch,
                     context,
                     allow_clamp,
-                    squeeze_mib: 0,
                     ane: args.ane.into(),
                 },
                 options,

@@ -25,7 +25,7 @@ min_p = 0.0
 # system than the profile's 1 GiB (ADR-007 ②), because it takes so much of a 16 GB machine and
 # runs with nothing else next to it. When memory runs out all the same, the watchdog still stops
 # growth, throttles and releases (its reactions are unchanged).
-# squeeze_mib: as for Mellum, when memory is short `serve` and `run` first have the system compress
+# squeeze_mib: as for Mellum, when memory is short loading first has the system compress
 # up to this much of what idle programs hold (ADR-007 ②). Otherwise it does so after loading, and
 # the first requests are refused meanwhile.
 [profiles.dedicated]

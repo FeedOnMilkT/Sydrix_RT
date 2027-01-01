@@ -400,13 +400,11 @@ fn main() -> anyhow::Result<()> {
             let resolved = model
                 .map(|m| sydrix_server::card::resolve(&m, quant.as_deref()))
                 .transpose()?;
-            let rt = sydrix::Runtime::new(&sydrix::RuntimeOptions {
-                min_headroom_mib: resolved
-                    .as_ref()
-                    .map_or(0, |r| r.card.profiles.get(profile).min_headroom_mib),
-                ..options
-            })
-            .context("creating runtime")?;
+            let options = match &resolved {
+                Some(model) => model.card.profiles.runtime_options(options),
+                None => options,
+            };
+            let rt = sydrix::Runtime::new(&options).context("creating runtime")?;
             let stats = rt.stats(false)?;
             let profile_name = match profile {
                 sydrix::Profile::Dedicated => "dedicated",
