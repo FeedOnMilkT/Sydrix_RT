@@ -35,7 +35,8 @@ usage: scripts/dev <command> [args]
                  --history [MODEL]                --ab <git-ref | probe:"ARGS">  (A/B, 99% interval)
   guard        did a change of the engine make a calibrated model slower? 20 s per model against
                the baseline of this chip, alternating runs for one that looks slower
-               (tools/eval/guard.py)   --update after a commit   --check: only look at the source
+               (tools/eval/guard.py)   --update after a commit, writes the baseline unless a model
+               got slower   --check: only look at the source
   agent ..     what a model can do on its own with the tools of pi: 22 tasks, six abilities, judged
                by what it leaves behind (tools/eval/agent_eval.py)
                  --models a,b   --runs 3   --tasks fix,do-csv   --thinking on|off   --greedy

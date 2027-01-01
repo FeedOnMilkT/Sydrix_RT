@@ -7,7 +7,10 @@ model that looks slower is then compared with the revision of the baseline in al
 (ab.py), and only that decides.
 
     scripts/dev guard              about 20 s per model, and 3 min for each that looks slower
-    scripts/dev guard --update     make what is measured now the baseline; for a committed tree
+    scripts/dev guard --update     the same, and makes what is measured now the baseline unless a
+                                   model got slower; for a committed tree
+    scripts/dev guard --update --no-ab    takes the new times as they are: for a change that is
+                                   worth what it costs
     scripts/dev guard --check      runs nothing: says whether shared code changed since (lint)
 
 Exit code 1: a model got slower.
@@ -97,7 +100,9 @@ def main() -> int:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)  # fmt: skip
     ap.add_argument("--update", action="store_true", help="write the baseline")
     ap.add_argument("--check", action="store_true", help="only look at the source")
-    ap.add_argument("--no-ab", action="store_true", help="do not look closer at a suspicious model")
+    ap.add_argument("--no-ab", action="store_true",
+                    help="do not look closer at a suspicious model: it counts as slower, or with "
+                         "--update its new times are taken")  # fmt: skip
     args = ap.parse_args()
     chips = [p.parent.name for p in (sydrix_home() / "calib").glob("*/roofline.json")]
     if len(chips) != 1:
@@ -133,7 +138,7 @@ def main() -> int:
                 continue
             change = judge(old["models"][name], now)
             print(text + "".join(f", {k} {v:+.1%}" for k, v in change.items()), flush=True)
-            if max(change.values()) <= SUSPICIOUS or args.update:
+            if max(change.values()) <= SUSPICIOUS or (args.update and args.no_ab):
                 continue
             if args.no_ab:
                 slower.append(name)
@@ -144,7 +149,9 @@ def main() -> int:
             print(ab.main_report(result), flush=True)
             if ab.slower(result["result"]):
                 slower.append(name)
-    if args.update:
+    if args.update and slower:
+        print("the baseline stays as it was; --update --no-ab takes the new times all the same")
+    elif args.update:
         new["models"] = keep_absent(old["models"], new["models"])
         baseline.write_text(json.dumps(new, indent=1) + "\n")
         print(f"wrote {baseline.relative_to(REPO_ROOT)}")
