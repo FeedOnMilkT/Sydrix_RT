@@ -3,7 +3,7 @@
 //   sydrix_kernel_profile <model.sdx> [--depth D] [--tokens N] [--prefill P] [--reps R]
 //                         [--first F] [--text <file>] [--rows R] [--chunk C]
 //                         [--schedule <file>] [--write-schedule <file>]
-//                         [--min-headroom-mib N]
+//                         [--min-headroom-mib N] [--squeeze-mib N]
 //
 // --text: int32 token ids to run instead of made-up ones. Which experts a token uses, and so what a
 // MoE model costs, depends on the text. --rows feeds the N tokens after the first D in passes of R
@@ -15,7 +15,8 @@
 // --schedule takes the place of the model's own (docs/specs/schedule.md), to try launch shapes and
 // kernel thresholds; --write-schedule: the sections that the model runs with, every default
 // included, and the trials that its modules declare. tune_gpu.py drives both.
-// --min-headroom-mib: what to leave to the system, as the model's card says.
+// --min-headroom-mib, --squeeze-mib: what to leave to the system and what to squeeze out of idle
+// programs when memory is short, as the model's card says.
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -51,6 +52,7 @@ struct Args {
   uint32_t rows = 0;
   uint32_t chunk = 0;             // what suits the model
   uint32_t min_headroom_mib = 0;  // the profile's
+  uint32_t squeeze_mib = 0;       // nothing
   std::vector<int32_t> text;
   std::string chip_id = sydrix::backends::metal::current_chip_id();
   std::optional<sydrix::format::Schedule> schedule;
@@ -106,6 +108,8 @@ Args parse(int argc, char** argv) {
       a.chunk = number;
     } else if (arg == "--min-headroom-mib") {
       a.min_headroom_mib = number;
+    } else if (arg == "--squeeze-mib") {
+      a.squeeze_mib = number;
     } else if (arg == "--text") {
       a.text = read_text(value);
       if (a.text.empty()) {
@@ -180,6 +184,7 @@ int main(int argc, char** argv) {
   config.metallib_path = SYDRIX_METALLIB_PATH;
   config.memory_wait_seconds = 600;
   config.min_headroom_mib = a.min_headroom_mib;
+  config.squeeze_mib = a.squeeze_mib;
   auto runtime = sydrix::runtime::Runtime::create(config);
   check(runtime.is_ok() ? Status::ok() : runtime.status());
   auto& rt = *runtime.value();

@@ -3,6 +3,7 @@
 //
 //   sydrix_eval_probe <model.sdx> --out <file.json> [--ane-bits 8|0] [--calib-dir D]
 //                     [--profile dedicated|companion] [--min-headroom-mib N]
+//                     [--squeeze-mib N]
 //                     --scenarios scenarios.json [--words tokens.json] [--seconds 20]
 //                     [--rounds 1] [--deep] [--drafts] [--graph-sets sets.json]
 //   sydrix_eval_probe <model.sdx> --out <file.json> --texts tokens.json [--text-rows N]
@@ -93,6 +94,7 @@ struct Args {
   bool drafts = false;
   uint32_t ane_bits = 8;
   uint32_t min_headroom_mib = 0;  // as the model's card says; 0 = the profile's
+  uint32_t squeeze_mib = 0;       // the same; 0 = nothing
   uint32_t rounds = 1;            // at least, besides --seconds
   uint32_t text_rows = 512;       // of --texts in a pass: all their logits are kept
 };
@@ -167,6 +169,8 @@ Args parse(int argc, char** argv) {
       a.companion = value == "companion";
     } else if (arg == "--min-headroom-mib") {
       a.min_headroom_mib = number;
+    } else if (arg == "--squeeze-mib") {
+      a.squeeze_mib = number;
     } else {
       die("unknown option " + arg);
     }
@@ -816,6 +820,7 @@ int main(int argc, char** argv) {
   config.metallib_path = SYDRIX_METALLIB_PATH;
   config.memory_wait_seconds = 600;
   config.min_headroom_mib = a.min_headroom_mib;
+  config.squeeze_mib = a.squeeze_mib;
   config.profile =
       a.companion ? sydrix::resource::Profile::kCompanion : sydrix::resource::Profile::kDedicated;
   const auto rt = take(sydrix::runtime::Runtime::create(config));

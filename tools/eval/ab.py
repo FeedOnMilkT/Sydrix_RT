@@ -20,13 +20,20 @@ import shutil
 import statistics
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
 
 import texts  # noqa: E402
-from common import REPO_ROOT, engine_command, gpu_lock, model_file  # noqa: E402
+from common import (  # noqa: E402
+    REPO_ROOT,
+    dedicated_profile,
+    engine_command,
+    gpu_lock,
+    model_file,
+)
 
 Json = dict[str, Any]
 
@@ -213,11 +220,10 @@ class Build:
 
 
 def run_probe(probe: Path, model: Path, extra: list[str], rounds: int, out: Path,
-              legacy: bool = False, card: bool = True,
+              legacy: bool = False, knows: Callable[[str], bool] = lambda _: True,
               scenarios: Path = SCENARIOS) -> Json:  # fmt: skip
-    """`card`: the probe has the options for what the model's card says; those of old revisions do
-    not."""
-    cmd = engine_command(probe, model) if card else [str(probe), str(model)]
+    """`knows`: whether the probe has an option for what the model's card says."""
+    cmd = engine_command(probe, model, knows=knows)
     cmd += [
         "--out",
         str(out),
@@ -254,6 +260,10 @@ def run_ab(spec: str, model: str, pairs: int, rounds: int, out: Path, extra: str
     phases: list[tuple[str, dict[str, float]]] = []
     with contextlib.ExitStack() as stack:
         base_probe = stack.enter_context(ref) if ref else PROBE
+        if ref and dedicated_profile(name).get("squeeze_mib") and not ref.knows("--squeeze-mib"):
+            # The old probe cannot make room for itself. What this one squeezes out of idle programs
+            # stays compressed, and the timed runs of both go without.
+            run_probe(PROBE, path, base_extra, rounds, out / "room.json", scenarios=scenarios)
         for _ in range(MAX_PAIRS // 2):
             for who in order(1):
                 candidate = who == "B"
@@ -264,7 +274,7 @@ def run_ab(spec: str, model: str, pairs: int, rounds: int, out: Path, extra: str
                     rounds,
                     out / f"run{len(runs):02d}-{who}.json",
                     legacy=bool(ref) and not candidate and ref.legacy(),
-                    card=candidate or ref is None or ref.knows("--min-headroom-mib"),
+                    knows=ref.knows if ref else lambda _: True,
                     scenarios=scenarios,
                 )
                 seconds = seconds_of(doc)

@@ -8,13 +8,16 @@ import os
 import subprocess
 import sys
 import tomllib
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import IO, Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SYDRIX_BIN = REPO_ROOT / "build" / "cargo" / "release" / "sydrix"
 BUILD_SYDRIX = ["cargo", "build", "--release", "-p", "sydrix-cli"]
+# What a card says about memory, and the option of the engine tools for it. The engine does the
+# rest, the same for every program that loads a model.
+CARD_OPTIONS = {"min_headroom_mib": "--min-headroom-mib", "squeeze_mib": "--squeeze-mib"}
 
 
 def sydrix_home() -> Path:
@@ -49,13 +52,20 @@ def model_file(model: str, quant: str = "") -> Path:
     return path
 
 
-def engine_command(binary: Path, sdx: Path, *options: str) -> list[str]:
+def engine_command(binary: Path, sdx: Path, *options: str,
+                   knows: Callable[[str], bool] = lambda _: True) -> list[str]:  # fmt: skip
     """How to run <model>/<quant>.sdx in an engine tool (sydrix_eval_probe, sydrix_kernel_profile)
-    the way `sydrix` runs it: with the memory that its card leaves to the system. Only the front
-    end reads cards, so every tool starts the engine through this; one that does not refuses models
-    that `sydrix` runs. `options` come last and win."""
-    mib = dedicated_profile(sdx.parent.name).get("min_headroom_mib", 0)
-    card = ["--min-headroom-mib", str(mib)] if mib else []
+    the way `sydrix` runs it: with the memory that its card leaves to the system and squeezes out of
+    idle programs. Only the front end reads cards, so every tool starts the engine through this; one
+    that does not refuses models that `sydrix` runs. `options` come last and win. `knows`: whether
+    the binary has an option; those of old revisions lack some."""
+    profile = dedicated_profile(sdx.parent.name)
+    card = [
+        text
+        for key, option in CARD_OPTIONS.items()
+        if profile.get(key) and knows(option)
+        for text in (option, str(profile[key]))
+    ]
     return [str(binary), str(sdx), *card, *options]
 
 

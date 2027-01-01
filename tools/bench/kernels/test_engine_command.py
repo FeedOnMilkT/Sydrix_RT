@@ -10,7 +10,7 @@ import unittest.mock
 from pathlib import Path
 
 import tune_gpu  # noqa: F401  (puts tools/bench on the path)
-from common import REPO_ROOT, engine_command, model_file
+from common import CARD_OPTIONS, REPO_ROOT, engine_command, model_file
 
 TOOL = Path("sydrix_eval_probe")
 
@@ -36,12 +36,24 @@ class EngineCommand(unittest.TestCase):
         self.assertEqual(model_file(model).stem, "q4_k_m_d5")
         self.assertEqual(model_file("no-such-model").stem, "q4_k_m")
 
-    def test_the_memory_that_the_card_leaves_to_the_system(self) -> None:
-        for model in ("mellum2.1-12b-instruct", "mellum2.1-12b-thinking", "ling-3.0-tiny"):
+    def test_what_the_card_says_about_memory(self) -> None:
+        for model, squeeze in (("mellum2.1-12b-instruct", "3584"),
+                               ("mellum2.1-12b-thinking", "3584"),
+                               ("ling-3.0-tiny", "2048")):  # fmt: skip
             sdx = self.home / "models" / model / "q4_k_m.sdx"
             self.assertEqual(engine_command(TOOL, sdx, "--reps", "1"),
                              [str(TOOL), str(sdx), "--min-headroom-mib", "256",
-                              "--reps", "1"])  # fmt: skip
+                              "--squeeze-mib", squeeze, "--reps", "1"])  # fmt: skip
+
+    def test_the_tools_have_these_options_and_old_ones_are_not_given_them(self) -> None:
+        for source in ("tools/eval/eval_probe.cpp", "tools/bench/kernels/kernel_profile.cpp"):
+            text = (REPO_ROOT / source).read_text()
+            for option in CARD_OPTIONS.values():
+                self.assertIn(f'"{option}"', text)
+        sdx = self.home / "models" / "ling-3.0-tiny" / "q4_k_m.sdx"
+        old = engine_command(TOOL, sdx, knows=lambda option: option == "--min-headroom-mib")
+        self.assertEqual(old[2:], ["--min-headroom-mib", "256"])
+        self.assertEqual(engine_command(TOOL, sdx, knows=lambda _: False)[2:], [])
 
     def test_a_card_next_to_the_model_comes_first_and_none_is_needed(self) -> None:
         sdx = self.home / "models" / "ling-3.0-tiny" / "q4_k_m.sdx"
